@@ -1,0 +1,6 @@
+{
+  "name": "Shortlinku",
+  "description": "Shortlinku — URL Shortener, Smart Link Redirect, Link Monetization, Advertising Network, and Publisher Management Platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

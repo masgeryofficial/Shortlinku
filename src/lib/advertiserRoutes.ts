@@ -1,0 +1,52 @@
+export type AdvertiserTab =
+  | 'campaigns'
+  | 'create'
+  | 'reports'
+  | 'conversion_tracking'
+  | 'webhooks'
+  | 'billing'
+  | 'activity_log'
+  | 'premium'
+  | 'support'
+  | 'account_settings';
+
+export const ADVERTISER_TAB_SUBPATHS: Record<AdvertiserTab, string> = {
+  campaigns: '',
+  create: 'buat-kampanye',
+  reports: 'laporan-performa',
+  conversion_tracking: 'conversion-tracking',
+  webhooks: 'webhooks',
+  billing: 'saldo-invoice',
+  activity_log: 'log-aktivitas',
+  premium: 'premium',
+  support: 'support-center',
+  account_settings: 'pengaturan-akun',
+};
+
+const SUBPATH_TO_ADVERTISER_TAB: Record<string, AdvertiserTab> = {
+  '': 'campaigns',
+  'buat-kampanye': 'create',
+  'laporan-performa': 'reports',
+  reports: 'reports',
+  'conversion-tracking': 'conversion_tracking',
+  webhooks: 'webhooks',
+  'saldo-invoice': 'billing',
+  'log-aktivitas': 'activity_log',
+  'activity-log': 'activity_log',
+  premium: 'premium',
+  'support-center': 'support',
+  'pengaturan-akun': 'account_settings',
+};
+
+export function resolveAdvertiserTabFromSubPath(subPath?: string): AdvertiserTab {
+  const clean = String(subPath || '')
+    .trim()
+    .replace(/^\/+|\/+$/g, '')
+    .toLowerCase();
+  return SUBPATH_TO_ADVERTISER_TAB[clean] || 'campaigns';
+}
+
+export function getAdvertiserTabFullPath(tab: AdvertiserTab): string {
+  const sub = ADVERTISER_TAB_SUBPATHS[tab];
+  return sub ? `/advertiser/dashboard/${sub}` : '/advertiser/dashboard';
+}

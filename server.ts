@@ -1,0 +1,7774 @@
+import express, { type Request, type Response, type NextFunction } from 'express';
+import http from 'http';
+import rateLimit from 'express-rate-limit';
+import crypto from 'crypto';
+import bcrypt from 'bcryptjs';
+import { UAParser } from 'ua-parser-js';
+import path from 'path';
+import fs from 'fs';
+import { fileURLToPath } from 'url';
+import dotenv from 'dotenv';
+import { GoogleGenAI, Type } from '@google/genai';
+import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
+import { attachAdNetworkExtension } from './server/adNetworkExtension.ts';
+import {
+  createSystemEmailService,
+  DEFAULT_EMAIL_TEMPLATES,
+  escapeHtmlText,
+  normalizeSmtpSecurity,
+  type AdminEmailTemplatesConfig,
+  type AdminSmtpConfig as AdminSmtpIntegrationConfig,
+  type AutoSmtpConfig,
+  type EmailDeliveryStatus as LowBalanceAlertDeliveryStatus,
+  type EmailTemplateType,
+} from './server/emailService.ts';
+import {
+  buildSuperAdmin20Campaigns,
+  SUPER_ADMIN_DEFAULT_UID,
+} from './src/lib/superAdminCampaignSeeds.ts';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const FS_BASE = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents`;
+const API_KEY = firebaseConfig.apiKey;
+const AVATAR_UPLOAD_DIR = path.resolve(__dirname, 'uploads', 'avatars');
+fs.mkdirSync(AVATAR_UPLOAD_DIR, { recursive: true });
+const CREATIVE_UPLOAD_DIR = path.resolve(__dirname, 'uploads', 'creatives');
+fs.mkdirSync(CREATIVE_UPLOAD_DIR, { recursive: true });
+const KYC_UPLOAD_DIR = path.resolve(__dirname, 'uploads', 'kyc');
+fs.mkdirSync(KYC_UPLOAD_DIR, { recursive: true });
+const MAX_AVATAR_BYTES = 130 * 1024 * 1024; // Mendukung upload foto profil hingga 100 MB+ (batas aman 130 MB)
+const MAX_CREATIVE_BYTES = 80 * 1024 * 1024; // Mendukung upload kreatif video & gambar iklan hingga 80 MB
+
+function getGeminiClient() {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    throw new Error('GEMINI_API_KEY belum dikonfigurasi pada server untuk deteksi KTP & verifikasi wajah.');
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+function parseBase64Image(input: string): { mimeType: string; data: string; ext: string } | null {
+  const raw = String(input || '').trim();
+  const match = raw.match(/^data:(image\/(jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=]+)$/i);
+  if (!match) return null;
+  const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+  const ext = mimeType.includes('png') ? 'png' : mimeType.includes('webp') ? 'webp' : 'jpg';
+  return { mimeType, data: match[3], ext };
+}
+
+const DATA_STORE_DIR = path.resolve(__dirname, 'data');
+fs.mkdirSync(DATA_STORE_DIR, { recursive: true });
+const PLATFORM_STORE_FILE = path.join(DATA_STORE_DIR, 'platform_store.json');
+
+interface AdminPanelProfile {
+  username: string;
+  fullName: string;
+  email: string;
+  role: 'admin' | 'super_admin';
+  avatarUrl: string;
+  avatarDataUrl?: string;
+  passwordHash: string;
+  twoFactorEnabled: boolean;
+  twoFactorSecret: string;
+  pendingTwoFactorSecret?: string;
+  twoFactorBackupCodes: string[];
+  googleLinked: boolean;
+  googleEmail: string;
+  googleUid: string;
+  updatedAt: string;
+}
+
+interface AdminLoginLog {
+  id: string;
+  username: string;
+  email?: string;
+  role: string;
+  method: 'credentials' | 'google_oauth' | '2fa_verified' | 'security_action';
+  status: 'success' | 'failed' | 'blocked' | 'unlinked' | 'updated';
+  ipMasked: string;
+  country: string;
+  device: string;
+  browser: string;
+  os: string;
+  details: string;
+  createdAt: string;
+}
+
+interface UserDeviceSession {
+  sessionId: string;
+  uid: string;
+  deviceType: 'Desktop' | 'Mobile' | 'Tablet';
+  deviceModel?: string;
+  browser: string;
+  browserVersion?: string;
+  os: string;
+  osVersion?: string;
+  ipMasked: string;
+  country: string;
+  userAgent: string;
+  createdAt: string;
+  lastActiveAt: string;
+  revoked?: boolean;
+  revokedAt?: string;
+}
+
+interface UserTwoFactorRecord {
+  uid: string;
+  enabled: boolean;
+  secret: string;
+  pendingSecret?: string;
+  backupCodes: string[];
+  updatedAt: string;
+}
+
+interface EmailActivationRecord {
+  uid: string;
+  email: string;
+  fullName: string;
+  username: string;
+  role: string;
+  phone?: string;
+  country?: string;
+  tokenHash: string;
+  createdAt: string;
+  expiresAtMs: number;
+  usedAt?: string;
+}
+
+interface AdminPaymentGatewaysConfig {
+  midtrans: {
+    enabled: boolean;
+    environment: 'sandbox' | 'production';
+    merchantId: string;
+    clientKey: string;
+    serverKey: string;
+  };
+  xendit: {
+    enabled: boolean;
+    environment: 'sandbox' | 'production';
+    publicKey: string;
+    secretKey: string;
+    webhookToken: string;
+  };
+  paypal: {
+    enabled: boolean;
+    environment: 'sandbox' | 'live';
+    clientId: string;
+    clientSecret: string;
+    businessEmail: string;
+  };
+  updatedAt?: string;
+}
+
+interface PlatformIntegrationsConfig {
+  smtp: AdminSmtpIntegrationConfig;
+  paymentGateways: AdminPaymentGatewaysConfig;
+  emailTemplates?: AdminEmailTemplatesConfig;
+}
+
+interface SystemEmailLogRecord {
+  id: string;
+  templateType?: string;
+  recipient: string;
+  subject: string;
+  status: 'success' | 'failed';
+  detail: string;
+  smtpMode?: 'custom_hosting' | 'custom_env' | 'auto_ethereal' | 'none';
+  messageId?: string;
+  previewUrl?: string;
+  timestamp: string;
+}
+
+interface LowBalanceEmailLog {
+  id: string;
+  balanceUsd: number;
+  thresholdUsd: number;
+  recipientEmail: string;
+  status: LowBalanceAlertDeliveryStatus;
+  detail: string;
+  triggeredAt: string;
+  isTest?: boolean;
+  previewUrl?: string;
+  messageId?: string;
+  subject?: string;
+  htmlBody?: string;
+  smtpMode?: 'custom_hosting' | 'custom_env' | 'auto_ethereal';
+}
+
+interface AdvertiserLowBalanceAlertConfig {
+  uid: string;
+  enabled: boolean;
+  thresholdUsd: number;
+  recipientEmail: string;
+  cooldownHours: number;
+  lastKnownBalanceUsd: number;
+  alertTriggeredWhileBelow: boolean;
+  lastAlertSentAt?: string;
+  lastAlertBalanceUsd?: number;
+  lastDeliveryStatus?: LowBalanceAlertDeliveryStatus;
+  lastDeliveryDetail?: string;
+  history: LowBalanceEmailLog[];
+  updatedAt: string;
+}
+
+type AdvertiserActivityType = 'campaign_status' | 'topup' | 'balance_deduction' | 'threshold';
+
+interface AdvertiserActivityLog {
+  id: string;
+  uid: string;
+  type: AdvertiserActivityType;
+  title: string;
+  description: string;
+  status?: string;
+  amountUsd?: number;
+  balanceAfterUsd?: number;
+  relatedId?: string;
+  actor?: 'user' | 'admin' | 'system';
+  createdAt: string;
+}
+
+interface PlatformMirrorStore {
+  users: Record<string, Record<string, any>>;
+  shortLinks: Record<string, Record<string, any>>;
+  directLinks: Record<string, Record<string, any>>;
+  websites: Record<string, Record<string, any>>;
+  adsenseConfigs: Record<string, Record<string, any>>;
+  publisherAdUnits?: Record<string, Record<string, any>>;
+  campaigns: Record<string, Record<string, any>>;
+  withdrawals: Record<string, Record<string, any>>;
+  topups: Record<string, Record<string, any>>;
+  clicks: Record<string, Record<string, any>>;
+  tickets: Record<string, Record<string, any>>;
+  liveChatMessages?: Record<string, any[]>;
+  auditLogs: Record<string, Record<string, any>>;
+  cpmRates: Record<string, Record<string, any>>;
+  settings: Record<string, any> | null;
+  guestLinks: Record<string, GuestLink>;
+  deletedAccounts?: Record<string, { uid: string; emailHash: string; deletedAt: string; reason?: string }>;
+  deletedEmailHashes?: Record<string, { emailHash: string; uid: string; deletedAt: string }>;
+  identityVerifications?: Record<string, Record<string, any>>;
+  articles?: Record<string, Record<string, any>>;
+  helpArticles?: Record<string, Record<string, any>>;
+  adminProfile?: AdminPanelProfile;
+  adminLoginLogs?: AdminLoginLog[];
+  userSessions?: Record<string, UserDeviceSession>;
+  userTwoFactor?: Record<string, UserTwoFactorRecord>;
+  advertiserBalanceAlerts?: Record<string, AdvertiserLowBalanceAlertConfig>;
+  advertiserActivityLogs?: Record<string, AdvertiserActivityLog[]>;
+  advertiserCampaignAlerts?: Record<string, AdvertiserCampaignBudgetAlert>;
+  adConversionPixels?: Record<string, AdConversionPixelConfig>;
+  adConversionEvents?: AdConversionEventRecord[];
+  autoSmtp?: AutoSmtpConfig;
+  integrations?: PlatformIntegrationsConfig;
+  emailActivations?: Record<string, EmailActivationRecord>;
+  emailLogs?: SystemEmailLogRecord[];
+  loginHistory?: Record<string, any[]>;
+  superAdminDeletedSeedIds?: string[];
+  blacklistedIps?: Record<string, Record<string, any>>;
+  adReports?: Record<string, Record<string, any>>;
+  blockedAds?: Record<string, Record<string, any>>;
+  publicAdvertisers?: Record<string, Record<string, any>>;
+  advertiserWebhooks?: Record<string, Record<string, any>>;
+  monetizedAdEvents?: any[];
+}
+
+interface AdConversionPixelConfig {
+  pixelId: string;
+  uid: string;
+  defaultEventName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface AdConversionEventRecord {
+  id: string;
+  pixelId: string;
+  uid: string;
+  campaignId?: string;
+  campaignName?: string;
+  eventName: string;
+  conversionValueUsd: number;
+  pageUrl?: string;
+  source: 'script' | 'img_pixel' | 'test';
+  createdAt: string;
+}
+
+interface AdvertiserCampaignBudgetAlert {
+  campaignId: string;
+  uid: string;
+  campaignName: string;
+  pct: number;
+  spentBudget: number;
+  totalBudget: number;
+  notifiedAt: string;
+  acknowledged?: boolean;
+}
+
+const ADMIN_PANEL_USER = process.env.ADMIN_PANEL_USER || 'Admin';
+const ADMIN_PANEL_PASS = process.env.ADMIN_PANEL_PASS || 'Admin';
+const SUPER_ADMIN_EMAIL = 'nadiafebriana310@gmail.com';
+const ACCOUNT_DELETION_GRACE_DAYS = 30;
+const ACCOUNT_DELETION_GRACE_MS = ACCOUNT_DELETION_GRACE_DAYS * 86400000;
+
+const defaultAdminProfile = (): AdminPanelProfile => ({
+  username: ADMIN_PANEL_USER,
+  fullName: 'Administrator Shortlinku',
+  email: SUPER_ADMIN_EMAIL,
+  role: 'admin',
+  avatarUrl: '',
+  passwordHash: bcrypt.hashSync(ADMIN_PANEL_PASS, 10),
+  twoFactorEnabled: false,
+  twoFactorSecret: '',
+  twoFactorBackupCodes: [],
+  googleLinked: false,
+  googleEmail: '',
+  googleUid: '',
+  updatedAt: new Date().toISOString(),
+});
+
+const emptyStore = (): PlatformMirrorStore => ({
+  users: {},
+  shortLinks: {},
+  directLinks: {},
+  websites: {},
+  adsenseConfigs: {},
+  campaigns: {},
+  withdrawals: {},
+  topups: {},
+  clicks: {},
+  tickets: {},
+  liveChatMessages: {},
+  auditLogs: {},
+  cpmRates: {},
+  settings: null,
+  guestLinks: {},
+  deletedAccounts: {},
+  deletedEmailHashes: {},
+  identityVerifications: {},
+  articles: {},
+  helpArticles: {},
+  adminProfile: defaultAdminProfile(),
+  adminLoginLogs: [],
+  userSessions: {},
+  userTwoFactor: {},
+  advertiserBalanceAlerts: {},
+  advertiserActivityLogs: {},
+  advertiserCampaignAlerts: {},
+  adConversionPixels: {},
+  adConversionEvents: [],
+  autoSmtp: undefined,
+  emailLogs: [],
+  superAdminDeletedSeedIds: [],
+  blacklistedIps: {},
+  adReports: {},
+  blockedAds: {},
+  publicAdvertisers: {},
+  advertiserWebhooks: {},
+  monetizedAdEvents: [],
+});
+
+function loadPlatformStore(): PlatformMirrorStore {
+  try {
+    if (fs.existsSync(PLATFORM_STORE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(PLATFORM_STORE_FILE, 'utf8'));
+      const base = emptyStore();
+      return {
+        ...base,
+        ...parsed,
+        deletedAccounts: parsed?.deletedAccounts || {},
+        deletedEmailHashes: parsed?.deletedEmailHashes || {},
+        liveChatMessages: parsed?.liveChatMessages || {},
+        identityVerifications: parsed?.identityVerifications || {},
+        articles: parsed?.articles || {},
+        helpArticles: parsed?.helpArticles || {},
+        adminProfile: {
+          ...defaultAdminProfile(),
+          ...(parsed.adminProfile || {}),
+          username: ADMIN_PANEL_USER,
+          email: parsed?.adminProfile?.email || SUPER_ADMIN_EMAIL,
+        },
+        adminLoginLogs: Array.isArray(parsed.adminLoginLogs) ? parsed.adminLoginLogs : [],
+        userSessions: parsed?.userSessions || {},
+        userTwoFactor: parsed?.userTwoFactor || {},
+        advertiserBalanceAlerts: parsed?.advertiserBalanceAlerts || {},
+        advertiserActivityLogs: parsed?.advertiserActivityLogs || {},
+        advertiserCampaignAlerts: parsed?.advertiserCampaignAlerts || {},
+        adConversionPixels: parsed?.adConversionPixels || {},
+        adConversionEvents: Array.isArray(parsed?.adConversionEvents) ? parsed.adConversionEvents : [],
+        autoSmtp: parsed?.autoSmtp || undefined,
+        emailLogs: Array.isArray(parsed?.emailLogs) ? parsed.emailLogs : [],
+        superAdminDeletedSeedIds: Array.isArray(parsed?.superAdminDeletedSeedIds) ? parsed.superAdminDeletedSeedIds : [],
+        blacklistedIps: parsed?.blacklistedIps || {},
+        adReports: parsed?.adReports || {},
+        blockedAds: parsed?.blockedAds || {},
+        publicAdvertisers: parsed?.publicAdvertisers || {},
+        advertiserWebhooks: parsed?.advertiserWebhooks || {},
+        monetizedAdEvents: Array.isArray(parsed?.monetizedAdEvents) ? parsed.monetizedAdEvents : [],
+      };
+    }
+  } catch {
+    // ignore corrupt/first-boot store
+  }
+  return emptyStore();
+}
+
+const platformStore: PlatformMirrorStore = loadPlatformStore();
+(function ensureSuperAdminDefaultCampaignsInMirror() {
+  const superAdminUser = Object.values(platformStore.users || {}).find(
+    (u) => u && (String(u.email || '').toLowerCase() === SUPER_ADMIN_EMAIL || u.role === 'super_admin')
+  );
+  const targetUid = String(superAdminUser?.uid || SUPER_ADMIN_DEFAULT_UID);
+  const deletedSet = new Set(platformStore.superAdminDeletedSeedIds || []);
+  const seeds = buildSuperAdmin20Campaigns(targetUid);
+  let changed = false;
+  for (const seed of seeds) {
+    if (deletedSet.has(seed.id)) continue;
+    if (!platformStore.campaigns[seed.id]) {
+      platformStore.campaigns[seed.id] = seed;
+      changed = true;
+    }
+  }
+  if (changed) {
+    try {
+      const tmp = `${PLATFORM_STORE_FILE}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(platformStore, null, 2), 'utf8');
+      fs.renameSync(tmp, PLATFORM_STORE_FILE);
+    } catch {
+      // non-fatal mirror persistence
+    }
+  }
+})();
+let saveTimer: NodeJS.Timeout | null = null;
+function saveStoreNow() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  try {
+    const tmp = `${PLATFORM_STORE_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(platformStore, null, 2), 'utf8');
+    fs.renameSync(tmp, PLATFORM_STORE_FILE);
+  } catch {
+    // ignore disk write errors
+  }
+}
+function scheduleSaveStore() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    saveStoreNow();
+  }, 250);
+}
+
+function upsertStoreItems(bucket: Record<string, Record<string, any>>, items: any[], keyField = 'id') {
+  if (!Array.isArray(items)) return;
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const key = String(item[keyField] || '').trim();
+    if (!key) continue;
+    bucket[key] = { ...(bucket[key] || {}), ...item };
+  }
+}
+
+function upsertCampaignItems(items: any[]) {
+  if (!Array.isArray(items)) return;
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const key = String(item.id || '').trim();
+    if (!key) continue;
+    const prev = platformStore.campaigns[key];
+    if (!prev) {
+      platformStore.campaigns[key] = { ...item };
+    } else {
+      platformStore.campaigns[key] = {
+        ...prev,
+        ...item,
+        impressions: Math.max(Number(prev.impressions || 0), Number(item.impressions || 0)),
+        validClicks: Math.max(Number(prev.validClicks || 0), Number(item.validClicks || 0)),
+        conversions: Math.max(Number(prev.conversions || 0), Number(item.conversions || 0)),
+        spentBudget: Math.max(Number(prev.spentBudget || 0), Number(item.spentBudget || 0)),
+        status:
+          prev.status === 'completed' || item.status === 'completed'
+            ? 'completed'
+            : item.status || prev.status,
+        updatedAt:
+          String(prev.updatedAt || '') > String(item.updatedAt || '')
+            ? prev.updatedAt
+            : item.updatedAt || prev.updatedAt,
+      };
+    }
+  }
+}
+
+function upsertTicketItems(items: any[]) {
+  if (!Array.isArray(items)) return;
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const key = String(item.id || '').trim();
+    if (!key) continue;
+    const prev = platformStore.tickets[key];
+    if (!prev) {
+      platformStore.tickets[key] = { ...item };
+    } else {
+      const prevUpdated = String(prev.updatedAt || '');
+      const nextUpdated = String(item.updatedAt || '');
+      const keepPrev = prevUpdated > nextUpdated;
+      const base = keepPrev ? item : prev;
+      const newer = keepPrev ? prev : item;
+      platformStore.tickets[key] = {
+        ...base,
+        ...newer,
+        adminReply: newer.adminReply !== undefined ? newer.adminReply : prev.adminReply,
+        lastChatMessage: newer.lastChatMessage || prev.lastChatMessage,
+        lastChatRole: newer.lastChatRole || prev.lastChatRole,
+        lastChatAt: newer.lastChatAt || prev.lastChatAt,
+        hasUnreadUserReply:
+          newer.hasUnreadUserReply !== undefined ? newer.hasUnreadUserReply : prev.hasUnreadUserReply,
+      };
+    }
+  }
+}
+
+async function verifyFirebaseTokenDetails(
+  idToken: string
+): Promise<{ uid: string; email: string; emailVerified: boolean } | null> {
+  if (!idToken) return null;
+  try {
+    const resp = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${API_KEY}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken }),
+    });
+    if (!resp.ok) return null;
+    const data: any = await resp.json();
+    const u = data?.users?.[0];
+    if (!u?.localId) return null;
+    return {
+      uid: String(u.localId),
+      email: String(u.email || ''),
+      emailVerified: Boolean(u.emailVerified),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function verifyFirebaseIdToken(idToken: string): Promise<string | null> {
+  const details = await verifyFirebaseTokenDetails(idToken);
+  return details ? details.uid : null;
+}
+
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+function generateBase32Secret(byteLen = 20): string {
+  const buf = crypto.randomBytes(byteLen);
+  let bits = 0;
+  let value = 0;
+  let output = '';
+  for (let i = 0; i < buf.length; i++) {
+    value = (value << 8) | buf[i];
+    bits += 8;
+    while (bits >= 5) {
+      output += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) output += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  return output;
+}
+
+function base32ToBuffer(b32: string): Buffer {
+  const clean = b32.toUpperCase().replace(/[^A-Z2-7]/g, '');
+  let bits = 0;
+  let value = 0;
+  const out: number[] = [];
+  for (let i = 0; i < clean.length; i++) {
+    const idx = BASE32_ALPHABET.indexOf(clean[i]);
+    if (idx === -1) continue;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+
+function generateTotpCode(secret: string, stepOffset = 0): string {
+  const key = base32ToBuffer(secret);
+  const counter = Math.floor(Date.now() / 1000 / 30) + stepOffset;
+  const counterBuf = Buffer.alloc(8);
+  counterBuf.writeUInt32BE(Math.floor(counter / 0x100000000), 0);
+  counterBuf.writeUInt32BE(counter >>> 0, 4);
+  const hmac = crypto.createHmac('sha1', key).update(counterBuf).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const codeInt =
+    ((hmac[offset] & 0x7f) << 24) |
+    ((hmac[offset + 1] & 0xff) << 16) |
+    ((hmac[offset + 2] & 0xff) << 8) |
+    (hmac[offset + 3] & 0xff);
+  return String(codeInt % 1000000).padStart(6, '0');
+}
+
+function verifyTotpCode(secret: string, inputCode: string): boolean {
+  const clean = String(inputCode || '').replace(/\s+/g, '');
+  if (!/^\d{6}$/.test(clean) || !secret) return false;
+  return [-1, 0, 1].some((offset) => generateTotpCode(secret, offset) === clean);
+}
+
+const AVATAR_MIME_MAP: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  avif: 'image/avif',
+  bmp: 'image/bmp',
+  heic: 'image/heic',
+};
+
+// Persistent guest shorten store + anti-fraud cooldowns + password unlock tokens
+interface GuestLink {
+  slug: string;
+  originalUrl: string;
+  redirectMode: 'direct' | 'monetized';
+  clicks: number;
+  createdAt: string;
+}
+const guestLinks = new Map<string, GuestLink>(Object.entries(platformStore.guestLinks || {}));
+const recentClickCooldown = new Map<string, number>(); // key: `${ipHash}:${linkId}` -> timestamp
+const unlockTokens = new Map<string, { slug: string; expiresAt: number }>();
+
+const DEFAULT_RATES: Record<string, { cpmRate: number; cpcRate: number; mobileMultiplier: number; desktopMultiplier: number }> = {
+  US: { cpmRate: 5.0, cpcRate: 0.08, mobileMultiplier: 1.0, desktopMultiplier: 1.15 },
+  SG: { cpmRate: 4.0, cpcRate: 0.06, mobileMultiplier: 1.0, desktopMultiplier: 1.1 },
+  GB: { cpmRate: 4.0, cpcRate: 0.06, mobileMultiplier: 1.0, desktopMultiplier: 1.1 },
+  MY: { cpmRate: 2.0, cpcRate: 0.03, mobileMultiplier: 1.0, desktopMultiplier: 1.05 },
+  ID: { cpmRate: 1.0, cpcRate: 0.02, mobileMultiplier: 1.0, desktopMultiplier: 1.05 },
+  OTHER: { cpmRate: 0.5, cpcRate: 0.01, mobileMultiplier: 1.0, desktopMultiplier: 1.0 },
+};
+
+// --- Firestore REST Conversion Helpers ---
+function fromFsValue(val: any): any {
+  if (!val || typeof val !== 'object') return null;
+  if ('stringValue' in val) return val.stringValue;
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('nullValue' in val) return null;
+  if ('timestampValue' in val) return val.timestampValue;
+  if ('arrayValue' in val) return (val.arrayValue.values || []).map(fromFsValue);
+  if ('mapValue' in val) {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val.mapValue.fields || {})) {
+      out[k] = fromFsValue(v);
+    }
+    return out;
+  }
+  return null;
+}
+
+function fromFsDoc(doc: any): Record<string, any> | null {
+  if (!doc || !doc.fields) return null;
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(doc.fields)) {
+    out[k] = fromFsValue(v);
+  }
+  return out;
+}
+
+function toFsValue(val: any): any {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === 'string') return { stringValue: val };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') {
+    if (Number.isInteger(val)) return { integerValue: String(val) };
+    return { doubleValue: val };
+  }
+  if (Array.isArray(val)) return { arrayValue: { values: val.map(toFsValue) } };
+  if (typeof val === 'object') {
+    const fields: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (v !== undefined) fields[k] = toFsValue(v);
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+}
+
+function toFsFields(obj: Record<string, any>) {
+  const fields: Record<string, any> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) fields[k] = toFsValue(v);
+  }
+  return { fields };
+}
+
+let firestoreQuotaBackoffUntil = 0;
+let lastQuotaLogAt = 0;
+
+function triggerFirestoreQuotaBackoff(context: string) {
+  const now = Date.now();
+  firestoreQuotaBackoffUntil = Math.max(firestoreQuotaBackoffUntil, now + 60_000);
+  if (now - lastQuotaLogAt > 30_000) {
+    lastQuotaLogAt = now;
+    console.warn(`[Firestore REST] Quota limit exceeded during ${context}; serving cached server store for 60s.`);
+  }
+}
+
+async function checkFsQuotaFailure(resp: globalThis.Response, context: string): Promise<boolean> {
+  if (resp.status === 429) {
+    triggerFirestoreQuotaBackoff(context);
+    return true;
+  }
+  if (resp.status === 403 || resp.status >= 400) {
+    try {
+      const txt = await resp.text();
+      if (/quota|resource_exhausted|free daily read/i.test(txt)) {
+        triggerFirestoreQuotaBackoff(context);
+        return true;
+      }
+    } catch {
+      // ignore body read error
+    }
+  }
+  return false;
+}
+
+async function fsGetDoc(collectionName: string, docId: string, bearerToken?: string) {
+  if (Date.now() < firestoreQuotaBackoffUntil) return null;
+  const headers: Record<string, string> = {};
+  if (bearerToken) headers['Authorization'] = `Bearer ${bearerToken}`;
+  const resp = await fetch(`${FS_BASE}/${collectionName}/${encodeURIComponent(docId)}?key=${API_KEY}`, { headers });
+  if (!resp.ok) {
+    await checkFsQuotaFailure(resp, `get:${collectionName}/${docId}`);
+    return null;
+  }
+  const json = await resp.json();
+  return fromFsDoc(json);
+}
+
+async function fsListCollection(collectionName: string, pageSize = 50, bearerToken?: string) {
+  if (Date.now() < firestoreQuotaBackoffUntil) return [];
+  const headers: Record<string, string> = {};
+  if (bearerToken) headers['Authorization'] = `Bearer ${bearerToken}`;
+  const resp = await fetch(`${FS_BASE}/${collectionName}?pageSize=${pageSize}&key=${API_KEY}`, { headers });
+  if (!resp.ok) {
+    await checkFsQuotaFailure(resp, `list:${collectionName}`);
+    return [];
+  }
+  const json: any = await resp.json();
+  return (json.documents || []).map(fromFsDoc).filter(Boolean) as Record<string, any>[];
+}
+
+async function fsCreateDoc(collectionName: string, docId: string, data: Record<string, any>, bearerToken?: string) {
+  if (Date.now() < firestoreQuotaBackoffUntil) return false;
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (bearerToken) headers['Authorization'] = `Bearer ${bearerToken}`;
+  const resp = await fetch(`${FS_BASE}/${collectionName}?documentId=${encodeURIComponent(docId)}&key=${API_KEY}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(toFsFields(data)),
+  });
+  if (!resp.ok) {
+    await checkFsQuotaFailure(resp, `create:${collectionName}/${docId}`);
+  }
+  return resp.ok;
+}
+
+async function fsUpdateDoc(collectionName: string, docId: string, data: Record<string, any>, bearerToken?: string) {
+  if (Date.now() < firestoreQuotaBackoffUntil) return false;
+  const keys = Object.keys(data).filter((k) => data[k] !== undefined);
+  if (keys.length === 0) return true;
+  const maskParams = keys.map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join('&');
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (bearerToken) headers['Authorization'] = `Bearer ${bearerToken}`;
+  const resp = await fetch(
+    `${FS_BASE}/${collectionName}/${encodeURIComponent(docId)}?${maskParams}&key=${API_KEY}`,
+    {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify(toFsFields(data)),
+    }
+  );
+  if (!resp.ok) {
+    await checkFsQuotaFailure(resp, `update:${collectionName}/${docId}`);
+  }
+  return resp.ok;
+}
+
+async function fsDeleteDoc(collectionName: string, docId: string, bearerToken?: string) {
+  if (Date.now() < firestoreQuotaBackoffUntil) return false;
+  const headers: Record<string, string> = {};
+  if (bearerToken) headers['Authorization'] = `Bearer ${bearerToken}`;
+  const resp = await fetch(`${FS_BASE}/${collectionName}/${encodeURIComponent(docId)}?key=${API_KEY}`, {
+    method: 'DELETE',
+    headers,
+  });
+  if (!resp.ok && resp.status !== 404) {
+    await checkFsQuotaFailure(resp, `delete:${collectionName}/${docId}`);
+  }
+  return resp.ok || resp.status === 404;
+}
+
+async function fsRunQuery(
+  collectionId: string,
+  field: string,
+  op: string,
+  value: any,
+  bearerToken?: string,
+  limit = 100
+) {
+  if (Date.now() < firestoreQuotaBackoffUntil) return [];
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (bearerToken) headers['Authorization'] = `Bearer ${bearerToken}`;
+  const resp = await fetch(
+    `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents:runQuery?key=${API_KEY}`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: field },
+              op,
+              value: toFsValue(value),
+            },
+          },
+          limit,
+        },
+      }),
+    }
+  );
+  if (!resp.ok) {
+    await checkFsQuotaFailure(resp, `query:${collectionId}`);
+    return [];
+  }
+  const arr: any = await resp.json();
+  if (!Array.isArray(arr)) return [];
+  return arr.map((item) => fromFsDoc(item.document)).filter(Boolean) as Record<string, any>[];
+}
+
+// --- Security & Anti-Fraud Helpers ---
+function getClientIp(req: Request): string {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.length > 0) return xff.split(',')[0].trim();
+  return req.ip || req.socket.remoteAddress || '127.0.0.1';
+}
+
+function detectCountry(req: Request): string {
+  const headerCountry = (req.headers['cf-ipcountry'] || req.headers['x-appengine-country'] || req.headers['x-country-code']) as string | undefined;
+  if (headerCountry && /^[A-Z]{2}$/.test(headerCountry.toUpperCase())) {
+    return headerCountry.toUpperCase();
+  }
+  const acceptLang = String(req.headers['accept-language'] || '').toLowerCase();
+  if (acceptLang.includes('id')) return 'ID';
+  if (acceptLang.includes('ms')) return 'MY';
+  if (acceptLang.includes('en-sg') || acceptLang.includes('zh-sg')) return 'SG';
+  if (acceptLang.includes('en-gb')) return 'GB';
+  if (acceptLang.includes('en-us')) return 'US';
+  return 'ID';
+}
+
+function analyzeVisitor(req: Request, linkId: string, overrideReferrer?: unknown) {
+  const uaString = String(req.headers['user-agent'] || '');
+  const parser = new UAParser(uaString);
+  const parsed = parser.getResult();
+
+  const botRegex = /bot|crawler|spider|headless|curl|wget|python|httpclient|scrapy|puppeteer|playwright|lighthouse|slurp|bingpreview/i;
+  const isBot = !uaString || botRegex.test(uaString);
+
+  const ip = getClientIp(req);
+  const ipHash = crypto.createHash('sha256').update(`${ip}`).digest('hex').slice(0, 32);
+  const isIpBlacklisted = Object.values(platformStore.blacklistedIps || {}).some(
+    (b: any) =>
+      b?.active !== false &&
+      (b?.ip === ip || b?.ipHash === ipHash || (b?.ipOrHash && (b.ipOrHash === ip || b.ipOrHash === ipHash)))
+  );
+  const cooldownKey = `${ipHash}:${linkId}`;
+  const now = Date.now();
+  const lastSeen = recentClickCooldown.get(cooldownKey);
+  const isDuplicate = Boolean(lastSeen && now - lastSeen < 15 * 60 * 1000);
+
+  if (!isDuplicate) {
+    recentClickCooldown.set(cooldownKey, now);
+    if (recentClickCooldown.size > 10000) {
+      const oldestKey = recentClickCooldown.keys().next().value;
+      if (oldestKey) recentClickCooldown.delete(oldestKey);
+    }
+  }
+
+  let isValid = true;
+  let fraudReason = '';
+  let effectiveBot = isBot;
+  if (isIpBlacklisted) {
+    isValid = false;
+    effectiveBot = true;
+    fraudReason = 'ip_blacklisted_admin';
+  } else if (isBot) {
+    isValid = false;
+    fraudReason = 'bot_user_agent_detected';
+  } else if (isDuplicate) {
+    isValid = false;
+    fraudReason = 'duplicate_ip_cooldown';
+  }
+
+  const deviceType = parsed.device.type === 'mobile' ? 'mobile' : parsed.device.type === 'tablet' ? 'tablet' : 'desktop';
+
+  const cleanOverride =
+    typeof overrideReferrer === 'string' && overrideReferrer.trim()
+      ? overrideReferrer.trim().slice(0, 300)
+      : '';
+  const headerRef = String(req.headers['referer'] || '').trim();
+  const reqHost = String(req.headers['host'] || '').toLowerCase();
+  const isInternalGateRef =
+    headerRef &&
+    reqHost &&
+    headerRef.toLowerCase().includes(reqHost) &&
+    (headerRef.includes('/s/') || headerRef.includes('/direct/'));
+  const resolvedReferrer =
+    cleanOverride || (!isInternalGateRef && headerRef ? headerRef.slice(0, 300) : 'Direct');
+
+  return {
+    ipHash,
+    country: detectCountry(req),
+    device: deviceType,
+    browser: parsed.browser.name || 'Other',
+    os: parsed.os.name || 'Other',
+    referrer: resolvedReferrer,
+    isValid,
+    isBot: effectiveBot,
+    fraudReason,
+  };
+}
+
+function resolveSmartDestination(pubLink: Record<string, any>, country: string, device: string): string {
+  let target = pubLink.originalUrl;
+  try {
+    if (pubLink.countryRules) {
+      const cMap = JSON.parse(pubLink.countryRules);
+      if (cMap[country]) target = cMap[country];
+    }
+  } catch {
+    // ignore malformed json
+  }
+  try {
+    if (pubLink.deviceRules) {
+      const dMap = JSON.parse(pubLink.deviceRules);
+      if (dMap[device]) target = dMap[device];
+    }
+  } catch {
+    // ignore malformed json
+  }
+  return target;
+}
+
+function isUrlSafe(urlStr: string, blockedCsv = ''): { safe: boolean; reason?: string } {
+  try {
+    const u = new URL(urlStr);
+    if (!['http:', 'https:'].includes(u.protocol)) {
+      return { safe: false, reason: 'Protokol URL tidak valid.' };
+    }
+    const host = u.hostname.toLowerCase();
+    const blocked = blockedCsv.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+    if (blocked.some((b) => host === b || host.endsWith(`.${b}`))) {
+      return { safe: false, reason: `Domain ${host} masuk daftar blokir keamanan.` };
+    }
+    return { safe: true };
+  } catch {
+    return { safe: false, reason: 'URL tujuan rusak atau tidak valid.' };
+  }
+}
+
+let cachedCountryRatesEntry: { value: Record<string, any>[]; expiresAt: number } | null = null;
+let cachedLiveSettingsEntry: { value: Record<string, any>; expiresAt: number } | null = null;
+let cachedFsCampaignsEntry: { value: Record<string, any>[]; expiresAt: number } | null = null;
+let cachedFsArticlesEntry: { value: Record<string, any>[]; expiresAt: number } | null = null;
+let cachedFsHelpArticlesEntry: { value: Record<string, any>[]; expiresAt: number } | null = null;
+const blockedAdsFetchCache = new Map<string, { ids: string[]; expiresAt: number }>();
+
+async function getCachedCountryCpmRates(): Promise<Record<string, any>[]> {
+  const now = Date.now();
+  if (cachedCountryRatesEntry && now < cachedCountryRatesEntry.expiresAt) {
+    return cachedCountryRatesEntry.value;
+  }
+  const fsRates = await fsListCollection('country_cpm_rates', 50).catch(() => []);
+  const memRates = Object.values(platformStore.cpmRates || {});
+  const list = fsRates.length > 0 ? fsRates : memRates;
+  cachedCountryRatesEntry = { value: list, expiresAt: now + 300_000 };
+  return list;
+}
+
+async function computeEarnedAmount(country: string, device: string, isValid: boolean, revSharePct = 70): Promise<{ cpmRate: number; earnedAmount: number }> {
+  if (!isValid) return { cpmRate: 0, earnedAmount: 0 };
+  const cachedRates = await getCachedCountryCpmRates();
+  const rateDoc =
+    cachedRates.find((r) => String(r?.countryCode || '').toUpperCase() === String(country || '').toUpperCase()) ||
+    cachedRates.find((r) => String(r?.countryCode || '').toUpperCase() === 'OTHER') ||
+    null;
+  const rate = rateDoc || DEFAULT_RATES[country] || DEFAULT_RATES.OTHER;
+  const cpmRate = Number(rate.cpmRate || 0.5);
+  const multiplier = device === 'desktop' ? Number(rate.desktopMultiplier || 1.05) : Number(rate.mobileMultiplier || 1.0);
+  const rawPerClick = (cpmRate / 1000) * multiplier * (revSharePct / 100);
+  const earnedAmount = Number(Math.min(rawPerClick, 0.09).toFixed(6));
+  return { cpmRate, earnedAmount };
+}
+
+async function recordClickToFirestore(params: {
+  linkId: string;
+  linkType: 'short' | 'direct';
+  ownerId: string;
+  visitor: ReturnType<typeof analyzeVisitor>;
+  cpmRate: number;
+  earnedAmount: number;
+}) {
+  const clickId = `clk_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+  const clickRecord = {
+    id: clickId,
+    linkId: params.linkId,
+    linkType: params.linkType,
+    ownerId: params.ownerId,
+    ipHash: params.visitor.ipHash,
+    country: params.visitor.country,
+    device: params.visitor.device,
+    browser: params.visitor.browser,
+    os: params.visitor.os,
+    referrer: params.visitor.referrer,
+    isValid: params.visitor.isValid,
+    isBot: params.visitor.isBot,
+    fraudReason: params.visitor.fraudReason,
+    cpmRate: params.cpmRate,
+    earnedAmount: params.earnedAmount,
+    credited: false,
+    createdAt: new Date().toISOString(),
+  };
+
+  platformStore.clicks[clickId] = clickRecord;
+  const clickKeys = Object.keys(platformStore.clicks);
+  if (clickKeys.length > 5000) {
+    delete platformStore.clicks[clickKeys[0]];
+  }
+  const bucket = params.linkType === 'direct' ? platformStore.directLinks : platformStore.shortLinks;
+  if (bucket[params.linkId]) {
+    bucket[params.linkId].totalClicks = Number(bucket[params.linkId].totalClicks || 0) + 1;
+    if (params.visitor.isValid) {
+      bucket[params.linkId].validClicks = Number(bucket[params.linkId].validClicks || 0) + 1;
+    }
+    bucket[params.linkId].earnings = Number(
+      (Number(bucket[params.linkId].earnings || 0) + params.earnedAmount).toFixed(6)
+    );
+  }
+  scheduleSaveStore();
+
+  await fsCreateDoc('link_clicks', clickId, clickRecord);
+
+  if (!params.visitor.isValid && params.ownerId && params.ownerId !== 'guest') {
+    applyAutoModeration(
+      params.ownerId,
+      params.visitor.isBot
+        ? 'Terdeteksi traffic bot / skrip otomatis berulang pada tautan.'
+        : `Traffic tidak valid berulang (${params.visitor.fraudReason || 'anomali klik'}).`,
+      false
+    );
+  }
+}
+
+function getEffectiveSettings(): Record<string, any> {
+  return {
+    autoModerationEnabled: true,
+    autoSuspendEnabled: true,
+    autoSuspendDays: 7,
+    autoSuspendViolationThreshold: 5,
+    autoBanEnabled: true,
+    autoBanMode: 'temporary',
+    autoBanViolationThreshold: 12,
+    ...(platformStore.settings || {}),
+  };
+}
+
+async function getLivePlatformSettings(): Promise<Record<string, any>> {
+  const now = Date.now();
+  if (cachedLiveSettingsEntry && now < cachedLiveSettingsEntry.expiresAt) {
+    return cachedLiveSettingsEntry.value;
+  }
+  const fsSettings = await fsGetDoc('admin_settings', 'public').catch(() => null);
+  const memSettings = platformStore.settings;
+  let resolved: Record<string, any>;
+  if (fsSettings && memSettings) {
+    const fsTime = String(fsSettings.updatedAt || '');
+    const memTime = String(memSettings.updatedAt || '');
+    const merged = memTime > fsTime ? { ...fsSettings, ...memSettings } : { ...memSettings, ...fsSettings };
+    resolved = { ...getEffectiveSettings(), ...merged };
+  } else {
+    resolved = { ...getEffectiveSettings(), ...(fsSettings || memSettings || {}) };
+  }
+  cachedLiveSettingsEntry = { value: resolved, expiresAt: now + 45_000 };
+  return resolved;
+}
+
+function matchesAdGeoTargeting(ad: Record<string, any>, visitorCountryCode?: string): boolean {
+  const mode = String(ad?.geoTargetingMode || 'all');
+  const rawList: string[] = Array.isArray(ad?.geoTargetCountries)
+    ? ad.geoTargetCountries.map((c: unknown) => String(c || '').trim().toLowerCase()).filter(Boolean)
+    : [];
+  if (mode === 'all' || rawList.length === 0 || !visitorCountryCode) {
+    return true;
+  }
+  const codeLower = visitorCountryCode.trim().toLowerCase();
+  let fullNameLower = '';
+  try {
+    const regionNames = new Intl.DisplayNames(['en'], { type: 'region' });
+    fullNameLower = String(regionNames.of(visitorCountryCode.toUpperCase()) || '').toLowerCase();
+  } catch {
+    fullNameLower = '';
+  }
+  const isListed = rawList.some((entry) => {
+    if (entry === codeLower) return true;
+    if (fullNameLower && entry === fullNameLower) return true;
+    if (codeLower === 'gb' && (entry === 'united kingdom' || entry === 'uk')) return true;
+    if (codeLower === 'us' && (entry === 'united states' || entry === 'usa')) return true;
+    if (codeLower === 'kr' && entry === 'south korea') return true;
+    return false;
+  });
+  return mode === 'include' ? isListed : !isListed;
+}
+
+const AD_FORMAT_ORDER: Record<string, number> = {
+  banner: 1,
+  display: 2,
+  image: 3,
+  native: 4,
+  text: 5,
+  sponsored_link: 6,
+  interstitial: 7,
+  popup: 8,
+  video: 9,
+};
+
+async function resolvePublicAdvertiserDisclosure(advertiserId: string): Promise<{
+  advertiserName: string;
+  advertiserUsername: string;
+  advertiserCountry: string;
+  advertiserVerified: boolean;
+}> {
+  const cleanId = String(advertiserId || '').trim();
+  if (!cleanId) {
+    return {
+      advertiserName: 'Pengiklan Shortlinku',
+      advertiserUsername: 'shortlinku_adv',
+      advertiserCountry: 'Indonesia',
+      advertiserVerified: false,
+    };
+  }
+
+  platformStore.publicAdvertisers = platformStore.publicAdvertisers || {};
+  const cachedPub = platformStore.publicAdvertisers[cleanId];
+  const memUser = platformStore.users?.[cleanId];
+  const pubCacheFresh = cachedPub && Number(cachedPub._cachedAt || 0) > Date.now() - 300_000;
+  const fsPub = pubCacheFresh ? cachedPub : (await fsGetDoc('public_advertisers', cleanId).catch(() => null)) || cachedPub;
+  if (fsPub) {
+    platformStore.publicAdvertisers[cleanId] = { ...fsPub, advertiserId: cleanId, _cachedAt: Date.now() };
+  }
+
+  let kycApproved = Boolean(
+    memUser?.identityVerified ||
+      memUser?.identityVerificationStatus === 'approved' ||
+      fsPub?.identityVerified
+  );
+  if (!kycApproved && !fsPub && !pubCacheFresh) {
+    const kycs = await fsRunQuery('identity_verifications', 'userId', 'EQUAL', cleanId, undefined, 5).catch(() => []);
+    if (kycs.some((k: any) => k?.status === 'approved')) {
+      kycApproved = true;
+    }
+    platformStore.publicAdvertisers[cleanId] = {
+      advertiserId: cleanId,
+      identityVerified: kycApproved,
+      _cachedAt: Date.now(),
+    };
+  }
+
+  const displayName = String(
+    fsPub?.displayName ||
+      memUser?.fullName ||
+      memUser?.username ||
+      (cleanId === SUPER_ADMIN_DEFAULT_UID ? 'Shortlinku Official' : 'Pengiklan Shortlinku')
+  ).trim();
+  const username = String(
+    fsPub?.username ||
+      memUser?.username ||
+      (cleanId === SUPER_ADMIN_DEFAULT_UID ? 'shortlinku' : cleanId.slice(0, 12))
+  ).trim();
+  const country = String(
+    fsPub?.country ||
+      memUser?.country ||
+      memUser?.taxCountry ||
+      'Indonesia'
+  ).trim() || 'Indonesia';
+
+  return {
+    advertiserName: displayName,
+    advertiserUsername: username,
+    advertiserCountry: country,
+    advertiserVerified: kycApproved,
+  };
+}
+
+async function getUserBlockedCampaignSet(req: Request): Promise<Set<string>> {
+  const blocked = new Set<string>();
+  const queryBlocked = String(req.query.blockedIds || '').trim();
+  if (queryBlocked) {
+    for (const part of queryBlocked.split(',')) {
+      const clean = part.trim();
+      if (clean) blocked.add(clean);
+    }
+  }
+  const authHeader = String(req.headers['authorization'] || '');
+  const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (idToken) {
+    const tokenUser = await verifyFirebaseTokenDetails(idToken).catch(() => null);
+    if (tokenUser?.uid) {
+      for (const item of Object.values(platformStore.blockedAds || {}) as any[]) {
+        if (item?.userId === tokenUser.uid && item?.campaignId) {
+          blocked.add(String(item.campaignId));
+        }
+      }
+      const cached = blockedAdsFetchCache.get(tokenUser.uid);
+      if (cached && Date.now() < cached.expiresAt) {
+        for (const id of cached.ids) blocked.add(id);
+      } else {
+        const fsBlocks = await fsRunQuery('blocked_ads', 'userId', 'EQUAL', tokenUser.uid, idToken, 200).catch(() => []);
+        const ids: string[] = [];
+        for (const b of fsBlocks as any[]) {
+          if (b?.campaignId) {
+            const cid = String(b.campaignId);
+            blocked.add(cid);
+            ids.push(cid);
+          }
+        }
+        blockedAdsFetchCache.set(tokenUser.uid, { ids, expiresAt: Date.now() + 60_000 });
+      }
+    }
+  }
+  return blocked;
+}
+
+async function getActiveAdsList(visitorCountryCode?: string, excludedCampaignIds?: Set<string>): Promise<Record<string, any>[]> {
+  const merged = new Map<string, Record<string, any>>();
+  const now = Date.now();
+  let fsListed: Record<string, any>[];
+  if (cachedFsCampaignsEntry && now < cachedFsCampaignsEntry.expiresAt) {
+    fsListed = cachedFsCampaignsEntry.value;
+  } else {
+    fsListed = await fsListCollection('ad_campaigns', 200).catch(() => []);
+    cachedFsCampaignsEntry = { value: fsListed, expiresAt: now + 30_000 };
+  }
+  for (const ad of fsListed) {
+    if (ad?.id && ad.status === 'active') {
+      merged.set(String(ad.id), ad);
+    }
+  }
+  for (const ad of Object.values(platformStore.campaigns || {})) {
+    if (ad?.id && ad.status === 'active') {
+      const prev = merged.get(String(ad.id));
+      if (!prev || String(ad.updatedAt || '') > String(prev.updatedAt || '')) {
+        merged.set(String(ad.id), ad);
+      }
+    }
+  }
+  const nowMs = Date.now();
+  const filtered = Array.from(merged.values())
+    .filter((ad) => {
+      if (excludedCampaignIds && excludedCampaignIds.has(String(ad.id))) return false;
+      const tb = Number(ad.totalBudget || 0);
+      const sb = Number(ad.spentBudget || 0);
+      if (tb > 0 && sb >= tb) return false;
+      if (ad.endDate) {
+        const es = String(ad.endDate).trim();
+        const em = es.includes('T') ? new Date(es).getTime() : new Date(`${es}T23:59:59Z`).getTime();
+        if (Number.isFinite(em) && em < nowMs) return false;
+      }
+      return matchesAdGeoTargeting(ad, visitorCountryCode);
+    })
+    .sort((a, b) => {
+      const oa = AD_FORMAT_ORDER[String(a.adType || 'banner')] ?? 5;
+      const ob = AD_FORMAT_ORDER[String(b.adType || 'banner')] ?? 5;
+      if (oa !== ob) return oa - ob;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
+
+  const advCache = new Map<string, Awaited<ReturnType<typeof resolvePublicAdvertiserDisclosure>>>();
+  return Promise.all(
+    filtered.map(async (ad) => {
+      const advId = String(ad.advertiserId || '').trim();
+      let info = advCache.get(advId);
+      if (!info) {
+        info = await resolvePublicAdvertiserDisclosure(advId);
+        advCache.set(advId, info);
+      }
+      return {
+        ...ad,
+        ...info,
+      };
+    })
+  );
+}
+
+async function getPublishedArticlesList(includeDrafts = false): Promise<Record<string, any>[]> {
+  const merged = new Map<string, Record<string, any>>();
+  const now = Date.now();
+  let fsArticles: Record<string, any>[];
+  if (cachedFsArticlesEntry && now < cachedFsArticlesEntry.expiresAt) {
+    fsArticles = cachedFsArticlesEntry.value;
+  } else {
+    fsArticles = await fsListCollection('articles', 100).catch(() => []);
+    cachedFsArticlesEntry = { value: fsArticles, expiresAt: now + 60_000 };
+  }
+  for (const art of fsArticles) {
+    if (art?.id) merged.set(String(art.id), art);
+  }
+  for (const art of Object.values(platformStore.articles || {})) {
+    if (art?.id) {
+      const prev = merged.get(String(art.id));
+      if (!prev || String(art.updatedAt || '') > String(prev.updatedAt || '')) {
+        merged.set(String(art.id), art);
+      }
+    }
+  }
+  return Array.from(merged.values())
+    .filter((a) => includeDrafts || a.status === 'published')
+    .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+}
+
+async function getPublishedHelpArticlesList(includeDrafts = false): Promise<Record<string, any>[]> {
+  const merged = new Map<string, Record<string, any>>();
+  const now = Date.now();
+  let fsHelp: Record<string, any>[];
+  if (cachedFsHelpArticlesEntry && now < cachedFsHelpArticlesEntry.expiresAt) {
+    fsHelp = cachedFsHelpArticlesEntry.value;
+  } else {
+    fsHelp = await fsListCollection('help_articles', 200).catch(() => []);
+    cachedFsHelpArticlesEntry = { value: fsHelp, expiresAt: now + 60_000 };
+  }
+  for (const art of fsHelp) {
+    if (art?.id) merged.set(String(art.id), art);
+  }
+  for (const art of Object.values(platformStore.helpArticles || {})) {
+    if (art?.id) {
+      const prev = merged.get(String(art.id));
+      if (!prev || String(art.updatedAt || '') > String(prev.updatedAt || '')) {
+        merged.set(String(art.id), art);
+      }
+    }
+  }
+  return Array.from(merged.values())
+    .filter((a) => includeDrafts || a.status === 'published')
+    .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+}
+
+function applyAutoModeration(uid: string, reason: string, severe = false) {
+  const user = platformStore.users[uid];
+  if (!user) return null;
+  if (user.role === 'super_admin' || user.role === 'admin' || user.email === SUPER_ADMIN_EMAIL) {
+    return user;
+  }
+
+  const cfg = getEffectiveSettings();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const nextViolations = Number(user.violationCount || 0) + (severe ? 3 : 1);
+  user.violationCount = nextViolations;
+  user.updatedAt = nowIso;
+
+  const autoEnabled = cfg.autoModerationEnabled !== false;
+  const autoSuspendOn = cfg.autoSuspendEnabled !== false;
+  const autoBanOn = cfg.autoBanEnabled !== false;
+  const suspendThreshold = Math.max(1, Number(cfg.autoSuspendViolationThreshold || 5));
+  const banThreshold = Math.max(suspendThreshold + 1, Number(cfg.autoBanViolationThreshold || 12));
+
+  if (autoEnabled && autoBanOn && (nextViolations >= banThreshold || (severe && user.status === 'suspended'))) {
+    const banMode = cfg.autoBanMode === 'permanent' ? 'permanent' : 'temporary';
+    user.status = 'banned';
+    user.banType = banMode;
+    user.bannedAt = nowIso;
+    user.moderationReason = reason;
+    user.moderationSource = 'auto_system';
+    const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    platformStore.auditLogs[audId] = {
+      id: audId,
+      actorId: 'auto_moderation_system',
+      actorRole: 'system',
+      action: banMode === 'permanent' ? 'AUTO_BAN_PERMANENT' : 'AUTO_BAN_TEMPORARY',
+      targetType: 'user',
+      targetId: uid,
+      details: `${reason} (pelanggaran=${nextViolations})`,
+      createdAt: nowIso,
+    };
+  } else if (autoEnabled && autoSuspendOn && user.status === 'active' && nextViolations >= suspendThreshold) {
+    const rawDays = Number(cfg.autoSuspendDays || 7);
+    const days = [7, 14, 30].includes(rawDays) ? rawDays : Math.min(30, Math.max(7, rawDays));
+    const untilMs = nowMs + days * 86400000;
+    user.status = 'suspended';
+    user.suspendDays = days;
+    user.suspendedAt = nowIso;
+    user.suspendedUntilMs = untilMs;
+    user.suspendedUntil = new Date(untilMs).toISOString();
+    user.moderationReason = reason;
+    user.moderationSource = 'auto_system';
+    const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    platformStore.auditLogs[audId] = {
+      id: audId,
+      actorId: 'auto_moderation_system',
+      actorRole: 'system',
+      action: `AUTO_SUSPEND_${days}D`,
+      targetType: 'user',
+      targetId: uid,
+      details: `${reason} (pelanggaran=${nextViolations}, aktif kembali ${user.suspendedUntil})`,
+      createdAt: nowIso,
+    };
+    if (user.email) {
+      onAutoSuspendAlert?.({
+        uid,
+        email: String(user.email),
+        fullName: String(user.fullName || user.username || 'Pengguna'),
+        username: String(user.username || 'user'),
+        suspendDays: days,
+        suspendedUntil: user.suspendedUntil,
+        reason,
+      });
+    }
+  }
+
+  scheduleSaveStore();
+  return user;
+}
+
+let onAutoSuspendAlert:
+  | ((params: {
+      uid: string;
+      email: string;
+      fullName: string;
+      username: string;
+      suspendDays: number;
+      suspendedUntil: string;
+      reason: string;
+    }) => void)
+  | null = null;
+
+function hashAccountEmail(email: string): string {
+  const clean = String(email || '').trim().toLowerCase();
+  if (!clean) return '';
+  return crypto.createHash('sha256').update(clean).digest('hex');
+}
+
+function isAccountPermanentlyDeleted(uid: string, email?: string): boolean {
+  if (!platformStore.deletedAccounts) platformStore.deletedAccounts = {};
+  if (!platformStore.deletedEmailHashes) platformStore.deletedEmailHashes = {};
+  if (uid && platformStore.deletedAccounts[uid]) return true;
+  if (uid && platformStore.users[uid]?.deletionStatus === 'deleted') return true;
+  if (email) {
+    const h = hashAccountEmail(email);
+    if (h && platformStore.deletedEmailHashes[h]) return true;
+  }
+  return false;
+}
+
+function finalizePermanentAccountDeletion(uid: string, emailHint?: string, reasonHint?: string) {
+  if (!uid) return null;
+  if (!platformStore.deletedAccounts) platformStore.deletedAccounts = {};
+  if (!platformStore.deletedEmailHashes) platformStore.deletedEmailHashes = {};
+
+  const nowIso = new Date().toISOString();
+  const existing = platformStore.users[uid];
+  const rawEmail = String(existing?.email || emailHint || '').trim().toLowerCase();
+  const emailHash = hashAccountEmail(rawEmail);
+  const finalReason = String(reasonHint || existing?.deletionReason || 'Masa proses penghapusan 30 hari selesai').slice(0, 500);
+
+  if (existing) {
+    existing.availableBalance = 0;
+    existing.pendingBalance = 0;
+    existing.totalPaid = 0;
+    existing.totalEarnings = 0;
+    existing.advertiserBalance = 0;
+    existing.customCpmOverride = 0;
+    existing.avatarUrl = '';
+    existing.deletionStatus = 'deleted';
+    existing.deletedAt = existing.deletedAt || nowIso;
+    existing.updatedAt = nowIso;
+    platformStore.users[uid] = existing;
+  }
+
+  for (const [id, item] of Object.entries(platformStore.shortLinks)) {
+    if (item?.userId === uid) delete platformStore.shortLinks[id];
+  }
+  for (const [id, item] of Object.entries(platformStore.directLinks)) {
+    if (item?.userId === uid) delete platformStore.directLinks[id];
+  }
+  for (const [id, item] of Object.entries(platformStore.websites)) {
+    if (item?.userId === uid) delete platformStore.websites[id];
+  }
+  for (const [id, item] of Object.entries(platformStore.adsenseConfigs)) {
+    if (item?.userId === uid) delete platformStore.adsenseConfigs[id];
+  }
+  for (const [id, item] of Object.entries(platformStore.campaigns)) {
+    if (item?.advertiserId === uid) delete platformStore.campaigns[id];
+  }
+  for (const [id, item] of Object.entries(platformStore.withdrawals)) {
+    if (item?.userId === uid) delete platformStore.withdrawals[id];
+  }
+  for (const [id, item] of Object.entries(platformStore.topups)) {
+    if (item?.userId === uid) delete platformStore.topups[id];
+  }
+  for (const [id, item] of Object.entries(platformStore.clicks)) {
+    if (item?.ownerId === uid) delete platformStore.clicks[id];
+  }
+  for (const [id, item] of Object.entries(platformStore.tickets)) {
+    if (item?.userId === uid) delete platformStore.tickets[id];
+  }
+
+  try {
+    const avatarFiles = fs.readdirSync(AVATAR_UPLOAD_DIR);
+    for (const f of avatarFiles) {
+      if (f.startsWith(`${uid}-`)) {
+        fs.unlinkSync(path.join(AVATAR_UPLOAD_DIR, f));
+      }
+    }
+  } catch {
+    // ignore missing avatar files
+  }
+
+  platformStore.deletedAccounts[uid] = {
+    uid,
+    emailHash,
+    deletedAt: existing?.deletedAt || nowIso,
+    reason: finalReason,
+  };
+  if (emailHash) {
+    platformStore.deletedEmailHashes[emailHash] = {
+      emailHash,
+      uid,
+      deletedAt: existing?.deletedAt || nowIso,
+    };
+  }
+
+  const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+  platformStore.auditLogs[audId] = {
+    id: audId,
+    actorId: 'account_lifecycle_system',
+    actorRole: 'system',
+    action: 'ACCOUNT_PERMANENTLY_DELETED',
+    targetType: 'user',
+    targetId: uid,
+    details: 'Penghapusan akun permanen dijalankan. Seluruh saldo, penghasilan, dan aset dihapus.',
+    createdAt: nowIso,
+  };
+
+  scheduleSaveStore();
+  return platformStore.deletedAccounts[uid];
+}
+
+function sweepExpiredAccountDeletions() {
+  const nowMs = Date.now();
+  for (const [uid, u] of Object.entries(platformStore.users)) {
+    if (
+      u &&
+      u.deletionStatus === 'pending_deletion' &&
+      Number(u.scheduledDeletionMs || 0) > 0 &&
+      nowMs >= Number(u.scheduledDeletionMs)
+    ) {
+      finalizePermanentAccountDeletion(uid, u.email, u.deletionReason);
+    }
+  }
+}
+
+function generateSlug(len = 6): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  let out = '';
+  for (let i = 0; i < len; i++) out += chars[Math.floor(Math.random() * chars.length)];
+  return out;
+}
+
+const RESERVED_PREFIXES = new Set([
+  '',
+  'api',
+  'sdk',
+  'ws',
+  'go',
+  'direct',
+  'direct-go',
+  'login',
+  'register',
+  'dashboard',
+  'advertiser',
+  'publisher',
+  'about',
+  'features',
+  'how-it-works',
+  'documentation',
+  'help',
+  'pusat-bantuan',
+  'artikel',
+  'bukti-pembayaran',
+  'payment-proofs',
+  'admin',
+  'pricing',
+  'contact',
+  'faq',
+  'terms',
+  'privacy',
+  'cookies',
+  'docs',
+  'whythisad',
+  'src',
+  'assets',
+  '@vite',
+  '@react-refresh',
+  'node_modules',
+  'favicon.ico',
+  'robots.txt',
+  'sitemap.xml',
+]);
+
+async function startServer() {
+  const app = express();
+  const httpServer = http.createServer(app);
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '2mb' }));
+  app.use(['/api/ad-unit', '/api/sdk'], express.text({ type: 'text/plain', limit: '256kb' }));
+
+  // Security headers
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  app.get('/api/avatars/:filename', (req: Request, res: Response) => {
+    const filename = String(req.params.filename || '');
+    if (!/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|gif|avif|bmp|heic)$/i.test(filename)) {
+      return res.status(400).json({ error: 'Nama file avatar tidak valid.' });
+    }
+    const filePath = path.join(AVATAR_UPLOAD_DIR, filename);
+    const ext = path.extname(filename).slice(1).toLowerCase();
+    if (!fs.existsSync(filePath)) {
+      // Fallback: check in-store persistent avatarDataUrl if disk directory was reset
+      const candidateDataUrls: string[] = [];
+      if (platformStore.adminProfile?.avatarUrl?.endsWith(`/${filename}`) && platformStore.adminProfile?.avatarDataUrl) {
+        candidateDataUrls.push(platformStore.adminProfile.avatarDataUrl);
+      }
+      for (const u of Object.values(platformStore.users || {})) {
+        if (u?.avatarUrl?.endsWith(`/${filename}`) && typeof u?.avatarDataUrl === 'string' && u.avatarDataUrl.startsWith('data:image/')) {
+          candidateDataUrls.push(u.avatarDataUrl);
+          break;
+        }
+      }
+      const fallbackDataUrl = candidateDataUrls[0];
+      if (fallbackDataUrl) {
+        const m = fallbackDataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/i);
+        if (m) {
+          const buf = Buffer.from(m[2], 'base64');
+          try {
+            fs.writeFileSync(filePath, buf);
+          } catch {
+            // ignore restore write failure
+          }
+          res.setHeader('Content-Type', m[1]);
+          res.setHeader('Cache-Control', 'public, max-age=3600');
+          return res.send(buf);
+        }
+      }
+      return res.status(404).json({ error: 'Foto profil tidak ditemukan.' });
+    }
+    res.setHeader('Content-Type', AVATAR_MIME_MAP[ext] || 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    return res.sendFile(filePath);
+  });
+
+  const CREATIVE_MIME_MAP: Record<string, string> = {
+    mp4: 'video/mp4',
+    webm: 'video/webm',
+    mov: 'video/quicktime',
+    m4v: 'video/mp4',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    png: 'image/png',
+    webp: 'image/webp',
+    gif: 'image/gif',
+  };
+
+  app.get('/api/creatives/:filename', (req: Request, res: Response) => {
+    const filename = path.basename(String(req.params.filename || ''));
+    if (!filename || !/^[a-zA-Z0-9._-]+$/.test(filename)) {
+      return res.status(404).json({ error: 'Media iklan tidak ditemukan.' });
+    }
+    const ext = (filename.split('.').pop() || '').toLowerCase();
+    const filePath = path.join(CREATIVE_UPLOAD_DIR, filename);
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'Media iklan tidak ditemukan.' });
+    }
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Content-Type', CREATIVE_MIME_MAP[ext] || 'application/octet-stream');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.sendFile(filePath);
+  });
+
+  app.post('/api/advertiser/upload-creative', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const firebaseUid = idToken ? await verifyFirebaseIdToken(idToken) : null;
+    if (!firebaseUid) {
+      return res.status(401).json({ error: 'Silakan login untuk mengunggah materi iklan.' });
+    }
+
+    const contentLength = Number(req.headers['content-length'] || 0);
+    if (contentLength > MAX_CREATIVE_BYTES) {
+      return res.status(413).json({ error: 'Ukuran file materi iklan melebihi batas 80 MB.' });
+    }
+
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    if (contentType.includes('svg')) {
+      return res.status(400).json({ error: 'Format SVG tidak diizinkan untuk materi iklan.' });
+    }
+
+    const rawFileName = decodeURIComponent(String(req.headers['x-file-name'] || ''));
+    const fileExtMatch = rawFileName.toLowerCase().match(/\.(mp4|webm|mov|m4v|jpg|jpeg|png|webp|gif)$/);
+    let ext = fileExtMatch ? fileExtMatch[1] : '';
+    if (!ext) {
+      if (contentType.includes('webm')) ext = 'webm';
+      else if (contentType.includes('quicktime')) ext = 'mov';
+      else if (contentType.includes('mp4')) ext = 'mp4';
+      else if (contentType.includes('png')) ext = 'png';
+      else if (contentType.includes('webp')) ext = 'webp';
+      else if (contentType.includes('gif')) ext = 'gif';
+      else if (contentType.includes('jpeg') || contentType.includes('jpg')) ext = 'jpg';
+    }
+    if (!ext || !CREATIVE_MIME_MAP[ext]) {
+      return res.status(400).json({ error: 'Format tidak didukung. Gunakan MP4, WebM, MOV, JPG, PNG, WebP, atau GIF.' });
+    }
+
+    const isVideo = ['mp4', 'webm', 'mov', 'm4v'].includes(ext);
+    const safeUid = firebaseUid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24);
+    const filename = `cr_${safeUid}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.${ext}`;
+    const tempPath = path.join(CREATIVE_UPLOAD_DIR, `.tmp_${filename}`);
+    const finalPath = path.join(CREATIVE_UPLOAD_DIR, filename);
+
+    let receivedBytes = 0;
+    let aborted = false;
+    const writeStream = fs.createWriteStream(tempPath);
+
+    const cleanupTemp = () => {
+      try {
+        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+      } catch {
+        // ignore
+      }
+    };
+
+    req.on('data', (chunk: Buffer) => {
+      if (aborted) return;
+      receivedBytes += chunk.length;
+      if (receivedBytes > MAX_CREATIVE_BYTES) {
+        aborted = true;
+        writeStream.destroy();
+        cleanupTemp();
+        if (!res.headersSent) {
+          res.status(413).json({ error: 'Ukuran file melebihi batas upload 80 MB.' });
+        }
+        req.destroy();
+        return;
+      }
+      writeStream.write(chunk);
+    });
+
+    req.on('end', () => {
+      if (aborted) return;
+      if (receivedBytes === 0) {
+        writeStream.destroy();
+        cleanupTemp();
+        return res.status(400).json({ error: 'File media iklan kosong.' });
+      }
+      writeStream.end(() => {
+        try {
+          fs.renameSync(tempPath, finalPath);
+          const url = `/api/creatives/${filename}`;
+          const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+          const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+          const absoluteUrl = host ? `${proto}://${host}${url}` : url;
+          return res.json({
+            ok: true,
+            url,
+            absoluteUrl,
+            mediaType: isVideo ? 'video' : 'image',
+            bytes: receivedBytes,
+          });
+        } catch (err: any) {
+          cleanupTemp();
+          return res.status(500).json({ error: err?.message || 'Gagal menyimpan file media iklan.' });
+        }
+      });
+    });
+
+    req.on('error', () => {
+      aborted = true;
+      writeStream.destroy();
+      cleanupTemp();
+    });
+  });
+
+  app.post('/api/profile/avatar', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const adminToken = String(req.headers['x-admin-token'] || '');
+    const parsedAdmin = verifyAdminToken(adminToken);
+    const wantsAdminScope = String(req.query.scope || '') === 'admin' || (!idToken && Boolean(parsedAdmin));
+
+    if (wantsAdminScope) {
+      const adminActor = await resolveAdminActor(req);
+      if (!adminActor) {
+        return res.status(403).json({ error: 'Akses ditolak. Hanya Admin dan Super Admin yang dapat mengubah foto Admin.' });
+      }
+    }
+
+    const firebaseUid = idToken ? await verifyFirebaseIdToken(idToken) : null;
+
+    if (!firebaseUid && !parsedAdmin) {
+      return res.status(401).json({ error: 'Autentikasi tidak valid. Silakan masuk ulang.' });
+    }
+
+    const isAdminScope = wantsAdminScope;
+    const ownerKey = isAdminScope ? 'admin_panel' : firebaseUid!;
+
+    const contentLength = Number(req.headers['content-length'] || 0);
+    if (contentLength > MAX_AVATAR_BYTES) {
+      return res.status(413).json({ error: 'Ukuran file foto melebihi batas maksimum.' });
+    }
+
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    if (contentType.includes('svg')) {
+      return res.status(400).json({ error: 'Format SVG tidak diizinkan untuk foto profil.' });
+    }
+
+    const rawFileName = decodeURIComponent(String(req.headers['x-file-name'] || ''));
+    const fileExtMatch = rawFileName.toLowerCase().match(/\.(jpg|jpeg|png|webp|gif|avif|bmp|heic)$/);
+    let ext = fileExtMatch ? fileExtMatch[1] : 'jpg';
+    if (!fileExtMatch) {
+      if (contentType.includes('png')) ext = 'png';
+      else if (contentType.includes('webp')) ext = 'webp';
+      else if (contentType.includes('gif')) ext = 'gif';
+      else if (contentType.includes('avif')) ext = 'avif';
+      else if (contentType.includes('bmp')) ext = 'bmp';
+      else if (contentType.includes('heic')) ext = 'heic';
+    }
+
+    const safeUid = ownerKey.replace(/[^a-zA-Z0-9_-]/g, '');
+    const filename = `av_${safeUid}_${Date.now()}.${ext}`;
+    const tempPath = path.join(AVATAR_UPLOAD_DIR, `.tmp_${filename}_${crypto.randomBytes(4).toString('hex')}`);
+    const finalPath = path.join(AVATAR_UPLOAD_DIR, filename);
+
+    let receivedBytes = 0;
+    let aborted = false;
+    const writeStream = fs.createWriteStream(tempPath);
+
+    const cleanupTemp = () => {
+      try {
+        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+      } catch {
+        // ignore
+      }
+    };
+
+    req.on('data', (chunk: Buffer) => {
+      if (aborted) return;
+      receivedBytes += chunk.length;
+      if (receivedBytes > MAX_AVATAR_BYTES) {
+        aborted = true;
+        writeStream.destroy();
+        cleanupTemp();
+        if (!res.headersSent) {
+          res.status(413).json({ error: 'Ukuran file foto melebihi batas upload.' });
+        }
+        req.destroy();
+        return;
+      }
+      writeStream.write(chunk);
+    });
+
+    req.on('end', () => {
+      if (aborted) return;
+      if (receivedBytes === 0) {
+        writeStream.destroy();
+        cleanupTemp();
+        return res.status(400).json({ error: 'File gambar kosong.' });
+      }
+      writeStream.end(() => {
+        try {
+          for (const existingFile of fs.readdirSync(AVATAR_UPLOAD_DIR)) {
+            if (existingFile.startsWith(`av_${safeUid}_`) && existingFile !== filename) {
+              try {
+                fs.unlinkSync(path.join(AVATAR_UPLOAD_DIR, existingFile));
+              } catch {
+                // ignore
+              }
+            }
+          }
+          fs.renameSync(tempPath, finalPath);
+          const avatarUrl = `/api/avatars/${filename}`;
+          let inlineDataUrl = '';
+          if (receivedBytes <= 320000) {
+            try {
+              const mime = AVATAR_MIME_MAP[ext] || 'image/jpeg';
+              const buf = fs.readFileSync(finalPath);
+              inlineDataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+            } catch {
+              inlineDataUrl = '';
+            }
+          }
+          if (isAdminScope) {
+            platformStore.adminProfile = {
+              ...(platformStore.adminProfile || defaultAdminProfile()),
+              avatarUrl,
+              ...(inlineDataUrl ? { avatarDataUrl: inlineDataUrl } : {}),
+              updatedAt: new Date().toISOString(),
+            };
+          } else if (firebaseUid && platformStore.users[firebaseUid]) {
+            platformStore.users[firebaseUid] = {
+              ...platformStore.users[firebaseUid],
+              avatarUrl,
+              ...(inlineDataUrl ? { avatarDataUrl: inlineDataUrl } : {}),
+              updatedAt: new Date().toISOString(),
+            };
+          }
+          saveStoreNow();
+          return res.json({
+            ok: true,
+            avatarUrl,
+            ...(inlineDataUrl ? { avatarDataUrl: inlineDataUrl } : {}),
+            sizeBytes: receivedBytes,
+          });
+        } catch (err: any) {
+          cleanupTemp();
+          return res.status(500).json({ error: err?.message || 'Gagal menyimpan foto profil.' });
+        }
+      });
+    });
+
+    req.on('error', () => {
+      if (aborted) return;
+      aborted = true;
+      writeStream.destroy();
+      cleanupTemp();
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Upload terputus.' });
+      }
+    });
+  });
+
+  const apiLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 120,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Terlalu banyak permintaan. Coba lagi dalam 1 menit.' },
+  });
+  app.use('/api/', apiLimiter);
+
+  const ADMIN_TOKEN_SECRET =
+    process.env.ADMIN_SESSION_SECRET ||
+    crypto.createHash('sha256').update(`${API_KEY}:shortlinku-admin-panel`).digest('hex');
+
+  function signAdminToken(username: string): string {
+    const exp = Date.now() + 12 * 60 * 60 * 1000;
+    const payload = Buffer.from(JSON.stringify({ u: username, role: 'admin', exp })).toString('base64url');
+    const sig = crypto.createHmac('sha256', ADMIN_TOKEN_SECRET).update(payload).digest('base64url');
+    return `${payload}.${sig}`;
+  }
+
+  function verifyAdminToken(token: string | undefined): { u: string; role: string; exp: number } | null {
+    if (!token || !token.includes('.')) return null;
+    const [payload, sig] = token.split('.');
+    if (!payload || !sig) return null;
+    const expectedSig = crypto.createHmac('sha256', ADMIN_TOKEN_SECRET).update(payload).digest('base64url');
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+    try {
+      const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+      if (!data.exp || data.exp < Date.now()) return null;
+      return data;
+    } catch {
+      return null;
+    }
+  }
+
+  function appendAdminLoginLog(
+    req: Request,
+    entry: {
+      username: string;
+      email?: string;
+      role: string;
+      method: AdminLoginLog['method'];
+      status: AdminLoginLog['status'];
+      details: string;
+    }
+  ) {
+    const uaString = String(req.headers['user-agent'] || '');
+    const parsedUa = new UAParser(uaString).getResult();
+    const ip = getClientIp(req);
+    const ipMasked = ip.includes('.')
+      ? ip.split('.').slice(0, 3).join('.') + '.xxx'
+      : ip.slice(0, 12) + '***';
+    const deviceType = parsedUa.device.type === 'mobile' ? 'Mobile' : parsedUa.device.type === 'tablet' ? 'Tablet' : 'Desktop';
+    const logItem: AdminLoginLog = {
+      id: `alog_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+      username: entry.username,
+      email: entry.email || '',
+      role: entry.role,
+      method: entry.method,
+      status: entry.status,
+      ipMasked,
+      country: detectCountry(req),
+      device: deviceType,
+      browser: parsedUa.browser.name || 'Browser',
+      os: parsedUa.os.name || 'OS',
+      details: entry.details,
+      createdAt: new Date().toISOString(),
+    };
+    const logs = Array.isArray(platformStore.adminLoginLogs) ? platformStore.adminLoginLogs : [];
+    platformStore.adminLoginLogs = [logItem, ...logs].slice(0, 250);
+    scheduleSaveStore();
+    return logItem;
+  }
+
+  async function resolveAdminActor(req: Request): Promise<{
+    authorized: boolean;
+    actorRole: 'super_admin' | 'admin';
+    isSuperAdmin: boolean;
+    uid: string;
+    email: string;
+    username: string;
+  } | null> {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const adminToken = String(req.headers['x-admin-token'] || '');
+    const parsedAdmin = verifyAdminToken(adminToken);
+
+    if (idToken) {
+      const tokenUser = await verifyFirebaseTokenDetails(idToken);
+      if (tokenUser && tokenUser.emailVerified) {
+        if (tokenUser.email === SUPER_ADMIN_EMAIL) {
+          return {
+            authorized: true,
+            actorRole: 'super_admin',
+            isSuperAdmin: true,
+            uid: tokenUser.uid,
+            email: tokenUser.email,
+            username: platformStore.adminProfile?.username || ADMIN_PANEL_USER,
+          };
+        }
+        const [fsUserDoc, adminDoc] = await Promise.all([
+          fsGetDoc('users', tokenUser.uid, idToken),
+          fsGetDoc('admins', tokenUser.uid, idToken),
+        ]);
+        const userDoc = fsUserDoc || platformStore.users[tokenUser.uid];
+        const userStatus = String(userDoc?.status || 'active');
+        if (userStatus === 'suspended' || userStatus === 'banned') {
+          return null;
+        }
+        const effectiveRole = String(userDoc?.role || adminDoc?.role || '');
+        if (effectiveRole === 'super_admin') {
+          return {
+            authorized: true,
+            actorRole: 'super_admin',
+            isSuperAdmin: true,
+            uid: tokenUser.uid,
+            email: tokenUser.email,
+            username: userDoc?.username || ADMIN_PANEL_USER,
+          };
+        }
+        if (effectiveRole === 'admin') {
+          return {
+            authorized: true,
+            actorRole: 'admin',
+            isSuperAdmin: false,
+            uid: tokenUser.uid,
+            email: tokenUser.email,
+            username: userDoc?.username || ADMIN_PANEL_USER,
+          };
+        }
+      }
+    }
+
+    if (parsedAdmin) {
+      return {
+        authorized: true,
+        actorRole: 'admin',
+        isSuperAdmin: false,
+        uid: 'admin_panel',
+        email: platformStore.adminProfile?.email || SUPER_ADMIN_EMAIL,
+        username: parsedAdmin.u || ADMIN_PANEL_USER,
+      };
+    }
+
+    return null;
+  }
+
+  function sanitizeAdminProfile(p: AdminPanelProfile, isSuperAdmin: boolean) {
+    let resolvedAvatar = p.avatarUrl || '';
+    if (resolvedAvatar.startsWith('/api/avatars/')) {
+      const fn = resolvedAvatar.slice('/api/avatars/'.length).split('?')[0];
+      if (fn && !fs.existsSync(path.join(AVATAR_UPLOAD_DIR, fn)) && p.avatarDataUrl) {
+        resolvedAvatar = p.avatarDataUrl;
+      }
+    } else if (!resolvedAvatar && p.avatarDataUrl) {
+      resolvedAvatar = p.avatarDataUrl;
+    }
+    return {
+      username: p.username,
+      fullName: p.fullName,
+      email: p.email,
+      role: isSuperAdmin ? 'super_admin' : p.role,
+      avatarUrl: resolvedAvatar,
+      twoFactorEnabled: Boolean(p.twoFactorEnabled),
+      twoFactorBackupCodesCount: Array.isArray(p.twoFactorBackupCodes) ? p.twoFactorBackupCodes.length : 0,
+      googleLinked: Boolean(p.googleLinked),
+      googleEmail: p.googleEmail || '',
+      updatedAt: p.updatedAt,
+    };
+  }
+
+  app.post('/api/admin/login', (req: Request, res: Response) => {
+    const { username, password, otpCode } = req.body || {};
+    const u = String(username || '').trim();
+    const p = String(password || '');
+    const adm = platformStore.adminProfile || defaultAdminProfile();
+    if (!platformStore.adminProfile) platformStore.adminProfile = adm;
+
+    const passMatches = adm.passwordHash
+      ? bcrypt.compareSync(p, adm.passwordHash)
+      : p === ADMIN_PANEL_PASS;
+
+    if (u !== adm.username || !passMatches) {
+      appendAdminLoginLog(req, {
+        username: u || '(kosong)',
+        email: adm.email,
+        role: 'visitor',
+        method: 'credentials',
+        status: 'blocked',
+        details: 'Akses Admin Panel ditolak: Username atau Password bukan akun Admin/Super Admin.',
+      });
+      return res.status(401).json({
+        error: 'Akses ditolak. Hanya Admin dan Super Admin yang dapat masuk ke Dasbor Admin Panel.',
+      });
+    }
+
+    if (adm.twoFactorEnabled && adm.twoFactorSecret) {
+      const otpClean = String(otpCode || '').trim();
+      if (!otpClean) {
+        return res.json({
+          ok: false,
+          requires2FA: true,
+          message: 'Autentikasi Dua Faktor (2FA) aktif. Masukkan kode 6 digit dari Authenticator atau kode cadangan.',
+        });
+      }
+      const totpOk = verifyTotpCode(adm.twoFactorSecret, otpClean);
+      const backupIdx = Array.isArray(adm.twoFactorBackupCodes)
+        ? adm.twoFactorBackupCodes.indexOf(otpClean.toUpperCase())
+        : -1;
+      if (!totpOk && backupIdx === -1) {
+        appendAdminLoginLog(req, {
+          username: adm.username,
+          email: adm.email,
+          role: 'admin',
+          method: '2fa_verified',
+          status: 'failed',
+          details: 'Verifikasi kode 2FA gagal saat login Admin.',
+        });
+        return res.status(401).json({ error: 'Kode Autentikasi Dua Faktor (2FA) tidak valid.' });
+      }
+      if (backupIdx !== -1) {
+        adm.twoFactorBackupCodes.splice(backupIdx, 1);
+        scheduleSaveStore();
+      }
+      appendAdminLoginLog(req, {
+        username: adm.username,
+        email: adm.email,
+        role: 'admin',
+        method: '2fa_verified',
+        status: 'success',
+        details: backupIdx !== -1 ? 'Login Admin berhasil menggunakan kode cadangan 2FA.' : 'Login Admin berhasil dengan verifikasi 2FA.',
+      });
+    } else {
+      appendAdminLoginLog(req, {
+        username: adm.username,
+        email: adm.email,
+        role: 'admin',
+        method: 'credentials',
+        status: 'success',
+        details: 'Login ke Dasbor Admin Panel berhasil.',
+      });
+    }
+
+    const token = signAdminToken(adm.username);
+    return res.json({ ok: true, token, username: adm.username, role: 'admin' });
+  });
+
+  app.get('/api/admin/session', (req: Request, res: Response) => {
+    const token = String(req.headers['x-admin-token'] || '');
+    const parsed = verifyAdminToken(token);
+    if (!parsed) return res.status(401).json({ authenticated: false });
+    return res.json({ authenticated: true, username: parsed.u, role: parsed.role });
+  });
+
+  app.post('/api/admin/verify-access', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      const authHeader = String(req.headers['authorization'] || '');
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const tokenUser = idToken ? await verifyFirebaseTokenDetails(idToken) : null;
+      appendAdminLoginLog(req, {
+        username: tokenUser?.email || 'pengunjung',
+        email: tokenUser?.email || '',
+        role: 'non_admin',
+        method: 'google_oauth',
+        status: 'blocked',
+        details: 'Akses masuk ke Admin Panel ditolak: akun bukan Admin atau Super Admin.',
+      });
+      return res.status(403).json({
+        allowed: false,
+        error: 'Akses ditolak. Hanya Admin dan Super Admin yang dapat mengakses atau masuk ke Dasbor Admin Panel.',
+      });
+    }
+    return res.json({
+      allowed: true,
+      role: actor.actorRole,
+      isSuperAdmin: actor.isSuperAdmin,
+    });
+  });
+
+  app.post('/api/admin/login-log', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(401).json({ error: 'Akses Admin diperlukan.' });
+    const adm = platformStore.adminProfile || defaultAdminProfile();
+    if (!platformStore.adminProfile) platformStore.adminProfile = adm;
+
+    if (actor.isSuperAdmin && actor.email) {
+      adm.googleLinked = true;
+      adm.googleEmail = actor.email;
+      adm.googleUid = actor.uid;
+      adm.email = actor.email;
+      adm.updatedAt = new Date().toISOString();
+    }
+
+    const latest = (platformStore.adminLoginLogs || [])[0];
+    const recentSame =
+      latest &&
+      latest.email === actor.email &&
+      latest.method === 'google_oauth' &&
+      Date.now() - new Date(latest.createdAt).getTime() < 60000;
+
+    if (!recentSame) {
+      appendAdminLoginLog(req, {
+        username: actor.username,
+        email: actor.email,
+        role: actor.actorRole,
+        method: 'google_oauth',
+        status: 'success',
+        details: `Terhubung sebagai ${actor.actorRole} (${actor.email}).`,
+      });
+    } else {
+      scheduleSaveStore();
+    }
+    return res.json({ ok: true });
+  });
+
+  app.get('/api/admin/profile', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid.' });
+    const adm = platformStore.adminProfile || defaultAdminProfile();
+    if (!platformStore.adminProfile) platformStore.adminProfile = adm;
+    return res.json({
+      adminProfile: sanitizeAdminProfile(adm, actor.isSuperAdmin),
+      isSuperAdmin: actor.isSuperAdmin,
+      actorRole: actor.actorRole,
+      adminLoginLogs: platformStore.adminLoginLogs || [],
+    });
+  });
+
+  app.patch('/api/admin/profile', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid.' });
+    const adm = platformStore.adminProfile || defaultAdminProfile();
+    if (!platformStore.adminProfile) platformStore.adminProfile = adm;
+
+    const { fullName, avatarUrl, avatarDataUrl, username, email } = req.body || {};
+    if (username !== undefined && String(username) !== adm.username) {
+      return res.status(400).json({ error: 'Username Admin bersifat permanen dan tidak dapat diubah.' });
+    }
+    if (email !== undefined && String(email) !== adm.email) {
+      return res.status(400).json({ error: 'Email Admin bersifat permanen dan tidak dapat diubah.' });
+    }
+
+    if (typeof fullName === 'string' && fullName.trim().length >= 2) {
+      adm.fullName = fullName.trim().slice(0, 100);
+    }
+    if (typeof avatarUrl === 'string') {
+      adm.avatarUrl = avatarUrl.trim().slice(0, 350000);
+      if (!adm.avatarUrl) {
+        adm.avatarDataUrl = '';
+      } else if (adm.avatarUrl.startsWith('data:image/')) {
+        adm.avatarDataUrl = adm.avatarUrl;
+      }
+    }
+    if (typeof avatarDataUrl === 'string' && avatarDataUrl.startsWith('data:image/')) {
+      adm.avatarDataUrl = avatarDataUrl.trim().slice(0, 350000);
+    }
+    adm.updatedAt = new Date().toISOString();
+
+    appendAdminLoginLog(req, {
+      username: adm.username,
+      email: actor.email || adm.email,
+      role: actor.actorRole,
+      method: 'security_action',
+      status: 'updated',
+      details: 'Profil Admin diperbarui.',
+    });
+    saveStoreNow();
+
+    return res.json({
+      ok: true,
+      adminProfile: sanitizeAdminProfile(adm, actor.isSuperAdmin),
+    });
+  });
+
+  app.post('/api/admin/profile/password', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid.' });
+    const adm = platformStore.adminProfile || defaultAdminProfile();
+    if (!platformStore.adminProfile) platformStore.adminProfile = adm;
+
+    const { targetAccount, targetUid, currentPassword, newPassword } = req.body || {};
+    const targetUserRecord = targetUid ? platformStore.users[String(targetUid)] : null;
+    const isTargetingSuperAdmin =
+      targetAccount === 'super_admin' ||
+      targetUserRecord?.role === 'super_admin' ||
+      targetUserRecord?.email === SUPER_ADMIN_EMAIL;
+
+    // Kebijakan ketat: admin, pengguna, moderator, staf tidak dapat mengubah akun super_admin
+    if (isTargetingSuperAdmin && !actor.isSuperAdmin) {
+      appendAdminLoginLog(req, {
+        username: actor.username,
+        email: actor.email,
+        role: actor.actorRole,
+        method: 'security_action',
+        status: 'blocked',
+        details: `Akses ditolak: Role ${actor.actorRole} mencoba mengubah kata sandi akun super_admin.`,
+      });
+      return res.status(403).json({
+        error: 'Akses ditolak: Admin, pengguna, moderator, dan staf tidak dapat mengubah kata sandi akun super_admin.',
+      });
+    }
+
+    const nextPass = String(newPassword || '');
+    if (nextPass.length < 6) {
+      return res.status(400).json({ error: 'Kata sandi baru minimal 6 karakter.' });
+    }
+
+    if (targetAccount === 'super_admin') {
+      appendAdminLoginLog(req, {
+        username: actor.username,
+        email: actor.email,
+        role: actor.actorRole,
+        method: 'security_action',
+        status: 'updated',
+        details: 'Kata sandi akun super_admin diperbarui oleh super_admin.',
+      });
+      return res.json({ ok: true, message: 'Perubahan kata sandi super_admin tercatat.' });
+    }
+
+    const curPass = String(currentPassword || '');
+    const curOk = adm.passwordHash ? bcrypt.compareSync(curPass, adm.passwordHash) : curPass === ADMIN_PANEL_PASS;
+    if (!curOk) {
+      appendAdminLoginLog(req, {
+        username: actor.username,
+        email: actor.email,
+        role: actor.actorRole,
+        method: 'security_action',
+        status: 'failed',
+        details: 'Gagal mengubah kata sandi Admin: kata sandi saat ini salah.',
+      });
+      return res.status(401).json({ error: 'Kata sandi saat ini tidak sesuai.' });
+    }
+
+    adm.passwordHash = bcrypt.hashSync(nextPass, 10);
+    adm.updatedAt = new Date().toISOString();
+    appendAdminLoginLog(req, {
+      username: adm.username,
+      email: actor.email,
+      role: actor.actorRole,
+      method: 'security_action',
+      status: 'updated',
+      details: `Kata sandi login Admin Panel diperbarui oleh ${actor.actorRole}.`,
+    });
+    scheduleSaveStore();
+    return res.json({ ok: true, message: 'Kata sandi Admin Panel berhasil diperbarui.' });
+  });
+
+  app.post('/api/admin/profile/unlink-google', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid.' });
+
+    if (!actor.isSuperAdmin) {
+      appendAdminLoginLog(req, {
+        username: actor.username,
+        email: actor.email,
+        role: actor.actorRole,
+        method: 'security_action',
+        status: 'blocked',
+        details: `Ditolak: Role ${actor.actorRole} mencoba memutuskan Tautan Google.`,
+      });
+      return res.status(403).json({
+        error: 'Hanya akun dengan role super_admin yang diizinkan memutuskan Tautan Google.',
+      });
+    }
+
+    const adm = platformStore.adminProfile || defaultAdminProfile();
+    if (!platformStore.adminProfile) platformStore.adminProfile = adm;
+    const prevEmail = adm.googleEmail || actor.email;
+    adm.googleLinked = false;
+    adm.googleEmail = '';
+    adm.googleUid = '';
+    adm.updatedAt = new Date().toISOString();
+
+    appendAdminLoginLog(req, {
+      username: adm.username,
+      email: prevEmail,
+      role: 'super_admin',
+      method: 'security_action',
+      status: 'unlinked',
+      details: `Tautan Google (${prevEmail}) berhasil diputuskan oleh super_admin.`,
+    });
+    scheduleSaveStore();
+    return res.json({ ok: true, adminProfile: sanitizeAdminProfile(adm, true) });
+  });
+
+  app.post('/api/admin/profile/2fa/setup', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid.' });
+    const adm = platformStore.adminProfile || defaultAdminProfile();
+    if (!platformStore.adminProfile) platformStore.adminProfile = adm;
+
+    const secret = generateBase32Secret(20);
+    adm.pendingTwoFactorSecret = secret;
+    scheduleSaveStore();
+
+    const issuer = 'ShortlinkuAdmin';
+    const label = encodeURIComponent(`${issuer}:${adm.username}`);
+    const otpauthUrl = `otpauth://totp/${label}?secret=${secret}&issuer=${issuer}&digits=6&period=30`;
+    const currentCodePreview = generateTotpCode(secret, 0);
+
+    return res.json({
+      ok: true,
+      secret,
+      otpauthUrl,
+      currentCodePreview,
+    });
+  });
+
+  app.post('/api/admin/profile/2fa/verify', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid.' });
+    const adm = platformStore.adminProfile || defaultAdminProfile();
+    if (!platformStore.adminProfile) platformStore.adminProfile = adm;
+
+    const secret = adm.pendingTwoFactorSecret || adm.twoFactorSecret;
+    const { code } = req.body || {};
+    if (!secret || !verifyTotpCode(secret, String(code || ''))) {
+      return res.status(400).json({ error: 'Kode verifikasi 6 digit tidak valid atau sudah kedaluwarsa.' });
+    }
+
+    const backupCodes = Array.from({ length: 4 }, () => crypto.randomBytes(4).toString('hex').toUpperCase());
+    adm.twoFactorEnabled = true;
+    adm.twoFactorSecret = secret;
+    delete adm.pendingTwoFactorSecret;
+    adm.twoFactorBackupCodes = backupCodes;
+    adm.updatedAt = new Date().toISOString();
+
+    appendAdminLoginLog(req, {
+      username: adm.username,
+      email: actor.email || adm.email,
+      role: actor.actorRole,
+      method: 'security_action',
+      status: 'updated',
+      details: 'Autentikasi Dua Faktor (2FA) Admin diaktifkan.',
+    });
+    scheduleSaveStore();
+
+    return res.json({
+      ok: true,
+      backupCodes,
+      adminProfile: sanitizeAdminProfile(adm, actor.isSuperAdmin),
+    });
+  });
+
+  app.post('/api/admin/profile/2fa/disable', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid.' });
+    const adm = platformStore.adminProfile || defaultAdminProfile();
+    if (!platformStore.adminProfile) platformStore.adminProfile = adm;
+
+    adm.twoFactorEnabled = false;
+    adm.twoFactorSecret = '';
+    delete adm.pendingTwoFactorSecret;
+    adm.twoFactorBackupCodes = [];
+    adm.updatedAt = new Date().toISOString();
+
+    appendAdminLoginLog(req, {
+      username: adm.username,
+      email: actor.email || adm.email,
+      role: actor.actorRole,
+      method: 'security_action',
+      status: 'updated',
+      details: 'Autentikasi Dua Faktor (2FA) Admin dinonaktifkan.',
+    });
+    scheduleSaveStore();
+
+    return res.json({
+      ok: true,
+      adminProfile: sanitizeAdminProfile(adm, actor.isSuperAdmin),
+    });
+  });
+
+  // 0a. Authenticated User Device & Browser Sessions + User 2FA (Publisher & Advertiser)
+  async function resolveVerifiedUserToken(req: Request) {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    return await verifyFirebaseTokenDetails(idToken);
+  }
+
+  app.post('/api/user/sessions/register', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const uid = tokenUser.uid;
+    const rawSessionId = String(req.body?.sessionId || '').trim();
+    const forceNew = Boolean(req.body?.forceNew);
+    if (!rawSessionId || rawSessionId.length > 120) {
+      return res.status(400).json({ error: 'sessionId tidak valid.' });
+    }
+
+    if (!platformStore.userSessions) platformStore.userSessions = {};
+    const key = `${uid}::${rawSessionId}`;
+    const existing = platformStore.userSessions[key];
+    if (existing?.revoked && !forceNew) {
+      return res.json({ ok: false, revoked: true });
+    }
+
+    const uaString = String(req.headers['user-agent'] || '');
+    const parsedUa = new UAParser(uaString).getResult();
+    const ip = getClientIp(req);
+    const ipMasked = ip.includes('.')
+      ? ip.split('.').slice(0, 3).join('.') + '.xxx'
+      : ip.slice(0, 12) + '***';
+    const deviceType: UserDeviceSession['deviceType'] =
+      parsedUa.device.type === 'mobile'
+        ? 'Mobile'
+        : parsedUa.device.type === 'tablet'
+        ? 'Tablet'
+        : 'Desktop';
+    const deviceModel = [parsedUa.device.vendor, parsedUa.device.model].filter(Boolean).join(' ').trim();
+    const browserName = parsedUa.browser.name || 'Browser';
+    const browserVersion = parsedUa.browser.version || '';
+    const osName = parsedUa.os.name || 'OS';
+    const osVersion = parsedUa.os.version || '';
+    const now = new Date().toISOString();
+
+    const sessionRecord: UserDeviceSession = {
+      sessionId: rawSessionId,
+      uid,
+      deviceType,
+      deviceModel: deviceModel || undefined,
+      browser: browserName,
+      browserVersion: browserVersion || undefined,
+      os: osName,
+      osVersion: osVersion || undefined,
+      ipMasked,
+      country: detectCountry(req),
+      userAgent: uaString.slice(0, 300),
+      createdAt: existing && !existing.revoked ? existing.createdAt : now,
+      lastActiveAt: now,
+      revoked: false,
+    };
+
+    platformStore.userSessions[key] = sessionRecord;
+
+    // Keep store bounded to latest 30 entries per user
+    const userEntries = Object.entries(platformStore.userSessions)
+      .filter(([, s]) => s.uid === uid)
+      .sort((a, b) => new Date(b[1].lastActiveAt).getTime() - new Date(a[1].lastActiveAt).getTime());
+    if (userEntries.length > 30) {
+      for (const [oldKey] of userEntries.slice(30)) {
+        delete platformStore.userSessions[oldKey];
+      }
+    }
+
+    if (!existing || existing.revoked) {
+      if (!platformStore.loginHistory || Array.isArray(platformStore.loginHistory)) {
+        (platformStore as any).loginHistory = {};
+      }
+      const prevHist = Array.isArray((platformStore as any).loginHistory[uid])
+        ? (platformStore as any).loginHistory[uid]
+        : [];
+      (platformStore as any).loginHistory[uid] = [
+        {
+          id: `lh_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+          uid,
+          email: tokenUser.email,
+          device: `${deviceType}${deviceModel ? ` (${deviceModel})` : ''}`,
+          browser: `${browserName}${browserVersion ? ` ${browserVersion}` : ''}`,
+          os: `${osName}${osVersion ? ` ${osVersion}` : ''}`,
+          ipMasked,
+          country: sessionRecord.country,
+          method: 'session',
+          status: 'success',
+          createdAt: now,
+        },
+        ...prevHist,
+      ].slice(0, 50);
+    }
+
+    scheduleSaveStore();
+    return res.json({ ok: true, revoked: false, session: sessionRecord });
+  });
+
+  app.get('/api/user/sessions', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const uid = tokenUser.uid;
+    const allSessions = Object.values(platformStore.userSessions || {})
+      .filter((s) => s.uid === uid && !s.revoked)
+      .sort((a, b) => new Date(b.lastActiveAt).getTime() - new Date(a.lastActiveAt).getTime())
+      .map((s) => ({
+        sessionId: s.sessionId,
+        deviceType: s.deviceType,
+        deviceModel: s.deviceModel || '',
+        browser: s.browser,
+        browserVersion: s.browserVersion || '',
+        os: s.os,
+        osVersion: s.osVersion || '',
+        ipMasked: s.ipMasked,
+        country: s.country,
+        createdAt: s.createdAt,
+        lastActiveAt: s.lastActiveAt,
+      }));
+    return res.json({ ok: true, sessions: allSessions });
+  });
+
+  app.post('/api/user/sessions/revoke', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const uid = tokenUser.uid;
+    const { sessionId, revokeAllOther, revokeAll, currentSessionId } = req.body || {};
+    if (!platformStore.userSessions) platformStore.userSessions = {};
+
+    const now = new Date().toISOString();
+    let revokedCount = 0;
+
+    for (const [key, sess] of Object.entries(platformStore.userSessions)) {
+      if (sess.uid !== uid || sess.revoked) continue;
+      if (revokeAll) {
+        platformStore.userSessions[key] = { ...sess, revoked: true, revokedAt: now };
+        revokedCount += 1;
+      } else if (revokeAllOther && currentSessionId) {
+        if (sess.sessionId !== String(currentSessionId)) {
+          platformStore.userSessions[key] = { ...sess, revoked: true, revokedAt: now };
+          revokedCount += 1;
+        }
+      } else if (sessionId && sess.sessionId === String(sessionId)) {
+        platformStore.userSessions[key] = { ...sess, revoked: true, revokedAt: now };
+        revokedCount += 1;
+      }
+    }
+
+    scheduleSaveStore();
+    return res.json({ ok: true, revokedCount });
+  });
+
+  app.get('/api/user/2fa/status', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const rec = platformStore.userTwoFactor?.[tokenUser.uid];
+    return res.json({
+      ok: true,
+      enabled: Boolean(rec?.enabled),
+      hasSecret: Boolean(rec?.secret),
+      backupCodesCount: rec?.backupCodes?.length || 0,
+      updatedAt: rec?.updatedAt || null,
+    });
+  });
+
+  app.post('/api/user/2fa/setup', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const uid = tokenUser.uid;
+    if (!platformStore.userTwoFactor) platformStore.userTwoFactor = {};
+    const prev = platformStore.userTwoFactor[uid] || {
+      uid,
+      enabled: false,
+      secret: '',
+      backupCodes: [],
+      updatedAt: new Date().toISOString(),
+    };
+
+    const secret = generateBase32Secret(20);
+    platformStore.userTwoFactor[uid] = {
+      ...prev,
+      pendingSecret: secret,
+      updatedAt: new Date().toISOString(),
+    };
+    scheduleSaveStore();
+
+    const issuer = 'Shortlinku';
+    const label = encodeURIComponent(`${issuer}:${tokenUser.email || uid}`);
+    const otpauthUrl = `otpauth://totp/${label}?secret=${secret}&issuer=${issuer}&digits=6&period=30`;
+    const currentCodePreview = generateTotpCode(secret, 0);
+
+    return res.json({
+      ok: true,
+      secret,
+      otpauthUrl,
+      currentCodePreview,
+    });
+  });
+
+  app.post('/api/user/2fa/verify', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const uid = tokenUser.uid;
+    if (!platformStore.userTwoFactor) platformStore.userTwoFactor = {};
+    const rec = platformStore.userTwoFactor[uid];
+    const secret = rec?.pendingSecret || rec?.secret;
+    const { code } = req.body || {};
+
+    if (!secret || !verifyTotpCode(secret, String(code || ''))) {
+      return res.status(400).json({ error: 'Kode OTP 6 digit tidak valid atau sudah kedaluwarsa.' });
+    }
+
+    const backupCodes = Array.from({ length: 6 }, () => crypto.randomBytes(4).toString('hex').toUpperCase());
+    const now = new Date().toISOString();
+    platformStore.userTwoFactor[uid] = {
+      uid,
+      enabled: true,
+      secret,
+      backupCodes,
+      updatedAt: now,
+    };
+    scheduleSaveStore();
+
+    return res.json({
+      ok: true,
+      enabled: true,
+      backupCodes,
+    });
+  });
+
+  app.post('/api/user/2fa/disable', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const uid = tokenUser.uid;
+    if (!platformStore.userTwoFactor) platformStore.userTwoFactor = {};
+    platformStore.userTwoFactor[uid] = {
+      uid,
+      enabled: false,
+      secret: '',
+      backupCodes: [],
+      updatedAt: new Date().toISOString(),
+    };
+    scheduleSaveStore();
+
+    return res.json({ ok: true, enabled: false });
+  });
+
+  // 0a2. SMTP Hosting Integration, Auto-Provisioning, Registration Approval Emails & Payment Gateway Config
+  function getDefaultIntegrationsConfig(): PlatformIntegrationsConfig {
+    const now = new Date().toISOString();
+    return {
+      smtp: {
+        mode: 'auto',
+        host: '',
+        port: 587,
+        secure: false,
+        security: 'tls',
+        user: '',
+        pass: '',
+        fromName: 'Shortlinku',
+        fromEmail: '',
+        updatedAt: now,
+      },
+      paymentGateways: {
+        midtrans: {
+          enabled: true,
+          environment: 'sandbox',
+          merchantId: 'G-SHORTLINKU-DEMO',
+          clientKey: 'SB-Mid-client-ShortlinkuDemoKey01',
+          serverKey: 'SB-Mid-server-ShortlinkuDemoKey01',
+        },
+        xendit: {
+          enabled: true,
+          environment: 'sandbox',
+          publicKey: 'xnd_public_development_shortlinku_demo_01',
+          secretKey: 'xnd_development_shortlinku_demo_01',
+          webhookToken: 'xnd_webhook_shortlinku_demo_01',
+        },
+        paypal: {
+          enabled: true,
+          environment: 'sandbox',
+          clientId: 'AZ-Shortlinku-PayPal-Sandbox-ClientId-Demo01',
+          clientSecret: 'EL-Shortlinku-PayPal-Sandbox-Secret-Demo01',
+          businessEmail: 'billing@shortlinku.app',
+        },
+        updatedAt: now,
+      },
+      emailTemplates: {
+        welcome: { ...DEFAULT_EMAIL_TEMPLATES.welcome, updatedAt: now },
+        password_reset: { ...DEFAULT_EMAIL_TEMPLATES.password_reset, updatedAt: now },
+        account_suspension: { ...DEFAULT_EMAIL_TEMPLATES.account_suspension, updatedAt: now },
+      },
+    };
+  }
+
+  function ensureIntegrationsStore(): PlatformIntegrationsConfig {
+    const defaults = getDefaultIntegrationsConfig();
+    const current = platformStore.integrations;
+    if (!current || typeof current !== 'object') {
+      platformStore.integrations = defaults;
+      scheduleSaveStore();
+      return platformStore.integrations;
+    }
+    const mergedPort = Number(current.smtp?.port || 587) || 587;
+    const mergedSecurity = normalizeSmtpSecurity(
+      current.smtp?.security,
+      current.smtp?.secure,
+      mergedPort
+    );
+    const curTpls = (current.emailTemplates || {}) as Partial<AdminEmailTemplatesConfig>;
+    const merged: PlatformIntegrationsConfig = {
+      smtp: {
+        ...defaults.smtp,
+        ...(current.smtp || {}),
+        mode: current.smtp?.mode === 'custom' ? 'custom' : 'auto',
+        port: mergedPort,
+        security: mergedSecurity,
+        secure: mergedSecurity === 'ssl',
+      },
+      paymentGateways: {
+        midtrans: {
+          ...defaults.paymentGateways.midtrans,
+          ...(current.paymentGateways?.midtrans || {}),
+        },
+        xendit: {
+          ...defaults.paymentGateways.xendit,
+          ...(current.paymentGateways?.xendit || {}),
+        },
+        paypal: {
+          ...defaults.paymentGateways.paypal,
+          ...(current.paymentGateways?.paypal || {}),
+        },
+        updatedAt: current.paymentGateways?.updatedAt || defaults.paymentGateways.updatedAt,
+      },
+      emailTemplates: {
+        welcome: {
+          subject: String(curTpls.welcome?.subject || '').trim() || DEFAULT_EMAIL_TEMPLATES.welcome.subject,
+          html: String(curTpls.welcome?.html || '').trim() || DEFAULT_EMAIL_TEMPLATES.welcome.html,
+          updatedAt: curTpls.welcome?.updatedAt || defaults.emailTemplates?.welcome.updatedAt,
+        },
+        password_reset: {
+          subject:
+            String(curTpls.password_reset?.subject || '').trim() ||
+            DEFAULT_EMAIL_TEMPLATES.password_reset.subject,
+          html:
+            String(curTpls.password_reset?.html || '').trim() ||
+            DEFAULT_EMAIL_TEMPLATES.password_reset.html,
+          updatedAt:
+            curTpls.password_reset?.updatedAt || defaults.emailTemplates?.password_reset.updatedAt,
+        },
+        account_suspension: {
+          subject:
+            String(curTpls.account_suspension?.subject || '').trim() ||
+            DEFAULT_EMAIL_TEMPLATES.account_suspension.subject,
+          html:
+            String(curTpls.account_suspension?.html || '').trim() ||
+            DEFAULT_EMAIL_TEMPLATES.account_suspension.html,
+          updatedAt:
+            curTpls.account_suspension?.updatedAt ||
+            defaults.emailTemplates?.account_suspension.updatedAt,
+        },
+      },
+    };
+    platformStore.integrations = merged;
+    return merged;
+  }
+
+  function isPlaceholderPaymentKey(value?: string): boolean {
+    const v = String(value || '').trim();
+    if (!v) return true;
+    const lower = v.toLowerCase();
+    return (
+      lower.includes('shortlinkudemo') ||
+      lower.includes('shortlinku_demo') ||
+      lower.includes('shortlinku-paypal-sandbox') ||
+      lower.includes('placeholder') ||
+      lower === 'demo'
+    );
+  }
+
+  function appendSystemEmailLog(entry: Omit<SystemEmailLogRecord, 'id'>) {
+    if (!Array.isArray(platformStore.emailLogs)) platformStore.emailLogs = [];
+    const logItem: SystemEmailLogRecord = {
+      id: `eml_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+      templateType: entry.templateType || 'system',
+      recipient: String(entry.recipient || '').slice(0, 200),
+      subject: String(entry.subject || '').slice(0, 260),
+      status: entry.status === 'success' ? 'success' : 'failed',
+      detail: String(entry.detail || '').slice(0, 500),
+      smtpMode: entry.smtpMode || 'none',
+      messageId: entry.messageId,
+      previewUrl: entry.previewUrl,
+      timestamp: entry.timestamp || new Date().toISOString(),
+    };
+    platformStore.emailLogs.unshift(logItem);
+    if (platformStore.emailLogs.length > 500) {
+      platformStore.emailLogs = platformStore.emailLogs.slice(0, 500);
+    }
+    scheduleSaveStore();
+  }
+
+  const emailService = createSystemEmailService({
+    getCustomConfig: () => ensureIntegrationsStore().smtp,
+    getAutoConfig: () => platformStore.autoSmtp,
+    setAutoConfig: (cfg) => {
+      platformStore.autoSmtp = cfg;
+      scheduleSaveStore();
+    },
+    getSiteName: () => String(platformStore.settings?.siteName || 'Shortlinku'),
+    getEmailTemplates: () => ensureIntegrationsStore().emailTemplates,
+    onEmailAttempt: (entry) => {
+      appendSystemEmailLog(entry);
+    },
+  });
+
+  onAutoSuspendAlert = (params) => {
+    const contactEmail = String(platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
+    void emailService
+      .sendAccountSuspensionAlertEmail({
+        to: params.email,
+        fullName: params.fullName,
+        username: params.username,
+        suspendDays: params.suspendDays,
+        suspendedUntil: params.suspendedUntil,
+        reason: params.reason,
+        contactEmail,
+      })
+      .catch(() => {});
+  };
+
+  const ensureAutoSmtpConfig = (forceRefresh = false) =>
+    emailService.ensureAutoSmtpConfig(forceRefresh);
+  const isSmtpConfigured = () => emailService.isConfigured();
+  const getPublicSmtpStatus = () => emailService.getPublicStatus();
+  const sendPlatformEmail = (params: {
+    to: string;
+    subject: string;
+    html: string;
+    text: string;
+    draftSmtp?: Partial<AdminSmtpIntegrationConfig>;
+    templateType?: string;
+  }) => emailService.sendEmail(params);
+
+  function resolveAppBaseUrl(req?: Request): string {
+    if (req) {
+      const origin = String(req.headers['origin'] || '').trim();
+      if (/^https?:\/\//i.test(origin)) {
+        return origin.replace(/\/+$/, '');
+      }
+      const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+      const host = String(req.headers['x-forwarded-host'] || req.headers['host'] || '').trim();
+      if (host) {
+        const proto = forwardedProto || (host.includes('localhost') || host.startsWith('127.') ? 'http' : 'https');
+        return `${proto}://${host}`.replace(/\/+$/, '');
+      }
+    }
+    const fallback = String(process.env.APP_URL || platformStore.settings?.siteUrl || 'http://localhost:3000').trim();
+    return fallback.replace(/\/+$/, '');
+  }
+
+  async function sendLowBalanceEmailNotification(params: {
+    recipientEmail: string;
+    displayName: string;
+    balanceUsd: number;
+    thresholdUsd: number;
+    isTest?: boolean;
+  }): Promise<{
+    status: LowBalanceAlertDeliveryStatus;
+    detail: string;
+    previewUrl?: string;
+    messageId?: string;
+    subject: string;
+    htmlBody: string;
+    smtpMode?: 'custom_hosting' | 'custom_env' | 'auto_ethereal';
+  }> {
+    const { recipientEmail, displayName, balanceUsd, thresholdUsd, isTest } = params;
+    const formattedBal = `$${Number(balanceUsd).toFixed(2)}`;
+    const formattedThreshold = `$${Number(thresholdUsd).toFixed(2)}`;
+    const siteName = String(platformStore.settings?.siteName || 'Shortlinku');
+    const subjectPrefix = isTest ? '[TEST] ' : '';
+    const subject = `${subjectPrefix}Low Advertising Balance Alert (${formattedBal} remaining) — ${siteName}`;
+    const appUrl = String(process.env.APP_URL || '').replace(/\/+$/, '');
+    const topupUrl = appUrl ? `${appUrl}/advertiser/dashboard/saldo-invoice` : '/advertiser/dashboard/saldo-invoice';
+
+    const safeName = escapeHtmlText(displayName || 'Advertiser');
+    const safeSite = escapeHtmlText(siteName);
+    const htmlBody = `
+      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+        <div style="background: #0f172a; color: #ffffff; padding: 20px 24px;">
+          <p style="margin: 0; font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase; color: #94a3b8;">${safeSite} Advertiser Billing</p>
+          <h1 style="margin: 6px 0 0; font-size: 18px; font-weight: 700;">${isTest ? 'Test: ' : ''}Low Advertising Balance Alert</h1>
+        </div>
+        <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
+          <p style="margin: 0 0 14px;">Hi ${safeName},</p>
+          <p style="margin: 0 0 18px;">
+            Your ${safeSite} Advertising Balance has fallen below your configured alert threshold. Top up your balance to avoid campaign delivery interruptions.
+          </p>
+          <table style="width: 100%; border-collapse: collapse; margin-bottom: 20px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
+            <tr>
+              <td style="padding: 10px 14px; font-size: 13px; color: #475569; border-bottom: 1px solid #e2e8f0;">Current Balance</td>
+              <td style="padding: 10px 14px; font-size: 14px; font-weight: 700; color: #dc2626; text-align: right; font-family: monospace; border-bottom: 1px solid #e2e8f0;">${formattedBal} USD</td>
+            </tr>
+            <tr>
+              <td style="padding: 10px 14px; font-size: 13px; color: #475569;">Configured Threshold</td>
+              <td style="padding: 10px 14px; font-size: 14px; font-weight: 700; color: #0f172a; text-align: right; font-family: monospace;">${formattedThreshold} USD</td>
+            </tr>
+          </table>
+          ${
+            appUrl
+              ? `<a href="${escapeHtmlText(topupUrl)}" style="display: inline-block; background: #1d4ed8; color: #ffffff; text-decoration: none; font-weight: 600; font-size: 13px; padding: 10px 18px; border-radius: 8px;">Top Up Advertising Balance</a>`
+              : ''
+          }
+        </div>
+        <div style="padding: 14px 24px; background: #f8fafc; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b;">
+          Automated notification from ${safeSite}. Manage your alert threshold anytime under Saldo &amp; Invoice.
+        </div>
+      </div>
+    `;
+
+    const text = [
+      `${isTest ? '[TEST] ' : ''}Low Advertising Balance Alert — ${siteName}`,
+      '',
+      `Hi ${displayName || 'Advertiser'},`,
+      `Your Advertising Balance (${formattedBal} USD) is below your configured threshold (${formattedThreshold} USD).`,
+      appUrl ? `Top up here: ${topupUrl}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const sent = await sendPlatformEmail({
+      to: recipientEmail,
+      subject,
+      html: htmlBody,
+      text,
+      templateType: 'low_balance',
+    });
+    return {
+      ...sent,
+      subject,
+      htmlBody,
+    };
+  }
+
+  // Admin Integrations Config Endpoints (SMTP Hosting & Midtrans/Xendit/PayPal API Keys)
+  app.get('/api/admin/integrations-config', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak. Hanya Admin yang dapat mengakses konfigurasi integrasi.' });
+    const integ = ensureIntegrationsStore();
+    return res.json({
+      smtp: integ.smtp,
+      paymentGateways: integ.paymentGateways,
+      emailTemplates: integ.emailTemplates,
+      smtpStatus: getPublicSmtpStatus(),
+    });
+  });
+
+  app.put('/api/admin/integrations-config', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak. Hanya Admin yang dapat mengubah konfigurasi integrasi.' });
+
+    const integ = ensureIntegrationsStore();
+    const body = req.body || {};
+    const now = new Date().toISOString();
+
+    if (body.smtp && typeof body.smtp === 'object') {
+      const s = body.smtp;
+      const nextMode = s.mode === 'custom' ? 'custom' : 'auto';
+      const nextPort = Math.max(1, Math.min(65535, Number(s.port ?? integ.smtp.port ?? 587) || 587));
+      const nextSecurity = normalizeSmtpSecurity(
+        s.security ?? integ.smtp.security,
+        s.secure ?? integ.smtp.secure,
+        nextPort
+      );
+      integ.smtp = {
+        mode: nextMode,
+        host: String(s.host ?? integ.smtp.host ?? '').trim().slice(0, 200),
+        port: nextPort,
+        security: nextSecurity,
+        secure: nextSecurity === 'ssl',
+        user: String(s.user ?? integ.smtp.user ?? '').trim().slice(0, 200),
+        pass: String(s.pass ?? integ.smtp.pass ?? '').slice(0, 300),
+        fromName: String(s.fromName ?? integ.smtp.fromName ?? 'Shortlinku').trim().slice(0, 120) || 'Shortlinku',
+        fromEmail: String(s.fromEmail ?? integ.smtp.fromEmail ?? '').trim().slice(0, 200),
+        updatedAt: now,
+      };
+      if (integ.smtp.mode === 'custom' && (!integ.smtp.host || !integ.smtp.user || !integ.smtp.pass)) {
+        return res.status(400).json({ error: 'Pada mode Custom Hosting SMTP, kolom Host, Username, dan Password wajib diisi.' });
+      }
+    }
+
+    if (body.paymentGateways && typeof body.paymentGateways === 'object') {
+      const pg = body.paymentGateways;
+      if (pg.midtrans && typeof pg.midtrans === 'object') {
+        integ.paymentGateways.midtrans = {
+          enabled: Boolean(pg.midtrans.enabled ?? integ.paymentGateways.midtrans.enabled),
+          environment: pg.midtrans.environment === 'production' ? 'production' : 'sandbox',
+          merchantId: String(pg.midtrans.merchantId ?? integ.paymentGateways.midtrans.merchantId).trim().slice(0, 128),
+          clientKey: String(pg.midtrans.clientKey ?? integ.paymentGateways.midtrans.clientKey).trim().slice(0, 256),
+          serverKey: String(pg.midtrans.serverKey ?? integ.paymentGateways.midtrans.serverKey).trim().slice(0, 256),
+        };
+      }
+      if (pg.xendit && typeof pg.xendit === 'object') {
+        integ.paymentGateways.xendit = {
+          enabled: Boolean(pg.xendit.enabled ?? integ.paymentGateways.xendit.enabled),
+          environment: pg.xendit.environment === 'production' ? 'production' : 'sandbox',
+          publicKey: String(pg.xendit.publicKey ?? integ.paymentGateways.xendit.publicKey).trim().slice(0, 256),
+          secretKey: String(pg.xendit.secretKey ?? integ.paymentGateways.xendit.secretKey).trim().slice(0, 256),
+          webhookToken: String(pg.xendit.webhookToken ?? integ.paymentGateways.xendit.webhookToken).trim().slice(0, 256),
+        };
+      }
+      if (pg.paypal && typeof pg.paypal === 'object') {
+        integ.paymentGateways.paypal = {
+          enabled: Boolean(pg.paypal.enabled ?? integ.paymentGateways.paypal.enabled),
+          environment: pg.paypal.environment === 'live' ? 'live' : 'sandbox',
+          clientId: String(pg.paypal.clientId ?? integ.paymentGateways.paypal.clientId).trim().slice(0, 256),
+          clientSecret: String(pg.paypal.clientSecret ?? integ.paymentGateways.paypal.clientSecret).trim().slice(0, 256),
+          businessEmail: String(pg.paypal.businessEmail ?? integ.paymentGateways.paypal.businessEmail ?? 'billing@shortlinku.app').trim().slice(0, 200),
+        };
+      }
+      integ.paymentGateways.updatedAt = now;
+
+      if (!platformStore.settings) platformStore.settings = {};
+      platformStore.settings.midtransEnabled = integ.paymentGateways.midtrans.enabled;
+      platformStore.settings.xenditEnabled = integ.paymentGateways.xendit.enabled;
+      platformStore.settings.paypalEnabled = integ.paymentGateways.paypal.enabled;
+      platformStore.settings.updatedAt = now;
+    }
+
+    platformStore.integrations = integ;
+    const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    platformStore.auditLogs[auditId] = {
+      id: auditId,
+      actorId: actor.uid || actor.username,
+      actorRole: actor.actorRole,
+      action: body.paymentGateways ? 'PAYMENT_GATEWAY_KEYS_UPDATED' : 'SMTP_INTEGRATION_UPDATED',
+      targetType: 'integrations',
+      targetId: 'platform',
+      details: `smtpMode=${integ.smtp.mode} midtrans=${integ.paymentGateways.midtrans.environment} xendit=${integ.paymentGateways.xendit.environment} paypal=${integ.paymentGateways.paypal.environment}`,
+      createdAt: now,
+    };
+    saveStoreNow();
+    return res.json({
+      ok: true,
+      smtp: integ.smtp,
+      paymentGateways: integ.paymentGateways,
+      smtpStatus: getPublicSmtpStatus(),
+    });
+  });
+
+  app.post('/api/admin/integrations-config/test-smtp', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+
+    const { toEmail, draftSmtp } = req.body || {};
+    const targetEmail = String(toEmail || platformStore.settings?.contactEmail || actor.email || '').trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+      return res.status(400).json({ error: 'Masukkan alamat email tujuan uji coba SMTP yang valid.' });
+    }
+
+    const siteName = String(platformStore.settings?.siteName || 'Shortlinku');
+    const safeSite = escapeHtmlText(siteName);
+    const result = await sendPlatformEmail({
+      to: targetEmail,
+      subject: `[Uji Coba SMTP] Koneksi Email ${siteName} Berhasil`,
+      html: `
+        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+          <div style="background: #0f172a; color: #ffffff; padding: 20px 24px;">
+            <p style="margin: 0; font-size: 12px; text-transform: uppercase; color: #94a3b8;">${safeSite} Mail Diagnostics</p>
+            <h1 style="margin: 6px 0 0; font-size: 18px; font-weight: 700;">Uji Coba Pengiriman Email SMTP</h1>
+          </div>
+          <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
+            <p style="margin: 0 0 12px;">Halo Admin,</p>
+            <p style="margin: 0 0 12px;">Email ini dikirim untuk memverifikasi integrasi <strong>SMTP Server</strong> serta notifikasi <strong>Persetujuan Pendaftaran Akun Baru</strong> pada platform ${safeSite}.</p>
+            <p style="margin: 0; font-size: 12px; color: #64748b;">Waktu pengiriman: ${escapeHtmlText(new Date().toLocaleString('id-ID'))}</p>
+          </div>
+        </div>
+      `,
+      text: `Uji coba pengiriman SMTP ${siteName} berhasil pada ${new Date().toISOString()}.`,
+      draftSmtp: draftSmtp && typeof draftSmtp === 'object' ? draftSmtp : undefined,
+      templateType: 'test',
+    });
+
+    return res.status(result.status === 'sent' ? 200 : 400).json({
+      ok: result.status === 'sent',
+      ...result,
+    });
+  });
+
+  app.post('/api/admin/integrations-config/verify-smtp', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+
+    const { draftSmtp } = req.body || {};
+    const result = await emailService.verifyConnection(
+      draftSmtp && typeof draftSmtp === 'object' ? draftSmtp : undefined
+    );
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  // Admin Email Templates & Email Logs Endpoints
+  app.get('/api/admin/email-templates', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    const integ = ensureIntegrationsStore();
+    return res.json({
+      emailTemplates: integ.emailTemplates,
+      defaults: DEFAULT_EMAIL_TEMPLATES,
+    });
+  });
+
+  app.put('/api/admin/email-templates', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+
+    const integ = ensureIntegrationsStore();
+    const incoming = req.body?.emailTemplates || req.body || {};
+    const now = new Date().toISOString();
+    const keys: EmailTemplateType[] = ['welcome', 'password_reset', 'account_suspension'];
+    const current = integ.emailTemplates || {
+      welcome: { ...DEFAULT_EMAIL_TEMPLATES.welcome },
+      password_reset: { ...DEFAULT_EMAIL_TEMPLATES.password_reset },
+      account_suspension: { ...DEFAULT_EMAIL_TEMPLATES.account_suspension },
+    };
+
+    for (const k of keys) {
+      const patch = incoming[k];
+      if (patch && typeof patch === 'object') {
+        const nextSubject = String(patch.subject ?? current[k]?.subject ?? '').trim().slice(0, 250);
+        const nextHtml = String(patch.html ?? current[k]?.html ?? '').trim().slice(0, 40000);
+        if (!nextSubject || !nextHtml) {
+          return res.status(400).json({ error: `Subject dan HTML untuk template '${k}' wajib diisi.` });
+        }
+        current[k] = {
+          subject: nextSubject,
+          html: nextHtml,
+          updatedAt: now,
+        };
+      }
+    }
+
+    integ.emailTemplates = current;
+    platformStore.integrations = integ;
+    const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    platformStore.auditLogs[auditId] = {
+      id: auditId,
+      actorId: actor.uid || actor.username,
+      actorRole: actor.actorRole,
+      action: 'EMAIL_TEMPLATES_UPDATED',
+      targetType: 'integrations',
+      targetId: 'emailTemplates',
+      details: 'Updated customizable SMTP email templates (welcome, password_reset, account_suspension)',
+      createdAt: now,
+    };
+    saveStoreNow();
+    return res.json({
+      ok: true,
+      emailTemplates: integ.emailTemplates,
+    });
+  });
+
+  app.post('/api/admin/email-templates/test', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+
+    const { templateType, toEmail, draftTemplate } = req.body || {};
+    const tType = String(templateType || '').trim() as EmailTemplateType;
+    if (!['welcome', 'password_reset', 'account_suspension'].includes(tType)) {
+      return res.status(400).json({ error: 'Jenis template email tidak valid.' });
+    }
+    const targetEmail = String(toEmail || platformStore.settings?.contactEmail || actor.email || '').trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+      return res.status(400).json({ error: 'Masukkan alamat email tujuan uji coba yang valid.' });
+    }
+
+    const baseUrl = resolveAppBaseUrl(req);
+    const contactEmail = String(platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
+    let result;
+    if (tType === 'welcome') {
+      result = await emailService.sendWelcomeEmail({
+        to: targetEmail,
+        fullName: actor.username || 'Admin Preview',
+        username: actor.username || 'admin_preview',
+        role: 'publisher',
+        loginUrl: `${baseUrl}/login`,
+        contactEmail,
+        draftTemplate,
+      });
+    } else if (tType === 'password_reset') {
+      result = await emailService.sendPasswordResetNotificationEmail({
+        to: targetEmail,
+        fullName: actor.username || 'Admin Preview',
+        resetUrl: `${baseUrl}/login`,
+        requestedAt: new Date().toLocaleString('id-ID'),
+        contactEmail,
+        draftTemplate,
+      });
+    } else {
+      result = await emailService.sendAccountSuspensionAlertEmail({
+        to: targetEmail,
+        fullName: actor.username || 'Admin Preview',
+        username: actor.username || 'admin_preview',
+        suspendDays: 7,
+        suspendedUntil: new Date(Date.now() + 7 * 86400000).toISOString(),
+        reason: 'Contoh alasan penangguhan untuk uji coba template HTML.',
+        contactEmail,
+        draftTemplate,
+      });
+    }
+
+    return res.status(result.status === 'sent' ? 200 : 400).json({
+      ok: result.status === 'sent',
+      ...result,
+    });
+  });
+
+  app.get('/api/admin/email-logs', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+
+    const statusFilter = String(req.query.status || 'all').toLowerCase();
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit || 200) || 200));
+
+    const allLogs = Array.isArray(platformStore.emailLogs) ? platformStore.emailLogs : [];
+    const filtered = allLogs.filter((entry) => {
+      if (statusFilter === 'success' && entry.status !== 'success') return false;
+      if (statusFilter === 'failed' && entry.status !== 'failed') return false;
+      if (q) {
+        const hay = `${entry.recipient} ${entry.subject} ${entry.templateType || ''} ${entry.detail || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    return res.json({
+      logs: filtered.slice(0, limit),
+      total: allLogs.length,
+      successCount: allLogs.filter((l) => l.status === 'success').length,
+      failedCount: allLogs.filter((l) => l.status === 'failed').length,
+    });
+  });
+
+  app.delete('/api/admin/email-logs', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+
+    platformStore.emailLogs = [];
+    const now = new Date().toISOString();
+    const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    platformStore.auditLogs[auditId] = {
+      id: auditId,
+      actorId: actor.uid || actor.username,
+      actorRole: actor.actorRole,
+      action: 'EMAIL_LOGS_CLEARED',
+      targetType: 'emailLogs',
+      targetId: 'all',
+      details: 'Admin cleared SMTP email logs history',
+      createdAt: now,
+    };
+    saveStoreNow();
+    return res.json({ ok: true });
+  });
+
+  app.get('/api/public/payment-methods-status', async (_req: Request, res: Response) => {
+    const integ = ensureIntegrationsStore();
+    const liveSettings = await getLivePlatformSettings();
+    const { midtrans, xendit, paypal } = integ.paymentGateways;
+    const midtransLive = !isPlaceholderPaymentKey(midtrans.serverKey) || Boolean(process.env.MIDTRANS_SERVER_KEY);
+    const xenditLive = !isPlaceholderPaymentKey(xendit.secretKey) || Boolean(process.env.XENDIT_SECRET_KEY);
+    const paypalLive =
+      (!isPlaceholderPaymentKey(paypal.clientId) && !isPlaceholderPaymentKey(paypal.clientSecret)) ||
+      Boolean(process.env.PAYPAL_CLIENT_ID && process.env.PAYPAL_CLIENT_SECRET);
+
+    return res.json({
+      midtrans: {
+        enabled: Boolean(midtrans.enabled && liveSettings?.midtransEnabled !== false),
+        environment: midtrans.environment,
+        configuredLive: midtransLive,
+      },
+      xendit: {
+        enabled: Boolean(xendit.enabled && liveSettings?.xenditEnabled !== false),
+        environment: xendit.environment,
+        configuredLive: xenditLive,
+      },
+      paypal: {
+        enabled: Boolean(paypal.enabled && liveSettings?.paypalEnabled !== false),
+        environment: paypal.environment,
+        configuredLive: paypalLive,
+        businessEmail: paypal.businessEmail || 'billing@shortlinku.app',
+      },
+      smtp: getPublicSmtpStatus(),
+      requireEmailSmtpVerification: Boolean(liveSettings?.requireEmailSmtpVerification),
+      requireRegistrationApproval: Boolean(liveSettings?.requireRegistrationApproval),
+    });
+  });
+
+  app.post('/api/registration/send-activation', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+
+    const uid = tokenUser.uid;
+    const isSuperAdmin =
+      tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() && Boolean(tokenUser.emailVerified);
+    if (isSuperAdmin) {
+      return res.json({ ok: true, skipped: true, smtpEmailVerified: true });
+    }
+
+    const liveSettings = await getLivePlatformSettings();
+    const existing = platformStore.users[uid];
+    if (existing?.smtpEmailVerified === true || tokenUser.emailVerified) {
+      return res.json({ ok: true, alreadyVerified: true, smtpEmailVerified: true });
+    }
+
+    const body = req.body || {};
+    const cleanEmail = String(body.email || tokenUser.email || existing?.email || '').trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ error: 'Alamat email tidak valid untuk aktivasi SMTP.' });
+    }
+
+    const now = new Date().toISOString();
+    const fullName = String(body.fullName || existing?.fullName || cleanEmail.split('@')[0] || 'Pengguna Baru')
+      .trim()
+      .slice(0, 120);
+    const rawUser = String(body.username || existing?.username || fullName)
+      .toLowerCase()
+      .replace(/[^a-z0-9_]/g, '') || 'user';
+    const username = existing?.username || `${rawUser}_${uid.slice(0, 4)}`.slice(0, 32);
+    const role = ['publisher', 'advertiser', 'both'].includes(String(body.role || existing?.role))
+      ? String(body.role || existing?.role)
+      : 'publisher';
+    const country = String(body.country || existing?.country || 'Indonesia').slice(0, 80);
+    const phone = String(body.phone || existing?.phone || '').slice(0, 40);
+
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const expiresHours = 24;
+    const expiresAtMs = Date.now() + expiresHours * 3600 * 1000;
+
+    if (!platformStore.emailActivations) platformStore.emailActivations = {};
+    platformStore.emailActivations[uid] = {
+      uid,
+      email: cleanEmail,
+      fullName,
+      username,
+      role,
+      phone,
+      country,
+      tokenHash,
+      createdAt: now,
+      expiresAtMs,
+    };
+
+    const nextStatus =
+      existing?.status === 'banned'
+        ? 'banned'
+        : existing?.status === 'pending' || liveSettings?.requireRegistrationApproval
+        ? 'pending'
+        : 'active';
+
+    platformStore.users[uid] = {
+      ...(existing || {}),
+      uid,
+      username,
+      fullName,
+      email: cleanEmail,
+      phone,
+      country,
+      role: existing?.role || role,
+      status: nextStatus,
+      smtpEmailVerified: false,
+      deletionStatus: existing?.deletionStatus || 'none',
+      referralCode: existing?.referralCode || uid.slice(0, 8).toUpperCase(),
+      availableBalance: Number(existing?.availableBalance || 0),
+      pendingBalance: Number(existing?.pendingBalance || 0),
+      totalPaid: Number(existing?.totalPaid || 0),
+      totalEarnings: Number(existing?.totalEarnings || 0),
+      advertiserBalance: Number(existing?.advertiserBalance || 0),
+      sessionEpoch: Number(existing?.sessionEpoch || 1),
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+    };
+    saveStoreNow();
+
+    const baseUrl = resolveAppBaseUrl(req);
+    const activationUrl = `${baseUrl}/verify-email?token=${encodeURIComponent(rawToken)}&uid=${encodeURIComponent(uid)}`;
+
+    const delivery = await emailService.sendRegistrationActivationEmail({
+      to: cleanEmail,
+      fullName,
+      username,
+      role,
+      activationUrl,
+      expiresHours,
+    });
+
+    const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    platformStore.auditLogs[auditId] = {
+      id: auditId,
+      actorId: uid,
+      actorRole: role,
+      action: 'SMTP_ACTIVATION_EMAIL_SENT',
+      targetType: 'user',
+      targetId: uid,
+      details: `${cleanEmail} (${delivery.status}: ${delivery.smtpMode || 'none'})`,
+      createdAt: now,
+    };
+    scheduleSaveStore();
+
+    return res.status(delivery.status === 'sent' ? 200 : 500).json({
+      ok: delivery.status === 'sent',
+      emailSent: delivery.status === 'sent',
+      detail: delivery.detail,
+      smtpMode: delivery.smtpMode,
+      previewUrl: delivery.smtpMode === 'auto_ethereal' ? delivery.previewUrl : undefined,
+      smtpEmailVerified: false,
+    });
+  });
+
+  app.post('/api/registration/verify-email', async (req: Request, res: Response) => {
+    const { uid, token } = req.body || {};
+    const targetUid = String(uid || '').trim();
+    const rawToken = String(token || '').trim();
+    if (!targetUid || !rawToken) {
+      return res.status(400).json({ error: 'Parameter uid dan token aktivasi wajib disertakan.' });
+    }
+
+    const record = platformStore.emailActivations?.[targetUid];
+    if (!record) {
+      return res.status(404).json({ error: 'Tautan aktivasi tidak ditemukan atau sudah kedaluwarsa.' });
+    }
+
+    const candidateHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const a = Buffer.from(candidateHash, 'utf8');
+    const b = Buffer.from(String(record.tokenHash || ''), 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return res.status(400).json({ error: 'Token aktivasi email tidak valid.' });
+    }
+
+    const existingUser = platformStore.users[targetUid];
+    if (record.usedAt || existingUser?.smtpEmailVerified === true) {
+      return res.json({
+        ok: true,
+        alreadyVerified: true,
+        status: existingUser?.status || 'active',
+        email: record.email,
+        fullName: record.fullName,
+      });
+    }
+
+    if (Date.now() > Number(record.expiresAtMs || 0)) {
+      return res.status(410).json({ error: 'Tautan aktivasi email telah kedaluwarsa. Silakan minta kirim ulang email aktivasi.' });
+    }
+
+    const now = new Date().toISOString();
+    const liveSettings = await getLivePlatformSettings();
+    const requiresApproval = Boolean(liveSettings?.requireRegistrationApproval);
+    const nextStatus =
+      existingUser?.status === 'banned'
+        ? 'banned'
+        : requiresApproval
+        ? 'pending'
+        : 'active';
+
+    record.usedAt = now;
+    platformStore.users[targetUid] = {
+      ...(existingUser || {}),
+      uid: targetUid,
+      username: existingUser?.username || record.username,
+      fullName: existingUser?.fullName || record.fullName,
+      email: existingUser?.email || record.email,
+      phone: existingUser?.phone || record.phone || '',
+      country: existingUser?.country || record.country || 'Indonesia',
+      role: existingUser?.role || record.role || 'publisher',
+      status: nextStatus,
+      smtpEmailVerified: true,
+      emailVerified: true,
+      emailVerifiedAt: now,
+      deletionStatus: existingUser?.deletionStatus || 'none',
+      referralCode: existingUser?.referralCode || targetUid.slice(0, 8).toUpperCase(),
+      availableBalance: Number(existingUser?.availableBalance || 0),
+      pendingBalance: Number(existingUser?.pendingBalance || 0),
+      totalPaid: Number(existingUser?.totalPaid || 0),
+      totalEarnings: Number(existingUser?.totalEarnings || 0),
+      advertiserBalance: Number(existingUser?.advertiserBalance || 0),
+      sessionEpoch: Number(existingUser?.sessionEpoch || 1),
+      createdAt: existingUser?.createdAt || now,
+      updatedAt: now,
+    };
+
+    const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    platformStore.auditLogs[auditId] = {
+      id: auditId,
+      actorId: targetUid,
+      actorRole: platformStore.users[targetUid].role,
+      action: 'EMAIL_VERIFIED_VIA_SMTP',
+      targetType: 'user',
+      targetId: targetUid,
+      details: `${record.email} verified via SMTP activation link (status=${nextStatus})`,
+      createdAt: now,
+    };
+
+    if (nextStatus === 'active' && !platformStore.users[targetUid].welcomeEmailSentAt) {
+      platformStore.users[targetUid].welcomeEmailSentAt = now;
+      const baseUrl = resolveAppBaseUrl(req);
+      const contactEmail = String(liveSettings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
+      void emailService
+        .sendWelcomeEmail({
+          to: record.email,
+          fullName: platformStore.users[targetUid].fullName || record.fullName,
+          username: platformStore.users[targetUid].username || record.username,
+          role: platformStore.users[targetUid].role || record.role,
+          loginUrl: `${baseUrl}/login`,
+          contactEmail,
+        })
+        .catch(() => {});
+    }
+
+    saveStoreNow();
+
+    return res.json({
+      ok: true,
+      alreadyVerified: false,
+      status: nextStatus,
+      requireApproval: requiresApproval,
+      email: record.email,
+      fullName: record.fullName,
+    });
+  });
+
+  app.post('/api/registration/send-welcome', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+
+    const uid = tokenUser.uid;
+    const existing = platformStore.users[uid];
+    if (existing?.welcomeEmailSentAt) {
+      return res.json({ ok: true, skipped: true });
+    }
+
+    const body = req.body || {};
+    const toEmail = String(body.email || tokenUser.email || existing?.email || '').trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(toEmail)) {
+      return res.status(400).json({ error: 'Alamat email tidak valid.' });
+    }
+
+    const now = new Date().toISOString();
+    const liveSettings = await getLivePlatformSettings();
+    const baseUrl = resolveAppBaseUrl(req);
+    const contactEmail = String(liveSettings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
+
+    if (existing) {
+      existing.welcomeEmailSentAt = now;
+      scheduleSaveStore();
+    }
+
+    const delivery = await emailService.sendWelcomeEmail({
+      to: toEmail,
+      fullName: String(body.fullName || existing?.fullName || toEmail.split('@')[0] || 'Pengguna'),
+      username: String(body.username || existing?.username || 'user'),
+      role: String(body.role || existing?.role || 'publisher'),
+      loginUrl: `${baseUrl}/login`,
+      contactEmail,
+    });
+
+    return res.json({
+      ok: delivery.status === 'sent',
+      ...delivery,
+    });
+  });
+
+  const passwordResetNotifyLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 6,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Terlalu banyak permintaan notifikasi reset password. Coba lagi sebentar.' },
+  });
+
+  app.post('/api/auth/password-reset-notification', passwordResetNotifyLimiter, async (req: Request, res: Response) => {
+    const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ error: 'Format email tidak valid.' });
+    }
+
+    const matchedUser = Object.values(platformStore.users || {}).find(
+      (u) => u && String(u.email || '').trim().toLowerCase() === cleanEmail
+    );
+    const liveSettings = await getLivePlatformSettings();
+    const baseUrl = resolveAppBaseUrl(req);
+    const contactEmail = String(liveSettings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
+
+    const delivery = await emailService.sendPasswordResetNotificationEmail({
+      to: cleanEmail,
+      fullName: String(matchedUser?.fullName || matchedUser?.username || cleanEmail.split('@')[0] || 'Pengguna'),
+      resetUrl: `${baseUrl}/login`,
+      requestedAt: new Date().toLocaleString('id-ID'),
+      contactEmail,
+    });
+
+    return res.json({
+      ok: delivery.status === 'sent',
+      status: delivery.status,
+      detail: delivery.detail,
+    });
+  });
+
+  app.get('/api/registration/activation-status', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const liveSettings = await getLivePlatformSettings();
+    const u = platformStore.users[tokenUser.uid];
+    const isSuperAdmin =
+      tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() && Boolean(tokenUser.emailVerified);
+    const verified = isSuperAdmin || Boolean(tokenUser.emailVerified) || Boolean(u?.smtpEmailVerified);
+    return res.json({
+      uid: tokenUser.uid,
+      email: u?.email || tokenUser.email,
+      smtpEmailVerified: verified,
+      requireEmailSmtpVerification: Boolean(liveSettings?.requireEmailSmtpVerification),
+      requireRegistrationApproval: Boolean(liveSettings?.requireRegistrationApproval),
+      status: u?.status || 'active',
+    });
+  });
+
+  app.post('/api/registration/notify-pending', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+
+    const uid = tokenUser.uid;
+    const isSuperAdmin =
+      tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() && Boolean(tokenUser.emailVerified);
+    if (isSuperAdmin) {
+      return res.json({ ok: true, skipped: true });
+    }
+
+    const now = new Date().toISOString();
+    const body = req.body || {};
+    const existing = platformStore.users[uid];
+    const cleanEmail = String(body.email || tokenUser.email || existing?.email || '').trim();
+    const fullName = String(body.fullName || existing?.fullName || cleanEmail.split('@')[0] || 'Pengguna Baru').trim().slice(0, 120);
+    const username = String(body.username || existing?.username || `user_${uid.slice(0, 6)}`).trim().slice(0, 64);
+    const role = String(body.role || existing?.role || 'publisher');
+    const country = String(body.country || existing?.country || 'Indonesia').slice(0, 80);
+
+    const nextUser = {
+      ...(existing || {}),
+      uid,
+      username,
+      fullName,
+      email: cleanEmail,
+      phone: String(body.phone || existing?.phone || '').slice(0, 40),
+      country,
+      role: existing?.role || (['publisher', 'advertiser', 'both'].includes(role) ? role : 'publisher'),
+      status: existing?.status === 'active' || existing?.status === 'banned' ? existing.status : 'pending',
+      deletionStatus: existing?.deletionStatus || 'none',
+      referralCode: existing?.referralCode || uid.slice(0, 8).toUpperCase(),
+      availableBalance: Number(existing?.availableBalance || 0),
+      pendingBalance: Number(existing?.pendingBalance || 0),
+      totalPaid: Number(existing?.totalPaid || 0),
+      totalEarnings: Number(existing?.totalEarnings || 0),
+      advertiserBalance: Number(existing?.advertiserBalance || 0),
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+    };
+    platformStore.users[uid] = nextUser;
+    scheduleSaveStore();
+
+    const liveSettings = await getLivePlatformSettings();
+    const notifyEnabled = liveSettings?.registrationSmtpNotifyEnabled !== false;
+    const siteName = String(liveSettings?.siteName || platformStore.settings?.siteName || 'Shortlinku');
+    const safeSite = escapeHtmlText(siteName);
+    const safeName = escapeHtmlText(fullName);
+    const appUrl = String(process.env.APP_URL || liveSettings?.siteUrl || '').replace(/\/+$/, '');
+
+    let userDelivery: any = null;
+    let adminDelivery: any = null;
+
+    if (notifyEnabled && nextUser.status === 'pending') {
+      if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        userDelivery = await sendPlatformEmail({
+          to: cleanEmail,
+          subject: `Pendaftaran Akun Anda Sedang Ditinjau — ${siteName}`,
+          templateType: 'registration_pending',
+          html: `
+            <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+              <div style="background: #0f172a; color: #ffffff; padding: 20px 24px;">
+                <p style="margin: 0; font-size: 12px; text-transform: uppercase; color: #94a3b8;">${safeSite} Registration</p>
+                <h1 style="margin: 6px 0 0; font-size: 18px; font-weight: 700;">Pendaftaran Menunggu Persetujuan Admin</h1>
+              </div>
+              <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
+                <p style="margin: 0 0 12px;">Halo ${safeName},</p>
+                <p style="margin: 0 0 14px;">Terima kasih telah mendaftar di <strong>${safeSite}</strong> (@${escapeHtmlText(username)} · Role: ${escapeHtmlText(String(nextUser.role).toUpperCase())}).</p>
+                <p style="margin: 0 0 16px;">Akun Anda saat ini berstatus <strong>Menunggu Persetujuan Admin</strong>. Kami akan mengirimkan email pemberitahuan otomatis segera setelah Admin menyetujui pendaftaran Anda.</p>
+                <p style="margin: 0; font-size: 12px; color: #64748b;">UID Akun: ${escapeHtmlText(uid)}</p>
+              </div>
+            </div>
+          `,
+          text: `Halo ${fullName}, pendaftaran akun Anda di ${siteName} sedang menunggu persetujuan Admin.`,
+        }).catch(() => null);
+      }
+
+      const adminEmail = String(liveSettings?.contactEmail || platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
+      if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(adminEmail)) {
+        adminDelivery = await sendPlatformEmail({
+          to: adminEmail,
+          subject: `[Persetujuan Daftar] Pendaftar Baru: ${fullName} — ${siteName}`,
+          templateType: 'registration_pending',
+          html: `
+            <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+              <div style="background: #1e3a8a; color: #ffffff; padding: 20px 24px;">
+                <p style="margin: 0; font-size: 12px; text-transform: uppercase; color: #bfdbfe;">${safeSite} Admin Alert</p>
+                <h1 style="margin: 6px 0 0; font-size: 18px; font-weight: 700;">Pendaftar Akun Baru Menunggu Persetujuan</h1>
+              </div>
+              <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
+                <p style="margin: 0 0 12px;">Terdapat pendaftar baru yang menunggu persetujuan Admin:</p>
+                <ul style="margin: 0 0 18px; padding-left: 18px; font-size: 13px;">
+                  <li><strong>Nama:</strong> ${safeName}</li>
+                  <li><strong>Username:</strong> @${escapeHtmlText(username)}</li>
+                  <li><strong>Email:</strong> ${escapeHtmlText(cleanEmail)}</li>
+                  <li><strong>Role:</strong> ${escapeHtmlText(String(nextUser.role).toUpperCase())}</li>
+                  <li><strong>Negara:</strong> ${escapeHtmlText(country)}</li>
+                </ul>
+                ${
+                  appUrl
+                    ? `<a href="${escapeHtmlText(`${appUrl}/admin/dashboard`)}" style="display: inline-block; background: #1d4ed8; color: #ffffff; text-decoration: none; font-weight: 600; font-size: 13px; padding: 10px 18px; border-radius: 8px;">Tinjau di Admin Panel</a>`
+                    : ''
+                }
+              </div>
+            </div>
+          `,
+          text: `Pendaftar baru menunggu persetujuan di ${siteName}: ${fullName} (${cleanEmail}, role=${nextUser.role}).`,
+        }).catch(() => null);
+      }
+    }
+
+    return res.json({
+      ok: true,
+      status: nextUser.status,
+      userDelivery,
+      adminDelivery,
+    });
+  });
+
+  app.post('/api/admin/registration-decision', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+
+    const { uid, decision, reason, userSnapshot } = req.body || {};
+    const targetUid = String(uid || '').trim();
+    if (!targetUid || !['approve', 'reject'].includes(String(decision))) {
+      return res.status(400).json({ error: 'Parameter uid dan decision (approve/reject) wajib diisi.' });
+    }
+
+    const existing = platformStore.users[targetUid] || (userSnapshot && typeof userSnapshot === 'object' ? userSnapshot : null);
+    if (!existing) {
+      return res.status(404).json({ error: 'Data pengguna tidak ditemukan.' });
+    }
+
+    const now = new Date().toISOString();
+    const isApprove = decision === 'approve';
+    const nextStatus = isApprove ? 'active' : 'banned';
+    const rejectReason = String(reason || 'Pendaftaran akun tidak memenuhi syarat persetujuan Admin.').trim().slice(0, 500);
+
+    platformStore.users[targetUid] = {
+      ...existing,
+      status: nextStatus,
+      ...(isApprove
+        ? {
+            suspendDays: 0,
+            suspendedAt: '',
+            suspendedUntil: '',
+            suspendedUntilMs: 0,
+            banType: '',
+            bannedAt: '',
+            moderationReason: '',
+            moderationSource: '',
+          }
+        : {
+            banType: 'permanent',
+            bannedAt: now,
+            moderationReason: rejectReason,
+            moderationSource: 'admin',
+          }),
+      updatedAt: now,
+    };
+
+    const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    platformStore.auditLogs[auditId] = {
+      id: auditId,
+      actorId: actor.uid || actor.username,
+      actorRole: actor.actorRole,
+      action: isApprove ? 'REGISTRATION_APPROVED' : 'REGISTRATION_REJECTED',
+      targetType: 'user',
+      targetId: targetUid,
+      details: isApprove ? `Approved ${existing.username || targetUid}` : `Rejected: ${rejectReason}`,
+      createdAt: now,
+    };
+    saveStoreNow();
+
+    const liveSettings = await getLivePlatformSettings();
+    const notifyEnabled = liveSettings?.registrationSmtpNotifyEnabled !== false;
+    const recipientEmail = String(existing.email || userSnapshot?.email || '').trim();
+    const displayName = String(existing.fullName || existing.username || 'Pengguna').trim();
+    const siteName = String(liveSettings?.siteName || platformStore.settings?.siteName || 'Shortlinku');
+    const safeSite = escapeHtmlText(siteName);
+    const safeName = escapeHtmlText(displayName);
+    const appUrl = String(process.env.APP_URL || liveSettings?.siteUrl || '').replace(/\/+$/, '');
+
+    let emailDelivery: any = null;
+    if (notifyEnabled && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
+      if (isApprove) {
+        platformStore.users[targetUid].welcomeEmailSentAt = now;
+        scheduleSaveStore();
+        emailDelivery = await emailService
+          .sendWelcomeEmail({
+            to: recipientEmail,
+            fullName: displayName,
+            username: String(existing.username || 'user'),
+            role: String(existing.role || 'publisher'),
+            loginUrl: appUrl ? `${appUrl}/login` : `${resolveAppBaseUrl(req)}/login`,
+            contactEmail: String(liveSettings?.contactEmail || SUPER_ADMIN_EMAIL).trim(),
+          })
+          .catch(() => null);
+      } else {
+        emailDelivery = await sendPlatformEmail({
+          to: recipientEmail,
+          subject: `Pemberitahuan Status Pendaftaran Akun — ${siteName}`,
+          templateType: 'registration_decision',
+          html: `
+            <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+              <div style="background: #991b1b; color: #ffffff; padding: 20px 24px;">
+                <p style="margin: 0; font-size: 12px; text-transform: uppercase; color: #fecaca;">${safeSite} Registration Update</p>
+                <h1 style="margin: 6px 0 0; font-size: 18px; font-weight: 700;">Pendaftaran Akun Belum Dapat Disetujui</h1>
+              </div>
+              <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
+                <p style="margin: 0 0 12px;">Halo ${safeName},</p>
+                <p style="margin: 0 0 12px;">Mohon maaf, pendaftaran akun Anda di <strong>${safeSite}</strong> ditolak oleh Admin.</p>
+                <p style="margin: 0 0 12px; padding: 12px; background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; font-size: 13px;"><strong>Alasan:</strong> ${escapeHtmlText(rejectReason)}</p>
+              </div>
+            </div>
+          `,
+          text: `Halo ${displayName}, pendaftaran akun Anda di ${siteName} ditolak. Alasan: ${rejectReason}`,
+        }).catch(() => null);
+      }
+    }
+
+    return res.json({
+      ok: true,
+      status: nextStatus,
+      emailDelivery,
+    });
+  });
+
+  function appendAdvertiserActivityLog(
+    uid: string,
+    entry: {
+      id?: string;
+      type: AdvertiserActivityType;
+      title: string;
+      description: string;
+      status?: string;
+      amountUsd?: number;
+      balanceAfterUsd?: number;
+      relatedId?: string;
+      actor?: 'user' | 'admin' | 'system';
+      createdAt?: string;
+    }
+  ): AdvertiserActivityLog {
+    if (!platformStore.advertiserActivityLogs) {
+      platformStore.advertiserActivityLogs = {};
+    }
+    const existingList = Array.isArray(platformStore.advertiserActivityLogs[uid])
+      ? platformStore.advertiserActivityLogs[uid]
+      : [];
+    const nowIso = entry.createdAt || new Date().toISOString();
+    const recentDup = existingList.find((item) => {
+      if (item.type !== entry.type) return false;
+      if ((item.relatedId || '') !== (entry.relatedId || '')) return false;
+      if ((item.status || '') !== (entry.status || '')) return false;
+      const dt = Math.abs(Date.now() - new Date(item.createdAt).getTime());
+      return dt < 5000;
+    });
+    if (recentDup) return recentDup;
+
+    const record: AdvertiserActivityLog = {
+      id: entry.id || `act_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+      uid,
+      type: entry.type,
+      title: String(entry.title || '').slice(0, 160),
+      description: String(entry.description || '').slice(0, 400),
+      ...(entry.status ? { status: String(entry.status).slice(0, 48) } : {}),
+      ...(entry.amountUsd !== undefined && Number.isFinite(Number(entry.amountUsd))
+        ? { amountUsd: Number(Number(entry.amountUsd).toFixed(4)) }
+        : {}),
+      ...(entry.balanceAfterUsd !== undefined && Number.isFinite(Number(entry.balanceAfterUsd))
+        ? { balanceAfterUsd: Number(Number(entry.balanceAfterUsd).toFixed(4)) }
+        : {}),
+      ...(entry.relatedId ? { relatedId: String(entry.relatedId).slice(0, 128) } : {}),
+      actor: entry.actor || 'system',
+      createdAt: nowIso,
+    };
+
+    platformStore.advertiserActivityLogs[uid] = [record, ...existingList].slice(0, 150);
+    scheduleSaveStore();
+    return record;
+  }
+
+  function getOrInitAdvertiserAlertConfig(
+    uid: string,
+    fallbackEmail = '',
+    fallbackBalance = 0
+  ): AdvertiserLowBalanceAlertConfig {
+    if (!platformStore.advertiserBalanceAlerts) {
+      platformStore.advertiserBalanceAlerts = {};
+    }
+    const userRec = platformStore.users[uid];
+    const existing = platformStore.advertiserBalanceAlerts[uid];
+    if (existing) {
+      const profileThreshold = Number(userRec?.lowBalanceThreshold);
+      const hasProfileThreshold = Number.isFinite(profileThreshold) && profileThreshold >= 1;
+      const hasProfileEnabled = typeof userRec?.lowBalanceAlertEnabled === 'boolean';
+      return {
+        ...existing,
+        ...(hasProfileThreshold && !existing.updatedAt ? { thresholdUsd: profileThreshold } : {}),
+        ...(hasProfileEnabled && !existing.updatedAt ? { enabled: Boolean(userRec?.lowBalanceAlertEnabled) } : {}),
+        history: Array.isArray(existing.history) ? existing.history : [],
+      };
+    }
+    const resolvedEmail = String(userRec?.email || fallbackEmail || '').trim();
+    const resolvedBalance = Number(userRec?.advertiserBalance ?? fallbackBalance ?? 0) || 0;
+    const profileThreshold = Number(userRec?.lowBalanceThreshold);
+    const resolvedThreshold =
+      Number.isFinite(profileThreshold) && profileThreshold >= 1 && profileThreshold <= 100000
+        ? Number(profileThreshold.toFixed(2))
+        : 10;
+    const resolvedEnabled =
+      typeof userRec?.lowBalanceAlertEnabled === 'boolean'
+        ? Boolean(userRec.lowBalanceAlertEnabled)
+        : false;
+    const initial: AdvertiserLowBalanceAlertConfig = {
+      uid,
+      enabled: resolvedEnabled,
+      thresholdUsd: resolvedThreshold,
+      recipientEmail: resolvedEmail,
+      cooldownHours: 24,
+      lastKnownBalanceUsd: resolvedBalance,
+      alertTriggeredWhileBelow: false,
+      history: [],
+      updatedAt: new Date().toISOString(),
+    };
+    return initial;
+  }
+
+  async function evaluateAdvertiserLowBalanceAlert(
+    uid: string,
+    currentBalanceUsd: number,
+    fallbackEmail = '',
+    displayName = ''
+  ): Promise<{
+    evaluated: boolean;
+    triggered: boolean;
+    recovered: boolean;
+    config: AdvertiserLowBalanceAlertConfig | null;
+    log: LowBalanceEmailLog | null;
+  }> {
+    if (!platformStore.advertiserBalanceAlerts) {
+      platformStore.advertiserBalanceAlerts = {};
+    }
+    let existing = platformStore.advertiserBalanceAlerts[uid];
+    const userRec = platformStore.users[uid];
+    if (!existing && userRec && (typeof userRec.lowBalanceThreshold === 'number' || typeof userRec.lowBalanceAlertEnabled === 'boolean')) {
+      existing = getOrInitAdvertiserAlertConfig(uid, fallbackEmail, currentBalanceUsd);
+      platformStore.advertiserBalanceAlerts[uid] = existing;
+    }
+    if (!existing) {
+      return { evaluated: false, triggered: false, recovered: false, config: null, log: null };
+    }
+
+    const numericBalance = Number.isFinite(Number(currentBalanceUsd)) ? Math.max(0, Number(currentBalanceUsd)) : 0;
+    const now = new Date().toISOString();
+    existing.lastKnownBalanceUsd = numericBalance;
+
+    if (numericBalance >= existing.thresholdUsd) {
+      const recovered = Boolean(existing.alertTriggeredWhileBelow);
+      if (recovered) {
+        existing.alertTriggeredWhileBelow = false;
+        existing.updatedAt = now;
+        scheduleSaveStore();
+      }
+      platformStore.advertiserBalanceAlerts[uid] = existing;
+      return { evaluated: true, triggered: false, recovered, config: existing, log: null };
+    }
+
+    if (!existing.enabled) {
+      platformStore.advertiserBalanceAlerts[uid] = existing;
+      return { evaluated: true, triggered: false, recovered: false, config: existing, log: null };
+    }
+
+    const targetEmail = String(existing.recipientEmail || platformStore.users[uid]?.email || fallbackEmail || '').trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+      return { evaluated: true, triggered: false, recovered: false, config: existing, log: null };
+    }
+
+    let shouldSend = false;
+    if (!existing.alertTriggeredWhileBelow) {
+      shouldSend = true;
+    } else if (existing.cooldownHours > 0 && existing.lastAlertSentAt) {
+      const elapsedMs = Date.now() - new Date(existing.lastAlertSentAt).getTime();
+      if (elapsedMs >= existing.cooldownHours * 3600000) {
+        shouldSend = true;
+      }
+    }
+
+    if (!shouldSend) {
+      return { evaluated: true, triggered: false, recovered: false, config: existing, log: null };
+    }
+
+    const resolvedName =
+      displayName || platformStore.users[uid]?.fullName || platformStore.users[uid]?.username || 'Advertiser';
+    const delivery = await sendLowBalanceEmailNotification({
+      recipientEmail: targetEmail,
+      displayName: resolvedName,
+      balanceUsd: numericBalance,
+      thresholdUsd: existing.thresholdUsd,
+      isTest: false,
+    });
+
+    const logEntry: LowBalanceEmailLog = {
+      id: `lba_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+      balanceUsd: numericBalance,
+      thresholdUsd: existing.thresholdUsd,
+      recipientEmail: targetEmail,
+      status: delivery.status,
+      detail: delivery.detail,
+      triggeredAt: now,
+      isTest: false,
+      previewUrl: delivery.previewUrl,
+      messageId: delivery.messageId,
+      subject: delivery.subject,
+      htmlBody: delivery.htmlBody,
+      smtpMode: delivery.smtpMode,
+    };
+
+    existing.alertTriggeredWhileBelow = true;
+    existing.lastAlertSentAt = now;
+    existing.lastAlertBalanceUsd = numericBalance;
+    existing.lastDeliveryStatus = delivery.status;
+    existing.lastDeliveryDetail = delivery.detail;
+    existing.history = [logEntry, ...(Array.isArray(existing.history) ? existing.history : [])].slice(0, 15);
+    existing.updatedAt = now;
+    platformStore.advertiserBalanceAlerts[uid] = existing;
+    scheduleSaveStore();
+
+    return { evaluated: true, triggered: true, recovered: false, config: existing, log: logEntry };
+  }
+
+  async function sweepAdvertiserLowBalanceAlerts() {
+    const alerts = platformStore.advertiserBalanceAlerts;
+    if (!alerts) return;
+    for (const [uid, cfg] of Object.entries(alerts)) {
+      if (!cfg?.enabled) continue;
+      const userRec = platformStore.users[uid];
+      if (!userRec || userRec.deletionStatus === 'deleted') continue;
+      const balance = Number(userRec.advertiserBalance ?? cfg.lastKnownBalanceUsd ?? 0);
+      await evaluateAdvertiserLowBalanceAlert(
+        uid,
+        balance,
+        String(userRec.email || cfg.recipientEmail || ''),
+        String(userRec.fullName || userRec.username || '')
+      ).catch(() => {});
+    }
+  }
+
+  function evaluateCampaignBudgetAlertsForUser(uid: string): AdvertiserCampaignBudgetAlert[] {
+    if (!platformStore.advertiserCampaignAlerts) {
+      platformStore.advertiserCampaignAlerts = {};
+    }
+    const alertsBucket = platformStore.advertiserCampaignAlerts;
+    let mutated = false;
+    const activeAlerts: AdvertiserCampaignBudgetAlert[] = [];
+
+    for (const cmp of Object.values(platformStore.campaigns || {})) {
+      if (!cmp || cmp.advertiserId !== uid || !cmp.id) continue;
+      const cmpId = String(cmp.id);
+      const totalBudget = Number(cmp.totalBudget || 0);
+      const spentBudget = Number(cmp.spentBudget || 0);
+      if (cmp.status !== 'active' || totalBudget <= 0) continue;
+
+      const pct = Math.min(100, Math.round((spentBudget / totalBudget) * 100));
+      if (spentBudget / totalBudget >= 0.8) {
+        const existing = alertsBucket[cmpId];
+        if (!existing) {
+          const created: AdvertiserCampaignBudgetAlert = {
+            campaignId: cmpId,
+            uid,
+            campaignName: String(cmp.name || cmp.title || cmpId),
+            pct,
+            spentBudget: Number(spentBudget.toFixed(4)),
+            totalBudget: Number(totalBudget.toFixed(2)),
+            notifiedAt: new Date().toISOString(),
+            acknowledged: false,
+          };
+          alertsBucket[cmpId] = created;
+          appendAdvertiserActivityLog(uid, {
+            type: 'threshold',
+            title: `Budget Kampanye Mencapai ${pct}%: ${created.campaignName}`,
+            description: `Pemakaian anggaran telah mencapai $${spentBudget.toFixed(2)} dari total $${totalBudget.toFixed(2)} (${pct}%).`,
+            status: 'budget_80_alert',
+            amountUsd: -Number(spentBudget.toFixed(4)),
+            relatedId: `cmp80_${cmpId}`,
+            actor: 'system',
+          });
+          mutated = true;
+          activeAlerts.push(created);
+        } else {
+          const updated: AdvertiserCampaignBudgetAlert = {
+            ...existing,
+            campaignName: String(cmp.name || cmp.title || existing.campaignName),
+            pct,
+            spentBudget: Number(spentBudget.toFixed(4)),
+            totalBudget: Number(totalBudget.toFixed(2)),
+          };
+          if (pct !== existing.pct || updated.spentBudget !== existing.spentBudget) {
+            alertsBucket[cmpId] = updated;
+            mutated = true;
+          }
+          if (!updated.acknowledged) {
+            activeAlerts.push(updated);
+          }
+        }
+      }
+    }
+
+    if (mutated) scheduleSaveStore();
+    return activeAlerts;
+  }
+
+  function sweepCampaignBudgetAlerts() {
+    const uids = new Set<string>();
+    for (const cmp of Object.values(platformStore.campaigns || {})) {
+      if (cmp?.advertiserId && cmp?.status === 'active') {
+        uids.add(String(cmp.advertiserId));
+      }
+    }
+    for (const uid of uids) {
+      evaluateCampaignBudgetAlertsForUser(uid);
+    }
+  }
+
+  app.get('/api/advertiser/budget-alerts', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const items = evaluateCampaignBudgetAlertsForUser(tokenUser.uid);
+    return res.json({ ok: true, items });
+  });
+
+  app.post('/api/advertiser/budget-alerts/:campaignId/acknowledge', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const campaignId = String(req.params.campaignId || '').trim();
+    if (!campaignId) {
+      return res.status(400).json({ error: 'Campaign ID wajib diisi.' });
+    }
+    if (!platformStore.advertiserCampaignAlerts) {
+      platformStore.advertiserCampaignAlerts = {};
+    }
+    const existing = platformStore.advertiserCampaignAlerts[campaignId];
+    if (existing && existing.uid !== tokenUser.uid) {
+      return res.status(403).json({ error: 'Akses ditolak.' });
+    }
+    if (existing) {
+      platformStore.advertiserCampaignAlerts[campaignId] = {
+        ...existing,
+        acknowledged: true,
+      };
+    } else {
+      const cmp = platformStore.campaigns?.[campaignId];
+      platformStore.advertiserCampaignAlerts[campaignId] = {
+        campaignId,
+        uid: tokenUser.uid,
+        campaignName: String(cmp?.name || campaignId),
+        pct: cmp?.totalBudget ? Math.min(100, Math.round((Number(cmp.spentBudget || 0) / Number(cmp.totalBudget)) * 100)) : 80,
+        spentBudget: Number(cmp?.spentBudget || 0),
+        totalBudget: Number(cmp?.totalBudget || 0),
+        notifiedAt: new Date().toISOString(),
+        acknowledged: true,
+      };
+    }
+    scheduleSaveStore();
+    return res.json({ ok: true, campaignId });
+  });
+
+  // 0b2. Ad Conversion Tracking Pixel & Post-Click Conversion Attribution
+  const TRANSPARENT_GIF_1X1 = Buffer.from(
+    'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
+    'base64'
+  );
+
+  function getOrCreateAdvertiserPixel(uid: string): AdConversionPixelConfig {
+    if (!platformStore.adConversionPixels) {
+      platformStore.adConversionPixels = {};
+    }
+    const existing = platformStore.adConversionPixels[uid];
+    if (existing) return existing;
+    const now = new Date().toISOString();
+    const shortHash = crypto
+      .createHash('sha256')
+      .update(`${uid}:shortlinku_conversion_pixel`)
+      .digest('hex')
+      .slice(0, 12);
+    const created: AdConversionPixelConfig = {
+      pixelId: `px_${shortHash}`,
+      uid,
+      defaultEventName: 'Purchase',
+      createdAt: now,
+      updatedAt: now,
+    };
+    platformStore.adConversionPixels[uid] = created;
+    scheduleSaveStore();
+    return created;
+  }
+
+  function findUidByPixelId(pixelId: string): string | null {
+    const clean = String(pixelId || '').trim();
+    if (!clean) return null;
+    for (const [uid, cfg] of Object.entries(platformStore.adConversionPixels || {})) {
+      if (cfg?.pixelId === clean) return uid;
+    }
+    // Deterministically check known users if pixel wasn't lazily initialized yet
+    for (const uid of Object.keys(platformStore.users || {})) {
+      const candidate = `px_${crypto
+        .createHash('sha256')
+        .update(`${uid}:shortlinku_conversion_pixel`)
+        .digest('hex')
+        .slice(0, 12)}`;
+      if (candidate === clean) {
+        getOrCreateAdvertiserPixel(uid);
+        return uid;
+      }
+    }
+    return null;
+  }
+
+  function recordAdConversionEvent(params: {
+    pixelId: string;
+    uid: string;
+    campaignId?: string;
+    eventName?: string;
+    conversionValueUsd?: number;
+    pageUrl?: string;
+    source: 'script' | 'img_pixel' | 'test';
+  }): AdConversionEventRecord {
+    if (!platformStore.adConversionEvents) {
+      platformStore.adConversionEvents = [];
+    }
+    const cleanCid = String(params.campaignId || '').trim();
+    const cmp = cleanCid ? platformStore.campaigns?.[cleanCid] : null;
+    const verifiedCid = cmp && cmp.advertiserId === params.uid ? cleanCid : cleanCid || undefined;
+    const cleanVal = Number(params.conversionValueUsd || 0);
+
+    const record: AdConversionEventRecord = {
+      id: `conv_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+      pixelId: params.pixelId,
+      uid: params.uid,
+      ...(verifiedCid ? { campaignId: verifiedCid } : {}),
+      ...(cmp?.name ? { campaignName: String(cmp.name) } : {}),
+      eventName: String(params.eventName || 'Purchase').trim().slice(0, 64) || 'Purchase',
+      conversionValueUsd: Number.isFinite(cleanVal) && cleanVal >= 0 ? Number(cleanVal.toFixed(2)) : 0,
+      ...(params.pageUrl ? { pageUrl: String(params.pageUrl).slice(0, 300) } : {}),
+      source: params.source,
+      createdAt: new Date().toISOString(),
+    };
+    platformStore.adConversionEvents.unshift(record);
+    if (platformStore.adConversionEvents.length > 2000) {
+      platformStore.adConversionEvents = platformStore.adConversionEvents.slice(0, 2000);
+    }
+    if (verifiedCid && platformStore.campaigns?.[verifiedCid]) {
+      const targetCmp = platformStore.campaigns[verifiedCid];
+      targetCmp.conversions = Number(targetCmp.conversions || 0) + 1;
+      targetCmp.updatedAt = record.createdAt;
+      platformStore.campaigns[verifiedCid] = targetCmp;
+    }
+    saveStoreNow();
+    return record;
+  }
+
+  async function buildAdvertiserConversionSummary(uid: string) {
+    const pixel = getOrCreateAdvertiserPixel(uid);
+    const fsCampaigns = await fsRunQuery('ad_campaigns', 'advertiserId', 'EQUAL', uid).catch(() => []);
+    const campaignMap = new Map<string, Record<string, any>>();
+    for (const c of fsCampaigns) {
+      if (c?.id) campaignMap.set(String(c.id), c);
+    }
+    for (const c of Object.values(platformStore.campaigns || {})) {
+      if (c?.id && c.advertiserId === uid) {
+        campaignMap.set(String(c.id), c);
+      }
+    }
+
+    const userEvents = (platformStore.adConversionEvents || []).filter(
+      (ev) => ev && (ev.uid === uid || ev.pixelId === pixel.pixelId)
+    );
+
+    const campaignSummaries = Array.from(campaignMap.values())
+      .map((cmp) => {
+        const cmpId = String(cmp.id);
+        const validClicks = Number(cmp.validClicks || 0);
+        const cmpEvents = userEvents.filter((ev) => ev.campaignId === cmpId);
+        const conversions = cmpEvents.length;
+        const conversionRatePct =
+          validClicks > 0
+            ? Number(((conversions / validClicks) * 100).toFixed(2))
+            : conversions > 0
+            ? 100
+            : 0;
+        const conversionValueUsd = Number(
+          cmpEvents.reduce((s, ev) => s + Number(ev.conversionValueUsd || 0), 0).toFixed(2)
+        );
+        return {
+          campaignId: cmpId,
+          campaignName: String(cmp.name || cmp.title || cmpId),
+          validClicks,
+          conversions,
+          conversionRatePct,
+          conversionValueUsd,
+        };
+      })
+      .sort((a, b) => b.conversions - a.conversions || b.validClicks - a.validClicks);
+
+    return {
+      pixelId: pixel.pixelId,
+      defaultEventName: pixel.defaultEventName,
+      totalConversions: userEvents.length,
+      totalValueUsd: Number(
+        userEvents.reduce((s, ev) => s + Number(ev.conversionValueUsd || 0), 0).toFixed(2)
+      ),
+      campaigns: campaignSummaries,
+      recentEvents: userEvents.slice(0, 25),
+    };
+  }
+
+  app.get('/api/ads/pixel.gif', (req: Request, res: Response) => {
+    try {
+      const pid = String(req.query.pid || '').trim();
+      const cid = String(req.query.cid || '').trim();
+      const ev = String(req.query.ev || 'Purchase').trim();
+      const val = Number(req.query.val || 0);
+      const url = String(req.query.url || req.headers['referer'] || '').trim();
+      const uid = findUidByPixelId(pid);
+      if (uid) {
+        recordAdConversionEvent({
+          pixelId: pid,
+          uid,
+          campaignId: cid || undefined,
+          eventName: ev,
+          conversionValueUsd: val,
+          pageUrl: url || undefined,
+          source: 'img_pixel',
+        });
+      }
+    } catch {
+      // always return pixel cleanly
+    }
+    res.setHeader('Content-Type', 'image/gif');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    return res.status(200).send(TRANSPARENT_GIF_1X1);
+  });
+
+  app.post('/api/ads/conversion', (req: Request, res: Response) => {
+    const { pixelId, campaignId, eventName, conversionValueUsd, pageUrl } = req.body || {};
+    const pid = String(pixelId || '').trim();
+    const uid = findUidByPixelId(pid);
+    if (!uid) {
+      return res.status(404).json({ error: 'Tracking Pixel ID tidak ditemukan.' });
+    }
+    const created = recordAdConversionEvent({
+      pixelId: pid,
+      uid,
+      campaignId: campaignId ? String(campaignId).trim() : undefined,
+      eventName: eventName ? String(eventName).trim() : 'Purchase',
+      conversionValueUsd: Number(conversionValueUsd || 0),
+      pageUrl: pageUrl ? String(pageUrl).trim() : String(req.headers['referer'] || ''),
+      source: 'script',
+    });
+    return res.json({ ok: true, event: created });
+  });
+
+  app.get('/api/advertiser/conversion-tracking', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const summary = await buildAdvertiserConversionSummary(tokenUser.uid);
+    return res.json({ ok: true, ...summary });
+  });
+
+  app.put('/api/advertiser/conversion-tracking', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const pixel = getOrCreateAdvertiserPixel(tokenUser.uid);
+    const nextEvent = String(req.body?.defaultEventName || '').trim().slice(0, 64);
+    if (!nextEvent) {
+      return res.status(400).json({ error: 'Nama event konversi wajib diisi.' });
+    }
+    pixel.defaultEventName = nextEvent;
+    pixel.updatedAt = new Date().toISOString();
+    scheduleSaveStore();
+    const summary = await buildAdvertiserConversionSummary(tokenUser.uid);
+    return res.json({ ok: true, ...summary });
+  });
+
+  app.post('/api/advertiser/conversion-tracking/test', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const pixel = getOrCreateAdvertiserPixel(tokenUser.uid);
+    const { campaignId, eventName, conversionValueUsd } = req.body || {};
+    const created = recordAdConversionEvent({
+      pixelId: pixel.pixelId,
+      uid: tokenUser.uid,
+      campaignId: campaignId ? String(campaignId).trim() : undefined,
+      eventName: eventName ? String(eventName).trim() : pixel.defaultEventName,
+      conversionValueUsd: Number(conversionValueUsd ?? 12.5),
+      pageUrl: 'https://landingpage-demo.example/thank-you',
+      source: 'test',
+    });
+    const summary = await buildAdvertiserConversionSummary(tokenUser.uid);
+    return res.json({ ok: true, event: created, ...summary });
+  });
+
+  app.get('/api/advertiser/low-balance-alert', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    await ensureAutoSmtpConfig(false);
+    const uid = tokenUser.uid;
+    const cfg = getOrInitAdvertiserAlertConfig(
+      uid,
+      tokenUser.email || '',
+      Number(platformStore.users[uid]?.advertiserBalance || 0)
+    );
+    return res.json({
+      ok: true,
+      config: cfg,
+      smtpConfigured: isSmtpConfigured(),
+      smtpStatus: getPublicSmtpStatus(),
+    });
+  });
+
+  app.put('/api/advertiser/low-balance-alert', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const uid = tokenUser.uid;
+    const { enabled, thresholdUsd, recipientEmail, cooldownHours, currentBalanceUsd } = req.body || {};
+
+    const numThreshold = Number(thresholdUsd);
+    if (!Number.isFinite(numThreshold) || numThreshold < 1 || numThreshold > 100000) {
+      return res.status(400).json({ error: 'Balance threshold must be between $1.00 and $100,000.00 USD.' });
+    }
+
+    const cleanEmail = String(recipientEmail || tokenUser.email || '').trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ error: 'Please provide a valid recipient email address.' });
+    }
+
+    const parsedCooldown = Number(cooldownHours);
+    const validCooldown = [0, 24, 72].includes(parsedCooldown) ? parsedCooldown : 24;
+
+    if (!platformStore.advertiserBalanceAlerts) {
+      platformStore.advertiserBalanceAlerts = {};
+    }
+    const prev = getOrInitAdvertiserAlertConfig(
+      uid,
+      cleanEmail,
+      Number(currentBalanceUsd ?? platformStore.users[uid]?.advertiserBalance ?? 0)
+    );
+
+    const nextBalance = Number.isFinite(Number(currentBalanceUsd))
+      ? Math.max(0, Number(currentBalanceUsd))
+      : Number(platformStore.users[uid]?.advertiserBalance ?? prev.lastKnownBalanceUsd ?? 0);
+
+    const thresholdRaised = numThreshold > prev.thresholdUsd;
+    const newlyEnabled = Boolean(enabled) && !prev.enabled;
+
+    const updated: AdvertiserLowBalanceAlertConfig = {
+      ...prev,
+      uid,
+      enabled: Boolean(enabled),
+      thresholdUsd: Number(numThreshold.toFixed(2)),
+      recipientEmail: cleanEmail,
+      cooldownHours: validCooldown,
+      lastKnownBalanceUsd: nextBalance,
+      alertTriggeredWhileBelow: newlyEnabled || thresholdRaised ? false : prev.alertTriggeredWhileBelow,
+      updatedAt: new Date().toISOString(),
+    };
+
+    platformStore.advertiserBalanceAlerts[uid] = updated;
+    if (platformStore.users[uid]) {
+      platformStore.users[uid].lowBalanceThreshold = updated.thresholdUsd;
+      platformStore.users[uid].lowBalanceAlertEnabled = updated.enabled;
+      if (Number.isFinite(Number(currentBalanceUsd))) {
+        platformStore.users[uid].advertiserBalance = nextBalance;
+      }
+    }
+    appendAdvertiserActivityLog(uid, {
+      type: 'threshold',
+      title: updated.enabled
+        ? `Batas Saldo Rendah Diatur ($${updated.thresholdUsd.toFixed(2)})`
+        : 'Notifikasi Saldo Rendah Dinonaktifkan',
+      description: updated.enabled
+        ? `Peringatan email otomatis akan dikirim ke ${cleanEmail} saat saldo di bawah $${updated.thresholdUsd.toFixed(2)}.`
+        : `Peringatan email otomatis untuk batas $${updated.thresholdUsd.toFixed(2)} dinonaktifkan.`,
+      status: updated.enabled ? 'active' : 'disabled',
+      amountUsd: updated.thresholdUsd,
+      balanceAfterUsd: nextBalance,
+      relatedId: `threshold_${uid}`,
+      actor: 'user',
+    });
+    scheduleSaveStore();
+
+    const evalResult = updated.enabled
+      ? await evaluateAdvertiserLowBalanceAlert(
+          uid,
+          nextBalance,
+          cleanEmail,
+          platformStore.users[uid]?.fullName || platformStore.users[uid]?.username || ''
+        )
+      : { evaluated: false, triggered: false, recovered: false, config: updated, log: null };
+
+    return res.json({
+      ok: true,
+      config: evalResult.config || updated,
+      triggered: evalResult.triggered,
+      log: evalResult.log,
+      smtpConfigured: isSmtpConfigured(),
+      smtpStatus: getPublicSmtpStatus(),
+    });
+  });
+
+  app.post('/api/advertiser/low-balance-alert/check', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const uid = tokenUser.uid;
+    const rawBalance = req.body?.currentBalanceUsd;
+    const currentBalanceUsd = Number.isFinite(Number(rawBalance))
+      ? Math.max(0, Number(rawBalance))
+      : Number(platformStore.users[uid]?.advertiserBalance || 0);
+
+    if (platformStore.users[uid] && Number.isFinite(Number(rawBalance))) {
+      platformStore.users[uid].advertiserBalance = currentBalanceUsd;
+    }
+
+    const evalResult = await evaluateAdvertiserLowBalanceAlert(
+      uid,
+      currentBalanceUsd,
+      tokenUser.email || '',
+      platformStore.users[uid]?.fullName || platformStore.users[uid]?.username || ''
+    );
+
+    return res.json({
+      ok: true,
+      evaluated: evalResult.evaluated,
+      triggered: evalResult.triggered,
+      recovered: evalResult.recovered,
+      config:
+        evalResult.config ||
+        getOrInitAdvertiserAlertConfig(uid, tokenUser.email || '', currentBalanceUsd),
+      log: evalResult.log,
+      smtpConfigured: isSmtpConfigured(),
+      smtpStatus: getPublicSmtpStatus(),
+    });
+  });
+
+  app.post('/api/advertiser/low-balance-alert/test', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const uid = tokenUser.uid;
+    const cfg = getOrInitAdvertiserAlertConfig(
+      uid,
+      tokenUser.email || '',
+      Number(platformStore.users[uid]?.advertiserBalance || 0)
+    );
+
+    const targetEmail = String(req.body?.recipientEmail || cfg.recipientEmail || tokenUser.email || '').trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+      return res.status(400).json({ error: 'Please enter a valid recipient email address first.' });
+    }
+
+    const thresholdUsd = Number.isFinite(Number(req.body?.thresholdUsd))
+      ? Math.max(1, Number(req.body.thresholdUsd))
+      : cfg.thresholdUsd;
+    const balanceUsd = Number.isFinite(Number(req.body?.currentBalanceUsd))
+      ? Math.max(0, Number(req.body.currentBalanceUsd))
+      : Number(platformStore.users[uid]?.advertiserBalance ?? cfg.lastKnownBalanceUsd ?? 0);
+
+    const now = new Date().toISOString();
+    const delivery = await sendLowBalanceEmailNotification({
+      recipientEmail: targetEmail,
+      displayName: platformStore.users[uid]?.fullName || platformStore.users[uid]?.username || 'Advertiser',
+      balanceUsd,
+      thresholdUsd,
+      isTest: true,
+    });
+
+    const logEntry: LowBalanceEmailLog = {
+      id: `lba_test_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+      balanceUsd,
+      thresholdUsd,
+      recipientEmail: targetEmail,
+      status: delivery.status,
+      detail: delivery.detail,
+      triggeredAt: now,
+      isTest: true,
+      previewUrl: delivery.previewUrl,
+      messageId: delivery.messageId,
+      subject: delivery.subject,
+      htmlBody: delivery.htmlBody,
+      smtpMode: delivery.smtpMode,
+    };
+
+    if (!platformStore.advertiserBalanceAlerts) {
+      platformStore.advertiserBalanceAlerts = {};
+    }
+    const nextCfg: AdvertiserLowBalanceAlertConfig = {
+      ...cfg,
+      recipientEmail: targetEmail,
+      thresholdUsd: Number(thresholdUsd.toFixed(2)),
+      lastKnownBalanceUsd: balanceUsd,
+      lastDeliveryStatus: delivery.status,
+      lastDeliveryDetail: delivery.detail,
+      history: [logEntry, ...(Array.isArray(cfg.history) ? cfg.history : [])].slice(0, 15),
+      updatedAt: now,
+    };
+    platformStore.advertiserBalanceAlerts[uid] = nextCfg;
+    scheduleSaveStore();
+
+    return res.json({
+      ok: true,
+      delivery,
+      log: logEntry,
+      config: nextCfg,
+      smtpConfigured: isSmtpConfigured(),
+      smtpStatus: getPublicSmtpStatus(),
+    });
+  });
+
+  // 0b-fallback. Serve cached or token-synthesized user profile when Firestore daily read quota is exhausted
+  app.post('/api/user/cached-profile', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+
+    const uid = tokenUser.uid;
+    const now = new Date().toISOString();
+    const isSuperAdmin =
+      tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() && Boolean(tokenUser.emailVerified);
+    const existing = platformStore.users[uid];
+    const opts = (req.body && typeof req.body === 'object' ? req.body.opts : null) || {};
+
+    if (existing) {
+      const profile = {
+        ...existing,
+        uid,
+        role: isSuperAdmin ? 'super_admin' : existing.role || opts.role || 'publisher',
+        smtpEmailVerified: Boolean(tokenUser.emailVerified || existing.smtpEmailVerified),
+      };
+      const privateInfo = {
+        uid,
+        email: existing.email || tokenUser.email || `${uid.slice(0, 12)}@users.shortlinku`,
+        phone: existing.phone || String(opts.phone || ''),
+        country: existing.country || String(opts.country || 'Indonesia'),
+        language: existing.language || 'id',
+        timezone: existing.timezone || 'Asia/Jakarta',
+        twoFactorEnabled: Boolean(existing.twoFactorEnabled),
+        emailNotifications: existing.emailNotifications !== false,
+        privacyPublicProfile: Boolean(existing.privacyPublicProfile),
+        emailVerified: Boolean(tokenUser.emailVerified || existing.smtpEmailVerified),
+        updatedAt: existing.updatedAt || now,
+      };
+      return res.json({ profile, privateInfo, source: 'server_store' });
+    }
+
+    const liveSettings = await getLivePlatformSettings();
+    const initialStatus = !isSuperAdmin && liveSettings?.requireRegistrationApproval ? 'pending' : 'active';
+    const smtpEmailVerified = isSuperAdmin || Boolean(tokenUser.emailVerified) || !liveSettings?.requireEmailSmtpVerification;
+    const rawName = String(opts.fullName || tokenUser.email.split('@')[0] || 'Publisher').trim();
+    const cleanUsername = `${(String(opts.username || rawName).toLowerCase().replace(/[^a-z0-9_]/g, '') || 'user')}_${uid.slice(0, 4)}`.slice(0, 32);
+    const profile = {
+      uid,
+      username: cleanUsername,
+      fullName: rawName.slice(0, 100),
+      avatarUrl: '',
+      role: isSuperAdmin ? 'super_admin' : opts.role || 'publisher',
+      status: initialStatus,
+      smtpEmailVerified,
+      deletionStatus: 'none',
+      referralCode: uid.slice(0, 8).toUpperCase(),
+      availableBalance: 0,
+      pendingBalance: 0,
+      totalPaid: 0,
+      totalEarnings: 0,
+      advertiserBalance: 0,
+      sessionEpoch: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const privateInfo = {
+      uid,
+      email: tokenUser.email || `${uid.slice(0, 12)}@users.shortlinku`,
+      phone: String(opts.phone || ''),
+      country: String(opts.country || 'Indonesia'),
+      language: 'id',
+      timezone: 'Asia/Jakarta',
+      twoFactorEnabled: false,
+      emailNotifications: true,
+      privacyPublicProfile: false,
+      emailVerified: Boolean(tokenUser.emailVerified || smtpEmailVerified),
+      updatedAt: now,
+    };
+    platformStore.users[uid] = { ...profile, email: privateInfo.email, phone: privateInfo.phone, country: privateInfo.country };
+    scheduleSaveStore();
+    return res.json({ profile, privateInfo, source: 'token_fallback' });
+  });
+
+  // 0b. Authenticated User State Sync -> persistent server mirror store (strictly scoped to caller's verified UID)
+  app.post('/api/sync/user-state', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+
+    const uid = tokenUser.uid;
+    const {
+      profile,
+      privateInfo,
+      shortLinks,
+      directLinks,
+      websites,
+      adsenseConfigs,
+      campaigns,
+      withdrawals,
+      topups,
+      clicks,
+      tickets,
+      identityVerifications,
+    } = req.body || {};
+
+    if (profile && typeof profile === 'object' && profile.uid === uid) {
+      sweepExpiredAccountDeletions();
+      if (isAccountPermanentlyDeleted(uid, tokenUser.email)) {
+        return res.status(403).json({
+          error: 'Akun ini telah dihapus secara permanen dan tidak dapat diaktifkan kembali maupun digunakan.',
+          deleted: true,
+        });
+      }
+
+      const existing = platformStore.users[uid];
+      const existingSuspendedActive =
+        existing?.status === 'suspended' && Number(existing?.suspendedUntilMs || 0) > Date.now();
+      const existingBanned = existing?.status === 'banned';
+      const existingNewer =
+        existing?.updatedAt && profile.updatedAt && String(existing.updatedAt) > String(profile.updatedAt);
+
+      const merged = {
+        ...(existing || {}),
+        ...profile,
+        email: privateInfo?.email || tokenUser.email || existing?.email || '',
+        phone: privateInfo?.phone ?? existing?.phone ?? '',
+        country: privateInfo?.country ?? existing?.country ?? 'Indonesia',
+        emailVerified: tokenUser.emailVerified,
+        lastSyncedAt: new Date().toISOString(),
+      };
+
+      if (existingBanned || existingSuspendedActive || (existingNewer && existing?.moderationSource)) {
+        merged.status = existing.status;
+        merged.suspendDays = existing.suspendDays;
+        merged.suspendedAt = existing.suspendedAt;
+        merged.suspendedUntil = existing.suspendedUntil;
+        merged.suspendedUntilMs = existing.suspendedUntilMs;
+        merged.banType = existing.banType;
+        merged.bannedAt = existing.bannedAt;
+        merged.moderationReason = existing.moderationReason;
+        merged.moderationSource = existing.moderationSource;
+        merged.violationCount = Math.max(Number(existing.violationCount || 0), Number(profile.violationCount || 0));
+      }
+
+      if (existing?.deletionStatus === 'pending_deletion' && existingNewer) {
+        merged.deletionStatus = existing.deletionStatus;
+        merged.deletionRequestedAt = existing.deletionRequestedAt;
+        merged.scheduledDeletionAt = existing.scheduledDeletionAt;
+        merged.scheduledDeletionMs = existing.scheduledDeletionMs;
+        merged.deletionReason = existing.deletionReason;
+      }
+
+      if ((existing?.identityVerificationId || existing?.identityReviewedByType === 'admin') && existingNewer) {
+        merged.identityVerified = Boolean(existing.identityVerified);
+        merged.identityVerificationStatus = existing.identityVerificationStatus;
+        merged.identityVerifiedAt = existing.identityVerifiedAt;
+        merged.identityVerificationId = existing.identityVerificationId;
+        merged.identityReviewedByType = existing.identityReviewedByType;
+        merged.identityRejectionReason = existing.identityRejectionReason;
+      }
+
+      const prevAdvertiserBalance =
+        existing && existing.advertiserBalance !== undefined ? Number(existing.advertiserBalance) : null;
+
+      platformStore.users[uid] = merged;
+      platformStore.publicAdvertisers = platformStore.publicAdvertisers || {};
+      const publicAdvRec = {
+        advertiserId: uid,
+        displayName: String(merged.fullName || merged.username || 'Pengiklan Shortlinku').slice(0, 120),
+        username: String(merged.username || uid.slice(0, 12)).slice(0, 64),
+        country: String(merged.country || merged.taxCountry || 'Indonesia').slice(0, 80),
+        identityVerified: Boolean(merged.identityVerified || merged.identityVerificationStatus === 'approved'),
+        updatedAt: new Date().toISOString(),
+      };
+      platformStore.publicAdvertisers[uid] = publicAdvRec;
+      void fsUpdateDoc('public_advertisers', uid, publicAdvRec, idToken).then((ok) => {
+        if (!ok) return fsCreateDoc('public_advertisers', uid, publicAdvRec, idToken);
+        return true;
+      }).catch(() => {});
+
+      // Sync Low Balance Threshold fields stored on UserProfile into backend alert config
+      const hasProfileThreshold =
+        profile.lowBalanceThreshold !== undefined &&
+        Number.isFinite(Number(profile.lowBalanceThreshold)) &&
+        Number(profile.lowBalanceThreshold) >= 1;
+      const hasProfileAlertFlag = typeof profile.lowBalanceAlertEnabled === 'boolean';
+      if (hasProfileThreshold || hasProfileAlertFlag) {
+        const curCfg = getOrInitAdvertiserAlertConfig(
+          uid,
+          String(merged.email || tokenUser.email || ''),
+          Number(merged.advertiserBalance || 0)
+        );
+        const nextThreshold = hasProfileThreshold
+          ? Number(Number(profile.lowBalanceThreshold).toFixed(2))
+          : curCfg.thresholdUsd;
+        const nextEnabled = hasProfileAlertFlag
+          ? Boolean(profile.lowBalanceAlertEnabled)
+          : curCfg.enabled;
+        const raisedOrReenabled =
+          nextThreshold > curCfg.thresholdUsd || (nextEnabled && !curCfg.enabled);
+        platformStore.advertiserBalanceAlerts = platformStore.advertiserBalanceAlerts || {};
+        platformStore.advertiserBalanceAlerts[uid] = {
+          ...curCfg,
+          thresholdUsd: nextThreshold,
+          enabled: nextEnabled,
+          lastKnownBalanceUsd: Number(merged.advertiserBalance || 0),
+          alertTriggeredWhileBelow: raisedOrReenabled ? false : curCfg.alertTriggeredWhileBelow,
+          updatedAt: new Date().toISOString(),
+        };
+      }
+
+      if (prevAdvertiserBalance !== null && profile.advertiserBalance !== undefined) {
+        const nextBal = Number(merged.advertiserBalance || 0);
+        const diff = Number((nextBal - prevAdvertiserBalance).toFixed(4));
+        if (diff <= -0.0001) {
+          appendAdvertiserActivityLog(uid, {
+            type: 'balance_deduction',
+            title: 'Pemotongan Saldo Iklan',
+            description: `Saldo iklan berkurang $${Math.abs(diff).toFixed(2)} menjadi $${nextBal.toFixed(2)}.`,
+            status: 'deducted',
+            amountUsd: diff,
+            balanceAfterUsd: nextBal,
+            relatedId: `bal_${uid}`,
+            actor: 'system',
+          });
+        }
+      }
+
+      if (
+        profile.advertiserBalance !== undefined ||
+        hasProfileThreshold ||
+        hasProfileAlertFlag
+      ) {
+        void evaluateAdvertiserLowBalanceAlert(
+          uid,
+          Number(merged.advertiserBalance || 0),
+          String(merged.email || tokenUser.email || ''),
+          String(merged.fullName || merged.username || '')
+        ).catch(() => {});
+      }
+    }
+
+    if (Array.isArray(shortLinks)) upsertStoreItems(platformStore.shortLinks, shortLinks.filter((x) => x?.userId === uid));
+    if (Array.isArray(directLinks)) upsertStoreItems(platformStore.directLinks, directLinks.filter((x) => x?.userId === uid));
+    if (Array.isArray(websites)) upsertStoreItems(platformStore.websites, websites.filter((x) => x?.userId === uid));
+    if (Array.isArray(adsenseConfigs)) upsertStoreItems(platformStore.adsenseConfigs, adsenseConfigs.filter((x) => x?.userId === uid));
+    if (Array.isArray(campaigns)) {
+      const ownedCampaigns = campaigns.filter((x) => x?.advertiserId === uid);
+      for (const cmp of ownedCampaigns) {
+        const prevCmp = cmp?.id ? platformStore.campaigns[String(cmp.id)] : null;
+        if (prevCmp && cmp.status && prevCmp.status !== cmp.status) {
+          appendAdvertiserActivityLog(uid, {
+            type: 'campaign_status',
+            title: `Status Kampanye: ${cmp.name || cmp.id}`,
+            description: `Status berubah dari ${String(prevCmp.status).replace('_', ' ')} menjadi ${String(cmp.status).replace('_', ' ')}.`,
+            status: String(cmp.status),
+            relatedId: String(cmp.id),
+            actor: 'system',
+          });
+        }
+        if (prevCmp && Number(cmp.spentBudget || 0) > Number(prevCmp.spentBudget || 0) + 0.0001) {
+          const spentDelta = Number((Number(cmp.spentBudget || 0) - Number(prevCmp.spentBudget || 0)).toFixed(4));
+          appendAdvertiserActivityLog(uid, {
+            type: 'balance_deduction',
+            title: `Pengeluaran Kampanye: ${cmp.name || cmp.id}`,
+            description: `Pemakaian anggaran kampanye bertambah $${spentDelta.toFixed(2)}.`,
+            status: 'spent',
+            amountUsd: -spentDelta,
+            relatedId: String(cmp.id),
+            actor: 'system',
+          });
+        }
+      }
+      upsertCampaignItems(ownedCampaigns);
+      evaluateCampaignBudgetAlertsForUser(uid);
+    }
+    if (Array.isArray(withdrawals)) {
+      const normalizedWds = withdrawals
+        .filter((x) => x?.userId === uid)
+        .map((x) => {
+          const prev = x?.id ? platformStore.withdrawals[String(x.id)] : null;
+          const noteStr = String(x?.adminNote || '');
+          const prevReturned = Boolean(prev?.balanceReturned || prev?.status === 'refunded');
+          const looksRefunded =
+            x?.status === 'refunded' ||
+            Boolean(x?.balanceReturned) ||
+            (x?.status === 'rejected' &&
+              (prevReturned || /\[dikembalikan\]|dikembalikan ke saldo|kembalikan saldo|refund/i.test(noteStr)));
+          return {
+            ...(prev || {}),
+            ...x,
+            status: looksRefunded ? 'refunded' : x?.status || prev?.status || 'pending',
+            ...(looksRefunded ? { balanceReturned: true } : {}),
+          };
+        });
+      upsertStoreItems(platformStore.withdrawals, normalizedWds);
+    }
+    if (Array.isArray(topups)) {
+      const ownedTopups = topups.filter((x) => x?.userId === uid);
+      for (const tp of ownedTopups) {
+        const prevTp = tp?.id ? platformStore.topups[String(tp.id)] : null;
+        if (prevTp && tp.status && prevTp.status !== tp.status) {
+          appendAdvertiserActivityLog(uid, {
+            type: 'topup',
+            title: `Top Up ${String(tp.method || '').toUpperCase()} · ${String(tp.status).replace('_', ' ').toUpperCase()}`,
+            description: `Status top up senilai +$${Number(tp.amountUsd || 0).toFixed(2)} diperbarui menjadi ${String(tp.status).replace('_', ' ')}.`,
+            status: String(tp.status),
+            amountUsd: Number(tp.amountUsd || 0),
+            relatedId: String(tp.id),
+            actor: tp.status === 'paid' || tp.status === 'rejected' ? 'admin' : 'user',
+          });
+        }
+      }
+      upsertStoreItems(platformStore.topups, ownedTopups);
+    }
+    if (Array.isArray(clicks)) upsertStoreItems(platformStore.clicks, clicks.filter((x) => x?.ownerId === uid));
+    if (Array.isArray(tickets)) upsertTicketItems(tickets.filter((x) => x?.userId === uid));
+    if (Array.isArray(identityVerifications)) {
+      platformStore.identityVerifications = platformStore.identityVerifications || {};
+      upsertStoreItems(platformStore.identityVerifications, identityVerifications.filter((x) => x?.userId === uid));
+    }
+
+    scheduleSaveStore();
+    return res.json({ ok: true, uid });
+  });
+
+  // 0b0. Advertiser Activity Log (campaign status changes, top-ups, balance deductions, threshold changes)
+  app.get('/api/advertiser/activity-logs', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const uid = tokenUser.uid;
+    const storedLogs = Array.isArray(platformStore.advertiserActivityLogs?.[uid])
+      ? platformStore.advertiserActivityLogs![uid]
+      : [];
+
+    const existingKeys = new Set(
+      storedLogs.map((item) => `${item.type}::${item.relatedId || ''}::${item.status || ''}`)
+    );
+    const derivedLogs: AdvertiserActivityLog[] = [];
+
+    for (const tp of Object.values(platformStore.topups || {})) {
+      if (tp?.userId !== uid || !tp?.id) continue;
+      const key = `topup::${tp.id}::${tp.status || 'pending'}`;
+      if (!existingKeys.has(key)) {
+        derivedLogs.push({
+          id: `derived_tp_${tp.id}`,
+          uid,
+          type: 'topup',
+          title: `Top Up ${String(tp.method || '').toUpperCase()} (${tp.channel || 'Saldo'})`,
+          description: `Permintaan deposit saldo senilai +$${Number(tp.amountUsd || 0).toFixed(2)} (${String(tp.status || 'pending').replace('_', ' ')}).`,
+          status: String(tp.status || 'pending'),
+          amountUsd: Number(tp.amountUsd || 0),
+          relatedId: String(tp.id),
+          actor: tp.status === 'paid' ? 'admin' : 'user',
+          createdAt: String(tp.updatedAt || tp.createdAt || new Date().toISOString()),
+        });
+      }
+    }
+
+    for (const cmp of Object.values(platformStore.campaigns || {})) {
+      if (cmp?.advertiserId !== uid || !cmp?.id) continue;
+      const key = `campaign_status::${cmp.id}::${cmp.status || 'pending_review'}`;
+      if (!existingKeys.has(key)) {
+        derivedLogs.push({
+          id: `derived_cmp_${cmp.id}`,
+          uid,
+          type: 'campaign_status',
+          title: `Kampanye: ${cmp.name || cmp.id}`,
+          description: `Status kampanye saat ini: ${String(cmp.status || 'pending_review').replace('_', ' ').toUpperCase()}.`,
+          status: String(cmp.status || 'pending_review'),
+          relatedId: String(cmp.id),
+          actor: 'system',
+          createdAt: String(cmp.updatedAt || cmp.createdAt || new Date().toISOString()),
+        });
+      }
+      if (Number(cmp.spentBudget || 0) > 0) {
+        const spentKey = `balance_deduction::${cmp.id}::spent`;
+        if (!existingKeys.has(spentKey)) {
+          derivedLogs.push({
+            id: `derived_spent_${cmp.id}`,
+            uid,
+            type: 'balance_deduction',
+            title: `Pemakaian Saldo: ${cmp.name || cmp.id}`,
+            description: `Total anggaran kampanye terpakai sebesar $${Number(cmp.spentBudget || 0).toFixed(2)} dari $${Number(cmp.totalBudget || 0).toFixed(2)}.`,
+            status: 'spent',
+            amountUsd: -Number(Number(cmp.spentBudget || 0).toFixed(4)),
+            relatedId: String(cmp.id),
+            actor: 'system',
+            createdAt: String(cmp.updatedAt || cmp.createdAt || new Date().toISOString()),
+          });
+        }
+      }
+    }
+
+    const merged = [...storedLogs, ...derivedLogs]
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .slice(0, 150);
+
+    return res.json({ ok: true, items: merged });
+  });
+
+  app.post('/api/advertiser/activity-logs', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const uid = tokenUser.uid;
+    const { type, title, description, status, amountUsd, balanceAfterUsd, relatedId } = req.body || {};
+    const validTypes: AdvertiserActivityType[] = [
+      'campaign_status',
+      'topup',
+      'balance_deduction',
+      'threshold',
+    ];
+    if (!validTypes.includes(type)) {
+      return res.status(400).json({ error: 'Tipe log aktivitas advertiser tidak valid.' });
+    }
+    if (!title || typeof title !== 'string') {
+      return res.status(400).json({ error: 'Judul log aktivitas wajib diisi.' });
+    }
+    const created = appendAdvertiserActivityLog(uid, {
+      type,
+      title: title.trim(),
+      description: String(description || title).trim(),
+      status: status ? String(status) : undefined,
+      amountUsd: amountUsd !== undefined ? Number(amountUsd) : undefined,
+      balanceAfterUsd:
+        balanceAfterUsd !== undefined
+          ? Number(balanceAfterUsd)
+          : platformStore.users[uid]?.advertiserBalance !== undefined
+          ? Number(platformStore.users[uid].advertiserBalance)
+          : undefined,
+      relatedId: relatedId ? String(relatedId) : undefined,
+      actor: 'user',
+    });
+    return res.json({ ok: true, item: created });
+  });
+
+  // 0b1. Identity Verification (KYC) — KTP OCR, Face Verification, Private Image Access, System & Admin Review
+  app.get('/api/kyc/image/:filename', async (req: Request, res: Response) => {
+    const filename = String(req.params.filename || '');
+    const match = filename.match(/^kyc_([a-zA-Z0-9_-]+)_([a-zA-Z0-9_-]+)_(ktp|selfie)\.(jpg|png|webp)$/i);
+    if (!match) {
+      return res.status(400).json({ error: 'Nama file verifikasi identitas tidak valid.' });
+    }
+    const ownerUid = match[1];
+
+    const authHeader = String(req.headers['authorization'] || '');
+    const headerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const queryToken = String(req.query.token || '').trim();
+    const idToken = headerToken || queryToken;
+    const adminToken = String(req.headers['x-admin-token'] || req.query.adminToken || '').trim();
+
+    let authorized = false;
+    if (adminToken && verifyAdminToken(adminToken)) {
+      authorized = true;
+    } else if (idToken) {
+      const tokenUser = await verifyFirebaseTokenDetails(idToken);
+      if (tokenUser) {
+        if (tokenUser.uid === ownerUid) {
+          authorized = true;
+        } else if (tokenUser.email === SUPER_ADMIN_EMAIL) {
+          authorized = true;
+        } else {
+          const storeUser = platformStore.users[tokenUser.uid];
+          if (storeUser?.role === 'admin' || storeUser?.role === 'super_admin') {
+            authorized = true;
+          } else {
+            const adminDoc = await fsGetDoc('admins', tokenUser.uid, idToken);
+            if (adminDoc?.role === 'admin' || adminDoc?.role === 'super_admin') authorized = true;
+          }
+        }
+      }
+    }
+
+    if (!authorized) {
+      return res.status(403).json({ error: 'Akses ditolak untuk dokumen identitas pribadi.' });
+    }
+
+    const kycIdFromName = match[2];
+    const kind = match[3].toLowerCase() as 'ktp' | 'selfie';
+    const filePath = path.join(KYC_UPLOAD_DIR, filename);
+    const ext = path.extname(filename).slice(1).toLowerCase();
+    if (!fs.existsSync(filePath)) {
+      const rec =
+        platformStore.identityVerifications?.[kycIdFromName] ||
+        Object.values(platformStore.identityVerifications || {}).find(
+          (item) =>
+            item?.ktpImageUrl?.endsWith(`/${filename}`) ||
+            item?.selfieImageUrl?.endsWith(`/${filename}`)
+        );
+      const inlineData = kind === 'ktp' ? rec?.ktpImageData : rec?.selfieImageData;
+      if (typeof inlineData === 'string' && inlineData.startsWith('data:image/')) {
+        const parsedInline = parseBase64Image(inlineData);
+        if (parsedInline) {
+          const buf = Buffer.from(parsedInline.data, 'base64');
+          try {
+            fs.writeFileSync(filePath, buf);
+          } catch {
+            // ignore restore failure
+          }
+          res.setHeader('Content-Type', parsedInline.mimeType);
+          res.setHeader('Cache-Control', 'private, no-store');
+          return res.send(buf);
+        }
+      }
+      return res.status(404).json({ error: 'Dokumen foto verifikasi tidak ditemukan.' });
+    }
+    res.setHeader('Content-Type', AVATAR_MIME_MAP[ext] || 'image/jpeg');
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.sendFile(filePath);
+  });
+
+  app.get('/api/kyc/my-requests', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+
+    const items = Object.values(platformStore.identityVerifications || {})
+      .filter((x) => x?.userId === tokenUser.uid)
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    return res.json({ items });
+  });
+
+  app.post('/api/kyc/detect-ktp', express.json({ limit: '15mb' }), async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+
+    const parsed = parseBase64Image(String(req.body?.imageBase64 || ''));
+    if (!parsed) {
+      return res.status(400).json({ error: 'Format gambar KTP tidak valid (gunakan JPEG, PNG, atau WEBP).' });
+    }
+
+    try {
+      const ai = getGeminiClient();
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { inlineData: { mimeType: parsed.mimeType, data: parsed.data } },
+              {
+                text: 'Analisis foto KTP (Kartu Tanda Penduduk Indonesia) ini. Ekstrak secara akurat: NIK (16 digit angka), Nama Lengkap, Tanggal Lahir (beserta tempat lahir jika tertera, format rapi seperti "JAKARTA, 17-08-1998" atau "17-08-1998"), dan Alamat Lengkap. Jika foto bukan KTP atau terlalu buram/terpotong sehingga tidak dapat dibaca, set isValidKtp menjadi false dan jelaskan di qualityNote.',
+              },
+            ],
+          },
+        ],
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              isValidKtp: { type: Type.BOOLEAN },
+              nik: { type: Type.STRING },
+              fullName: { type: Type.STRING },
+              birthDate: { type: Type.STRING },
+              address: { type: Type.STRING },
+              qualityNote: { type: Type.STRING },
+            },
+            required: ['isValidKtp', 'nik', 'fullName', 'birthDate', 'address', 'qualityNote'],
+          },
+        },
+      });
+
+      const parsedJson = JSON.parse(response.text || '{}');
+      const normalizedNik = String(parsedJson.nik || '').replace(/\D/g, '').slice(0, 16);
+      return res.json({
+        ok: true,
+        isValidKtp: Boolean(parsedJson.isValidKtp),
+        nik: normalizedNik,
+        fullName: String(parsedJson.fullName || '').trim(),
+        birthDate: String(parsedJson.birthDate || '').trim(),
+        address: String(parsedJson.address || '').trim(),
+        qualityNote: String(parsedJson.qualityNote || '').trim(),
+      });
+    } catch (err: any) {
+      return res.status(502).json({
+        error: err?.message || 'Gagal menganalisis foto KTP melalui layanan verifikasi AI.',
+      });
+    }
+  });
+
+  app.post('/api/kyc/verify-and-submit', express.json({ limit: '15mb' }), async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    if (!tokenUser.emailVerified) {
+      return res.status(403).json({ error: 'Email harus diverifikasi terlebih dahulu sebelum mengajukan verifikasi identitas.' });
+    }
+
+    const uid = tokenUser.uid;
+    const ktpParsed = parseBase64Image(String(req.body?.ktpImageBase64 || ''));
+    const selfieParsed = parseBase64Image(String(req.body?.selfieImageBase64 || ''));
+    if (!ktpParsed || !selfieParsed) {
+      return res.status(400).json({ error: 'Foto KTP dan Foto Selfie Scan Wajah wajib diambil.' });
+    }
+
+    const submittedNik = String(req.body?.nik || '').replace(/\D/g, '').slice(0, 16);
+    const submittedFullName = String(req.body?.fullName || '').trim().slice(0, 160);
+    const submittedBirthDate = String(req.body?.birthDate || '').trim().slice(0, 80);
+    const submittedAddress = String(req.body?.address || '').trim().slice(0, 500);
+    const scanDetectedFace = Boolean(req.body?.liveFaceMetrics?.faceDetected ?? true);
+
+    if (!/^\d{16}$/.test(submittedNik)) {
+      return res.status(400).json({ error: 'NIK wajib berisi tepat 16 digit angka sesuai KTP.' });
+    }
+    if (submittedFullName.length < 2 || submittedBirthDate.length < 4 || submittedAddress.length < 5) {
+      return res.status(400).json({ error: 'NIK, Nama Lengkap, Tanggal Lahir, dan Alamat Lengkap wajib terisi lengkap.' });
+    }
+
+    const kycId = `kyc_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    const ktpFilename = `kyc_${uid}_${kycId}_ktp.${ktpParsed.ext}`;
+    const selfieFilename = `kyc_${uid}_${kycId}_selfie.${selfieParsed.ext}`;
+
+    fs.writeFileSync(path.join(KYC_UPLOAD_DIR, ktpFilename), Buffer.from(ktpParsed.data, 'base64'));
+    fs.writeFileSync(path.join(KYC_UPLOAD_DIR, selfieFilename), Buffer.from(selfieParsed.data, 'base64'));
+
+    const ktpImageUrl = `/api/kyc/image/${ktpFilename}`;
+    const selfieImageUrl = `/api/kyc/image/${selfieFilename}`;
+
+    let aiEval: {
+      isValidKtp: boolean;
+      isLiveHumanFace: boolean;
+      faceMatched: boolean;
+      matchScore: number;
+      dataConsistent: boolean;
+      systemSummary: string;
+      decisionReason: string;
+    };
+
+    try {
+      const ai = getGeminiClient();
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { inlineData: { mimeType: ktpParsed.mimeType, data: ktpParsed.data } },
+              { inlineData: { mimeType: selfieParsed.mimeType, data: selfieParsed.data } },
+              {
+                text: `Anda adalah sistem verifikasi identitas KYC (Know Your Customer) untuk platform Shortlinku.
+Gambar 1 adalah foto KTP. Gambar 2 adalah foto selfie hasil scan wajah langsung.
+Data KTP yang terdeteksi/diajukan pengguna:
+- NIK: ${submittedNik}
+- Nama Lengkap: ${submittedFullName}
+- Tanggal Lahir: ${submittedBirthDate}
+- Alamat Lengkap: ${submittedAddress}
+
+Tugas evaluasi:
+1. Pastikan Gambar 1 adalah foto dokumen KTP resmi yang jelas & terbaca (isValidKtp).
+2. Pastikan Gambar 2 adalah wajah manusia nyata yang terlihat jelas menghadap kamera untuk verifikasi wajah (isLiveHumanFace).
+3. Bandingkan wajah pada foto KTP di Gambar 1 dengan wajah pada selfie di Gambar 2 (faceMatched & matchScore 0-100).
+4. Cek apakah NIK & Nama Lengkap konsisten dengan teks pada KTP Gambar 1 (dataConsistent).
+5. Berikan ringkasan sistem singkat (systemSummary) dan alasan keputusan dalam Bahasa Indonesia (decisionReason).`,
+              },
+            ],
+          },
+        ],
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              isValidKtp: { type: Type.BOOLEAN },
+              isLiveHumanFace: { type: Type.BOOLEAN },
+              faceMatched: { type: Type.BOOLEAN },
+              matchScore: { type: Type.NUMBER },
+              dataConsistent: { type: Type.BOOLEAN },
+              systemSummary: { type: Type.STRING },
+              decisionReason: { type: Type.STRING },
+            },
+            required: ['isValidKtp', 'isLiveHumanFace', 'faceMatched', 'matchScore', 'dataConsistent', 'systemSummary', 'decisionReason'],
+          },
+        },
+      });
+      const parsedEval = JSON.parse(response.text || '{}');
+      aiEval = {
+        isValidKtp: Boolean(parsedEval.isValidKtp),
+        isLiveHumanFace: Boolean(parsedEval.isLiveHumanFace),
+        faceMatched: Boolean(parsedEval.faceMatched),
+        matchScore: Math.min(100, Math.max(0, Math.round(Number(parsedEval.matchScore || 0)))),
+        dataConsistent: Boolean(parsedEval.dataConsistent),
+        systemSummary: String(parsedEval.systemSummary || '').trim().slice(0, 580),
+        decisionReason: String(parsedEval.decisionReason || '').trim().slice(0, 580),
+      };
+    } catch (err: any) {
+      return res.status(502).json({
+        error: err?.message || 'Gagal menjalankan verifikasi wajah & KTP melalui sistem AI.',
+      });
+    }
+
+    const autoKycEnabled = platformStore.settings?.autoKycApprovalEnabled !== false;
+    let status: 'pending' | 'approved' | 'rejected' = 'pending';
+    let reviewNote = aiEval.decisionReason || 'Menunggu peninjauan Admin.';
+
+    if (!aiEval.isValidKtp) {
+      status = 'rejected';
+      reviewNote = aiEval.decisionReason || 'Foto KTP tidak valid atau data identitas tidak terbaca dengan jelas.';
+    } else if (!aiEval.isLiveHumanFace || !scanDetectedFace) {
+      status = 'rejected';
+      reviewNote = aiEval.decisionReason || 'Verifikasi scan wajah gagal: wajah manusia tidak terdeteksi jelas pada kamera.';
+    } else if (!aiEval.faceMatched && aiEval.matchScore < 45) {
+      status = 'rejected';
+      reviewNote = aiEval.decisionReason || `Wajah pada selfie tidak cocok dengan foto pada KTP (Skor kecocokan: ${aiEval.matchScore}%).`;
+    } else if (!aiEval.dataConsistent) {
+      status = 'rejected';
+      reviewNote = aiEval.decisionReason || 'Data NIK / Nama Lengkap tidak sesuai dengan dokumen KTP yang difoto.';
+    } else if (autoKycEnabled && aiEval.faceMatched && aiEval.matchScore >= 60) {
+      status = 'approved';
+      reviewNote = aiEval.decisionReason || `Disetujui otomatis oleh Sistem (Kecocokan wajah ${aiEval.matchScore}%, KTP & data valid).`;
+    } else {
+      status = 'pending';
+      reviewNote = autoKycEnabled
+        ? `Skor kecocokan wajah moderat (${aiEval.matchScore}%). Dialihkan ke Admin untuk verifikasi manual.`
+        : 'Dokumen & hasil scan wajah diterima. Menunggu persetujuan Admin.';
+    }
+
+    const nowIso = new Date().toISOString();
+    const existingUser = platformStore.users[uid] || {};
+    const username = String(existingUser.username || tokenUser.email?.split('@')[0] || 'publisher').slice(0, 64);
+
+    const ktpCompactRaw = String(req.body?.ktpImageCompact || req.body?.ktpImageBase64 || '').trim();
+    const selfieCompactRaw = String(req.body?.selfieImageCompact || req.body?.selfieImageBase64 || '').trim();
+    const ktpImageData =
+      ktpCompactRaw.startsWith('data:image/') && ktpCompactRaw.length <= 340000 ? ktpCompactRaw : '';
+    const selfieImageData =
+      selfieCompactRaw.startsWith('data:image/') && selfieCompactRaw.length <= 340000 ? selfieCompactRaw : '';
+
+    const verificationRecord = {
+      id: kycId,
+      userId: uid,
+      username,
+      email: existingUser.email || tokenUser.email || '',
+      nik: submittedNik,
+      fullName: submittedFullName,
+      birthDate: submittedBirthDate,
+      address: submittedAddress,
+      ktpImageUrl,
+      selfieImageUrl,
+      ...(ktpImageData ? { ktpImageData } : {}),
+      ...(selfieImageData ? { selfieImageData } : {}),
+      status,
+      reviewedByType: 'system' as const,
+      reviewedById: 'kyc_auto_system',
+      reviewNote: reviewNote.slice(0, 580),
+      systemScore: aiEval.matchScore,
+      systemDetectedSummary: aiEval.systemSummary || `Skor wajah ${aiEval.matchScore}%, KTP valid=${aiEval.isValidKtp}`,
+      faceMatched: aiEval.faceMatched,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    platformStore.identityVerifications = platformStore.identityVerifications || {};
+    platformStore.identityVerifications[kycId] = verificationRecord;
+
+    const userPatch = {
+      identityVerified: status === 'approved',
+      identityVerificationStatus: status,
+      identityVerifiedAt: status === 'approved' ? nowIso : '',
+      identityVerificationId: kycId,
+      identityReviewedByType: 'system' as const,
+      identityRejectionReason: status === 'rejected' ? reviewNote.slice(0, 480) : '',
+      updatedAt: nowIso,
+    };
+
+    platformStore.users[uid] = {
+      ...existingUser,
+      uid,
+      ...userPatch,
+    };
+
+    const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    platformStore.auditLogs[audId] = {
+      id: audId,
+      actorId: 'kyc_auto_system',
+      actorRole: 'system',
+      action: `KYC_${status.toUpperCase()}_BY_SYSTEM`,
+      targetType: 'identity_verification',
+      targetId: kycId,
+      details: `uid=${uid} score=${aiEval.matchScore}% status=${status}`,
+      createdAt: nowIso,
+    };
+    saveStoreNow();
+
+    return res.json({
+      ok: true,
+      verification: verificationRecord,
+      userPatch,
+    });
+  });
+
+  // 0b2. Publisher / User Account Deletion Lifecycle (30-day grace period + cancel + irreversible finalization)
+  app.post('/api/account/deletion/check', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+
+    sweepExpiredAccountDeletions();
+    const uid = tokenUser.uid;
+    const storeUser = platformStore.users[uid];
+
+    if (isAccountPermanentlyDeleted(uid, tokenUser.email) || storeUser?.deletionStatus === 'deleted') {
+      const rec = finalizePermanentAccountDeletion(
+        uid,
+        tokenUser.email,
+        storeUser?.deletionReason
+      );
+      return res.json({
+        deletionStatus: 'deleted',
+        permanentlyDeleted: true,
+        deletedAt: rec?.deletedAt || storeUser?.deletedAt || new Date().toISOString(),
+        deletionReason: rec?.reason || storeUser?.deletionReason || '',
+      });
+    }
+
+    // Only query Firestore deletion tombstones when user does not already exist in memory store
+    let target = storeUser;
+    if (!storeUser && Date.now() >= firestoreQuotaBackoffUntil) {
+      const emailHash = hashAccountEmail(tokenUser.email);
+      const [fsUser, fsTombstone, fsEmailTombstone] = await Promise.all([
+        fsGetDoc('users', uid, idToken),
+        fsGetDoc('deleted_accounts', uid, idToken),
+        emailHash ? fsGetDoc('deleted_email_hashes', emailHash, idToken) : Promise.resolve(null),
+      ]);
+
+      if (fsTombstone || fsEmailTombstone || fsUser?.deletionStatus === 'deleted') {
+        const rec = finalizePermanentAccountDeletion(
+          uid,
+          tokenUser.email,
+          fsTombstone?.reason || fsUser?.deletionReason
+        );
+        return res.json({
+          deletionStatus: 'deleted',
+          permanentlyDeleted: true,
+          deletedAt: rec?.deletedAt || fsTombstone?.deletedAt || fsUser?.deletedAt || new Date().toISOString(),
+          deletionReason: rec?.reason || fsTombstone?.reason || '',
+        });
+      }
+      if (fsUser) {
+        target = fsUser;
+      }
+    }
+
+    if (
+      target?.deletionStatus === 'pending_deletion' &&
+      Number(target?.scheduledDeletionMs || 0) > 0 &&
+      Date.now() >= Number(target.scheduledDeletionMs)
+    ) {
+      const rec = finalizePermanentAccountDeletion(uid, tokenUser.email, target.deletionReason);
+      return res.json({
+        deletionStatus: 'deleted',
+        permanentlyDeleted: true,
+        deletedAt: rec?.deletedAt || new Date().toISOString(),
+        deletionReason: rec?.reason || '',
+      });
+    }
+
+    return res.json({
+      deletionStatus: target?.deletionStatus || 'none',
+      permanentlyDeleted: false,
+      deletionRequestedAt: target?.deletionRequestedAt || '',
+      scheduledDeletionAt: target?.scheduledDeletionAt || '',
+      scheduledDeletionMs: Number(target?.scheduledDeletionMs || 0),
+      deletionReason: target?.deletionReason || '',
+    });
+  });
+
+  app.post('/api/account/deletion/request', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+
+    sweepExpiredAccountDeletions();
+    const uid = tokenUser.uid;
+    if (isAccountPermanentlyDeleted(uid, tokenUser.email)) {
+      return res.status(403).json({
+        error: 'Akun ini sudah dihapus secara permanen dan tidak dapat digunakan kembali.',
+        deleted: true,
+      });
+    }
+
+    const fsUser = await fsGetDoc('users', uid, idToken);
+    const existing = { ...(platformStore.users[uid] || {}), ...(fsUser || {}) };
+    if (existing?.role === 'super_admin' || tokenUser.email === SUPER_ADMIN_EMAIL) {
+      return res.status(403).json({
+        error: 'Akun super_admin tidak dapat dihapus melalui permintaan mandiri.',
+      });
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const scheduledMs = nowMs + ACCOUNT_DELETION_GRACE_MS;
+    const scheduledIso = new Date(scheduledMs).toISOString();
+    const reason = String(req.body?.reason || 'Permintaan penghapusan akun oleh pengguna Publisher').trim().slice(0, 500);
+
+    platformStore.users[uid] = {
+      ...existing,
+      uid,
+      email: existing.email || tokenUser.email || '',
+      deletionStatus: 'pending_deletion',
+      deletionRequestedAt: nowIso,
+      scheduledDeletionAt: scheduledIso,
+      scheduledDeletionMs: scheduledMs,
+      deletionReason: reason,
+      updatedAt: nowIso,
+    };
+
+    const audId = `aud_${nowMs.toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    platformStore.auditLogs[audId] = {
+      id: audId,
+      actorId: uid,
+      actorRole: existing?.role || 'publisher',
+      action: 'ACCOUNT_DELETION_REQUESTED',
+      targetType: 'user',
+      targetId: uid,
+      details: `Jadwal penghapusan permanen 30 hari (${scheduledIso}): ${reason}`,
+      createdAt: nowIso,
+    };
+    scheduleSaveStore();
+
+    return res.json({
+      ok: true,
+      deletionStatus: 'pending_deletion',
+      deletionRequestedAt: nowIso,
+      scheduledDeletionAt: scheduledIso,
+      scheduledDeletionMs: scheduledMs,
+      deletionReason: reason,
+      graceDays: ACCOUNT_DELETION_GRACE_DAYS,
+    });
+  });
+
+  app.post('/api/account/deletion/cancel', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+
+    sweepExpiredAccountDeletions();
+    const uid = tokenUser.uid;
+    if (isAccountPermanentlyDeleted(uid, tokenUser.email)) {
+      return res.status(403).json({
+        error: 'Akun ini telah dihapus permanen karena melewati batas waktu 30 hari. Tidak dapat diaktifkan kembali.',
+        deleted: true,
+      });
+    }
+
+    const fsUser = await fsGetDoc('users', uid, idToken);
+    const existing = { ...(platformStore.users[uid] || {}), ...(fsUser || {}) };
+    if (
+      existing?.deletionStatus === 'pending_deletion' &&
+      Number(existing?.scheduledDeletionMs || 0) > 0 &&
+      Date.now() >= Number(existing.scheduledDeletionMs)
+    ) {
+      finalizePermanentAccountDeletion(uid, tokenUser.email, existing.deletionReason);
+      return res.status(403).json({
+        error: 'Masa proses penghapusan 30 hari telah selesai. Akun sudah dihapus permanen.',
+        deleted: true,
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    platformStore.users[uid] = {
+      ...existing,
+      uid,
+      deletionStatus: 'none',
+      deletionRequestedAt: '',
+      scheduledDeletionAt: '',
+      scheduledDeletionMs: 0,
+      deletionReason: '',
+      updatedAt: nowIso,
+    };
+
+    const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    platformStore.auditLogs[audId] = {
+      id: audId,
+      actorId: uid,
+      actorRole: existing?.role || 'publisher',
+      action: 'ACCOUNT_DELETION_CANCELED',
+      targetType: 'user',
+      targetId: uid,
+      details: 'Pengguna membatalkan penghapusan akun dalam masa tenggang 30 hari. Akun aktif kembali.',
+      createdAt: nowIso,
+    };
+    scheduleSaveStore();
+
+    return res.json({
+      ok: true,
+      deletionStatus: 'none',
+    });
+  });
+
+  app.post('/api/moderation/check-status', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) return res.status(401).json({ error: 'Token tidak valid.' });
+
+    sweepExpiredAccountDeletions();
+    const uid = tokenUser.uid;
+    if (isAccountPermanentlyDeleted(uid, tokenUser.email)) {
+      const rec = platformStore.deletedAccounts?.[uid];
+      return res.json({
+        status: 'active',
+        deletionStatus: 'deleted',
+        deletedAt: rec?.deletedAt || new Date().toISOString(),
+        deletionReason: rec?.reason || 'Akun telah dihapus permanen.',
+      });
+    }
+
+    const fsUser = await fsGetDoc('users', uid, idToken);
+    const storeUser = platformStore.users[uid];
+    let target = storeUser;
+    if (fsUser && (!storeUser || String(fsUser.updatedAt || '') > String(storeUser.updatedAt || ''))) {
+      target = { ...(storeUser || {}), ...fsUser };
+      platformStore.users[uid] = target;
+    }
+    if (!target) {
+      return res.json({ status: 'active', autoReactivated: false, deletionStatus: 'none' });
+    }
+
+    const nowMs = Date.now();
+    if (
+      target.deletionStatus === 'pending_deletion' &&
+      Number(target.scheduledDeletionMs || 0) > 0 &&
+      nowMs >= Number(target.scheduledDeletionMs)
+    ) {
+      const rec = finalizePermanentAccountDeletion(uid, tokenUser.email, target.deletionReason);
+      return res.json({
+        status: target.status || 'active',
+        deletionStatus: 'deleted',
+        deletedAt: rec?.deletedAt || new Date(nowMs).toISOString(),
+        deletionReason: rec?.reason || '',
+      });
+    }
+
+    let autoReactivated = false;
+    if (
+      target.status === 'suspended' &&
+      Number(target.suspendedUntilMs || 0) > 0 &&
+      nowMs >= Number(target.suspendedUntilMs)
+    ) {
+      target.status = 'active';
+      target.suspendDays = 0;
+      target.suspendedUntil = '';
+      target.suspendedUntilMs = 0;
+      target.moderationReason = '';
+      target.updatedAt = new Date(nowMs).toISOString();
+      platformStore.users[uid] = target;
+      autoReactivated = true;
+
+      const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      platformStore.auditLogs[audId] = {
+        id: audId,
+        actorId: 'auto_moderation_system',
+        actorRole: 'system',
+        action: 'AUTO_SUSPEND_EXPIRED',
+        targetType: 'user',
+        targetId: uid,
+        details: 'Masa suspend berakhir, akun diaktifkan kembali secara otomatis.',
+        createdAt: target.updatedAt,
+      };
+      scheduleSaveStore();
+    }
+
+    return res.json({
+      status: target.status || 'active',
+      autoReactivated,
+      suspendDays: target.suspendDays || 0,
+      suspendedAt: target.suspendedAt || '',
+      suspendedUntil: target.suspendedUntil || '',
+      suspendedUntilMs: target.suspendedUntilMs || 0,
+      identityVerified: Boolean(target.identityVerified),
+      identityVerificationStatus: target.identityVerificationStatus || 'unverified',
+      identityVerifiedAt: target.identityVerifiedAt || '',
+      identityVerificationId: target.identityVerificationId || '',
+      identityReviewedByType: target.identityReviewedByType || '',
+      identityRejectionReason: target.identityRejectionReason || '',
+      updatedAt: target.updatedAt || '',
+      banType: target.banType || 'temporary',
+      bannedAt: target.bannedAt || '',
+      moderationReason: target.moderationReason || '',
+      moderationSource: target.moderationSource || '',
+      violationCount: Number(target.violationCount || 0),
+      deletionStatus: target.deletionStatus || 'none',
+      deletionRequestedAt: target.deletionRequestedAt || '',
+      scheduledDeletionAt: target.scheduledDeletionAt || '',
+      scheduledDeletionMs: Number(target.scheduledDeletionMs || 0),
+      deletedAt: target.deletedAt || '',
+      deletionReason: target.deletionReason || '',
+    });
+  });
+
+  app.post('/api/moderation/report-violation', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) return res.status(401).json({ error: 'Token tidak valid.' });
+
+    const { reason, severe } = req.body || {};
+    const uid = tokenUser.uid;
+    if (!platformStore.users[uid]) {
+      const fsUser = await fsGetDoc('users', uid, idToken);
+      if (fsUser) platformStore.users[uid] = fsUser;
+    }
+
+    const updated = applyAutoModeration(
+      uid,
+      String(reason || 'Terdeteksi pelanggaran kebijakan keamanan platform.'),
+      Boolean(severe)
+    );
+
+    if (!updated) {
+      return res.json({ status: 'active', violationCount: 0 });
+    }
+    return res.json({
+      status: updated.status || 'active',
+      suspendDays: updated.suspendDays || 0,
+      suspendedAt: updated.suspendedAt || '',
+      suspendedUntil: updated.suspendedUntil || '',
+      suspendedUntilMs: updated.suspendedUntilMs || 0,
+      banType: updated.banType || 'temporary',
+      bannedAt: updated.bannedAt || '',
+      moderationReason: updated.moderationReason || '',
+      moderationSource: updated.moderationSource || 'auto_system',
+      violationCount: Number(updated.violationCount || 0),
+    });
+  });
+
+  // 0c. Full Admin Firestore Snapshot Sync -> server mirror store
+  app.post('/api/admin/sync-state', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      return res.status(403).json({ error: 'Akses ditolak. Hanya Admin dan Super Admin yang diizinkan.' });
+    }
+
+    const body = req.body || {};
+    if (Array.isArray(body.users)) upsertStoreItems(platformStore.users, body.users, 'uid');
+    if (Array.isArray(body.shortLinks)) upsertStoreItems(platformStore.shortLinks, body.shortLinks);
+    if (Array.isArray(body.directLinks)) upsertStoreItems(platformStore.directLinks, body.directLinks);
+    if (Array.isArray(body.websites)) upsertStoreItems(platformStore.websites, body.websites);
+    if (Array.isArray(body.adsenseConfigs)) upsertStoreItems(platformStore.adsenseConfigs, body.adsenseConfigs);
+    if (Array.isArray(body.campaigns)) upsertCampaignItems(body.campaigns);
+    if (Array.isArray(body.withdrawals)) {
+      const normalizedAdminWds = body.withdrawals.map((x: any) => {
+        const prev = x?.id ? platformStore.withdrawals[String(x.id)] : null;
+        const noteStr = String(x?.adminNote || '');
+        const prevReturned = Boolean(prev?.balanceReturned || prev?.status === 'refunded');
+        const looksRefunded =
+          x?.status === 'refunded' ||
+          Boolean(x?.balanceReturned) ||
+          (x?.status === 'rejected' &&
+            (prevReturned || /\[dikembalikan\]|dikembalikan ke saldo|kembalikan saldo|refund/i.test(noteStr)));
+        return {
+          ...(prev || {}),
+          ...x,
+          status: looksRefunded ? 'refunded' : x?.status || prev?.status || 'pending',
+          ...(looksRefunded ? { balanceReturned: true } : {}),
+        };
+      });
+      upsertStoreItems(platformStore.withdrawals, normalizedAdminWds);
+    }
+    if (Array.isArray(body.topups)) upsertStoreItems(platformStore.topups, body.topups);
+    if (Array.isArray(body.clicks)) upsertStoreItems(platformStore.clicks, body.clicks);
+    if (Array.isArray(body.tickets)) upsertTicketItems(body.tickets);
+    if (Array.isArray(body.auditLogs)) upsertStoreItems(platformStore.auditLogs, body.auditLogs);
+    if (Array.isArray(body.identityVerifications)) {
+      platformStore.identityVerifications = platformStore.identityVerifications || {};
+      upsertStoreItems(platformStore.identityVerifications, body.identityVerifications);
+    }
+    if (Array.isArray(body.articles)) {
+      platformStore.articles = platformStore.articles || {};
+      upsertStoreItems(platformStore.articles, body.articles);
+      cachedFsArticlesEntry = null;
+    }
+    if (Array.isArray(body.cpmRates)) {
+      upsertStoreItems(platformStore.cpmRates, body.cpmRates, 'countryCode');
+      cachedCountryRatesEntry = null;
+    }
+    if (body.settings && typeof body.settings === 'object') {
+      const prevTime = String(platformStore.settings?.updatedAt || '');
+      const nextTime = String(body.settings?.updatedAt || '');
+      if (!platformStore.settings || nextTime >= prevTime) {
+        platformStore.settings = body.settings;
+        cachedLiveSettingsEntry = null;
+      }
+    }
+
+    scheduleSaveStore();
+    return res.json({ ok: true });
+  });
+
+  app.post('/api/advertiser/seed-super-admin-campaigns', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token otentikasi diperlukan.' });
+    }
+    const mirrorUser = platformStore.users[tokenUser.uid];
+    const isSuper =
+      tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() ||
+      mirrorUser?.role === 'super_admin';
+    if (!isSuper) {
+      return res.status(403).json({ error: 'Fitur ini khusus untuk akun Super Admin.' });
+    }
+
+    const seeds = buildSuperAdmin20Campaigns(tokenUser.uid);
+    platformStore.superAdminDeletedSeedIds = [];
+    for (const seed of seeds) {
+      const prev = platformStore.campaigns[seed.id];
+      platformStore.campaigns[seed.id] = prev
+        ? {
+            ...seed,
+            ...prev,
+            advertiserId: tokenUser.uid,
+            impressions: Math.max(Number(prev.impressions || 0), Number(seed.impressions || 0)),
+            validClicks: Math.max(Number(prev.validClicks || 0), Number(seed.validClicks || 0)),
+            conversions: Math.max(Number(prev.conversions || 0), Number(seed.conversions || 0)),
+            spentBudget: Math.max(Number(prev.spentBudget || 0), Number(seed.spentBudget || 0)),
+          }
+        : {
+            ...seed,
+            advertiserId: tokenUser.uid,
+            status: 'active',
+          };
+    }
+    saveStoreNow();
+    return res.json({
+      ok: true,
+      count: seeds.length,
+      campaigns: seeds.map((s) => platformStore.campaigns[s.id] || s),
+    });
+  });
+
+  app.post('/api/advertiser/dismiss-super-admin-seed', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token otentikasi diperlukan.' });
+    }
+    const mirrorUser = platformStore.users[tokenUser.uid];
+    const isSuper =
+      tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() ||
+      mirrorUser?.role === 'super_admin';
+    if (!isSuper) {
+      return res.status(403).json({ error: 'Fitur ini khusus untuk akun Super Admin.' });
+    }
+    const campaignId = String(req.body?.campaignId || '').trim();
+    if (!campaignId) return res.status(400).json({ error: 'campaignId diperlukan.' });
+    if (platformStore.campaigns[campaignId]) {
+      delete platformStore.campaigns[campaignId];
+    }
+    const set = new Set(platformStore.superAdminDeletedSeedIds || []);
+    set.add(campaignId);
+    platformStore.superAdminDeletedSeedIds = Array.from(set);
+    scheduleSaveStore();
+    return res.json({ ok: true });
+  });
+
+  app.get('/api/admin/summary', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      return res.status(403).json({ error: 'Akses ditolak. Hanya Admin dan Super Admin yang dapat mengakses Dasbor Admin Panel.' });
+    }
+    const enrichTickets = (list: Record<string, any>[]) =>
+      list.map((t) => {
+        const msgs = Array.isArray(platformStore.liveChatMessages?.[t.id]) ? platformStore.liveChatMessages[t.id] : [];
+        const visibleMsgs = msgs.filter((m: any) => !m?.isInternalNote);
+        const lastMsg = visibleMsgs[visibleMsgs.length - 1];
+        return {
+          ...t,
+          messageCount: visibleMsgs.length,
+          lastChatMessage: lastMsg?.message || t.lastChatMessage || '',
+          lastChatRole: lastMsg?.senderRole || t.lastChatRole,
+          lastChatAt: lastMsg?.createdAt || t.lastChatAt || '',
+          hasUnreadUserReply:
+            typeof t.hasUnreadUserReply === 'boolean'
+              ? t.hasUnreadUserReply
+              : lastMsg?.senderRole === 'user',
+        };
+      });
+
+    try {
+      const authHeader = String(req.headers['authorization'] || '');
+      const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+      const [settings, rates, activeCampaigns, fsArticles, fsHelpArticles, fsTickets] = await Promise.all([
+        getLivePlatformSettings(),
+        fsListCollection('country_cpm_rates', 50),
+        fsRunQuery('ad_campaigns', 'status', 'EQUAL', 'active'),
+        fsListCollection('articles', 100).catch(() => []),
+        fsListCollection('help_articles', 100).catch(() => []),
+        fsListCollection('support_tickets', 200, bearer).catch(() => []),
+      ]);
+
+      if (settings) platformStore.settings = settings;
+      if (rates.length) upsertStoreItems(platformStore.cpmRates, rates, 'countryCode');
+      if (activeCampaigns.length) upsertStoreItems(platformStore.campaigns, activeCampaigns);
+      if (fsArticles.length) {
+        platformStore.articles = platformStore.articles || {};
+        upsertStoreItems(platformStore.articles, fsArticles);
+      }
+      if (fsHelpArticles.length) {
+        platformStore.helpArticles = platformStore.helpArticles || {};
+        upsertStoreItems(platformStore.helpArticles, fsHelpArticles);
+      }
+      if (fsTickets.length) {
+        upsertTicketItems(fsTickets);
+      }
+
+      const sortDesc = (a: any, b: any) => String(b?.createdAt || '').localeCompare(String(a?.createdAt || ''));
+
+      return res.json({
+        settings: settings || platformStore.settings || null,
+        cpmRates: rates.length ? rates : Object.values(platformStore.cpmRates),
+        users: Object.values(platformStore.users).sort(sortDesc),
+        shortLinks: Object.values(platformStore.shortLinks).sort(sortDesc),
+        directLinks: Object.values(platformStore.directLinks).sort(sortDesc),
+        websites: Object.values(platformStore.websites).sort(sortDesc),
+        adsenseConfigs: Object.values(platformStore.adsenseConfigs),
+        campaigns: Object.values(platformStore.campaigns).sort(sortDesc),
+        withdrawals: Object.values(platformStore.withdrawals).sort(sortDesc),
+        topups: Object.values(platformStore.topups).sort(sortDesc),
+        clicks: Object.values(platformStore.clicks).sort(sortDesc),
+        tickets: enrichTickets(Object.values(platformStore.tickets).sort(sortDesc)),
+        auditLogs: Object.values(platformStore.auditLogs).sort(sortDesc),
+        identityVerifications: Object.values(platformStore.identityVerifications || {}).sort(sortDesc),
+        articles: Object.values(platformStore.articles || {}).sort(sortDesc),
+        helpArticles: Object.values(platformStore.helpArticles || {}).sort(sortDesc),
+        guestLinks: Array.from(guestLinks.values()).sort(sortDesc),
+        guestLinksCount: guestLinks.size,
+      });
+    } catch {
+      const sortDesc = (a: any, b: any) => String(b?.createdAt || '').localeCompare(String(a?.createdAt || ''));
+      return res.json({
+        settings: platformStore.settings || null,
+        cpmRates: Object.values(platformStore.cpmRates),
+        users: Object.values(platformStore.users).sort(sortDesc),
+        shortLinks: Object.values(platformStore.shortLinks).sort(sortDesc),
+        directLinks: Object.values(platformStore.directLinks).sort(sortDesc),
+        websites: Object.values(platformStore.websites).sort(sortDesc),
+        adsenseConfigs: Object.values(platformStore.adsenseConfigs),
+        campaigns: Object.values(platformStore.campaigns).sort(sortDesc),
+        withdrawals: Object.values(platformStore.withdrawals).sort(sortDesc),
+        topups: Object.values(platformStore.topups).sort(sortDesc),
+        clicks: Object.values(platformStore.clicks).sort(sortDesc),
+        tickets: enrichTickets(Object.values(platformStore.tickets).sort(sortDesc)),
+        auditLogs: Object.values(platformStore.auditLogs).sort(sortDesc),
+        identityVerifications: Object.values(platformStore.identityVerifications || {}).sort(sortDesc),
+        articles: Object.values(platformStore.articles || {}).sort(sortDesc),
+        helpArticles: Object.values(platformStore.helpArticles || {}).sort(sortDesc),
+        guestLinks: Array.from(guestLinks.values()).sort(sortDesc),
+        guestLinksCount: guestLinks.size,
+      });
+    }
+  });
+
+  // 0d. Server-side Admin mutations when logged in with Admin credentials or Super Admin token
+  app.post('/api/admin/action', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid.' });
+
+    const { action, payload } = req.body || {};
+    const now = new Date().toISOString();
+    const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+
+    const logAudit = (targetType: string, targetId: string, details = '') => {
+      platformStore.auditLogs[auditId] = {
+        id: auditId,
+        actorId: actor.uid || actor.username,
+        actorRole: actor.actorRole,
+        action: String(action || 'ADMIN_ACTION').toUpperCase(),
+        targetType,
+        targetId,
+        details: String(details).slice(0, 500),
+        createdAt: now,
+      };
+    };
+
+    if (action === 'update_user' && payload?.uid && platformStore.users[payload.uid]) {
+      const existingUser = platformStore.users[payload.uid];
+      if (existingUser.deletionStatus === 'deleted' || isAccountPermanentlyDeleted(payload.uid, existingUser.email)) {
+        return res.status(403).json({
+          error: 'Akun ini telah dihapus permanen dan tidak dapat diaktifkan kembali maupun digunakan.',
+        });
+      }
+      const targetIsSuperAdmin =
+        existingUser.role === 'super_admin' || existingUser.email === SUPER_ADMIN_EMAIL;
+      const isSuperAdminAccountOwner = Boolean(actor.isSuperAdmin && actor.uid === payload.uid);
+
+      if (payload.role !== undefined && payload.role !== existingUser.role) {
+        if (targetIsSuperAdmin && !isSuperAdminAccountOwner) {
+          appendAdminLoginLog(req, {
+            username: actor.username,
+            email: actor.email,
+            role: actor.actorRole,
+            method: 'security_action',
+            status: 'blocked',
+            details: `Ditolak: Role ${actor.actorRole} mencoba mengubah role akun super_admin (${existingUser.username}) menjadi ${payload.role}.`,
+          });
+          return res.status(403).json({
+            error: 'Akun super_admin tidak dapat diubah rolenya. Hanya pemilik akun super_admin itu sendiri yang dapat mengubah role tersebut.',
+          });
+        }
+        if (payload.role === 'super_admin' && !actor.isSuperAdmin) {
+          return res.status(403).json({
+            error: 'Hanya akun super_admin yang dapat menetapkan role super_admin ke pengguna lain.',
+          });
+        }
+      }
+
+      if (targetIsSuperAdmin && !isSuperAdminAccountOwner && payload.status && payload.status !== existingUser.status) {
+        return res.status(403).json({
+          error: 'Status akun super_admin hanya dapat diubah oleh pemilik akun super_admin itu sendiri.',
+        });
+      }
+
+      const nextStatus = payload.status || existingUser.status;
+      const moderationPatch: Record<string, any> = {};
+
+      if (nextStatus === 'suspended') {
+        const rawDays = Number(payload.suspendDays ?? existingUser.suspendDays ?? 7);
+        const days = [7, 14, 30].includes(rawDays) ? rawDays : Math.min(30, Math.max(7, rawDays || 7));
+        const untilMs = Number(payload.suspendedUntilMs) || (Date.now() + days * 86400000);
+        moderationPatch.suspendDays = days;
+        moderationPatch.suspendedAt = payload.suspendedAt || existingUser.suspendedAt || now;
+        moderationPatch.suspendedUntilMs = untilMs;
+        moderationPatch.suspendedUntil = payload.suspendedUntil || new Date(untilMs).toISOString();
+        moderationPatch.banType = '';
+        moderationPatch.bannedAt = '';
+        moderationPatch.moderationReason =
+          payload.moderationReason ?? existingUser.moderationReason ?? `Akun disuspend selama ${days} hari oleh Admin.`;
+        moderationPatch.moderationSource = payload.moderationSource || 'admin';
+      } else if (nextStatus === 'banned') {
+        const bType = payload.banType === 'permanent' ? 'permanent' : 'temporary';
+        moderationPatch.banType = bType;
+        moderationPatch.bannedAt = payload.bannedAt || existingUser.bannedAt || now;
+        moderationPatch.suspendDays = 0;
+        moderationPatch.suspendedAt = '';
+        moderationPatch.suspendedUntil = '';
+        moderationPatch.suspendedUntilMs = 0;
+        moderationPatch.moderationReason =
+          payload.moderationReason ??
+          existingUser.moderationReason ??
+          (bType === 'permanent'
+            ? 'Akun dibanned permanen karena pelanggaran berat.'
+            : 'Akun dibanned sementara. Hubungi Admin untuk pengaktifan kembali.');
+        moderationPatch.moderationSource = payload.moderationSource || 'admin';
+      } else if (nextStatus === 'active') {
+        moderationPatch.suspendDays = 0;
+        moderationPatch.suspendedAt = '';
+        moderationPatch.suspendedUntil = '';
+        moderationPatch.suspendedUntilMs = 0;
+        moderationPatch.banType = '';
+        moderationPatch.bannedAt = '';
+        moderationPatch.moderationReason = '';
+        moderationPatch.moderationSource = '';
+        if (payload.violationCount !== undefined) {
+          moderationPatch.violationCount = Number(payload.violationCount) || 0;
+        }
+      }
+
+      const nextRole = payload.role || existingUser.role;
+      const badgePatch: Record<string, any> = {};
+      if (payload.identityVerified !== undefined && (nextRole === 'publisher' || nextRole === 'both')) {
+        const nextVerified = Boolean(payload.identityVerified);
+        badgePatch.identityVerified = nextVerified;
+        badgePatch.identityVerificationStatus =
+          payload.identityVerificationStatus || (nextVerified ? 'approved' : 'unverified');
+        badgePatch.identityVerifiedAt = nextVerified ? payload.identityVerifiedAt || now : '';
+        badgePatch.identityReviewedByType = 'admin';
+        badgePatch.identityRejectionReason = nextVerified
+          ? ''
+          : String(payload.identityRejectionReason ?? 'Badge verifikasi dinonaktifkan oleh Admin.');
+      }
+
+      platformStore.users[payload.uid] = {
+        ...existingUser,
+        ...(payload.role ? { role: payload.role } : {}),
+        ...(payload.adminSubRole !== undefined ? { adminSubRole: payload.adminSubRole } : {}),
+        ...(payload.status ? { status: payload.status } : {}),
+        ...moderationPatch,
+        ...badgePatch,
+        ...(payload.availableBalance !== undefined ? { availableBalance: Number(payload.availableBalance) || 0 } : {}),
+        ...(payload.advertiserBalance !== undefined ? { advertiserBalance: Number(payload.advertiserBalance) || 0 } : {}),
+        ...(payload.customCpmOverride !== undefined ? { customCpmOverride: Number(payload.customCpmOverride) || 0 } : {}),
+        updatedAt: now,
+      };
+      if (payload.advertiserBalance !== undefined) {
+        const updatedUser = platformStore.users[payload.uid];
+        const prevBal = Number(existingUser.advertiserBalance || 0);
+        const nextBal = Number(updatedUser.advertiserBalance || 0);
+        const diff = Number((nextBal - prevBal).toFixed(4));
+        if (diff <= -0.0001) {
+          appendAdvertiserActivityLog(payload.uid, {
+            type: 'balance_deduction',
+            title: 'Pemotongan Saldo Advertiser (Admin)',
+            description: `Saldo iklan dikurangi sebesar $${Math.abs(diff).toFixed(2)} menjadi $${nextBal.toFixed(2)}.`,
+            status: 'deducted',
+            amountUsd: diff,
+            balanceAfterUsd: nextBal,
+            relatedId: `adm_bal_${Date.now()}`,
+            actor: 'admin',
+          });
+        } else if (diff >= 0.0001) {
+          appendAdvertiserActivityLog(payload.uid, {
+            type: 'topup',
+            title: 'Penambahan Saldo Advertiser (Admin)',
+            description: `Saldo iklan dikreditkan sebesar +$${diff.toFixed(2)} menjadi $${nextBal.toFixed(2)}.`,
+            status: 'paid',
+            amountUsd: diff,
+            balanceAfterUsd: nextBal,
+            relatedId: `adm_topup_${Date.now()}`,
+            actor: 'admin',
+          });
+        }
+        void evaluateAdvertiserLowBalanceAlert(
+          payload.uid,
+          nextBal,
+          String(updatedUser.email || ''),
+          String(updatedUser.fullName || updatedUser.username || '')
+        ).catch(() => {});
+      }
+      logAudit(
+        'user',
+        payload.uid,
+        `role=${platformStore.users[payload.uid].role} status=${platformStore.users[payload.uid].status}${
+          nextStatus === 'suspended' ? ` (${moderationPatch.suspendDays}d)` : nextStatus === 'banned' ? ` (${moderationPatch.banType})` : ''
+        }${payload.identityVerified !== undefined ? ` badge=${Boolean(payload.identityVerified)}` : ''}`
+      );
+
+      if (
+        nextStatus === 'suspended' &&
+        (existingUser.status !== 'suspended' ||
+          existingUser.suspendDays !== moderationPatch.suspendDays ||
+          existingUser.moderationReason !== moderationPatch.moderationReason)
+      ) {
+        const targetEmail = String(platformStore.users[payload.uid].email || '').trim();
+        if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+          const contactEmail = String(platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
+          void emailService
+            .sendAccountSuspensionAlertEmail({
+              to: targetEmail,
+              fullName: String(
+                platformStore.users[payload.uid].fullName ||
+                  platformStore.users[payload.uid].username ||
+                  'Pengguna'
+              ),
+              username: String(platformStore.users[payload.uid].username || 'user'),
+              suspendDays: Number(moderationPatch.suspendDays || 7),
+              suspendedUntil: String(moderationPatch.suspendedUntil || ''),
+              reason: String(moderationPatch.moderationReason || ''),
+              contactEmail,
+            })
+            .catch(() => {});
+        }
+      }
+    } else if (action === 'toggle_user_badge' && payload?.uid && platformStore.users[payload.uid]) {
+      const existingUser = platformStore.users[payload.uid];
+      if (existingUser.role === 'admin' || existingUser.role === 'super_admin') {
+        return res.status(400).json({
+          error: 'Admin dan Super Admin otomatis memiliki Badge Terverifikasi tanpa verifikasi identitas.',
+        });
+      }
+      if (existingUser.role !== 'publisher' && existingUser.role !== 'both') {
+        return res.status(400).json({
+          error: 'Hanya Admin, Super Admin, dan Publisher (setelah verifikasi identitas) yang bisa mendapatkan Badge Verifikasi.',
+        });
+      }
+      const nextVerified = Boolean(payload.identityVerified ?? payload.verified);
+      platformStore.users[payload.uid] = {
+        ...existingUser,
+        identityVerified: nextVerified,
+        identityVerificationStatus: nextVerified ? 'approved' : 'unverified',
+        identityVerifiedAt: nextVerified ? existingUser.identityVerifiedAt || now : '',
+        identityReviewedByType: 'admin',
+        identityRejectionReason: nextVerified ? '' : String(payload.reason || payload.note || 'Badge verifikasi dicabut oleh Admin.'),
+        updatedAt: now,
+      };
+      logAudit('user', payload.uid, `badge=${nextVerified ? 'granted' : 'revoked'} by=${actor.actorRole}`);
+    } else if (action === 'update_settings' && payload && typeof payload === 'object') {
+      platformStore.settings = {
+        ...(platformStore.settings || {}),
+        ...payload,
+        id: 'public',
+        updatedAt: now,
+      };
+      cachedLiveSettingsEntry = null;
+      logAudit('admin_settings', 'public', 'Updated platform & auto-moderation settings');
+    } else if (action === 'delete_user' && payload?.uid) {
+      const existingUser = platformStore.users[payload.uid];
+      const targetIsSuperAdmin =
+        existingUser && (existingUser.role === 'super_admin' || existingUser.email === SUPER_ADMIN_EMAIL);
+      const isSuperAdminAccountOwner = Boolean(actor.isSuperAdmin && actor.uid === payload.uid);
+      if (targetIsSuperAdmin && !isSuperAdminAccountOwner) {
+        return res.status(403).json({
+          error: 'Akun super_admin tidak dapat dihapus oleh akun lain.',
+        });
+      }
+      delete platformStore.users[payload.uid];
+      logAudit('user', payload.uid, 'deleted_by_admin');
+    } else if (action === 'toggle_short_link' && payload?.id && platformStore.shortLinks[payload.id]) {
+      const cur = platformStore.shortLinks[payload.id];
+      cur.status = cur.status === 'active' ? 'blocked' : 'active';
+      cur.updatedAt = now;
+      logAudit('short_link', payload.id, cur.status);
+    } else if (action === 'delete_short_link' && payload?.id) {
+      delete platformStore.shortLinks[payload.id];
+      logAudit('short_link', payload.id, 'deleted');
+    } else if (action === 'toggle_direct_link' && payload?.id && platformStore.directLinks[payload.id]) {
+      const cur = platformStore.directLinks[payload.id];
+      cur.status = cur.status === 'active' ? 'inactive' : 'active';
+      cur.updatedAt = now;
+      logAudit('direct_link', payload.id, cur.status);
+    } else if (action === 'delete_direct_link' && payload?.id) {
+      delete platformStore.directLinks[payload.id];
+      logAudit('direct_link', payload.id, 'deleted');
+    } else if (action === 'website_status' && payload?.id) {
+      const siteId = String(payload.id);
+      const existingSite = platformStore.websites?.[siteId] || payload.website || { id: siteId };
+      const nextStatus = ['pending', 'verified', 'rejected', 'suspended'].includes(String(payload.verificationStatus))
+        ? String(payload.verificationStatus)
+        : 'pending';
+      platformStore.websites[siteId] = {
+        ...existingSite,
+        verificationStatus: nextStatus,
+        rejectionReason: payload.rejectionReason !== undefined ? String(payload.rejectionReason || '') : existingSite.rejectionReason || '',
+        updatedAt: now,
+      };
+      for (const u of Object.values(platformStore.publisherAdUnits || {}) as any[]) {
+        if (u?.websiteId === siteId) {
+          u.websiteStatus = nextStatus;
+          u.updatedAt = now;
+        }
+      }
+      logAudit('website', siteId, `status=${nextStatus}${payload.rejectionReason ? ` reason=${payload.rejectionReason}` : ''}`);
+    } else if (action === 'campaign_status' && payload?.id && platformStore.campaigns[payload.id]) {
+      const cmp = platformStore.campaigns[payload.id];
+      const prevStatus = cmp.status;
+      if (payload.status) cmp.status = payload.status;
+      if (payload.rejectionReason !== undefined) cmp.rejectionReason = String(payload.rejectionReason || '');
+      if (payload.priorityWeight !== undefined) cmp.priorityWeight = Number(payload.priorityWeight) || 1;
+      if (payload.qualityScore !== undefined) cmp.qualityScore = Number(payload.qualityScore) || 80;
+      cmp.updatedAt = now;
+      if (cmp.advertiserId && payload.status) {
+        appendAdvertiserActivityLog(String(cmp.advertiserId), {
+          type: 'campaign_status',
+          title: `Status Kampanye: ${cmp.name || payload.id}`,
+          description: `Admin mengubah status kampanye dari ${String(prevStatus || '').replace('_', ' ')} menjadi ${String(payload.status).replace('_', ' ')}.${payload.rejectionReason ? ` Alasan: ${payload.rejectionReason}` : ''}`,
+          status: String(payload.status),
+          relatedId: String(payload.id),
+          actor: 'admin',
+        });
+      }
+      logAudit('ad_campaign', payload.id, payload.status || 'updated');
+    } else if (action === 'delete_campaign' && payload?.id) {
+      const cmp = platformStore.campaigns[payload.id];
+      if (cmp?.advertiserId) {
+        appendAdvertiserActivityLog(String(cmp.advertiserId), {
+          type: 'campaign_status',
+          title: `Kampanye Dihapus: ${cmp.name || payload.id}`,
+          description: 'Kampanye iklan dihapus dari sistem oleh Admin.',
+          status: 'deleted',
+          relatedId: String(payload.id),
+          actor: 'admin',
+        });
+      }
+      delete platformStore.campaigns[payload.id];
+      logAudit('ad_campaign', payload.id, 'deleted');
+    } else if ((action === 'kyc_approve' || action === 'kyc_reject') && payload?.id) {
+      platformStore.identityVerifications = platformStore.identityVerifications || {};
+      const rec = platformStore.identityVerifications[payload.id] || payload.verification;
+      if (!rec) {
+        return res.status(404).json({ error: 'Permintaan verifikasi identitas tidak ditemukan.' });
+      }
+      const nextStatus = action === 'kyc_approve' ? 'approved' : 'rejected';
+      const defaultNote =
+        nextStatus === 'approved'
+          ? 'Disetujui oleh Admin Panel. Badge Terverifikasi & akses penarikan pembayaran diaktifkan.'
+          : 'Ditolak oleh Admin Panel. Silakan ulangi foto KTP & verifikasi wajah yang jelas.';
+      const note = String(payload.note || defaultNote).trim().slice(0, 580);
+      platformStore.identityVerifications[payload.id] = {
+        ...rec,
+        status: nextStatus,
+        reviewedByType: 'admin',
+        reviewedById: actor.uid || actor.username,
+        reviewNote: note,
+        updatedAt: now,
+      };
+      if (rec.userId && platformStore.users[rec.userId]) {
+        platformStore.users[rec.userId] = {
+          ...platformStore.users[rec.userId],
+          identityVerified: nextStatus === 'approved',
+          identityVerificationStatus: nextStatus,
+          identityVerifiedAt: nextStatus === 'approved' ? now : '',
+          identityVerificationId: rec.id,
+          identityReviewedByType: 'admin',
+          identityRejectionReason: nextStatus === 'rejected' ? note : '',
+          updatedAt: now,
+        };
+      }
+      logAudit('identity_verification', payload.id, `decision=${nextStatus} by=admin note=${note}`);
+    } else if (action === 'upsert_article' && payload?.id) {
+      platformStore.articles = platformStore.articles || {};
+      platformStore.articles[payload.id] = {
+        ...payload,
+        updatedAt: payload.updatedAt || now,
+      };
+      logAudit('article', payload.id, `${payload.category || 'Berita'}: ${String(payload.title || '').slice(0, 80)}`);
+    } else if (action === 'delete_article' && payload?.id) {
+      platformStore.articles = platformStore.articles || {};
+      delete platformStore.articles[payload.id];
+      logAudit('article', payload.id, 'deleted');
+    } else if (action === 'seed_articles' && Array.isArray(payload?.articles)) {
+      platformStore.articles = platformStore.articles || {};
+      upsertStoreItems(platformStore.articles, payload.articles);
+      logAudit('article', 'batch_seed', `count=${payload.articles.length}`);
+    } else if (action === 'upsert_help_article' && payload?.article?.id) {
+      const art = payload.article;
+      platformStore.helpArticles = platformStore.helpArticles || {};
+      platformStore.helpArticles[art.id] = {
+        ...art,
+        updatedAt: art.updatedAt || now,
+      };
+      logAudit('help_article', art.id, `${art.category || 'Tutorial'}: ${String(art.title || '').slice(0, 80)}`);
+    } else if (action === 'delete_help_article' && payload?.id) {
+      platformStore.helpArticles = platformStore.helpArticles || {};
+      delete platformStore.helpArticles[payload.id];
+      logAudit('help_article', payload.id, 'deleted');
+    } else if (action === 'seed_help_articles' && Array.isArray(payload?.articles)) {
+      platformStore.helpArticles = platformStore.helpArticles || {};
+      upsertStoreItems(platformStore.helpArticles, payload.articles);
+      logAudit('help_article', 'batch_seed', `count=${payload.articles.length}`);
+    } else if (action === 'withdrawal_status' && payload?.id) {
+      platformStore.withdrawals = platformStore.withdrawals || {};
+      const existingWd = platformStore.withdrawals[payload.id] || payload.withdrawal;
+      if (!existingWd) {
+        return res.status(404).json({ error: 'Data penarikan dana tidak ditemukan.' });
+      }
+      const nextStatus = String(payload.status || existingWd.status || 'pending');
+      const allowedStatuses = ['pending', 'approved', 'paid', 'rejected', 'refunded'];
+      if (!allowedStatuses.includes(nextStatus)) {
+        return res.status(400).json({ error: 'Status penarikan tidak valid.' });
+      }
+      const prevStatus = String(existingWd.status || 'pending');
+      const balanceReturned =
+        nextStatus === 'refunded' ? true : Boolean(payload.balanceReturned);
+      const updatedWd = {
+        ...existingWd,
+        ...(payload.withdrawal && typeof payload.withdrawal === 'object' ? payload.withdrawal : {}),
+        id: String(payload.id),
+        status: nextStatus,
+        ...(payload.receiptUrl !== undefined ? { receiptUrl: String(payload.receiptUrl || '').trim().slice(0, 1024) } : {}),
+        ...(payload.adminNote !== undefined ? { adminNote: String(payload.adminNote || '').trim().slice(0, 500) } : {}),
+        balanceReturned,
+        processedBy: actor.actorRole,
+        updatedAt: now,
+      };
+      platformStore.withdrawals[payload.id] = updatedWd;
+
+      const targetUid = String(updatedWd.userId || '');
+      if (targetUid && platformStore.users[targetUid] && payload.adjustUserBalance !== false) {
+        const targetUser = platformStore.users[targetUid];
+        const wdAmount = Number(updatedWd.amount || 0);
+        if (prevStatus !== 'paid' && prevStatus !== 'rejected' && prevStatus !== 'refunded') {
+          if (nextStatus === 'paid') {
+            targetUser.pendingBalance = Math.max(0, Number(((targetUser.pendingBalance || 0) - wdAmount).toFixed(6)));
+            targetUser.totalPaid = Number(((targetUser.totalPaid || 0) + wdAmount).toFixed(6));
+            targetUser.updatedAt = now;
+          } else if (nextStatus === 'refunded' || (nextStatus === 'rejected' && balanceReturned)) {
+            targetUser.pendingBalance = Math.max(0, Number(((targetUser.pendingBalance || 0) - wdAmount).toFixed(6)));
+            targetUser.availableBalance = Number(((targetUser.availableBalance || 0) + wdAmount).toFixed(6));
+            targetUser.updatedAt = now;
+          } else if (nextStatus === 'rejected') {
+            targetUser.pendingBalance = Math.max(0, Number(((targetUser.pendingBalance || 0) - wdAmount).toFixed(6)));
+            targetUser.updatedAt = now;
+          }
+        }
+      }
+
+      logAudit(
+        'withdrawal',
+        String(payload.id),
+        `status=${nextStatus}${balanceReturned ? ' (saldo_dikembalikan)' : ''} amount=$${Number(updatedWd.amount || 0).toFixed(2)}`
+      );
+    } else {
+      return res.status(400).json({ error: 'Aksi atau target data tidak ditemukan.' });
+    }
+
+    saveStoreNow();
+    return res.json({ ok: true });
+  });
+
+  // 1. Public Platform Stats & CPM Rates
+  app.get('/api/public/stats', async (_req: Request, res: Response) => {
+    try {
+      const [settings, rates] = await Promise.all([
+        getLivePlatformSettings(),
+        getCachedCountryCpmRates(),
+      ]);
+      const usersList = Object.values(platformStore.users || {});
+      const shortList = Object.values(platformStore.shortLinks || {});
+      const directList = Object.values(platformStore.directLinks || {});
+      const guestList = Array.from(guestLinks.values());
+      const clicksList = Object.values(platformStore.clicks || {});
+      const adUnitsList = Object.values(
+        ((platformStore as Record<string, any>).publisherAdUnits ||
+          (platformStore as Record<string, any>).adUnits ||
+          {}) as Record<string, { impressions?: number }>
+      );
+
+      const shortDirectClicks =
+        shortList.reduce((sum, l) => sum + Number(l?.totalClicks || 0), 0) +
+        directList.reduce((sum, d) => sum + Number(d?.totalClicks || 0), 0) +
+        guestList.reduce((sum, g) => sum + Number(g?.clicks || 0), 0);
+      const totalClicks = Math.max(clicksList.length, shortDirectClicks);
+      const totalAdImpressions = adUnitsList.reduce((sum, u) => sum + Number(u?.impressions || 0), 0);
+      const totalUsers = usersList.length;
+
+      const countrySet = new Set<string>();
+      for (const r of rates) {
+        if (r?.countryCode && String(r.countryCode).toUpperCase() !== 'OTHER') {
+          countrySet.add(String(r.countryCode).toUpperCase());
+        }
+      }
+      for (const c of clicksList) {
+        if (c?.country) countrySet.add(String(c.country).toUpperCase());
+      }
+      const totalCountries = countrySet.size;
+      const totalEarningsUsd = usersList.reduce((sum, u) => sum + Number(u?.totalEarnings || 0), 0);
+
+      res.json({
+        settings: settings || null,
+        cpmRates: rates,
+        guestLinksCount: guestLinks.size,
+        stats: {
+          totalClicks,
+          totalAdImpressions,
+          totalUsers,
+          totalCountries,
+          totalEarningsUsd: Number(totalEarningsUsd.toFixed(4)),
+        },
+      });
+    } catch {
+      res.json({
+        settings: platformStore.settings || null,
+        cpmRates: [],
+        guestLinksCount: guestLinks.size,
+        stats: {
+          totalClicks: 0,
+          totalAdImpressions: 0,
+          totalUsers: 0,
+          totalCountries: 0,
+          totalEarningsUsd: 0,
+        },
+      });
+    }
+  });
+
+  app.get('/api/public/articles', async (req: Request, res: Response) => {
+    try {
+      const includeDrafts = String(req.query.all || '') === '1';
+      const items = await getPublishedArticlesList(includeDrafts);
+      res.json({ items });
+    } catch {
+      res.json({ items: [] });
+    }
+  });
+
+  app.get('/api/public/help-articles', async (req: Request, res: Response) => {
+    try {
+      const includeDrafts = String(req.query.all || '') === '1';
+      const items = await getPublishedHelpArticlesList(includeDrafts);
+      res.json({ items });
+    } catch {
+      res.json({ items: [] });
+    }
+  });
+
+  const serverTranslateCache = new Map<string, string>();
+  const ENGLISH_TECH_PHRASE_RE = /^(Create |My |Direct |Website |AdSense |Payment |Withdraw |Referral |API |Profile |Support |Advertising |Total |Valid |Invalid |Effective |Active |Pending |Available |Shorten |Get Started|Login |Register |Banner |Native |Text |Display |Interstitial |Video |Sponsored )/i;
+
+  async function translateSingleViaMyMemory(text: string, targetLang: string): Promise<string> {
+    const cacheKey = `${targetLang}::${text}`;
+    const cached = serverTranslateCache.get(cacheKey);
+    if (cached) return cached;
+
+    const mappedTarget = targetLang === 'jv' ? 'jw' : targetLang;
+    const primarySource = ENGLISH_TECH_PHRASE_RE.test(text) && mappedTarget !== 'en' ? 'en' : 'id';
+
+    const tryTranslate = async (sl: string): Promise<string | null> => {
+      if (sl === mappedTarget) return text;
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 3500);
+        const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(`${sl}|${mappedTarget}`)}`;
+        const resp = await fetch(url, { signal: controller.signal });
+        clearTimeout(timer);
+        if (!resp.ok) return null;
+        const json: any = await resp.json();
+        const out = typeof json?.responseData?.translatedText === 'string'
+          ? json.responseData.translatedText.trim()
+          : '';
+        if (!out || out.toUpperCase().includes('MYMEMORY WARNING')) return null;
+        return out;
+      } catch {
+        return null;
+      }
+    };
+
+    let result = await tryTranslate(primarySource);
+    if ((!result || result.toLowerCase() === text.toLowerCase()) && primarySource === 'id' && mappedTarget !== 'en') {
+      const fallbackEn = await tryTranslate('en');
+      if (fallbackEn && fallbackEn.toLowerCase() !== text.toLowerCase()) {
+        result = fallbackEn;
+      }
+    }
+
+    const finalText = result || text;
+    if (serverTranslateCache.size > 6000) {
+      serverTranslateCache.clear();
+    }
+    if (finalText && finalText !== text) {
+      serverTranslateCache.set(cacheKey, finalText);
+    }
+    return finalText;
+  }
+
+  app.post('/api/public/translate', async (req: Request, res: Response) => {
+    try {
+      const targetLangRaw = String(req.body?.targetLang || '').trim();
+      if (!/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(targetLangRaw) || targetLangRaw === 'id') {
+        return res.json({ translations: {} });
+      }
+      const rawTexts: unknown[] = Array.isArray(req.body?.texts) ? req.body.texts : [];
+      const uniqueTexts = Array.from(
+        new Set(
+          rawTexts
+            .filter((t): t is string => typeof t === 'string')
+            .map((t) => t.trim())
+            .filter((t) => t.length >= 2 && t.length <= 600)
+        )
+      ).slice(0, 35);
+
+      if (uniqueTexts.length === 0) {
+        return res.json({ translations: {} });
+      }
+
+      const translations: Record<string, string> = {};
+      const CONCURRENCY = 6;
+      for (let i = 0; i < uniqueTexts.length; i += CONCURRENCY) {
+        const chunk = uniqueTexts.slice(i, i + CONCURRENCY);
+        const results = await Promise.all(
+          chunk.map(async (txt) => ({ txt, out: await translateSingleViaMyMemory(txt, targetLangRaw) }))
+        );
+        for (const item of results) {
+          if (item.out) translations[item.txt] = item.out;
+        }
+      }
+
+      res.json({ translations });
+    } catch {
+      res.json({ translations: {} });
+    }
+  });
+
+  // 2. Guest Quick Shorten on Landing Page (Real working short URL!)
+  app.post('/api/public/shorten', async (req: Request, res: Response) => {
+    try {
+      const { url, customAlias, mode } = req.body || {};
+      if (!url || typeof url !== 'string') {
+        return res.status(400).json({ error: 'URL tujuan wajib diisi.' });
+      }
+      const normalized = /^https?:\/\//i.test(url.trim()) ? url.trim() : `https://${url.trim()}`;
+      const settings = await fsGetDoc('admin_settings', 'public');
+      const safety = isUrlSafe(normalized, settings?.blockedDomains || '');
+      if (!safety.safe) {
+        return res.status(400).json({ error: safety.reason || 'URL ditolak oleh sistem keamanan.' });
+      }
+
+      const slug = customAlias
+        ? String(customAlias).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)
+        : generateSlug(6);
+
+      if (!slug || RESERVED_PREFIXES.has(slug.toLowerCase())) {
+        return res.status(400).json({ error: 'Alias tidak valid atau dicadangkan oleh sistem.' });
+      }
+
+      const existingFs = await fsGetDoc('public_links', slug);
+      if (existingFs || guestLinks.has(slug)) {
+        return res.status(409).json({ error: `Alias "${slug}" sudah digunakan. Pilih alias lain.` });
+      }
+
+      const redirectMode: 'direct' | 'monetized' = mode === 'monetized' ? 'monetized' : 'direct';
+      const guestEntry: GuestLink = {
+        slug,
+        originalUrl: normalized,
+        redirectMode,
+        clicks: 0,
+        createdAt: new Date().toISOString(),
+      };
+      guestLinks.set(slug, guestEntry);
+      platformStore.guestLinks[slug] = guestEntry;
+      scheduleSaveStore();
+
+      res.json({
+        slug,
+        originalUrl: normalized,
+        redirectMode,
+        shortPath: `/${slug}`,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Gagal memperpendek URL.' });
+    }
+  });
+
+  // 3. Resolve Short Link Metadata for /go/:slug interstitial
+  app.get('/api/public/resolve/:slug', async (req: Request, res: Response) => {
+    try {
+      const settings = await getLivePlatformSettings();
+      if (settings?.maintenanceMode) {
+        return res.status(503).json({
+          found: false,
+          maintenanceMode: true,
+          maintenanceMessage: settings.maintenanceMessage || 'Situs sedang dalam perbaikan terjadwal.',
+          maintenanceEndsAt: settings.maintenanceEndsAt || '',
+          error: settings.maintenanceMessage || 'Situs sedang dalam perbaikan (Maintenance Mode).',
+        });
+      }
+
+      const visitorCountry = detectCountry(req);
+      const blockedSet = await getUserBlockedCampaignSet(req);
+      const slug = String(req.params.slug || '');
+      const guest = guestLinks.get(slug);
+      if (guest) {
+        const [ads, articles] = await Promise.all([
+          getActiveAdsList(visitorCountry, blockedSet),
+          getPublishedArticlesList(false),
+        ]);
+        return res.json({
+          found: true,
+          isGuest: true,
+          slug: guest.slug,
+          title: 'Shortlinku Guest Redirect',
+          redirectMode: guest.redirectMode,
+          hasPassword: false,
+          status: 'active',
+          ads,
+          blockedCampaignIds: Array.from(blockedSet),
+          articles,
+        });
+      }
+
+      const pubLink = await fsGetDoc('public_links', slug);
+      if (!pubLink) {
+        return res.status(404).json({ found: false, error: 'Short link tidak ditemukan.' });
+      }
+      if (pubLink.status !== 'active') {
+        return res.status(403).json({ found: true, status: pubLink.status, error: 'Tautan ini sedang dinonaktifkan atau diblokir.' });
+      }
+      if (pubLink.expiresAt && new Date(pubLink.expiresAt).getTime() < Date.now()) {
+        return res.status(410).json({ found: true, status: 'expired', error: 'Tautan ini telah kedaluwarsa.' });
+      }
+
+      const [ads, articles] = await Promise.all([
+        getActiveAdsList(visitorCountry, blockedSet),
+        getPublishedArticlesList(false),
+      ]);
+      res.json({
+        found: true,
+        isGuest: false,
+        slug: pubLink.slug,
+        title: pubLink.title || 'Shortlinku Monetized Redirect',
+        redirectMode: pubLink.redirectMode,
+        hasPassword: Boolean(pubLink.hasPassword),
+        status: pubLink.status,
+        ads,
+        blockedCampaignIds: Array.from(blockedSet),
+        articles,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Gagal memuat informasi tautan.' });
+    }
+  });
+
+  // 4. Verify Password for Password-Protected Links
+  app.post('/api/public/verify-password/:slug', async (req: Request, res: Response) => {
+    try {
+      const slug = String(req.params.slug || '');
+      const { password } = req.body || {};
+      const pubLink = await fsGetDoc('public_links', slug);
+      if (!pubLink) return res.status(404).json({ error: 'Link tidak ditemukan.' });
+      if (!pubLink.hasPassword || !pubLink.passwordHash) {
+        return res.json({ verified: true, token: 'no-pw' });
+      }
+      const match = bcrypt.compareSync(String(password || ''), pubLink.passwordHash);
+      if (!match) {
+        return res.status(401).json({ verified: false, error: 'Kata sandi tautan salah.' });
+      }
+      const token = crypto.randomBytes(16).toString('hex');
+      unlockTokens.set(token, { slug, expiresAt: Date.now() + 5 * 60 * 1000 });
+      res.json({ verified: true, token });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Gagal memverifikasi kata sandi.' });
+    }
+  });
+
+  // 5. Complete Monetized Visit & Record Valid Click
+  app.post('/api/public/complete-visit/:slug', async (req: Request, res: Response) => {
+    try {
+      const settings = await getLivePlatformSettings();
+      if (settings?.maintenanceMode) {
+        return res.status(503).json({
+          maintenanceMode: true,
+          error: settings.maintenanceMessage || 'Redirect sementara ditutup selama Maintenance Mode berlangsung.',
+        });
+      }
+
+      const slug = String(req.params.slug || '');
+      const { unlockToken, originalReferrer } = req.body || {};
+
+      const guest = guestLinks.get(slug);
+      if (guest) {
+        guest.clicks += 1;
+        platformStore.guestLinks[slug] = guest;
+        const gVisitor = analyzeVisitor(req, `guest_${slug}`, originalReferrer);
+        const gClickId = `clk_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+        platformStore.clicks[gClickId] = {
+          id: gClickId,
+          linkId: `guest_${slug}`,
+          linkType: 'short',
+          ownerId: 'guest',
+          ipHash: gVisitor.ipHash,
+          country: gVisitor.country,
+          device: gVisitor.device,
+          browser: gVisitor.browser,
+          os: gVisitor.os,
+          referrer: gVisitor.referrer,
+          isValid: gVisitor.isValid,
+          isBot: gVisitor.isBot,
+          fraudReason: gVisitor.fraudReason,
+          cpmRate: 0,
+          earnedAmount: 0,
+          credited: true,
+          createdAt: new Date().toISOString(),
+        };
+        scheduleSaveStore();
+        return res.json({ destinationUrl: guest.originalUrl, isValid: true, earnedAmount: 0 });
+      }
+
+      const pubLink = await fsGetDoc('public_links', slug);
+      if (!pubLink || pubLink.status !== 'active') {
+        return res.status(404).json({ error: 'Tautan tidak aktif atau tidak ditemukan.' });
+      }
+
+      if (pubLink.hasPassword) {
+        const entry = unlockToken ? unlockTokens.get(String(unlockToken)) : null;
+        if (!entry || entry.slug !== slug || entry.expiresAt < Date.now()) {
+          return res.status(403).json({ error: 'Verifikasi kata sandi diperlukan terlebih dahulu.' });
+        }
+        unlockTokens.delete(String(unlockToken));
+      }
+
+      const safety = isUrlSafe(pubLink.originalUrl, settings?.blockedDomains || '');
+      if (!safety.safe) {
+        return res.status(403).json({ error: safety.reason || 'Tujuan tautan diblokir demi keamanan.' });
+      }
+
+      const visitor = analyzeVisitor(req, pubLink.linkId, originalReferrer);
+      const revShare = Number(settings?.publisherRevenueSharePct || 70);
+      const { cpmRate, earnedAmount } = await computeEarnedAmount(visitor.country, visitor.device, visitor.isValid, revShare);
+
+      await recordClickToFirestore({
+        linkId: pubLink.linkId,
+        linkType: 'short',
+        ownerId: pubLink.userId,
+        visitor,
+        cpmRate,
+        earnedAmount,
+      });
+
+      const destinationUrl = resolveSmartDestination(pubLink, visitor.country, visitor.device);
+      res.json({ destinationUrl, isValid: visitor.isValid, earnedAmount });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Gagal menyelesaikan redirect.' });
+    }
+  });
+
+  // 6. Direct Link Interstitial Resolve & Complete
+  app.get('/api/public/resolve-direct/:code', async (req: Request, res: Response) => {
+    try {
+      const settings = await getLivePlatformSettings();
+      if (settings?.maintenanceMode) {
+        return res.status(503).json({
+          found: false,
+          maintenanceMode: true,
+          maintenanceMessage: settings.maintenanceMessage || 'Situs sedang dalam perbaikan terjadwal.',
+          maintenanceEndsAt: settings.maintenanceEndsAt || '',
+          error: settings.maintenanceMessage || 'Situs sedang dalam perbaikan (Maintenance Mode).',
+        });
+      }
+
+      const code = String(req.params.code || '');
+      const pubDirect = await fsGetDoc('public_direct', code);
+      if (!pubDirect) return res.status(404).json({ found: false, error: 'Direct link tidak ditemukan.' });
+      if (pubDirect.status !== 'active') return res.status(403).json({ found: true, status: pubDirect.status, error: 'Direct link tidak aktif.' });
+      if (pubDirect.expiresAt && new Date(pubDirect.expiresAt).getTime() < Date.now()) {
+        return res.status(410).json({ found: true, status: 'expired', error: 'Direct link telah kedaluwarsa.' });
+      }
+      const visitorCountry = detectCountry(req);
+      const blockedSet = await getUserBlockedCampaignSet(req);
+      const [ads, articles] = await Promise.all([
+        getActiveAdsList(visitorCountry, blockedSet),
+        getPublishedArticlesList(false),
+      ]);
+      res.json({
+        found: true,
+        code: pubDirect.code,
+        websiteName: pubDirect.websiteName,
+        mode: pubDirect.mode,
+        status: pubDirect.status,
+        ads,
+        blockedCampaignIds: Array.from(blockedSet),
+        articles,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/public/complete-direct/:code', async (req: Request, res: Response) => {
+    try {
+      const settings = await getLivePlatformSettings();
+      if (settings?.maintenanceMode) {
+        return res.status(503).json({
+          maintenanceMode: true,
+          error: settings.maintenanceMessage || 'Redirect sementara ditutup selama Maintenance Mode berlangsung.',
+        });
+      }
+
+      const code = String(req.params.code || '');
+      const pubDirect = await fsGetDoc('public_direct', code);
+      if (!pubDirect || pubDirect.status !== 'active') {
+        return res.status(404).json({ error: 'Direct link tidak aktif atau tidak ditemukan.' });
+      }
+      const safety = isUrlSafe(pubDirect.destinationUrl, settings?.blockedDomains || '');
+      if (!safety.safe) {
+        return res.status(403).json({ error: safety.reason || 'Tujuan tautan diblokir.' });
+      }
+
+      const visitor = analyzeVisitor(req, pubDirect.directId, req.body?.originalReferrer);
+      const revShare = Number(settings?.publisherRevenueSharePct || 70);
+      const { cpmRate, earnedAmount } = await computeEarnedAmount(visitor.country, visitor.device, visitor.isValid, revShare);
+
+      await recordClickToFirestore({
+        linkId: pubDirect.directId,
+        linkType: 'direct',
+        ownerId: pubDirect.userId,
+        visitor,
+        cpmRate,
+        earnedAmount,
+      });
+
+      res.json({ destinationUrl: pubDirect.destinationUrl, isValid: visitor.isValid, earnedAmount });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // 7. Real Website Ownership Verification Endpoint (HTML Meta Tag & DNS TXT via Google DoH)
+  app.post('/api/websites/verify', async (req: Request, res: Response) => {
+    try {
+      const { url, domain, verificationMethod, verificationToken } = req.body || {};
+      if (!url || !domain || !verificationToken) {
+        return res.status(400).json({ verified: false, detail: 'Parameter verifikasi tidak lengkap.' });
+      }
+
+      if (verificationMethod === 'dns') {
+        const dnsResp = await fetch(`https://dns.google/resolve?name=${encodeURIComponent(domain)}&type=TXT`, {
+          signal: AbortSignal.timeout(6000),
+        });
+        const dnsJson: any = await dnsResp.json();
+        const answers = (dnsJson.Answer || []).map((a: any) => String(a.data || ''));
+        const matched = answers.some((txt: string) => txt.includes(verificationToken));
+        return res.json({
+          verified: matched,
+          method: 'dns',
+          detail: matched
+            ? 'TXT record DNS ditemukan dan cocok dengan token verifikasi.'
+            : `TXT record "${verificationToken}" belum ditemukan di DNS ${domain}. Pastikan propagasi DNS selesai atau gunakan Meta Tag.`,
+        });
+      }
+
+      if (verificationMethod === 'html_file') {
+        const baseOrigin = new URL(/^https?:\/\//i.test(url) ? url : `https://${url}`).origin;
+        const verifyFileUrl = `${baseOrigin}/shortlinku-verify-${verificationToken}.html`;
+        const fileResp = await fetch(verifyFileUrl, {
+          headers: { 'User-Agent': 'ShortlinkuVerifier/1.0' },
+          signal: AbortSignal.timeout(6000),
+        });
+        if (!fileResp.ok) {
+          return res.json({
+            verified: false,
+            method: 'html_file',
+            detail: `File verifikasi ${verifyFileUrl} tidak dapat diakses (HTTP ${fileResp.status}). Pastikan file diunggah ke direktori root domain Anda.`,
+          });
+        }
+        const fileBody = await fileResp.text();
+        const matched = fileBody.includes(verificationToken);
+        return res.json({
+          verified: matched,
+          method: 'html_file',
+          detail: matched
+            ? 'File verifikasi HTML ditemukan dan token kepemilikan cocok.'
+            : `File ditemukan tetapi token "${verificationToken}" tidak cocok di dalam konten file.`,
+        });
+      }
+
+      // Meta tag or JS snippet verification via live HTTP fetch
+      const siteResp = await fetch(url, {
+        headers: { 'User-Agent': 'ShortlinkuVerifier/1.0' },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!siteResp.ok) {
+        return res.json({
+          verified: false,
+          method: verificationMethod,
+          detail: `Gagal mengakses ${url} (HTTP ${siteResp.status}).`,
+        });
+      }
+      const html = await siteResp.text();
+      const matched = html.includes(verificationToken);
+      return res.json({
+        verified: matched,
+        method: verificationMethod,
+        detail: matched
+          ? 'Token verifikasi Shortlinku ditemukan pada halaman website Anda.'
+          : `Token "${verificationToken}" belum ditemukan di HTML ${url}.`,
+      });
+    } catch (err: any) {
+      res.json({
+        verified: false,
+        detail: `Tidak dapat menghubungi domain target: ${err.message || 'Timeout'}. Admin juga dapat memverifikasi secara manual.`,
+      });
+    }
+  });
+
+  // 7b. Advertiser Top-Up Payment Session Generator (Midtrans, Xendit, Bank Transfer, PayPal)
+  app.post('/api/topup/checkout', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const uid = await verifyFirebaseIdToken(idToken);
+    if (!uid) {
+      return res.status(401).json({ error: 'Autentikasi pengguna tidak valid. Silakan masuk ulang.' });
+    }
+
+    const { orderId, amountIdr, amountUsd, method, channel, email, fullName } = req.body || {};
+    const numIdr = Math.round(Number(amountIdr || 0));
+    if (!Number.isFinite(numIdr) || numIdr < 50000) {
+      return res.status(400).json({ error: 'Nominal top up minimal adalah Rp 50.000.' });
+    }
+    if (!['midtrans', 'xendit', 'bank_transfer', 'paypal'].includes(String(method))) {
+      return res.status(400).json({ error: 'Metode pembayaran tidak valid.' });
+    }
+
+    const cleanOrderId = String(orderId || `top_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`);
+    const integ = ensureIntegrationsStore();
+    const liveSettings = await getLivePlatformSettings();
+
+    if (method === 'midtrans') {
+      if (!integ.paymentGateways.midtrans.enabled || liveSettings?.midtransEnabled === false) {
+        return res.status(400).json({ error: 'Metode pembayaran Midtrans saat ini dinonaktifkan oleh Admin.' });
+      }
+      const adminServerKey = integ.paymentGateways.midtrans.serverKey;
+      const effectiveServerKey = !isPlaceholderPaymentKey(adminServerKey)
+        ? adminServerKey
+        : String(process.env.MIDTRANS_SERVER_KEY || '').trim();
+      if (effectiveServerKey && !isPlaceholderPaymentKey(effectiveServerKey)) {
+        try {
+          const isSandbox =
+            integ.paymentGateways.midtrans.environment === 'sandbox' || effectiveServerKey.startsWith('SB-');
+          const snapUrl = isSandbox
+            ? 'https://app.sandbox.midtrans.com/snap/v1/transactions'
+            : 'https://app.midtrans.com/snap/v1/transactions';
+          const authB64 = Buffer.from(`${effectiveServerKey}:`).toString('base64');
+          const snapResp = await fetch(snapUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Basic ${authB64}`,
+            },
+            body: JSON.stringify({
+              transaction_details: { order_id: cleanOrderId, gross_amount: numIdr },
+              customer_details: { first_name: String(fullName || 'Advertiser'), email: String(email || '') },
+            }),
+          });
+          const snapJson: any = await snapResp.json();
+          if (snapResp.ok && snapJson.redirect_url) {
+            return res.json({
+              mode: 'gateway_live',
+              orderId: cleanOrderId,
+              paymentCode: snapJson.redirect_url,
+              redirectUrl: snapJson.redirect_url,
+            });
+          }
+        } catch {
+          // Fallback cleanly to deterministic payment code
+        }
+      }
+    }
+
+    if (method === 'xendit') {
+      if (!integ.paymentGateways.xendit.enabled || liveSettings?.xenditEnabled === false) {
+        return res.status(400).json({ error: 'Metode pembayaran Xendit saat ini dinonaktifkan oleh Admin.' });
+      }
+      const adminSecretKey = integ.paymentGateways.xendit.secretKey;
+      const effectiveSecretKey = !isPlaceholderPaymentKey(adminSecretKey)
+        ? adminSecretKey
+        : String(process.env.XENDIT_SECRET_KEY || '').trim();
+      if (effectiveSecretKey && !isPlaceholderPaymentKey(effectiveSecretKey)) {
+        try {
+          const xenditAuth = Buffer.from(`${effectiveSecretKey}:`).toString('base64');
+          const xResp = await fetch('https://api.xendit.co/v2/invoices', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Basic ${xenditAuth}`,
+            },
+            body: JSON.stringify({
+              external_id: cleanOrderId,
+              amount: numIdr,
+              payer_email: String(email || 'advertiser@shortlinku.app'),
+              description: `Top Up Saldo Advertiser Shortlinku (${cleanOrderId})`,
+              currency: 'IDR',
+            }),
+          });
+          const xJson: any = await xResp.json();
+          if (xResp.ok && xJson.invoice_url) {
+            return res.json({
+              mode: 'gateway_live',
+              orderId: cleanOrderId,
+              paymentCode: xJson.invoice_url,
+              redirectUrl: xJson.invoice_url,
+            });
+          }
+        } catch {
+          // Fallback cleanly
+        }
+      }
+    }
+
+    if (method === 'paypal') {
+      if (!integ.paymentGateways.paypal.enabled || liveSettings?.paypalEnabled === false) {
+        return res.status(400).json({ error: 'Metode pembayaran PayPal saat ini dinonaktifkan oleh Admin.' });
+      }
+      const ppClientId = !isPlaceholderPaymentKey(integ.paymentGateways.paypal.clientId)
+        ? integ.paymentGateways.paypal.clientId
+        : String(process.env.PAYPAL_CLIENT_ID || '').trim();
+      const ppClientSecret = !isPlaceholderPaymentKey(integ.paymentGateways.paypal.clientSecret)
+        ? integ.paymentGateways.paypal.clientSecret
+        : String(process.env.PAYPAL_CLIENT_SECRET || '').trim();
+      if (
+        ppClientId &&
+        ppClientSecret &&
+        !isPlaceholderPaymentKey(ppClientId) &&
+        !isPlaceholderPaymentKey(ppClientSecret)
+      ) {
+        try {
+          const paypalBase =
+            integ.paymentGateways.paypal.environment === 'live'
+              ? 'https://api-m.paypal.com'
+              : 'https://api-m.sandbox.paypal.com';
+          const ppAuth = Buffer.from(`${ppClientId}:${ppClientSecret}`).toString('base64');
+          const tokenResp = await fetch(`${paypalBase}/v1/oauth2/token`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+              Authorization: `Basic ${ppAuth}`,
+            },
+            body: 'grant_type=client_credentials',
+          });
+          const tokenJson: any = await tokenResp.json();
+          if (tokenResp.ok && tokenJson.access_token) {
+            const usdValue = Math.max(1, Number(amountUsd || numIdr / 16000)).toFixed(2);
+            const appBase = String(process.env.APP_URL || liveSettings?.siteUrl || 'https://shortlinku.app').replace(/\/+$/, '');
+            const orderResp = await fetch(`${paypalBase}/v2/checkout/orders`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${tokenJson.access_token}`,
+              },
+              body: JSON.stringify({
+                intent: 'CAPTURE',
+                purchase_units: [
+                  {
+                    reference_id: cleanOrderId,
+                    description: `Top Up Saldo Advertiser Shortlinku (${cleanOrderId})`,
+                    amount: {
+                      currency_code: 'USD',
+                      value: usdValue,
+                    },
+                  },
+                ],
+                application_context: {
+                  brand_name: String(liveSettings?.siteName || 'Shortlinku'),
+                  return_url: `${appBase}/advertiser/dashboard/saldo-invoice`,
+                  cancel_url: `${appBase}/advertiser/dashboard/saldo-invoice`,
+                },
+              }),
+            });
+            const orderJson: any = await orderResp.json();
+            const approveLink = Array.isArray(orderJson?.links)
+              ? orderJson.links.find((l: any) => l?.rel === 'approve')?.href
+              : null;
+            if (orderResp.ok && approveLink) {
+              return res.json({
+                mode: 'gateway_live',
+                orderId: cleanOrderId,
+                paymentCode: approveLink,
+                redirectUrl: approveLink,
+              });
+            }
+          }
+        } catch {
+          // Fallback cleanly
+        }
+      }
+    }
+
+    // Deterministic payment code / VA / QRIS / account reference for immediate checkout instruction
+    const digits = crypto.createHash('sha256').update(`${cleanOrderId}:${uid}`).digest('hex');
+    const vaDigits = String(parseInt(digits.slice(0, 12), 16)).padStart(12, '0').slice(0, 12);
+    let paymentCode = '';
+
+    if (method === 'midtrans') {
+      if (String(channel).toLowerCase().includes('qris')) {
+        paymentCode = `00020101021226610016ID.CO.SHORTLINKU.WWW0118936005030000087914520454995303360540${numIdr}5802ID5910SHORTLINKU6007JAKARTA62240120${cleanOrderId}`;
+      } else {
+        paymentCode = `8008${vaDigits}`;
+      }
+    } else if (method === 'xendit') {
+      paymentCode = `8890${vaDigits}`;
+    } else if (method === 'bank_transfer') {
+      if (liveSettings?.bankTransferEnabled === false) {
+        return res.status(400).json({ error: 'Metode pembayaran Transfer Bank saat ini dinonaktifkan oleh Admin.' });
+      }
+      const bankAccounts: any[] = Array.isArray(liveSettings?.advertiserBankAccounts)
+        ? liveSettings.advertiserBankAccounts.filter((b: any) => b && b.enabled !== false && b.bankName && b.accountNumber && b.accountHolder)
+        : [];
+      const reqBankId = String((req.body || {}).bankAccountId || '').trim();
+      const matchedAcc =
+        bankAccounts.find((b: any) => String(b.id) === reqBankId) ||
+        bankAccounts.find((b: any) => String(channel || '').includes(String(b.accountNumber))) ||
+        bankAccounts[0] ||
+        ((req.body || {}).bankAccount &&
+        (req.body as any).bankAccount.bankName &&
+        (req.body as any).bankAccount.accountNumber &&
+        (req.body as any).bankAccount.accountHolder
+          ? (req.body as any).bankAccount
+          : null);
+      if (matchedAcc) {
+        paymentCode = `${String(matchedAcc.bankName).trim()} | ${String(matchedAcc.accountNumber).trim()} | a.n. ${String(matchedAcc.accountHolder).trim()}`.slice(0, 512);
+      } else {
+        const match = String(channel || '').match(/(\d{8,18})/);
+        paymentCode = match ? match[1] : '8820194810';
+      }
+    } else {
+      const ppEmail = integ.paymentGateways.paypal.businessEmail || 'billing@shortlinku.app';
+      paymentCode = `${ppEmail} (Ref: ${cleanOrderId} / $${Number(amountUsd || 0).toFixed(2)})`;
+    }
+
+    return res.json({
+      mode: 'manual_verification',
+      orderId: cleanOrderId,
+      paymentCode,
+      redirectUrl: null,
+    });
+  });
+
+  // 8. Developer REST API v1 (x-api-key + x-api-secret)
+  const v1Auth = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const rawKey = String(req.headers['x-api-key'] || '');
+      const rawSecret = String(req.headers['x-api-secret'] || '');
+      const parts = rawKey.split('_'); // sk_live_<keyId>_<token> -> keyId may contain underscores: key_ts_rand
+      if (!rawKey.startsWith('sk_live_') || parts.length < 6) {
+        return res.status(401).json({ error: 'Header x-api-key tidak valid.' });
+      }
+      // reconstruct keyId: parts[2] + '_' + parts[3] + '_' + parts[4]
+      const keyId = `${parts[2]}_${parts[3]}_${parts[4]}`;
+      const keyDoc = await fsGetDoc('api_keys', keyId);
+      if (!keyDoc || keyDoc.status !== 'active') {
+        return res.status(401).json({ error: 'API Key tidak ditemukan atau telah dicabut.' });
+      }
+      if (!bcrypt.compareSync(rawKey, keyDoc.keyHash) || !bcrypt.compareSync(rawSecret, keyDoc.secretHash)) {
+        return res.status(401).json({ error: 'API Key atau API Secret salah.' });
+      }
+      (req as any).apiKeyDoc = keyDoc;
+      next();
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  };
+
+  app.post('/api/v1/shorten', v1Auth, async (req: Request, res: Response) => {
+    const keyDoc = (req as any).apiKeyDoc;
+    const { url, alias, mode } = req.body || {};
+    if (!url) return res.status(400).json({ error: 'Field "url" wajib diisi.' });
+    const normalized = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+    const safety = isUrlSafe(normalized);
+    if (!safety.safe) return res.status(400).json({ error: safety.reason });
+
+    const slug = alias ? String(alias).replace(/[^a-zA-Z0-9_-]/g, '') : generateSlug(6);
+    const id = `lnk_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    guestLinks.set(slug, {
+      slug,
+      originalUrl: normalized,
+      redirectMode: mode === 'monetized' ? 'monetized' : 'direct',
+      clicks: 0,
+      createdAt: new Date().toISOString(),
+    });
+    res.json({
+      id,
+      slug,
+      shortUrl: `${req.protocol}://${req.get('host')}/${slug}`,
+      originalUrl: normalized,
+      ownerId: keyDoc.userId,
+    });
+  });
+
+  app.get('/api/v1/links/:slug', v1Auth, async (req: Request, res: Response) => {
+    const slug = String(req.params.slug || '');
+    const pub = await fsGetDoc('public_links', slug);
+    const guest = guestLinks.get(slug);
+    if (!pub && !guest) return res.status(404).json({ error: 'Link tidak ditemukan.' });
+    res.json({
+      slug,
+      originalUrl: pub?.originalUrl || guest?.originalUrl,
+      status: pub?.status || 'active',
+      redirectMode: pub?.redirectMode || guest?.redirectMode,
+    });
+  });
+
+  app.get('/api/v1/stats', v1Auth, async (req: Request, res: Response) => {
+    const keyDoc = (req as any).apiKeyDoc;
+    res.json({
+      userId: keyDoc.userId,
+      rateLimitPerMin: keyDoc.rateLimitPerMin || 120,
+      status: 'operational',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // 8b. Dynamic SEO robots.txt & sitemap.xml
+  app.get('/robots.txt', async (req: Request, res: Response) => {
+    const settings = await getLivePlatformSettings();
+    const baseUrl = String(
+      settings?.canonicalUrl || settings?.siteUrl || `${req.protocol}://${req.get('host')}`
+    ).replace(/\/+$/, '');
+    const robotsDirective = String(settings?.seoRobots || 'index, follow').toLowerCase();
+    const allowAll = !robotsDirective.includes('noindex');
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.send(
+      [
+        'User-agent: *',
+        allowAll ? 'Allow: /' : 'Disallow: /',
+        'Disallow: /admin',
+        'Disallow: /api/',
+        `Sitemap: ${baseUrl}/sitemap.xml`,
+      ].join('\n')
+    );
+  });
+
+  // 8a. Integrated Ad Exchange, Publisher Ad Units, Real-Time WebSockets, RBAC, Fraud Appeals & Extended API v1
+  attachAdNetworkExtension({
+    app,
+    httpServer,
+    platformStore,
+    scheduleSaveStore,
+    saveStoreNow,
+    fsGetDoc,
+    fsCreateDoc,
+    fsUpdateDoc,
+    fsDeleteDoc,
+    fsListCollection,
+    fsRunQuery,
+    verifyFirebaseTokenDetails,
+    verifyAdminToken,
+    resolveAdminActor,
+    analyzeVisitor,
+    detectCountry,
+    getClientIp,
+    getLivePlatformSettings,
+    computeEarnedAmount,
+    v1Auth,
+    isUrlSafe,
+    generateSlug,
+  });
+
+  app.get('/sitemap.xml', async (req: Request, res: Response) => {
+    const settings = await getLivePlatformSettings();
+    const baseUrl = String(
+      settings?.canonicalUrl || settings?.siteUrl || `${req.protocol}://${req.get('host')}`
+    ).replace(/\/+$/, '');
+    const nowIso = new Date().toISOString().split('T')[0];
+    const routes = [
+      { loc: `${baseUrl}/`, priority: '1.0', changefreq: 'daily' },
+      { loc: `${baseUrl}/about`, priority: '0.8', changefreq: 'monthly' },
+      { loc: `${baseUrl}/publisher`, priority: '0.9', changefreq: 'weekly' },
+      { loc: `${baseUrl}/advertiser`, priority: '0.9', changefreq: 'weekly' },
+      { loc: `${baseUrl}/pricing`, priority: '0.9', changefreq: 'weekly' },
+      { loc: `${baseUrl}/how-it-works`, priority: '0.8', changefreq: 'monthly' },
+      { loc: `${baseUrl}/features`, priority: '0.8', changefreq: 'weekly' },
+      { loc: `${baseUrl}/docs`, priority: '0.8', changefreq: 'weekly' },
+      { loc: `${baseUrl}/artikel`, priority: '0.9', changefreq: 'daily' },
+      { loc: `${baseUrl}/artikel/berita`, priority: '0.8', changefreq: 'daily' },
+      { loc: `${baseUrl}/artikel/sport`, priority: '0.8', changefreq: 'daily' },
+      { loc: `${baseUrl}/artikel/aneka-masak`, priority: '0.8', changefreq: 'weekly' },
+      { loc: `${baseUrl}/artikel/aneka-belanja`, priority: '0.8', changefreq: 'weekly' },
+      { loc: `${baseUrl}/pusat-bantuan`, priority: '0.9', changefreq: 'weekly' },
+      { loc: `${baseUrl}/pusat-bantuan/tutorial`, priority: '0.8', changefreq: 'weekly' },
+      { loc: `${baseUrl}/pusat-bantuan/pelatihan`, priority: '0.8', changefreq: 'weekly' },
+      { loc: `${baseUrl}/pusat-bantuan/panduan-publisher`, priority: '0.8', changefreq: 'weekly' },
+      { loc: `${baseUrl}/pusat-bantuan/panduan-advertiser`, priority: '0.8', changefreq: 'weekly' },
+      { loc: `${baseUrl}/pusat-bantuan/panduan-keamanan-pembayaran`, priority: '0.8', changefreq: 'weekly' },
+      { loc: `${baseUrl}/help`, priority: '0.8', changefreq: 'weekly' },
+      { loc: `${baseUrl}/contact`, priority: '0.7', changefreq: 'monthly' },
+      { loc: `${baseUrl}/terms`, priority: '0.5', changefreq: 'monthly' },
+      { loc: `${baseUrl}/privacy`, priority: '0.5', changefreq: 'monthly' },
+      { loc: `${baseUrl}/login`, priority: '0.6', changefreq: 'monthly' },
+      { loc: `${baseUrl}/register`, priority: '0.7', changefreq: 'monthly' },
+    ];
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${routes
+      .map(
+        (r) =>
+          `  <url>\n    <loc>${r.loc}</loc>\n    <lastmod>${nowIso}</lastmod>\n    <changefreq>${r.changefreq}</changefreq>\n    <priority>${r.priority}</priority>\n  </url>`
+      )
+      .join('\n')}\n</urlset>`;
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.send(xml);
+  });
+
+  // 9. Embeddable Publisher Website Tracking SDK
+  app.get('/sdk/shortlinku.js', (req: Request, res: Response) => {
+    const xfProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+    const xfHost = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
+    const host = `${xfProto}://${xfHost}`;
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.send(`(function(){
+  var s = document.currentScript;
+  var siteId = s && s.getAttribute('data-site') || 'unknown';
+  var mode = s && s.getAttribute('data-mode') || 'direct';
+  window.ShortlinkuSDK = {
+    siteId: siteId,
+    origin: '${host}',
+    wrapUrl: function(targetUrl) {
+      return '${host}/?url=' + encodeURIComponent(targetUrl) + '&site=' + encodeURIComponent(siteId) + '&mode=' + encodeURIComponent(mode);
+    }
+  };
+})();`);
+  });
+
+  // 10. Real Direct Link Redirect Handler (/direct/:code)
+  app.get('/direct/:code', async (req: Request, res: Response) => {
+    try {
+      const code = String(req.params.code || '');
+      const settings = await getLivePlatformSettings();
+      if (settings?.maintenanceMode) {
+        return res.redirect('/?maintenance=1');
+      }
+
+      const pubDirect = await fsGetDoc('public_direct', code);
+      if (!pubDirect || pubDirect.status !== 'active') {
+        return res.redirect(`/direct-go/${encodeURIComponent(code)}`);
+      }
+      if (pubDirect.expiresAt && new Date(pubDirect.expiresAt).getTime() < Date.now()) {
+        return res.redirect(`/direct-go/${encodeURIComponent(code)}`);
+      }
+
+      const effectiveMode =
+        pubDirect.mode === 'monetized' && settings?.monetizedModeEnabled !== false
+          ? 'monetized'
+          : settings?.directModeEnabled === false
+          ? 'monetized'
+          : 'direct';
+
+      if (effectiveMode === 'monetized') {
+        return res.redirect(`/direct-go/${encodeURIComponent(code)}`);
+      }
+
+      const safety = isUrlSafe(pubDirect.destinationUrl, settings?.blockedDomains || '');
+      if (!safety.safe) {
+        return res.redirect(`/direct-go/${encodeURIComponent(code)}`);
+      }
+
+      const visitor = analyzeVisitor(req, pubDirect.directId);
+      const revShare = Number(settings?.publisherRevenueSharePct || 70);
+      const { cpmRate, earnedAmount } = await computeEarnedAmount(visitor.country, visitor.device, visitor.isValid, revShare);
+
+      await recordClickToFirestore({
+        linkId: pubDirect.directId,
+        linkType: 'direct',
+        ownerId: pubDirect.userId,
+        visitor,
+        cpmRate,
+        earnedAmount,
+      });
+
+      return res.redirect(302, pubDirect.destinationUrl);
+    } catch {
+      return res.redirect('/');
+    }
+  });
+
+  // 11. Real Short URL Redirect Handler (/:slug)
+  app.get('/:slug', async (req: Request, res: Response, next: NextFunction) => {
+    const slug = String(req.params.slug || '');
+    if (!slug || slug.includes('.') || RESERVED_PREFIXES.has(slug.toLowerCase())) {
+      return next();
+    }
+
+    try {
+      const settings = await getLivePlatformSettings();
+      if (settings?.maintenanceMode) {
+        return res.redirect('/?maintenance=1');
+      }
+
+      // Check in-memory guest links first
+      const guest = guestLinks.get(slug);
+      if (guest) {
+        if (guest.redirectMode === 'monetized') {
+          return res.redirect(`/go/${encodeURIComponent(slug)}`);
+        }
+        guest.clicks += 1;
+        return res.redirect(302, guest.originalUrl);
+      }
+
+      // Check Firestore public_links
+      const pubLink = await fsGetDoc('public_links', slug);
+      if (!pubLink) {
+        return next();
+      }
+
+      if (pubLink.status !== 'active' || (pubLink.expiresAt && new Date(pubLink.expiresAt).getTime() < Date.now())) {
+        return res.redirect(`/go/${encodeURIComponent(slug)}`);
+      }
+      if (pubLink.hasPassword) {
+        return res.redirect(`/go/${encodeURIComponent(slug)}`);
+      }
+      if (pubLink.redirectMode === 'monetized' || pubLink.redirectMode === 'smart') {
+        if (settings?.monetizedModeEnabled !== false) {
+          return res.redirect(`/go/${encodeURIComponent(slug)}`);
+        }
+      }
+
+      const safety = isUrlSafe(pubLink.originalUrl, settings?.blockedDomains || '');
+      if (!safety.safe) {
+        return res.redirect(`/go/${encodeURIComponent(slug)}`);
+      }
+
+      const visitor = analyzeVisitor(req, pubLink.linkId);
+      const revShare = Number(settings?.publisherRevenueSharePct || 70);
+      const { cpmRate, earnedAmount } = await computeEarnedAmount(visitor.country, visitor.device, visitor.isValid, revShare);
+
+      await recordClickToFirestore({
+        linkId: pubLink.linkId,
+        linkType: 'short',
+        ownerId: pubLink.userId,
+        visitor,
+        cpmRate,
+        earnedAmount,
+      });
+
+      const target = resolveSmartDestination(pubLink, visitor.country, visitor.device);
+      return res.redirect(302, target);
+    } catch {
+      return next();
+    }
+  });
+
+  // Vite / Static SPA Middleware
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  sweepExpiredAccountDeletions();
+  const deletionSweepTimer = setInterval(sweepExpiredAccountDeletions, 60 * 1000);
+  deletionSweepTimer.unref?.();
+
+  void ensureAutoSmtpConfig(false);
+
+  const lowBalanceSweepTimer = setInterval(() => {
+    void sweepAdvertiserLowBalanceAlerts();
+    sweepCampaignBudgetAlerts();
+  }, 5 * 60 * 1000);
+  lowBalanceSweepTimer.unref?.();
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`Shortlinku server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start Shortlinku server:', err);
+  process.exit(1);
+});

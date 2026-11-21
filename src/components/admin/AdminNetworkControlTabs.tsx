@@ -1,0 +1,1336 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  Download,
+  FileSpreadsheet,
+  FileText,
+  Gift,
+  Plus,
+  RefreshCw,
+  ShieldAlert,
+  Sparkles,
+  Trash2,
+  Webhook,
+  XCircle,
+} from 'lucide-react';
+import { auth } from '../../lib/firebase';
+import { useCurrency } from '../../context/CurrencyContext';
+import {
+  downloadCsvFile,
+  downloadExcelFile,
+  exportPrintablePdfReport,
+} from '../../lib/exportUtils';
+import {
+  AdminRoleDefinition,
+  FraudAlert,
+  PremiumPlan,
+  PremiumSubscription,
+  PublisherAdUnit,
+  TrafficAppeal,
+  UserProfile,
+  WalletTransaction,
+  WebhookDeliveryLog,
+} from '../../types';
+
+interface ContactMessageItem {
+  id: string;
+  name: string;
+  email: string;
+  subject: string;
+  message: string;
+  status: string;
+  createdAt: string;
+}
+
+interface NetworkOverviewResponse {
+  financialSummary: {
+    totalPlatformProfit: number;
+    totalAdSpend: number;
+    totalPublisherEarnings: number;
+    totalPromoGranted: number;
+    pendingRefundsCount: number;
+  };
+  ledger: WalletTransaction[];
+  adUnits: PublisherAdUnit[];
+  fraudAlerts: FraudAlert[];
+  appeals: TrafficAppeal[];
+  roles: AdminRoleDefinition[];
+  premiumPlans: PremiumPlan[];
+  premiumSubscriptions: PremiumSubscription[];
+  webhookLogs: WebhookDeliveryLog[];
+  contactMessages: ContactMessageItem[];
+}
+
+interface AdminNetworkControlTabsProps {
+  tab: 'finance_ledger' | 'fraud_appeals' | 'rbac_premium';
+  adminToken?: string;
+  users: UserProfile[];
+  onRefresh: () => Promise<void>;
+  onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
+}
+
+export function AdminNetworkControlTabs({
+  tab,
+  adminToken,
+  users,
+  onRefresh,
+  onNotify,
+}: AdminNetworkControlTabsProps) {
+  const { formatMoney } = useCurrency();
+  const [loading, setLoading] = useState(false);
+  const [data, setData] = useState<NetworkOverviewResponse | null>(null);
+
+  // Finance & Promo state
+  const [ledgerTypeFilter, setLedgerTypeFilter] = useState<string>('all');
+  const [promoUserId, setPromoUserId] = useState('');
+  const [promoAmountUsd, setPromoAmountUsd] = useState('25');
+  const [promoNote, setPromoNote] = useState('Bonus saldo kampanye dari Admin');
+  const [promoBusy, setPromoBusy] = useState(false);
+  const [refundBusyId, setRefundBusyId] = useState<string | null>(null);
+
+  // Fraud & Appeals state
+  const [appealDrafts, setAppealDrafts] = useState<
+    Record<string, { adminNote: string; releaseUsd: string }>
+  >({});
+  const [appealBusyId, setAppealBusyId] = useState<string | null>(null);
+
+  // RBAC Role editor state
+  const [roleDrafts, setRoleDrafts] = useState<
+    Record<string, { label: string; description: string; permissionsText: string }>
+  >({});
+  const [savingRoleId, setSavingRoleId] = useState<string | null>(null);
+
+  // Premium Plan form state
+  const [editingPlanId, setEditingPlanId] = useState<string>('');
+  const [planTargetRole, setPlanTargetRole] = useState<'publisher' | 'advertiser'>('publisher');
+  const [planName, setPlanName] = useState('');
+  const [planDescription, setPlanDescription] = useState('');
+  const [planPriceUsd, setPlanPriceUsd] = useState('19');
+  const [planDurationDays, setPlanDurationDays] = useState('30');
+  const [planFeaturesText, setPlanFeaturesText] = useState('');
+  const [planRevBoost, setPlanRevBoost] = useState('5');
+  const [planPriorityBoost, setPlanPriorityBoost] = useState('0');
+  const [planEnabled, setPlanEnabled] = useState(true);
+  const [savingPlan, setSavingPlan] = useState(false);
+  const [deletingPlanId, setDeletingPlanId] = useState<string | null>(null);
+
+  const buildAdminHeaders = useCallback(async (): Promise<Record<string, string>> => {
+    const headers: Record<string, string> = {};
+    if (adminToken) headers['x-admin-token'] = adminToken;
+    if (auth.currentUser) {
+      const idToken = await auth.currentUser.getIdToken().catch(() => '');
+      if (idToken) headers.Authorization = `Bearer ${idToken}`;
+    }
+    return headers;
+  }, [adminToken]);
+
+  const loadOverview = useCallback(async () => {
+    const headers = await buildAdminHeaders();
+    if (!headers['x-admin-token'] && !headers.Authorization) return;
+    setLoading(true);
+    try {
+      const resp = await fetch('/api/admin/network-overview', { headers });
+      const json = await resp.json().catch(() => null);
+      if (!resp.ok) throw new Error(json?.error || 'Gagal memuat data jaringan admin.');
+      setData(json as NetworkOverviewResponse);
+
+      if (Array.isArray(json?.roles)) {
+        const nextDrafts: Record<
+          string,
+          { label: string; description: string; permissionsText: string }
+        > = {};
+        for (const r of json.roles as AdminRoleDefinition[]) {
+          nextDrafts[r.role] = {
+            label: r.label || r.role,
+            description: r.description || '',
+            permissionsText: Array.isArray(r.permissions) ? r.permissions.join(', ') : '',
+          };
+        }
+        setRoleDrafts(nextDrafts);
+      }
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal memuat ringkasan kontrol jaringan.');
+    } finally {
+      setLoading(false);
+    }
+  }, [buildAdminHeaders, onNotify]);
+
+  useEffect(() => {
+    void loadOverview();
+  }, [loadOverview, tab]);
+
+  const userById = useMemo(() => {
+    const m = new Map<string, UserProfile>();
+    for (const u of users) m.set(u.uid, u);
+    return m;
+  }, [users]);
+
+  const ledger = data?.ledger || [];
+  const filteredLedger = useMemo(
+    () =>
+      ledgerTypeFilter === 'all'
+        ? ledger
+        : ledger.filter((t) => t.type === ledgerTypeFilter),
+    [ledger, ledgerTypeFilter]
+  );
+
+  const pendingRefunds = useMemo(
+    () => ledger.filter((t) => t.type === 'refund' && t.status === 'pending'),
+    [ledger]
+  );
+
+  const exportLedgerHeaders = [
+    'ID',
+    'Waktu',
+    'User',
+    'Konteks',
+    'Tipe',
+    'Nominal (USD)',
+    'Fee Platform (USD)',
+    'Saldo Akhir (USD)',
+    'Status',
+    'Keterangan',
+  ];
+
+  const exportLedgerRows = useMemo(
+    () =>
+      filteredLedger.map((tx) => {
+        const u = userById.get(tx.userId);
+        return [
+          tx.id,
+          new Date(tx.createdAt).toLocaleString('id-ID'),
+          u ? `@${u.username}` : tx.userId,
+          tx.roleContext,
+          tx.type,
+          Number(tx.amountUsd || 0).toFixed(4),
+          Number(tx.platformFeeUsd || 0).toFixed(4),
+          Number(tx.balanceAfterUsd || 0).toFixed(4),
+          tx.status,
+          tx.description,
+        ];
+      }),
+    [filteredLedger, userById]
+  );
+
+  const handleGrantPromo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const num = Number(promoAmountUsd);
+    if (!promoUserId.trim() || !Number.isFinite(num) || num <= 0) {
+      onNotify('error', 'Pilih pengguna tujuan dan masukkan nominal kredit promo yang valid.');
+      return;
+    }
+    setPromoBusy(true);
+    try {
+      const headers = await buildAdminHeaders();
+      const resp = await fetch('/api/admin/promo-credit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({
+          userId: promoUserId.trim(),
+          amountUsd: num,
+          note: promoNote.trim(),
+        }),
+      });
+      const json = await resp.json().catch(() => null);
+      if (!resp.ok) throw new Error(json?.error || 'Gagal memberikan kredit promo.');
+      onNotify('success', `Kredit promo $${num.toFixed(2)} berhasil diberikan.`);
+      await Promise.all([loadOverview(), onRefresh()]);
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal memberikan kredit promo.');
+    } finally {
+      setPromoBusy(false);
+    }
+  };
+
+  const handleReviewRefund = async (txId: string, decision: 'approved' | 'rejected') => {
+    setRefundBusyId(txId);
+    try {
+      const headers = await buildAdminHeaders();
+      const resp = await fetch(`/api/admin/refunds/${encodeURIComponent(txId)}/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({ decision }),
+      });
+      const json = await resp.json().catch(() => null);
+      if (!resp.ok) throw new Error(json?.error || 'Gagal memproses permintaan refund.');
+      onNotify(
+        'success',
+        decision === 'approved'
+          ? 'Permintaan refund disetujui & ditandai selesai.'
+          : 'Permintaan refund ditolak & saldo dikembalikan ke Advertiser.'
+      );
+      await Promise.all([loadOverview(), onRefresh()]);
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal memproses permintaan refund.');
+    } finally {
+      setRefundBusyId(null);
+    }
+  };
+
+  const handleReviewAppeal = async (
+    appeal: TrafficAppeal,
+    decision: 'approved' | 'rejected'
+  ) => {
+    const draft = appealDrafts[appeal.id] || { adminNote: '', releaseUsd: '0' };
+    setAppealBusyId(appeal.id);
+    try {
+      const headers = await buildAdminHeaders();
+      const resp = await fetch(`/api/admin/appeals/${encodeURIComponent(appeal.id)}/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({
+          decision,
+          adminNote: draft.adminNote,
+          releaseUsd: decision === 'approved' ? Number(draft.releaseUsd || 0) : 0,
+        }),
+      });
+      const json = await resp.json().catch(() => null);
+      if (!resp.ok) throw new Error(json?.error || 'Gagal memproses banding trafik.');
+      onNotify(
+        'success',
+        decision === 'approved'
+          ? 'Banding disetujui & dana tertahan dilepaskan.'
+          : 'Banding trafik ditolak.'
+      );
+      await Promise.all([loadOverview(), onRefresh()]);
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal memproses banding trafik.');
+    } finally {
+      setAppealBusyId(null);
+    }
+  };
+
+  const handleSaveRole = async (roleKey: string) => {
+    const draft = roleDrafts[roleKey];
+    if (!draft) return;
+    setSavingRoleId(roleKey);
+    try {
+      const headers = await buildAdminHeaders();
+      const permissions = draft.permissionsText
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const resp = await fetch('/api/admin/roles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({
+          role: roleKey,
+          label: draft.label.trim() || roleKey,
+          description: draft.description.trim(),
+          permissions,
+        }),
+      });
+      const json = await resp.json().catch(() => null);
+      if (!resp.ok) throw new Error(json?.error || 'Gagal menyimpan definisi role.');
+      onNotify('success', `Matriks permission role ${draft.label} berhasil diperbarui.`);
+      await loadOverview();
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal menyimpan role.');
+    } finally {
+      setSavingRoleId(null);
+    }
+  };
+
+  const resetPlanForm = () => {
+    setEditingPlanId('');
+    setPlanTargetRole('publisher');
+    setPlanName('');
+    setPlanDescription('');
+    setPlanPriceUsd('19');
+    setPlanDurationDays('30');
+    setPlanFeaturesText('');
+    setPlanRevBoost('5');
+    setPlanPriorityBoost('0');
+    setPlanEnabled(true);
+  };
+
+  const handleSavePlan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!planName.trim()) {
+      onNotify('error', 'Nama paket premium wajib diisi.');
+      return;
+    }
+    setSavingPlan(true);
+    try {
+      const headers = await buildAdminHeaders();
+      const features = planFeaturesText
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const resp = await fetch('/api/admin/premium-plans', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({
+          id: editingPlanId || undefined,
+          targetRole: planTargetRole,
+          name: planName.trim(),
+          description: planDescription.trim(),
+          priceUsd: Number(planPriceUsd) || 10,
+          durationDays: Number(planDurationDays) || 30,
+          features,
+          revenueShareBoostPct: Number(planRevBoost) || 0,
+          adPriorityBoostPct: Number(planPriorityBoost) || 0,
+          enabled: planEnabled,
+        }),
+      });
+      const json = await resp.json().catch(() => null);
+      if (!resp.ok) throw new Error(json?.error || 'Gagal menyimpan paket premium.');
+      onNotify('success', `Paket premium "${planName.trim()}" disimpan.`);
+      resetPlanForm();
+      await loadOverview();
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal menyimpan paket premium.');
+    } finally {
+      setSavingPlan(false);
+    }
+  };
+
+  const handleDeletePlan = async (planId: string) => {
+    setDeletingPlanId(planId);
+    try {
+      const headers = await buildAdminHeaders();
+      const resp = await fetch(`/api/admin/premium-plans/${encodeURIComponent(planId)}`, {
+        method: 'DELETE',
+        headers,
+      });
+      if (!resp.ok) throw new Error('Gagal menghapus paket premium.');
+      onNotify('info', 'Paket premium dihapus.');
+      await loadOverview();
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal menghapus paket premium.');
+    } finally {
+      setDeletingPlanId(null);
+    }
+  };
+
+  // --- TAB 1: FINANCE, WALLET LEDGER & REFUNDS ---
+  if (tab === 'finance_ledger') {
+    const sum = data?.financialSummary;
+    return (
+      <div className="space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-xl font-bold text-slate-900 dark:text-white">
+              Finance, Wallet Ledger &amp; Refund Control
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Pantau profit platform, audit buku besar transaksi immutable, kelola antrean refund pengiklan, serta berikan kredit promo.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadOverview()}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>Muat Ulang</span>
+          </button>
+        </div>
+
+        {/* 4 Financial KPI Cards */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Net Platform Margin / Fee</p>
+            <p className="text-xl font-bold font-mono text-emerald-700 dark:text-emerald-400 mt-1 tabular-nums">
+              {formatMoney(sum?.totalPlatformProfit ?? 0)}
+            </p>
+          </div>
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Total Advertiser Spend</p>
+            <p className="text-xl font-bold font-mono text-blue-700 dark:text-blue-400 mt-1 tabular-nums">
+              {formatMoney(sum?.totalAdSpend ?? 0)}
+            </p>
+          </div>
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Publisher Earnings Accrued</p>
+            <p className="text-xl font-bold font-mono text-slate-900 dark:text-white mt-1 tabular-nums">
+              {formatMoney(sum?.totalPublisherEarnings ?? 0)}
+            </p>
+          </div>
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Promo Credit Granted · Pending Refunds
+            </p>
+            <p className="text-xl font-bold font-mono text-amber-700 dark:text-amber-400 mt-1 tabular-nums">
+              {formatMoney(sum?.totalPromoGranted ?? 0)} · {sum?.pendingRefundsCount ?? 0}
+            </p>
+          </div>
+        </div>
+
+        {/* Pending Refund Queue + Grant Promo Credit */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Antrean Persetujuan Refund Advertiser ({pendingRefunds.length})
+              </h3>
+            </div>
+            {pendingRefunds.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Tidak ada permintaan refund saldo iklan yang menunggu review.
+              </p>
+            ) : (
+              <div className="space-y-3 max-h-80 overflow-y-auto">
+                {pendingRefunds.map((tx) => {
+                  const u = userById.get(tx.userId);
+                  return (
+                    <div
+                      key={tx.id}
+                      className="p-3.5 border border-slate-200 dark:border-slate-700 rounded-lg space-y-2 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-slate-900 dark:text-white">
+                          {u ? `${u.fullName} (@${u.username})` : tx.userId}
+                        </span>
+                        <span className="font-mono font-bold text-red-700 dark:text-red-400 tabular-nums">
+                          {formatMoney(Math.abs(tx.amountUsd))}
+                        </span>
+                      </div>
+                      <p className="text-slate-600 dark:text-slate-300">{tx.description}</p>
+                      <p className="text-[11px] font-mono text-slate-400 tabular-nums">
+                        {tx.id} · {new Date(tx.createdAt).toLocaleString('id-ID')}
+                      </p>
+                      <div className="flex items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={refundBusyId === tx.id}
+                          onClick={() => void handleReviewRefund(tx.id, 'approved')}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-md font-semibold cursor-pointer disabled:opacity-60"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>Setujui Refund</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={refundBusyId === tx.id}
+                          onClick={() => void handleReviewRefund(tx.id, 'rejected')}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-red-200 dark:border-red-900 text-red-700 dark:text-red-400 rounded-md font-semibold cursor-pointer disabled:opacity-60"
+                        >
+                          <XCircle className="w-3.5 h-3.5" />
+                          <span>Tolak &amp; Kembalikan Saldo</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <form
+            onSubmit={handleGrantPromo}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4"
+          >
+            <div className="flex items-center gap-2">
+              <Gift className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Berikan Kredit Promo / Voucher Iklan
+              </h3>
+            </div>
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Pilih Akun Advertiser / Publisher
+                </label>
+                <select
+                  required
+                  value={promoUserId}
+                  onChange={(e) => setPromoUserId(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-lg"
+                >
+                  <option value="">-- Pilih Pengguna --</option>
+                  {users
+                    .filter((u) => u.deletionStatus !== 'deleted')
+                    .map((u) => (
+                      <option key={u.uid} value={u.uid}>
+                        @{u.username} · {u.role} ({u.email || u.uid})
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Nominal Kredit Promo (USD)
+                </label>
+                <input
+                  type="number"
+                  min="1"
+                  step="0.5"
+                  required
+                  value={promoAmountUsd}
+                  onChange={(e) => setPromoAmountUsd(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Catatan / Alasan Kredit Promo
+                </label>
+                <input
+                  type="text"
+                  value={promoNote}
+                  onChange={(e) => setPromoNote(e.target.value)}
+                  placeholder="Bonus saldo iklan"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-lg"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={promoBusy}
+                className="inline-flex items-center gap-1.5 px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-60"
+              >
+                <Gift className="w-3.5 h-3.5" />
+                <span>{promoBusy ? 'Mengirim...' : 'Kirim Kredit Promo'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+
+        {/* Immutable Wallet Ledger */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Immutable Wallet Ledger ({filteredLedger.length})
+              </h3>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Catatan transaksi kredit/debit seluruh ekosistem yang dapat diekspor untuk rekonsiliasi keuangan.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={ledgerTypeFilter}
+                onChange={(e) => setLedgerTypeFilter(e.target.value)}
+                className="px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-lg text-xs"
+              >
+                <option value="all">Semua Tipe</option>
+                <option value="deposit">Deposit</option>
+                <option value="ad_spend">Ad Spend</option>
+                <option value="publisher_earning">Publisher Earning</option>
+                <option value="payout">Payout</option>
+                <option value="promo_credit">Promo Credit</option>
+                <option value="refund">Refund</option>
+                <option value="premium_purchase">Premium</option>
+                <option value="invalid_deduction">Invalid Deduction</option>
+              </select>
+              <button
+                type="button"
+                onClick={() =>
+                  downloadCsvFile('shortlinku-wallet-ledger', exportLedgerHeaders, exportLedgerRows)
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>CSV</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  downloadExcelFile(
+                    'shortlinku-wallet-ledger',
+                    'WalletLedger',
+                    exportLedgerHeaders,
+                    exportLedgerRows
+                  )
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                <span>Excel</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  exportPrintablePdfReport(
+                    'Laporan Wallet Ledger Shortlinku',
+                    `Filter: ${ledgerTypeFilter} · Total ${filteredLedger.length} transaksi`,
+                    exportLedgerHeaders,
+                    exportLedgerRows
+                  )
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                <span>PDF</span>
+              </button>
+            </div>
+          </div>
+          {filteredLedger.length === 0 ? (
+            <p className="p-6 text-xs text-slate-500 dark:text-slate-400">
+              Belum ada catatan transaksi ledger untuk filter ini.
+            </p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+                  <tr>
+                    <th className="py-2.5 px-4">Waktu &amp; ID</th>
+                    <th className="py-2.5 px-4">Pengguna</th>
+                    <th className="py-2.5 px-4">Tipe / Konteks</th>
+                    <th className="py-2.5 px-4 text-right">Nominal</th>
+                    <th className="py-2.5 px-4 text-right">Fee Platform</th>
+                    <th className="py-2.5 px-4">Status</th>
+                    <th className="py-2.5 px-4">Deskripsi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {filteredLedger.slice(0, 120).map((tx) => {
+                    const u = userById.get(tx.userId);
+                    return (
+                      <tr key={tx.id}>
+                        <td className="py-2.5 px-4 font-mono tabular-nums whitespace-nowrap text-slate-600 dark:text-slate-400">
+                          <div>{new Date(tx.createdAt).toLocaleString('id-ID')}</div>
+                          <div className="text-[10px] text-slate-400">{tx.id}</div>
+                        </td>
+                        <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-white">
+                          {u ? `@${u.username}` : tx.userId.slice(0, 12)}
+                        </td>
+                        <td className="py-2.5 px-4 font-mono uppercase">
+                          {tx.type} · {tx.roleContext}
+                        </td>
+                        <td
+                          className={`py-2.5 px-4 text-right font-mono font-bold tabular-nums ${
+                            tx.amountUsd >= 0
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-red-700 dark:text-red-400'
+                          }`}
+                        >
+                          {tx.amountUsd >= 0 ? '+' : ''}
+                          {formatMoney(tx.amountUsd)}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                          {formatMoney(tx.platformFeeUsd || 0)}
+                        </td>
+                        <td className="py-2.5 px-4 font-mono uppercase font-semibold">
+                          {tx.status}
+                        </td>
+                        <td className="py-2.5 px-4 max-w-[260px] truncate text-slate-600 dark:text-slate-300">
+                          {tx.description}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // --- TAB 2: FRAUD SHIELD, TRAFFIC APPEALS & PUBLISHER AD UNITS ---
+  if (tab === 'fraud_appeals') {
+    const fraudAlerts = data?.fraudAlerts || [];
+    const appeals = data?.appeals || [];
+    const adUnits = data?.adUnits || [];
+
+    return (
+      <div className="space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-xl font-bold text-slate-900 dark:text-white">
+              Fraud Shield, Traffic Appeals &amp; Ad Units Monitor
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Tinjau anomali invalid traffic, proses pengajuan banding publisher, dan pantau performa unit iklan jaringan.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadOverview()}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>Refresh Data</span>
+          </button>
+        </div>
+
+        {/* Traffic Appeals Queue */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+          <div className="flex items-center gap-2">
+            <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Pengajuan Banding Invalid Traffic ({appeals.length})
+            </h3>
+          </div>
+          {appeals.length === 0 ? (
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Belum ada banding trafik yang masuk dari publisher.
+            </p>
+          ) : (
+            <div className="space-y-3">
+              {appeals.map((a) => {
+                const draft = appealDrafts[a.id] || {
+                  adminNote: a.adminNote || '',
+                  releaseUsd: '0',
+                };
+                return (
+                  <div
+                    key={a.id}
+                    className="p-4 border border-slate-200 dark:border-slate-700 rounded-lg space-y-3 text-xs"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <span className="font-bold text-slate-900 dark:text-white">
+                          @{a.username || a.userId}
+                        </span>
+                        {a.websiteDomain && (
+                          <span className="ml-2 font-mono text-blue-700 dark:text-blue-400">
+                            · {a.websiteDomain}
+                          </span>
+                        )}
+                      </div>
+                      <span className="font-mono uppercase font-bold text-slate-700 dark:text-slate-300">
+                        {a.status} · {new Date(a.createdAt).toLocaleString('id-ID')}
+                      </span>
+                    </div>
+                    <p className="text-slate-700 dark:text-slate-300">{a.message}</p>
+                    {a.evidenceUrl && (
+                      <p className="font-mono text-[11px] text-blue-700 dark:text-blue-400">
+                        Bukti: {a.evidenceUrl}
+                      </p>
+                    )}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+                      <input
+                        type="text"
+                        value={draft.adminNote}
+                        onChange={(e) =>
+                          setAppealDrafts({
+                            ...appealDrafts,
+                            [a.id]: { ...draft, adminNote: e.target.value },
+                          })
+                        }
+                        placeholder="Catatan keputusan Admin..."
+                        className="sm:col-span-2 px-3 py-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg"
+                      />
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={draft.releaseUsd}
+                        onChange={(e) =>
+                          setAppealDrafts({
+                            ...appealDrafts,
+                            [a.id]: { ...draft, releaseUsd: e.target.value },
+                          })
+                        }
+                        placeholder="Dana dilepaskan (USD)"
+                        className="px-3 py-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg font-mono"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={appealBusyId === a.id}
+                        onClick={() => void handleReviewAppeal(a, 'approved')}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-md font-semibold cursor-pointer disabled:opacity-60"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Setujui &amp; Lepas Dana</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={appealBusyId === a.id}
+                        onClick={() => void handleReviewAppeal(a, 'rejected')}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 border border-red-200 dark:border-red-900 text-red-700 dark:text-red-400 rounded-md font-semibold cursor-pointer disabled:opacity-60"
+                      >
+                        <XCircle className="w-3.5 h-3.5" />
+                        <span>Tolak Banding</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Fraud Alerts Table */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 font-bold text-sm text-slate-900 dark:text-white">
+            Peringatan Fraud &amp; Invalid Traffic ({fraudAlerts.length})
+          </div>
+          {fraudAlerts.length === 0 ? (
+            <p className="p-6 text-xs text-slate-500 dark:text-slate-400">
+              Tidak ada insiden invalid traffic / klik bot yang tercatat.
+            </p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+                  <tr>
+                    <th className="py-2.5 px-4">Waktu</th>
+                    <th className="py-2.5 px-4">User</th>
+                    <th className="py-2.5 px-4">Severity / Score</th>
+                    <th className="py-2.5 px-4">Alasan</th>
+                    <th className="py-2.5 px-4 text-right">Dana Ditahan</th>
+                    <th className="py-2.5 px-4">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {fraudAlerts.map((f) => (
+                    <tr key={f.id}>
+                      <td className="py-2.5 px-4 font-mono tabular-nums">
+                        {new Date(f.createdAt).toLocaleString('id-ID')}
+                      </td>
+                      <td className="py-2.5 px-4 font-medium">
+                        @{f.targetUsername || f.targetUserId.slice(0, 10)} · {f.country || '-'}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono uppercase">
+                        {f.severity} · {f.qualityScore}/100
+                      </td>
+                      <td className="py-2.5 px-4 max-w-[260px] truncate">{f.reason}</td>
+                      <td className="py-2.5 px-4 text-right font-mono font-bold tabular-nums text-red-700 dark:text-red-400">
+                        {formatMoney(f.heldAmountUsd || 0)}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono uppercase">{f.status}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        {/* Publisher Ad Units Monitor */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 font-bold text-sm text-slate-900 dark:text-white">
+            Monitor Unit Iklan Publisher ({adUnits.length})
+          </div>
+          {adUnits.length === 0 ? (
+            <p className="p-6 text-xs text-slate-500 dark:text-slate-400">
+              Belum ada unit iklan AdSense-style yang dibuat oleh publisher.
+            </p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+                  <tr>
+                    <th className="py-2.5 px-4">Nama Unit</th>
+                    <th className="py-2.5 px-4">Domain / Owner</th>
+                    <th className="py-2.5 px-4">Format &amp; Ukuran</th>
+                    <th className="py-2.5 px-4 text-right">Impressions</th>
+                    <th className="py-2.5 px-4 text-right">Clicks / Fill</th>
+                    <th className="py-2.5 px-4 text-right">Earnings</th>
+                    <th className="py-2.5 px-4">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {adUnits.map((u) => (
+                    <tr key={u.id}>
+                      <td className="py-2.5 px-4 font-semibold text-slate-900 dark:text-white">
+                        {u.name}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono">
+                        {u.websiteDomain} · {u.userId.slice(0, 8)}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono uppercase">
+                        {u.format} ({u.size})
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">
+                        {u.impressions.toLocaleString()} ({u.validImpressions.toLocaleString()} valid)
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">
+                        {u.clicks} · {u.fillRatePct}%
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                        {formatMoney(u.earningsUsd || 0)}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono uppercase">{u.status}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // --- TAB 3: RBAC ROLES, PREMIUM PLANS, WEBHOOK LOGS & CONTACT INBOX ---
+  const roles = data?.roles || [];
+  const plans = data?.premiumPlans || [];
+  const subscriptions = data?.premiumSubscriptions || [];
+  const webhookLogs = data?.webhookLogs || [];
+  const contactMessages = data?.contactMessages || [];
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-bold text-slate-900 dark:text-white">
+            RBAC Roles, Premium Plans, Webhooks &amp; Inbox
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            Kelola matriks izin 8 role Admin, paket keanggotaan Premium, log pengiriman Webhook, serta pesan kontak publik.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadOverview()}
+          disabled={loading}
+          className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <span>Muat Ulang</span>
+        </button>
+      </div>
+
+      {/* 8-Role RBAC Matrix */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+        <div>
+          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+            Matriks Hak Akses 8 Role Admin (RBAC)
+          </h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            Atur daftar izin (pisahkan dengan koma) untuk masing-masing sub-role administrator platform.
+          </p>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {roles.map((r) => {
+            const draft = roleDrafts[r.role] || {
+              label: r.label,
+              description: r.description,
+              permissionsText: r.permissions.join(', '),
+            };
+            return (
+              <div
+                key={r.role}
+                className="p-4 border border-slate-200 dark:border-slate-700 rounded-xl space-y-2.5 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono font-bold text-blue-700 dark:text-blue-400">
+                    {r.role}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={savingRoleId === r.role}
+                    onClick={() => void handleSaveRole(r.role)}
+                    className="px-3 py-1 bg-slate-900 dark:bg-blue-700 text-white rounded-md font-semibold cursor-pointer disabled:opacity-60"
+                  >
+                    {savingRoleId === r.role ? 'Menyimpan...' : 'Simpan Role'}
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  value={draft.label}
+                  onChange={(e) =>
+                    setRoleDrafts({
+                      ...roleDrafts,
+                      [r.role]: { ...draft, label: e.target.value },
+                    })
+                  }
+                  placeholder="Label Role"
+                  className="w-full px-3 py-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg font-semibold"
+                />
+                <input
+                  type="text"
+                  value={draft.description}
+                  onChange={(e) =>
+                    setRoleDrafts({
+                      ...roleDrafts,
+                      [r.role]: { ...draft, description: e.target.value },
+                    })
+                  }
+                  placeholder="Deskripsi tanggung jawab role"
+                  className="w-full px-3 py-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg"
+                />
+                <div>
+                  <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                    Permissions (pisahkan koma)
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.permissionsText}
+                    onChange={(e) =>
+                      setRoleDrafts({
+                        ...roleDrafts,
+                        [r.role]: { ...draft, permissionsText: e.target.value },
+                      })
+                    }
+                    className="w-full px-3 py-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg font-mono text-[11px]"
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Premium Membership Plans CRUD */}
+      <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+        <form
+          onSubmit={handleSavePlan}
+          className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3 text-xs"
+        >
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+              <Sparkles className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+              <span>{editingPlanId ? 'Edit Paket Premium' : 'Tambah Paket Premium'}</span>
+            </h3>
+            {editingPlanId && (
+              <button
+                type="button"
+                onClick={resetPlanForm}
+                className="text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
+              >
+                Reset
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Target Role</label>
+              <select
+                value={planTargetRole}
+                onChange={(e) =>
+                  setPlanTargetRole(e.target.value === 'advertiser' ? 'advertiser' : 'publisher')
+                }
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg"
+              >
+                <option value="publisher">Publisher</option>
+                <option value="advertiser">Advertiser</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Nama Paket</label>
+              <input
+                type="text"
+                required
+                value={planName}
+                onChange={(e) => setPlanName(e.target.value)}
+                placeholder="Publisher Pro"
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block font-medium mb-1">Deskripsi</label>
+            <input
+              type="text"
+              value={planDescription}
+              onChange={(e) => setPlanDescription(e.target.value)}
+              placeholder="Manfaat utama paket premium"
+              className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Harga (USD)</label>
+              <input
+                type="number"
+                min="1"
+                step="0.5"
+                value={planPriceUsd}
+                onChange={(e) => setPlanPriceUsd(e.target.value)}
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg font-mono"
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Durasi (Hari)</label>
+              <input
+                type="number"
+                min="1"
+                value={planDurationDays}
+                onChange={(e) => setPlanDurationDays(e.target.value)}
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-medium mb-1">Boost Rev Share (%)</label>
+              <input
+                type="number"
+                min="0"
+                step="1"
+                value={planRevBoost}
+                onChange={(e) => setPlanRevBoost(e.target.value)}
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg font-mono"
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Boost Ad Priority (%)</label>
+              <input
+                type="number"
+                min="0"
+                step="1"
+                value={planPriorityBoost}
+                onChange={(e) => setPlanPriorityBoost(e.target.value)}
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg font-mono"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block font-medium mb-1">Daftar Fitur (1 per baris)</label>
+            <textarea
+              rows={3}
+              value={planFeaturesText}
+              onChange={(e) => setPlanFeaturesText(e.target.value)}
+              placeholder={'Tambahan +5% Revenue Share\nPrioritas Review Domain'}
+              className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg"
+            />
+          </div>
+
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={planEnabled}
+              onChange={(e) => setPlanEnabled(e.target.checked)}
+            />
+            <span>Aktifkan Paket untuk Pembelian Pengguna</span>
+          </label>
+
+          <button
+            type="submit"
+            disabled={savingPlan}
+            className="inline-flex items-center gap-1.5 px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white rounded-lg font-semibold cursor-pointer disabled:opacity-60"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>{savingPlan ? 'Menyimpan...' : editingPlanId ? 'Perbarui Paket' : 'Buat Paket'}</span>
+          </button>
+        </form>
+
+        <div className="lg:col-span-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Daftar Paket Premium ({plans.length}) · Pelanggan Aktif ({subscriptions.length})
+            </h3>
+          </div>
+          {plans.length === 0 ? (
+            <p className="text-xs text-slate-500 dark:text-slate-400">Belum ada paket premium.</p>
+          ) : (
+            <div className="space-y-3">
+              {plans.map((p) => (
+                <div
+                  key={p.id}
+                  className="p-4 border border-slate-200 dark:border-slate-700 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                >
+                  <div className="space-y-1">
+                    <div className="font-bold text-slate-900 dark:text-white">
+                      {p.name} ·{' '}
+                      <span className="font-mono uppercase text-blue-700 dark:text-blue-400">
+                        {p.targetRole}
+                      </span>{' '}
+                      ·{' '}
+                      <span className="font-mono tabular-nums">
+                        {formatMoney(p.priceUsd)}/{p.durationDays}h
+                      </span>
+                    </div>
+                    <p className="text-slate-600 dark:text-slate-300">{p.description}</p>
+                    <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                      RevBoost: +{p.revenueShareBoostPct || 0}% · PriorityBoost: +
+                      {p.adPriorityBoostPct || 0}% · Status: {p.enabled ? 'AKTIF' : 'NONAKTIF'}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingPlanId(p.id);
+                        setPlanTargetRole(p.targetRole);
+                        setPlanName(p.name);
+                        setPlanDescription(p.description);
+                        setPlanPriceUsd(String(p.priceUsd));
+                        setPlanDurationDays(String(p.durationDays));
+                        setPlanFeaturesText((p.features || []).join('\n'));
+                        setPlanRevBoost(String(p.revenueShareBoostPct || 0));
+                        setPlanPriorityBoost(String(p.adPriorityBoostPct || 0));
+                        setPlanEnabled(Boolean(p.enabled));
+                      }}
+                      className="px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded-md font-semibold cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deletingPlanId === p.id}
+                      onClick={() => void handleDeletePlan(p.id)}
+                      className="p-1.5 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60 rounded-md cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Webhook Delivery Logs & Public Contact Messages */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 font-bold text-sm text-slate-900 dark:text-white flex items-center gap-2">
+            <Webhook className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+            <span>Webhook Delivery Logs ({webhookLogs.length})</span>
+          </div>
+          {webhookLogs.length === 0 ? (
+            <p className="p-5 text-xs text-slate-500 dark:text-slate-400">
+              Belum ada pengiriman webhook tercatat.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-72 overflow-y-auto text-xs">
+              {webhookLogs.map((w) => (
+                <div key={w.id} className="p-3.5 space-y-1">
+                  <div className="flex items-center justify-between font-mono">
+                    <span className="font-bold text-slate-900 dark:text-white">{w.event}</span>
+                    <span
+                      className={
+                        w.success
+                          ? 'text-emerald-700 dark:text-emerald-400 font-bold'
+                          : 'text-red-700 dark:text-red-400 font-bold'
+                      }
+                    >
+                      HTTP {w.statusCode} · {w.responseTimeMs}ms
+                    </span>
+                  </div>
+                  <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                    {w.targetUrl}
+                  </p>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 font-bold text-sm text-slate-900 dark:text-white">
+            Pesan Kontak Publik ({contactMessages.length})
+          </div>
+          {contactMessages.length === 0 ? (
+            <p className="p-5 text-xs text-slate-500 dark:text-slate-400">
+              Belum ada pesan masuk dari halaman Contact.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-72 overflow-y-auto text-xs">
+              {contactMessages.map((m) => (
+                <div key={m.id} className="p-3.5 space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-slate-900 dark:text-white">{m.subject}</span>
+                    <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                      {new Date(m.createdAt).toLocaleString('id-ID')}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-blue-700 dark:text-blue-400 font-mono">
+                    {m.name} · {m.email}
+                  </p>
+                  <p className="text-slate-600 dark:text-slate-300">{m.message}</p>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

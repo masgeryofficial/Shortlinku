@@ -1,0 +1,710 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { AuthProvider, useAuth } from './context/AuthContext';
+import { ThemeProvider } from './context/ThemeContext';
+import { LanguageProvider } from './context/LanguageContext';
+import { CurrencyProvider, useCurrency } from './context/CurrencyContext';
+import { LandingPage } from './components/LandingPage';
+import { PublicPagesView, PublicPageSlug } from './components/PublicPagesView';
+import { AuthPages } from './components/AuthPages';
+import { PublisherDashboard } from './components/PublisherDashboard';
+import { AdvertiserDashboard } from './components/AdvertiserDashboard';
+import { AdminPanel } from './components/AdminPanel';
+import { MonetizedGatePage } from './components/MonetizedGatePage';
+import { AccountRestrictionScreen } from './components/AccountRestrictionScreen';
+import { MaintenanceScreen } from './components/MaintenanceScreen';
+import { HelpCenterPortal } from './components/HelpCenterPortal';
+import { ArticlesPortal } from './components/ArticlesPortal';
+import { PaymentProofsPage } from './components/PaymentProofsPage';
+import { WhyThisAdPage } from './components/WhyThisAdPage';
+import { VerifyEmailPage } from './components/VerifyEmailPage';
+import { TopProgressBar } from './components/TopProgressBar';
+import { ToastContainer, ToastMessage } from './components/ToastBar';
+import { generateId } from './lib/defaults';
+
+type ViewName =
+  | 'landing'
+  | 'about'
+  | 'publisher'
+  | 'advertiser_public'
+  | 'pricing'
+  | 'how-it-works'
+  | 'features'
+  | 'docs'
+  | 'contact'
+  | 'terms'
+  | 'privacy'
+  | 'login'
+  | 'register'
+  | 'forgot'
+  | 'dashboard'
+  | 'advertiser'
+  | 'admin'
+  | 'admin-login'
+  | 'help'
+  | 'articles'
+  | 'payment-proofs'
+  | 'whythisad'
+  | 'verify-email'
+  | 'go'
+  | 'direct-go';
+
+interface ParsedRoute {
+  view: ViewName;
+  param?: string;
+  initialArticleSlug?: string;
+}
+
+function parseRoute(pathname: string, historyState?: any): ParsedRoute {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  if (clean.startsWith('/go/')) return { view: 'go', param: clean.slice(4) };
+  if (clean.startsWith('/direct-go/')) return { view: 'direct-go', param: clean.slice(11) };
+  if (
+    (clean === '/artikel' || clean.startsWith('/artikel/')) &&
+    historyState?.monetizedGate?.slugOrCode
+  ) {
+    const restSlug = clean.startsWith('/artikel/') ? clean.slice(9).replace(/^\/+|\/+$/g, '') : undefined;
+    return {
+      view: historyState.monetizedGate.mode === 'direct' ? 'direct-go' : 'go',
+      param: String(historyState.monetizedGate.slugOrCode),
+      initialArticleSlug: restSlug,
+    };
+  }
+  if (clean === '/artikel') return { view: 'articles', param: '' };
+  if (clean.startsWith('/artikel/')) {
+    return { view: 'articles', param: clean.slice(9).replace(/^\/+|\/+$/g, '') };
+  }
+  if (clean === '/about') return { view: 'about' };
+  if (clean === '/publisher') return { view: 'publisher' };
+  if (clean === '/advertiser') return { view: 'advertiser_public' };
+  if (clean === '/pricing') return { view: 'pricing' };
+  if (clean === '/how-it-works') return { view: 'how-it-works' };
+  if (clean === '/features') return { view: 'features' };
+  if (clean === '/docs' || clean === '/documentation') return { view: 'docs' };
+  if (clean === '/contact') return { view: 'contact' };
+  if (clean === '/terms') return { view: 'terms' };
+  if (clean === '/privacy') return { view: 'privacy' };
+  if (clean === '/login') return { view: 'login' };
+  if (clean === '/register') return { view: 'register' };
+  if (clean === '/verify-email') return { view: 'verify-email' };
+  if (clean === '/dashboard' || clean.startsWith('/dashboard/')) {
+    return { view: 'dashboard', param: clean.slice(10).replace(/^\/+|\/+$/g, '') };
+  }
+  if (clean === '/advertiser/dashboard' || clean.startsWith('/advertiser/dashboard/')) {
+    const rest = clean.startsWith('/advertiser/dashboard/')
+      ? clean.slice('/advertiser/dashboard/'.length)
+      : '';
+    return { view: 'advertiser', param: rest.replace(/^\/+|\/+$/g, '') };
+  }
+  if (clean === '/admin/login' || clean === '/admin/log-in') {
+    return { view: 'admin-login', param: clean === '/admin/log-in' ? 'log-in' : 'login' };
+  }
+  if (clean === '/admin') return { view: 'admin', param: '' };
+  if (clean === '/admin/dashboard' || clean.startsWith('/admin/dashboard/')) {
+    const rest = clean.startsWith('/admin/dashboard/')
+      ? clean.slice('/admin/dashboard/'.length)
+      : '';
+    return { view: 'admin', param: rest.replace(/^\/+|\/+$/g, '') };
+  }
+  if (clean === '/help' || clean === '/pusat-bantuan') return { view: 'help', param: '' };
+  if (clean.startsWith('/pusat-bantuan/')) {
+    return { view: 'help', param: clean.slice('/pusat-bantuan/'.length).replace(/^\/+|\/+$/g, '') };
+  }
+  if (clean.startsWith('/help/')) {
+    return { view: 'help', param: clean.slice('/help/'.length).replace(/^\/+|\/+$/g, '') };
+  }
+  if (clean === '/bukti-pembayaran' || clean === '/payment-proofs') return { view: 'payment-proofs' };
+  if (clean === '/whythisad' || clean.startsWith('/whythisad/')) return { view: 'whythisad' };
+  return { view: 'landing' };
+}
+
+const PUBLIC_PAGE_TITLES: Partial<Record<ViewName, { title: string; desc: string }>> = {
+  about: {
+    title: 'About Us',
+    desc: 'Tentang platform jaringan periklanan digital dan monetisasi website.',
+  },
+  publisher: {
+    title: 'Publisher Platform',
+    desc: 'Monetisasi website, ad unit otomatis, dan tautan dengan bagi hasil kompetitif.',
+  },
+  advertiser_public: {
+    title: 'Advertiser Network',
+    desc: 'Pasang iklan tertarget negara, perangkat, OS, browser, dan kategori website.',
+  },
+  pricing: {
+    title: 'Pricing & CPM Rates',
+    desc: 'Daftar tarif CPM/CPC per negara dan paket Premium Membership.',
+  },
+  'how-it-works': {
+    title: 'How It Works',
+    desc: 'Cara kerja Publisher, Advertiser, dan mesin Ad Exchange real-time.',
+  },
+  features: {
+    title: 'Features',
+    desc: 'Fitur lengkap Ad Exchange, Anti-Fraud, WebSockets, Multi-Currency, dan API.',
+  },
+  docs: {
+    title: 'Developer Documentation',
+    desc: 'Dokumentasi JavaScript Ad SDK, REST API v1, WordPress, dan Conversion Pixel.',
+  },
+  contact: {
+    title: 'Contact Us',
+    desc: 'Hubungi tim dukungan operasional dan kemitraan.',
+  },
+  terms: {
+    title: 'Terms of Service',
+    desc: 'Syarat dan ketentuan penggunaan jaringan periklanan.',
+  },
+  privacy: {
+    title: 'Privacy Policy',
+    desc: 'Kebijakan privasi dan perlindungan data pengunjung & pengguna.',
+  },
+  articles: {
+    title: 'Artikel & Wawasan',
+    desc: 'Kumpulan artikel berita digital, olahraga, resep masakan Nusantara, dan panduan belanja cerdas.',
+  },
+  help: {
+    title: 'Pusat Bantuan',
+    desc: 'Tutorial, pelatihan monetisasi, panduan Publisher, Advertiser, keamanan akun, dan FAQ resmi.',
+  },
+  'payment-proofs': {
+    title: 'Bukti Pembayaran Publisher',
+    desc: 'Daftar transparan penarikan dana Publisher yang telah dibayarkan, disetujui, ditolak, maupun dikembalikan oleh Admin.',
+  },
+  whythisad: {
+    title: 'Mengapa Iklan Ini',
+    desc: 'Informasi pengiklan, alasan penargetan, dan pengaturan privasi iklan di jaringan Shortlinku.',
+  },
+  'verify-email': {
+    title: 'Aktivasi Email Akun',
+    desc: 'Verifikasi tautan aktivasi pendaftaran akun Shortlinku.',
+  },
+};
+
+function AppRouter() {
+  const {
+    firebaseUser,
+    profile,
+    isAdmin,
+    platformSettings,
+    restrictedAccountNotice,
+    clearRestriction,
+    maintenanceKickNotice,
+    clearMaintenanceKickNotice,
+    cancelPendingAccountDeletion,
+    resendVerification,
+    logout,
+    refreshAccount,
+    loading,
+  } = useAuth();
+  const { syncFromSettings } = useCurrency();
+  const [route, setRoute] = useState<ParsedRoute>(() =>
+    parseRoute(window.location.pathname, window.history.state)
+  );
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const referralFromQuery = new URLSearchParams(window.location.search).get('ref') || undefined;
+
+  useEffect(() => {
+    syncFromSettings(platformSettings);
+  }, [platformSettings, syncFromSettings]);
+
+  useEffect(() => {
+    const onPopState = () => setRoute(parseRoute(window.location.pathname, window.history.state));
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  // Sync global SEO metadata, canonical URL, OpenGraph, Twitter Card, JSON-LD, & favicon
+  useEffect(() => {
+    const upsertMeta = (attr: 'name' | 'property', key: string, content?: string) => {
+      const selector = `meta[${attr}="${key}"]`;
+      let el = document.querySelector<HTMLMetaElement>(selector);
+      const val = (content || '').trim();
+      if (!val) {
+        if (el) el.remove();
+        return;
+      }
+      if (!el) {
+        el = document.createElement('meta');
+        el.setAttribute(attr, key);
+        document.head.appendChild(el);
+      }
+      el.content = val;
+    };
+
+    const resolveAbsoluteUrl = (raw?: string) => {
+      const val = (raw || '').trim();
+      if (!val) return '';
+      if (/^(https?:|data:|blob:)/i.test(val)) return val;
+      if (val.startsWith('/')) return `${window.location.origin}${val}`;
+      return `${window.location.origin}/${val}`;
+    };
+
+    const siteName = (platformSettings.siteName || 'Shortlinku').trim();
+    const pageMeta = PUBLIC_PAGE_TITLES[route.view];
+    const baseSeoTitle = (platformSettings.seoTitle || `${siteName} — Digital Advertising Network`).trim();
+    const seoTitle = pageMeta ? `${pageMeta.title} — ${siteName}` : baseSeoTitle;
+    const seoDescription = (pageMeta?.desc || platformSettings.seoDescription || '').trim();
+    const ogTitle = pageMeta ? seoTitle : (platformSettings.ogTitle || seoTitle).trim();
+    const ogDescription = pageMeta ? seoDescription : (platformSettings.ogDescription || seoDescription).trim();
+
+    const baseCanonical = (
+      platformSettings.canonicalUrl ||
+      platformSettings.siteUrl ||
+      window.location.origin
+    )
+      .trim()
+      .replace(/\/+$/, '');
+    const currentPath = window.location.pathname || '/';
+    const resolvedCanonical =
+      platformSettings.seoAutoCanonical !== false
+        ? `${baseCanonical}${currentPath === '/' ? '/' : currentPath}`
+        : baseCanonical || `${window.location.origin}/`;
+
+    const ogImg = resolveAbsoluteUrl(platformSettings.ogImageUrl);
+    const twitterImg = resolveAbsoluteUrl(platformSettings.twitterImageUrl || platformSettings.ogImageUrl);
+
+    if (
+      route.view !== 'articles' &&
+      route.view !== 'help' &&
+      route.view !== 'go' &&
+      route.view !== 'direct-go'
+    ) {
+      document.title = seoTitle;
+    }
+
+    let canonicalEl = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+    if (!canonicalEl) {
+      canonicalEl = document.createElement('link');
+      canonicalEl.rel = 'canonical';
+      document.head.appendChild(canonicalEl);
+    }
+    canonicalEl.href = resolvedCanonical;
+
+    upsertMeta('name', 'description', seoDescription);
+    upsertMeta('name', 'keywords', platformSettings.seoKeywords);
+    upsertMeta('name', 'author', platformSettings.seoAuthor || siteName);
+    upsertMeta('name', 'robots', platformSettings.seoRobots || 'index, follow');
+
+    upsertMeta('property', 'og:type', 'website');
+    upsertMeta('property', 'og:site_name', siteName);
+    upsertMeta('property', 'og:title', ogTitle);
+    upsertMeta('property', 'og:description', ogDescription);
+    upsertMeta('property', 'og:url', resolvedCanonical);
+    upsertMeta('property', 'og:image', ogImg);
+
+    upsertMeta('name', 'twitter:card', platformSettings.twitterCardType || 'summary_large_image');
+    upsertMeta('name', 'twitter:title', ogTitle);
+    upsertMeta('name', 'twitter:description', ogDescription);
+    upsertMeta('name', 'twitter:site', platformSettings.twitterHandle);
+    upsertMeta('name', 'twitter:image', twitterImg);
+
+    const schemaId = 'shortlinku-jsonld';
+    let schemaEl = document.getElementById(schemaId) as HTMLScriptElement | null;
+    if (platformSettings.seoSchemaEnabled !== false) {
+      if (!schemaEl) {
+        schemaEl = document.createElement('script');
+        schemaEl.id = schemaId;
+        schemaEl.type = 'application/ld+json';
+        document.head.appendChild(schemaEl);
+      }
+      schemaEl.textContent = JSON.stringify({
+        '@context': 'https://schema.org',
+        '@type': 'WebApplication',
+        name: siteName,
+        url: baseCanonical || window.location.origin,
+        description: seoDescription,
+        applicationCategory: 'BusinessApplication',
+        operatingSystem: 'All',
+        ...(ogImg ? { image: ogImg } : {}),
+        ...(platformSettings.seoAuthor
+          ? { author: { '@type': 'Organization', name: platformSettings.seoAuthor } }
+          : {}),
+      });
+    } else if (schemaEl) {
+      schemaEl.remove();
+    }
+
+    if (platformSettings.faviconUrl) {
+      let iconEl = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+      if (!iconEl) {
+        iconEl = document.createElement('link');
+        iconEl.rel = 'icon';
+        document.head.appendChild(iconEl);
+      }
+      iconEl.href = platformSettings.faviconUrl;
+    }
+  }, [
+    route.view,
+    route.param,
+    platformSettings.faviconUrl,
+    platformSettings.siteName,
+    platformSettings.siteUrl,
+    platformSettings.seoTitle,
+    platformSettings.seoDescription,
+    platformSettings.seoKeywords,
+    platformSettings.seoAuthor,
+    platformSettings.seoRobots,
+    platformSettings.canonicalUrl,
+    platformSettings.seoAutoCanonical,
+    platformSettings.ogTitle,
+    platformSettings.ogDescription,
+    platformSettings.ogImageUrl,
+    platformSettings.twitterCardType,
+    platformSettings.twitterHandle,
+    platformSettings.twitterImageUrl,
+    platformSettings.seoSchemaEnabled,
+  ]);
+
+  const notify = useCallback((type: ToastMessage['type'], text: string) => {
+    const id = generateId('tst');
+    setToasts((prev) => [...prev.slice(-3), { id, type, text }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
+  }, []);
+
+  useEffect(() => {
+    if (maintenanceKickNotice && route.view !== 'admin' && route.view !== 'admin-login') {
+      notify('info', maintenanceKickNotice);
+      clearMaintenanceKickNotice();
+    }
+  }, [maintenanceKickNotice, route.view, notify, clearMaintenanceKickNotice]);
+
+  useEffect(() => {
+    if (route.view === 'admin' && isAdmin && window.location.pathname === '/admin') {
+      window.history.replaceState({}, '', '/admin/dashboard');
+    }
+  }, [route.view, isAdmin]);
+
+  const navigate = useCallback((view: ViewName, subPath?: string) => {
+    const pathMap: Record<ViewName, string> = {
+      landing: '/',
+      about: '/about',
+      publisher: '/publisher',
+      advertiser_public: '/advertiser',
+      pricing: '/pricing',
+      'how-it-works': '/how-it-works',
+      features: '/features',
+      docs: '/docs',
+      contact: '/contact',
+      terms: '/terms',
+      privacy: '/privacy',
+      login: '/login',
+      register: '/register',
+      forgot: '/login',
+      dashboard: '/dashboard',
+      advertiser: '/advertiser/dashboard',
+      admin: '/admin/dashboard',
+      'admin-login': '/admin/login',
+      help: '/pusat-bantuan',
+      articles: '/artikel',
+      'payment-proofs': '/bukti-pembayaran',
+      whythisad: '/whythisad',
+      'verify-email': '/verify-email',
+      go: '/go',
+      'direct-go': '/direct-go',
+    };
+    const cleanSub = (subPath || '').replace(/^\/+|\/+$/g, '');
+    const targetPath =
+      view === 'dashboard' && cleanSub
+        ? `/dashboard/${cleanSub}`
+        : view === 'advertiser' && cleanSub
+        ? `/advertiser/dashboard/${cleanSub}`
+        : view === 'admin' && cleanSub
+        ? `/admin/dashboard/${cleanSub}`
+        : view === 'articles' && cleanSub
+        ? `/artikel/${cleanSub}`
+        : view === 'help' && cleanSub
+        ? `/pusat-bantuan/${cleanSub}`
+        : view === 'admin-login'
+        ? cleanSub === 'log-in'
+          ? '/admin/log-in'
+          : '/admin/login'
+        : pathMap[view] || '/';
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({}, '', targetPath);
+    }
+    setRoute({
+      view,
+      param:
+        view === 'dashboard' ||
+        view === 'advertiser' ||
+        view === 'admin' ||
+        view === 'admin-login' ||
+        view === 'articles' ||
+        view === 'help'
+          ? cleanSub
+          : undefined,
+    });
+    window.scrollTo({ top: 0 });
+  }, []);
+
+  // Redirect authenticated users cleanly after login/register
+  const handleAuthSuccess = (info?: { role: string; isAdmin: boolean; restricted?: any }) => {
+    if (info?.restricted) return;
+    const admin = info ? info.isAdmin : isAdmin;
+    const role = info ? info.role : profile?.role;
+    if (admin) navigate('admin', route.view === 'admin' ? route.param : undefined);
+    else if (role === 'advertiser') {
+      navigate('advertiser', route.view === 'advertiser' ? route.param : undefined);
+    } else if (role === 'both') {
+      if (route.view === 'advertiser' || profile?.activeWorkspace === 'advertiser') {
+        navigate('advertiser', route.view === 'advertiser' ? route.param : undefined);
+      } else {
+        navigate('dashboard', route.view === 'dashboard' ? route.param : undefined);
+      }
+    } else {
+      navigate('dashboard', route.view === 'dashboard' ? route.param : undefined);
+    }
+  };
+
+  if (platformSettings.maintenanceMode && route.view !== 'admin' && route.view !== 'admin-login' && !isAdmin) {
+    return (
+      <>
+        <MaintenanceScreen
+          settings={platformSettings}
+          kickNotice={maintenanceKickNotice}
+          onAdminLogin={() => navigate('admin-login')}
+          onRefreshStatus={() => void refreshAccount()}
+        />
+        <ToastContainer toasts={toasts} onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))} />
+      </>
+    );
+  }
+
+  if (route.view === 'go' && route.param) {
+    return (
+      <>
+        <MonetizedGatePage
+          mode="short"
+          slugOrCode={route.param}
+          initialArticleSlug={route.initialArticleSlug}
+          onBackHome={() => navigate('landing')}
+        />
+        <ToastContainer toasts={toasts} onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))} />
+      </>
+    );
+  }
+
+  if (route.view === 'direct-go' && route.param) {
+    return (
+      <>
+        <MonetizedGatePage
+          mode="direct"
+          slugOrCode={route.param}
+          initialArticleSlug={route.initialArticleSlug}
+          onBackHome={() => navigate('landing')}
+        />
+        <ToastContainer toasts={toasts} onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))} />
+      </>
+    );
+  }
+
+  if (
+    loading &&
+    (route.view === 'dashboard' ||
+      route.view === 'advertiser' ||
+      route.view === 'admin' ||
+      route.view === 'admin-login')
+  ) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center">
+        <p className="text-sm text-slate-600 dark:text-slate-300">Memuat workspace Shortlinku...</p>
+      </div>
+    );
+  }
+
+  const activeRestriction =
+    restrictedAccountNotice ||
+    (profile && profile.deletionStatus === 'deleted' && profile.role !== 'super_admin'
+      ? {
+          uid: profile.uid,
+          username: profile.username,
+          email: profile.email || firebaseUser?.email || '',
+          status: 'deleted' as const,
+          deletedAt: profile.deletedAt,
+          reason: profile.deletionReason,
+        }
+      : profile && (profile.status === 'pending' || profile.status === 'suspended' || profile.status === 'banned') && profile.role !== 'super_admin'
+      ? {
+          uid: profile.uid,
+          username: profile.username,
+          email: profile.email || firebaseUser?.email || '',
+          status: profile.status as 'pending' | 'suspended' | 'banned',
+          suspendDays: profile.suspendDays || 7,
+          suspendedUntil: profile.suspendedUntil,
+          suspendedUntilMs: profile.suspendedUntilMs,
+          banType: profile.banType || 'temporary',
+          bannedAt: profile.bannedAt,
+          reason: profile.moderationReason,
+          moderationSource: profile.moderationSource || 'admin',
+        }
+      : null);
+
+  if (route.view === 'verify-email') {
+    return (
+      <>
+        <VerifyEmailPage onNavigate={(v) => navigate(v)} />
+        <ToastContainer toasts={toasts} onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))} />
+      </>
+    );
+  }
+
+  if (activeRestriction && route.view !== 'admin' && route.view !== 'admin-login' && route.view !== 'landing') {
+    return (
+      <>
+        <AccountRestrictionScreen
+          restriction={activeRestriction}
+          contactEmail={platformSettings.contactEmail || 'support@shortlinku.app'}
+          onExit={async () => {
+            await logout();
+            clearRestriction();
+            navigate('login');
+          }}
+          onRetryCheck={async () => {
+            await refreshAccount();
+          }}
+          onResendActivation={resendVerification}
+          onCancelDeletion={async () => {
+            await cancelPendingAccountDeletion();
+            notify('success', 'Penghapusan akun dibatalkan. Akun Anda aktif kembali dan dapat digunakan seperti biasa.');
+            navigate(profile?.role === 'advertiser' ? 'advertiser' : 'dashboard');
+          }}
+        />
+        <ToastContainer toasts={toasts} onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))} />
+      </>
+    );
+  }
+
+  if ((route.view === 'dashboard' || route.view === 'advertiser') && !firebaseUser) {
+    return (
+      <>
+        <AuthPages
+          initialMode="login"
+          referralCode={referralFromQuery}
+          onSuccess={handleAuthSuccess}
+          onNavigate={(v) => navigate(v)}
+        />
+        <ToastContainer toasts={toasts} onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))} />
+      </>
+    );
+  }
+
+  const publicSlugMap: Partial<Record<ViewName, PublicPageSlug>> = {
+    about: 'about',
+    publisher: 'publisher',
+    advertiser_public: 'advertiser',
+    pricing: 'pricing',
+    'how-it-works': 'how-it-works',
+    features: 'features',
+    docs: 'docs',
+    contact: 'contact',
+    terms: 'terms',
+    privacy: 'privacy',
+  };
+  const publicPageSlug = publicSlugMap[route.view];
+
+  const routeKey = `${route.view}:${route.param || ''}`;
+
+  return (
+    <>
+      <TopProgressBar routeKey={routeKey} isLoading={loading} />
+      {route.view === 'landing' && (
+        <LandingPage onNavigate={(v, sub) => navigate(v, sub)} onNotify={notify} />
+      )}
+      {publicPageSlug && (
+        <PublicPagesView
+          page={publicPageSlug}
+          onNavigate={(v, sub) => navigate(v, sub)}
+          onNotify={notify}
+        />
+      )}
+      {(route.view === 'login' || route.view === 'register' || route.view === 'forgot') && (
+        <AuthPages
+          initialMode={route.view}
+          referralCode={referralFromQuery}
+          onSuccess={handleAuthSuccess}
+          onNavigate={(v) => navigate(v)}
+        />
+      )}
+      {route.view === 'dashboard' && (
+        <PublisherDashboard
+          subPath={route.param}
+          onSubPathChange={(nextSub) => navigate('dashboard', nextSub)}
+          onNavigate={(v) => navigate(v)}
+          onNotify={notify}
+        />
+      )}
+      {route.view === 'advertiser' && (
+        <AdvertiserDashboard
+          subPath={route.param}
+          onSubPathChange={(nextSub) => navigate('advertiser', nextSub)}
+          onNavigate={(v) => navigate(v)}
+          onNotify={notify}
+        />
+      )}
+      {(route.view === 'admin' || route.view === 'admin-login') && (
+        <AdminPanel
+          subPath={route.view === 'admin' ? route.param : undefined}
+          forceLoginView={route.view === 'admin-login'}
+          onSubPathChange={(nextSub) => navigate('admin', nextSub)}
+          onLoginSuccess={() => {
+            if (route.view === 'admin-login') {
+              navigate('admin');
+            }
+          }}
+          onNavigate={(v) => navigate(v)}
+          onNotify={notify}
+        />
+      )}
+      {route.view === 'help' && (
+        <HelpCenterPortal
+          routeParam={route.param}
+          onRouteChange={(nextSub) => navigate('help', nextSub)}
+          onBackHome={() => navigate('landing')}
+          onNavigate={(v, sub) => navigate(v, sub)}
+          onNotify={notify}
+        />
+      )}
+      {route.view === 'articles' && (
+        <ArticlesPortal
+          routeParam={route.param}
+          onRouteChange={(nextSub) => navigate('articles', nextSub)}
+          onNavigate={(v, sub) => navigate(v, sub)}
+          onNotify={notify}
+        />
+      )}
+      {route.view === 'payment-proofs' && (
+        <PaymentProofsPage onNavigate={(v, sub) => navigate(v, sub)} />
+      )}
+      {route.view === 'whythisad' && (
+        <WhyThisAdPage
+          onNavigateBack={(retPath) => {
+            if (retPath && retPath.startsWith('/')) {
+              window.history.pushState({}, '', retPath);
+              window.dispatchEvent(new PopStateEvent('popstate'));
+            } else {
+              navigate('landing');
+            }
+          }}
+        />
+      )}
+      <ToastContainer toasts={toasts} onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))} />
+    </>
+  );
+}
+
+export default function App() {
+  return (
+    <ThemeProvider>
+      <LanguageProvider>
+        <CurrencyProvider>
+          <AuthProvider>
+            <AppRouter />
+          </AuthProvider>
+        </CurrencyProvider>
+      </LanguageProvider>
+    </ThemeProvider>
+  );
+}

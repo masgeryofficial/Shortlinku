@@ -1,0 +1,5542 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Megaphone,
+  Plus,
+  Trash2,
+  Printer,
+  BarChart3,
+  Wallet,
+  ShieldCheck,
+  LogOut,
+  Image as ImageIcon,
+  Copy,
+  CheckCircle2,
+  Clock,
+  ExternalLink,
+  CreditCard,
+  QrCode,
+  Building2,
+  Globe,
+  Sun,
+  Moon,
+  Menu,
+  X,
+  Settings,
+  LayoutDashboard,
+  AlertTriangle,
+  Download,
+  History,
+  Bell,
+  Eye,
+  SlidersHorizontal,
+  CopyPlus,
+  Pencil,
+  Search,
+  Upload,
+  Crosshair,
+  Activity,
+  FileBarChart2,
+  Crown,
+  LifeBuoy,
+  ArrowLeftRight,
+  Monitor,
+  Smartphone,
+  Tablet,
+  Webhook,
+  HelpCircle,
+  MousePointerClick,
+  Target,
+  ChartNoAxesCombined,
+  ArrowUpDown,
+  ChevronDown,
+  ArrowUpRight,
+  Play,
+  Pause,
+} from 'lucide-react';
+import { QRCodeSVG } from 'qrcode.react';
+import { collection, deleteDoc, doc, getDoc, onSnapshot, query, setDoc, updateDoc, where } from 'firebase/firestore';
+import { useAuth } from '../context/AuthContext';
+import { useTheme } from '../context/ThemeContext';
+import { useCurrency } from '../context/CurrencyContext';
+import { auth, db } from '../lib/firebase';
+import { useRealtimeSocket } from '../lib/useRealtimeSocket';
+import {
+  confirmAdvertiserTopupPaymentDoc,
+  createAdCampaignDoc,
+  createAdvertiserTopupDoc,
+  fetchUserCampaigns,
+  fetchUserNotifications,
+  fetchUserTickets,
+  fetchUserTopups,
+  reportUserViolation,
+  writeAuditLog,
+} from '../lib/dbService';
+import {
+  DEFAULT_BANK_TRANSFER_ACCOUNTS,
+  formatBankTransferChannel,
+  formatBankTransferPaymentCode,
+  formatIdr,
+  formatUsdClean,
+  isSafeHttpUrl,
+  parseBankTransferPaymentCode,
+  TOPUP_METHODS,
+  TOPUP_PRESETS_IDR,
+} from '../lib/defaults';
+import {
+  AdCampaign,
+  AdType,
+  AdvertiserActivityType,
+  AdvertiserLowBalanceAlertConfig,
+  AdvertiserTopup,
+  BankTransferAccount,
+  BannerSize,
+  BiddingStrategy,
+  CampaignObjective,
+  GeoTargetingMode,
+  NotificationItem,
+  PricingModel,
+  PublicPaymentMethodsStatus,
+  SmtpStatusSummary,
+  SupportTicket,
+  TopupMethod,
+  WalletTransaction,
+} from '../types';
+import { BrandMark } from './BrandMark';
+import { LanguageMenu } from './LanguageMenu';
+import { CurrencyMenu } from './CurrencyMenu';
+import { VerificationBadge } from './VerificationBadge';
+import { AdvertiserAccountSettingsTab } from './advertiser/AdvertiserAccountSettingsTab';
+import { LowBalanceAlertCard } from './advertiser/LowBalanceAlertCard';
+import { AdvertiserPerformanceCharts } from './advertiser/AdvertiserPerformanceCharts';
+import { QuickTopUpWidget } from './advertiser/QuickTopUpWidget';
+import { AdvertiserActivityLogTab } from './advertiser/AdvertiserActivityLogTab';
+import { WeeklyImpressionsHeatmap } from './advertiser/WeeklyImpressionsHeatmap';
+import {
+  CampaignDailyBudgetWarning,
+  estimateDailyBudgetUsage,
+} from './advertiser/CampaignDailyBudgetWarning';
+import { CampaignPreviewModal } from './advertiser/CampaignPreviewModal';
+import { GeoTargetingSelector } from './advertiser/GeoTargetingSelector';
+import { AdConversionTrackingTab } from './advertiser/AdConversionTrackingTab';
+import { BulkCsvCampaignModal } from './advertiser/BulkCsvCampaignModal';
+import { AdvertiserReportsTab } from './advertiser/AdvertiserReportsTab';
+import { PublisherPremiumTab } from './publisher/PublisherPremiumTab';
+import { SupportLiveChatPanel } from './SupportLiveChatPanel';
+import { BottomNavigation } from './advertiser/BottomNavigation';
+import { AdvertiserDashboardSkeleton } from './DashboardSkeleton';
+import { CampaignAnalyticsD3 } from './advertiser/CampaignAnalyticsD3';
+import { AdvertiserWebhooksTab } from './advertiser/AdvertiserWebhooksTab';
+import { QuickHelpWidget } from './QuickHelpWidget';
+import { SEEDED_HELP_ARTICLES } from '../lib/helpCenterSeeds';
+import { downloadCsvFile, downloadExcelFile, exportPrintablePdfReport } from '../lib/exportUtils';
+import {
+  AdSdkDiagnosticResult,
+  SdkDiagnosticLogLine,
+  downloadSdkErrorLogsJson,
+  runAdSdkDiagnostics,
+} from '../lib/debug_ad_sdk';
+import {
+  ADVERTISER_TAB_SUBPATHS,
+  AdvertiserTab,
+  getAdvertiserTabFullPath,
+  resolveAdvertiserTabFromSubPath,
+} from '../lib/advertiserRoutes';
+import {
+  buildSuperAdmin20Campaigns,
+  SUPER_ADMIN_EMAIL,
+} from '../lib/superAdminCampaignSeeds';
+
+const ADV_MENU_ITEMS: {
+  id: AdvertiserTab;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}[] = [
+  { id: 'campaigns', label: 'Kampanye Saya', icon: Megaphone },
+  { id: 'create', label: 'Buat Kampanye', icon: Plus },
+  { id: 'reports', label: 'Laporan Performa', icon: FileBarChart2 },
+  { id: 'conversion_tracking', label: 'Tracking Konversi', icon: Crosshair },
+  { id: 'webhooks', label: 'Webhooks', icon: Webhook },
+  { id: 'billing', label: 'Saldo & Invoice', icon: Wallet },
+  { id: 'activity_log', label: 'Log Aktivitas', icon: History },
+  { id: 'premium', label: 'Premium', icon: Crown },
+  { id: 'support', label: 'Support Center', icon: LifeBuoy },
+  { id: 'account_settings', label: 'Pengaturan Akun', icon: Settings },
+];
+
+interface AdvertiserDashboardProps {
+  subPath?: string;
+  onSubPathChange?: (subPath: string) => void;
+  onNavigate: (view: 'landing' | 'dashboard' | 'admin') => void;
+  onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
+}
+
+export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNotify }: AdvertiserDashboardProps) {
+  const { firebaseUser, profile, privateInfo, platformSettings, isAdmin, logout, refreshAccount } = useAuth();
+  const { theme, toggleTheme } = useTheme();
+  const { formatMoney } = useCurrency();
+  const [campaigns, setCampaigns] = useState<AdCampaign[]>([]);
+  const [topups, setTopups] = useState<AdvertiserTopup[]>([]);
+  const [ledger, setLedger] = useState<WalletTransaction[]>([]);
+  const [tickets, setTickets] = useState<SupportTicket[]>([]);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [readNotifIds, setReadNotifIds] = useState<Record<string, boolean>>({});
+  const [lowBalanceNotifRead, setLowBalanceNotifRead] = useState<boolean>(false);
+  const [notifMenuOpen, setNotifMenuOpen] = useState(false);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [dashboardAlertEnabled, setDashboardAlertEnabled] = useState<boolean>(true);
+  const [reportFocusCampaignId, setReportFocusCampaignId] = useState<string>('all');
+  const [sortField, setSortField] = useState<
+    | 'name'
+    | 'impressions'
+    | 'validClicks'
+    | 'ctr'
+    | 'cpm'
+    | 'conversions'
+    | 'spentBudget'
+    | 'remainingBudget'
+    | 'status'
+  >('impressions');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  const [tab, setTabState] = useState<AdvertiserTab>(() => resolveAdvertiserTabFromSubPath(subPath));
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  useEffect(() => {
+    setTabState(resolveAdvertiserTabFromSubPath(subPath));
+  }, [subPath]);
+
+  const setTab = useCallback(
+    (nextTab: AdvertiserTab) => {
+      setTabState(nextTab);
+      const nextSub = ADVERTISER_TAB_SUBPATHS[nextTab] || '';
+      onSubPathChange?.(nextSub);
+    },
+    [onSubPathChange]
+  );
+  const [avatarLoadError, setAvatarLoadError] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [invoiceCampaign, setInvoiceCampaign] = useState<AdCampaign | null>(null);
+  const [lowBalanceAlertConfig, setLowBalanceAlertConfig] =
+    useState<AdvertiserLowBalanceAlertConfig | null>(null);
+  const [smtpConfigured, setSmtpConfigured] = useState(false);
+  const [smtpStatus, setSmtpStatus] = useState<SmtpStatusSummary | null>(null);
+  const [gatewayStatus, setGatewayStatus] = useState<PublicPaymentMethodsStatus | null>(null);
+  const [downloadingSdkErrors, setDownloadingSdkErrors] = useState(false);
+  const [diagModalOpen, setDiagModalOpen] = useState(false);
+  const [diagTargetUrl, setDiagTargetUrl] = useState('');
+  const [diagUnitId, setDiagUnitId] = useState('');
+  const [diagBusy, setDiagBusy] = useState(false);
+  const [diagResult, setDiagResult] = useState<AdSdkDiagnosticResult | null>(null);
+  const [diagLogs, setDiagLogs] = useState<SdkDiagnosticLogLine[]>([]);
+  const diagMountRef = useRef<HTMLDivElement | null>(null);
+  const [loadingAlertConfig, setLoadingAlertConfig] = useState(true);
+  const lastEvaluatedBalanceRef = useRef<number | null>(null);
+  const notified80CampaignIdsRef = useRef<Set<string>>(new Set());
+  const notifiedHealthCampaignIdsRef = useRef<Set<string>>(new Set());
+  const [acknowledgedAlertIds, setAcknowledgedAlertIds] = useState<Record<string, boolean>>({});
+  const [dismissedHealthIds, setDismissedHealthIds] = useState<Record<string, boolean>>({});
+  const [browserPushPermission, setBrowserPushPermission] = useState<NotificationPermission | 'unsupported'>(() =>
+    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
+  );
+  const [previewCampaign, setPreviewCampaign] = useState<AdCampaign | null>(null);
+  const [togglingCampaignId, setTogglingCampaignId] = useState<string | null>(null);
+  const [updatingBiddingId, setUpdatingBiddingId] = useState<string | null>(null);
+  const [bulkCsvOpen, setBulkCsvOpen] = useState(false);
+
+  // Global search & filter state
+  const [topbarSearch, setTopbarSearch] = useState('');
+  const [topbarSearchOpen, setTopbarSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | AdCampaign['status']>('all');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+
+  useEffect(() => {
+    if (!firebaseUser?.uid) return;
+    try {
+      const saved = localStorage.getItem(`shortlinku_adv_dash_alert_${firebaseUser.uid}`);
+      if (saved === 'false') setDashboardAlertEnabled(false);
+      else if (saved === 'true') setDashboardAlertEnabled(true);
+
+      const savedReadNotifs = localStorage.getItem(`shortlinku_adv_read_notifs_${firebaseUser.uid}`);
+      if (savedReadNotifs) {
+        const parsed = JSON.parse(savedReadNotifs);
+        if (parsed && typeof parsed === 'object') setReadNotifIds(parsed);
+      }
+      const savedLbaRead = localStorage.getItem(`shortlinku_adv_lba_read_${firebaseUser.uid}`);
+      if (savedLbaRead === 'true') setLowBalanceNotifRead(true);
+    } catch {
+      // ignore storage failure
+    }
+  }, [firebaseUser?.uid]);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/public/payment-methods-status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: PublicPaymentMethodsStatus | null) => {
+        if (!cancelled && data) {
+          setGatewayStatus(data);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [tab]);
+
+  // Self-service Top-Up & Refund state
+  const [topupAmountIdr, setTopupAmountIdr] = useState<number>(100000);
+  const [topupCustomInput, setTopupCustomInput] = useState<string>('100000');
+  const [topupMethod, setTopupMethod] = useState<TopupMethod>('midtrans');
+  const [topupChannel, setTopupChannel] = useState<string>(TOPUP_METHODS[0].channels[0]);
+  const [topupCreating, setTopupCreating] = useState(false);
+  const [activeTopupModal, setActiveTopupModal] = useState<AdvertiserTopup | null>(null);
+  const [confirmRefCode, setConfirmRefCode] = useState('');
+  const [confirmingPayment, setConfirmingPayment] = useState(false);
+  const [refundModalOpen, setRefundModalOpen] = useState(false);
+  const [refundAmount, setRefundAmount] = useState('');
+  const [refundMethod, setRefundMethod] = useState('Bank Transfer');
+  const [refundAccount, setRefundAccount] = useState('');
+  const [refundReason, setRefundReason] = useState('');
+  const [refundBusy, setRefundBusy] = useState(false);
+
+  // Support ticket creation state
+  const [ticketSubject, setTicketSubject] = useState('');
+  const [ticketCategory, setTicketCategory] = useState('Kampanye & Iklan');
+  const [ticketPriority, setTicketPriority] = useState<'low' | 'medium' | 'high' | 'urgent'>('medium');
+  const [ticketMessage, setTicketMessage] = useState('');
+  const [submittingTicket, setSubmittingTicket] = useState(false);
+
+  // Create / Clone / Edit campaign form + live preview
+  const [editingCampaignId, setEditingCampaignId] = useState<string | null>(null);
+  const [cloningFromName, setCloningFromName] = useState<string | null>(null);
+  const [name, setName] = useState('');
+  const [campaignObjective, setCampaignObjective] = useState<CampaignObjective>('traffic');
+  const [adType, setAdType] = useState<AdType>('banner');
+  const [bannerSize, setBannerSize] = useState<BannerSize>('300x250');
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [callToAction, setCallToAction] = useState('Kunjungi Sekarang');
+  const [destinationUrl, setDestinationUrl] = useState('');
+  const [imageUrl, setImageUrl] = useState('');
+  const [videoUrl, setVideoUrl] = useState('');
+  const [skipAfterSeconds, setSkipAfterSeconds] = useState('5');
+  const [closeAfterSeconds, setCloseAfterSeconds] = useState('5');
+  const [displayDurationSeconds, setDisplayDurationSeconds] = useState('8');
+  const [uploadingCreative, setUploadingCreative] = useState<'image' | 'video' | null>(null);
+  const [pricingModel, setPricingModel] = useState<PricingModel>('cpm');
+  const [biddingStrategy, setBiddingStrategy] = useState<BiddingStrategy>('manual_cpc');
+  const [bidRate, setBidRate] = useState('2.50');
+  const [maxBidCap, setMaxBidCap] = useState('');
+  const [bidAdjustmentPct, setBidAdjustmentPct] = useState('0');
+  const [dailyBudget, setDailyBudget] = useState('10');
+  const [totalBudget, setTotalBudget] = useState('50');
+  const [startDate, setStartDate] = useState(new Date().toISOString().slice(0, 10));
+  const [endDate, setEndDate] = useState('');
+  const [geoTargetingMode, setGeoTargetingMode] = useState<GeoTargetingMode>('all');
+  const [geoTargetCountries, setGeoTargetCountries] = useState<string[]>([]);
+  const [targetRegionsText, setTargetRegionsText] = useState('');
+  const [targetLanguagesText, setTargetLanguagesText] = useState('');
+  const [targetDevices, setTargetDevices] = useState<('desktop' | 'mobile' | 'tablet')[]>(['desktop', 'mobile', 'tablet']);
+  const [targetOSText, setTargetOSText] = useState('');
+  const [targetBrowsersText, setTargetBrowsersText] = useState('');
+  const [targetCategoriesText, setTargetCategoriesText] = useState('');
+  const [audienceSegmentsText, setAudienceSegmentsText] = useState('');
+  const [adSchedule, setAdSchedule] = useState('24/7');
+  const [livePreviewDevice, setLivePreviewDevice] = useState<'desktop' | 'mobile' | 'responsive'>('desktop');
+  const [submitting, setSubmitting] = useState(false);
+
+  const loadCampaigns = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!firebaseUser) return;
+    if (!opts?.silent) setLoading(true);
+    try {
+      const idToken = await auth.currentUser?.getIdToken().catch(() => '');
+      const [list, topupList, ticketList, notifList, ledgerResp] = await Promise.all([
+        fetchUserCampaigns(firebaseUser.uid),
+        fetchUserTopups(firebaseUser.uid),
+        fetchUserTickets(firebaseUser.uid).catch(() => []),
+        fetchUserNotifications(firebaseUser.uid).catch(() => []),
+        idToken
+          ? fetch('/api/wallet/ledger?roleContext=advertiser', {
+              headers: { Authorization: `Bearer ${idToken}` },
+            })
+              .then((r) => (r.ok ? r.json() : null))
+              .catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      setCampaigns((prev) => {
+        if (!prev || prev.length === 0) return list;
+        const prevMap = new Map(prev.map((c) => [c.id, c]));
+        return list.map((c) => {
+          const old = prevMap.get(c.id);
+          if (!old) return c;
+          return {
+            ...c,
+            impressions: Math.max(Number(old.impressions || 0), Number(c.impressions || 0)),
+            validClicks: Math.max(Number(old.validClicks || 0), Number(c.validClicks || 0)),
+            conversions: Math.max(Number(old.conversions || 0), Number(c.conversions || 0)),
+            spentBudget: Math.max(Number(old.spentBudget || 0), Number(c.spentBudget || 0)),
+          };
+        });
+      });
+      setTopups(topupList);
+      setTickets(ticketList);
+      setNotifications(notifList);
+      if (Array.isArray(ledgerResp?.items)) {
+        setLedger(ledgerResp.items);
+      }
+    } finally {
+      if (!opts?.silent) setLoading(false);
+    }
+  }, [firebaseUser]);
+
+  const isSuperAdminAccount = Boolean(
+    profile?.role === 'super_admin' ||
+      firebaseUser?.email?.trim().toLowerCase() === SUPER_ADMIN_EMAIL
+  );
+  const autoSeededSuperAdminUidRef = useRef<string | null>(null);
+  const [seedingSuperAdmin, setSeedingSuperAdmin] = useState(false);
+
+  const seedSuperAdmin20Campaigns = useCallback(
+    async (opts?: { manual?: boolean; currentList?: AdCampaign[] }) => {
+      if (!firebaseUser || !profile || !isSuperAdminAccount) return;
+      const STORAGE_KEY = 'shortlinku_sa_deleted_seeds';
+      let deletedIds: string[] = [];
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (opts?.manual) {
+          localStorage.removeItem(STORAGE_KEY);
+          deletedIds = [];
+        } else if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) deletedIds = parsed.map(String);
+        }
+      } catch {
+        deletedIds = [];
+      }
+
+      const existingIds = new Set(
+        (opts?.currentList || campaigns).map((c) => c.id)
+      );
+      const templates = buildSuperAdmin20Campaigns(profile.uid);
+      const deletedSet = new Set(deletedIds);
+      const missing = templates.filter(
+        (t) =>
+          (opts?.manual || !deletedSet.has(t.id)) &&
+          !existingIds.has(t.id)
+      );
+
+      if (missing.length === 0 && !opts?.manual) return;
+
+      setSeedingSuperAdmin(true);
+      try {
+        const idToken = await auth.currentUser?.getIdToken().catch(() => '');
+        if (idToken) {
+          await fetch('/api/advertiser/seed-super-admin-campaigns', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({ forceAll: Boolean(opts?.manual) }),
+          }).catch(() => {});
+        }
+
+        let createdCount = 0;
+        const targets = missing;
+        for (const cmp of targets) {
+          try {
+            await setDoc(doc(db, 'ad_campaigns', cmp.id), cmp);
+            createdCount += 1;
+          } catch {
+            // keep going if single write fails
+          }
+        }
+        if (createdCount > 0 || opts?.manual) {
+          await loadCampaigns({ silent: true });
+          if (opts?.manual) {
+            onNotify(
+              'success',
+              createdCount > 0
+                ? `${createdCount} kampanye promo Super Admin baru ditambahkan (total 20 kampanye promo siap tayang).`
+                : 'Semua 20 kampanye promo Super Admin sudah sinkron dan aktif.'
+            );
+          }
+        }
+      } finally {
+        setSeedingSuperAdmin(false);
+      }
+    },
+    [firebaseUser, profile, isSuperAdminAccount, campaigns, loadCampaigns, onNotify]
+  );
+
+  useEffect(() => {
+    void loadCampaigns();
+  }, [loadCampaigns]);
+
+  useEffect(() => {
+    if (!firebaseUser || !profile || !isSuperAdminAccount || loading) return;
+    if (autoSeededSuperAdminUidRef.current === profile.uid) return;
+    autoSeededSuperAdminUidRef.current = profile.uid;
+    void seedSuperAdmin20Campaigns({ manual: false, currentList: campaigns });
+  }, [firebaseUser, profile, isSuperAdminAccount, loading, campaigns, seedSuperAdmin20Campaigns]);
+
+  // Real-time Firestore listener for Advertiser Support Tickets
+  useEffect(() => {
+    if (!firebaseUser?.uid) return;
+    const q = query(collection(db, 'support_tickets'), where('userId', '==', firebaseUser.uid));
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const fsTickets = snap.docs.map((d) => d.data() as SupportTicket);
+        setTickets((prev) => {
+          const map = new Map<string, SupportTicket>();
+          for (const pt of prev) {
+            if (pt?.id) map.set(pt.id, pt);
+          }
+          for (const ft of fsTickets) {
+            if (!ft?.id) continue;
+            const old = map.get(ft.id);
+            if (!old) {
+              map.set(ft.id, ft);
+            } else {
+              const fsNewer = String(ft.updatedAt || '') >= String(old.updatedAt || '');
+              map.set(ft.id, {
+                ...(fsNewer ? old : ft),
+                ...(fsNewer ? ft : old),
+                adminReply: ft.adminReply || old.adminReply,
+                lastChatMessage:
+                  String(ft.lastChatAt || '') >= String(old.lastChatAt || '')
+                    ? ft.lastChatMessage || old.lastChatMessage
+                    : old.lastChatMessage || ft.lastChatMessage,
+                lastChatRole:
+                  String(ft.lastChatAt || '') >= String(old.lastChatAt || '')
+                    ? ft.lastChatRole || old.lastChatRole
+                    : old.lastChatRole || ft.lastChatRole,
+                lastChatAt:
+                  String(ft.lastChatAt || '') >= String(old.lastChatAt || '')
+                    ? ft.lastChatAt || old.lastChatAt
+                    : old.lastChatAt || ft.lastChatAt,
+              });
+            }
+          }
+          return Array.from(map.values()).sort((a, b) =>
+            String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+          );
+        });
+      },
+      (err) => {
+        console.warn('Advertiser support_tickets listener error:', err?.code || err?.message || err);
+      }
+    );
+    return () => unsub();
+  }, [firebaseUser?.uid]);
+
+  useRealtimeSocket('user', (evt) => {
+    if (evt.type === 'ad:impression' || evt.type === 'ad:click') {
+      const p = evt.data || {};
+      if (p.campaignId) {
+        setCampaigns((prev) =>
+          prev.map((c) =>
+            c.id === p.campaignId
+              ? {
+                  ...c,
+                  impressions: Math.max(Number(c.impressions || 0), Number(p.impressions || 0)),
+                  validClicks: Math.max(Number(c.validClicks || 0), Number(p.validClicks || 0)),
+                  conversions: Math.max(Number(c.conversions || 0), Number(p.conversions || 0)),
+                  spentBudget: Math.max(Number(c.spentBudget || 0), Number(p.spentBudget || 0)),
+                  status: p.status || c.status,
+                  updatedAt: p.updatedAt || c.updatedAt,
+                }
+              : c
+          )
+        );
+      }
+      void refreshAccount({ keepInDashboard: true });
+      void loadCampaigns({ silent: true });
+    } else if (evt.type === 'campaign:updated' && evt.data?.campaignId) {
+      setCampaigns((prev) =>
+        prev.map((c) =>
+          c.id === evt.data.campaignId
+            ? {
+                ...c,
+                status: evt.data.status || c.status,
+                ...(evt.data.rejectionReason ? { rejectionReason: evt.data.rejectionReason } : {}),
+                updatedAt: evt.data.updatedAt || new Date().toISOString(),
+              }
+            : c
+        )
+      );
+      if (evt.data.status === 'paused') {
+        onNotify('info', 'Salah satu kampanye Anda dinonaktifkan sementara oleh Admin untuk ditinjau.');
+      }
+    } else if (evt.type === 'wallet:updated') {
+      void refreshAccount({ keepInDashboard: true });
+      void loadCampaigns({ silent: true });
+    } else if (evt.type === 'support:ticket_updated' && evt.data?.id) {
+      setTickets((prev) => {
+        const exists = prev.some((t) => t.id === evt.data.id);
+        if (!exists) return [evt.data as SupportTicket, ...prev];
+        return prev.map((t) => (t.id === evt.data.id ? { ...t, ...evt.data } : t));
+      });
+    } else if (evt.type === 'chat:message' && evt.data?.ticketId && evt.data?.senderRole === 'admin' && !evt.data?.isInternalNote) {
+      onNotify('info', `Balasan Live Chat baru dari Admin: "${String(evt.data.message || '').slice(0, 60)}"`);
+    }
+  });
+
+  const recordActivityLog = useCallback(
+    async (payload: {
+      type: AdvertiserActivityType;
+      title: string;
+      description: string;
+      status?: string;
+      amountUsd?: number;
+      relatedId?: string;
+    }) => {
+      try {
+        const idToken = await auth.currentUser?.getIdToken();
+        if (!idToken) return;
+        await fetch('/api/advertiser/activity-logs', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify(payload),
+        });
+      } catch {
+        // non-blocking activity log recording
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadAlertConfig = async () => {
+      if (!firebaseUser) return;
+      setLoadingAlertConfig(true);
+      try {
+        const idToken = await auth.currentUser?.getIdToken();
+        if (!idToken) return;
+        const resp = await fetch('/api/advertiser/low-balance-alert', {
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        const data = await resp.json().catch(() => null);
+        if (!cancelled && resp.ok && data?.ok) {
+          setLowBalanceAlertConfig(data.config || null);
+          setSmtpConfigured(Boolean(data.smtpConfigured));
+          if (data.smtpStatus) setSmtpStatus(data.smtpStatus);
+        }
+      } catch {
+        // ignore network errors
+      } finally {
+        if (!cancelled) setLoadingAlertConfig(false);
+      }
+    };
+    void loadAlertConfig();
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseUser]);
+
+  useEffect(() => {
+    if (!firebaseUser || !profile) return;
+    const balance = Number(profile.advertiserBalance || 0);
+    if (lastEvaluatedBalanceRef.current === balance) return;
+    lastEvaluatedBalanceRef.current = balance;
+
+    let cancelled = false;
+    const evaluateBalance = async () => {
+      try {
+        const idToken = await auth.currentUser?.getIdToken();
+        if (!idToken) return;
+        const resp = await fetch('/api/advertiser/low-balance-alert/check', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({ currentBalanceUsd: balance }),
+        });
+        const data = await resp.json().catch(() => null);
+        if (!cancelled && resp.ok && data?.ok) {
+          if (data.config) setLowBalanceAlertConfig(data.config);
+          setSmtpConfigured(Boolean(data.smtpConfigured));
+          if (data.smtpStatus) setSmtpStatus(data.smtpStatus);
+          if (data.triggered && data.log) {
+            const notifId = `lba_${String(data.log.id || Date.now()).replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 120);
+            void setDoc(doc(db, 'notifications', notifId), {
+              id: notifId,
+              userId: profile.uid,
+              type: 'warning',
+              title: 'Peringatan Saldo Iklan Rendah',
+              message: `Advertising Balance Anda (${formatUsdClean(balance)}) berada di bawah ambang batas alert (${formatUsdClean(data.log.thresholdUsd)}). Segera top up saldo iklan Anda.`,
+              isRead: false,
+              createdAt: data.log.triggeredAt || new Date().toISOString(),
+            }).catch(() => {});
+
+            onNotify(
+              'info',
+              data.log.status === 'sent'
+                ? `Peringatan saldo rendah (${formatUsdClean(balance)}) telah dikirim via SMTP ke ${data.log.recipientEmail}.`
+                : `Saldo iklan (${formatUsdClean(balance)}) turun di bawah batas alert (${formatUsdClean(data.log.thresholdUsd)}).`
+            );
+          }
+        }
+      } catch {
+        // ignore evaluation error
+      }
+    };
+    void evaluateBalance();
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseUser, profile?.advertiserBalance, onNotify]);
+
+  useEffect(() => {
+    setAvatarLoadError(false);
+  }, [profile?.avatarUrl]);
+
+  // Automated 80% Campaign Total Budget Alert Sync + Push Notification Dispatch
+  useEffect(() => {
+    if (!firebaseUser || !profile) return;
+    let cancelled = false;
+
+    const evaluate80BudgetAlerts = async () => {
+      const triggered80 = campaigns.filter((c) => {
+        const total = Number(c.totalBudget || 0);
+        const spent = Number(c.spentBudget || 0);
+        return c.status === 'active' && total > 0 && spent / total >= 0.8;
+      });
+
+      try {
+        const idToken = await auth.currentUser?.getIdToken();
+        if (idToken) {
+          const resp = await fetch('/api/advertiser/budget-alerts', {
+            headers: { Authorization: `Bearer ${idToken}` },
+          });
+          const data = await resp.json().catch(() => null);
+          if (!cancelled && resp.ok && data?.ok && Array.isArray(data.items)) {
+            const serverAckMap: Record<string, boolean> = {};
+            const activeIds = new Set(data.items.map((item: { campaignId: string }) => item.campaignId));
+            for (const c of triggered80) {
+              if (!activeIds.has(c.id)) {
+                serverAckMap[c.id] = true;
+              }
+            }
+            if (Object.keys(serverAckMap).length > 0) {
+              setAcknowledgedAlertIds((prev) => ({ ...serverAckMap, ...prev }));
+            }
+          }
+        }
+      } catch {
+        // fallback cleanly to local detection
+      }
+
+      for (const cmp of triggered80) {
+        if (cancelled) break;
+        if (notified80CampaignIdsRef.current.has(cmp.id)) continue;
+        notified80CampaignIdsRef.current.add(cmp.id);
+
+        const pct = Math.min(100, Math.round((Number(cmp.spentBudget || 0) / Number(cmp.totalBudget)) * 100));
+        const notifId = `cmp80_${cmp.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 120);
+
+        const existingDoc = await getDoc(doc(db, 'notifications', notifId)).catch(() => null);
+        if (!existingDoc?.exists()) {
+          void setDoc(doc(db, 'notifications', notifId), {
+            id: notifId,
+            userId: profile.uid,
+            type: 'warning',
+            title: `Anggaran Kampanye Mencapai ${pct}%`,
+            message: `Kampanye "${cmp.name}" telah memakai ${formatUsdClean(cmp.spentBudget)} dari ${formatUsdClean(cmp.totalBudget)} (${pct}%). Segera top up atau jeda kampanye bila diperlukan.`,
+            isRead: false,
+            createdAt: new Date().toISOString(),
+          }).catch(() => {});
+        }
+
+        onNotify(
+          'info',
+          `Peringatan 80% Budget: Kampanye "${cmp.name}" telah menggunakan ${pct}% dari total anggarannya.`
+        );
+
+        if (
+          typeof window !== 'undefined' &&
+          'Notification' in window &&
+          Notification.permission === 'granted'
+        ) {
+          try {
+            new Notification(`Shortlinku Ads: Budget Kampanye ${pct}%`, {
+              body: `"${cmp.name}" telah menggunakan ${formatUsdClean(cmp.spentBudget)} dari ${formatUsdClean(cmp.totalBudget)}.`,
+              tag: `shortlinku-cmp80-${cmp.id}`,
+            });
+          } catch {
+            // ignore restricted iframe notification environments
+          }
+        }
+      }
+    };
+
+    void evaluate80BudgetAlerts();
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseUser, profile?.uid, campaigns, onNotify]);
+
+  // Campaign Health Alert: notify once per session when an active campaign's CPC/bid is unchanged > 7 days
+  useEffect(() => {
+    if (!firebaseUser || campaigns.length === 0) return;
+    const nowMs = Date.now();
+    for (const cmp of campaigns) {
+      if (cmp.status !== 'active') continue;
+      const refIso = cmp.cpcLastUpdatedAt || cmp.createdAt;
+      const refMs = refIso ? Date.parse(refIso) : NaN;
+      if (!Number.isFinite(refMs)) continue;
+      const daysSince = Math.floor((nowMs - refMs) / 86400000);
+      if (daysSince > 7 && !notifiedHealthCampaignIdsRef.current.has(cmp.id)) {
+        notifiedHealthCampaignIdsRef.current.add(cmp.id);
+        onNotify(
+          'info',
+          `Campaign Health Alert: CPC/Bid kampanye "${cmp.name}" tidak berubah selama ${daysSince} hari. Pertimbangkan optimasi manual bid rate.`
+        );
+      }
+    }
+  }, [firebaseUser, campaigns, onNotify]);
+
+  const configuredBankAccounts: BankTransferAccount[] = (
+    Array.isArray(platformSettings.advertiserBankAccounts)
+      ? platformSettings.advertiserBankAccounts
+      : DEFAULT_BANK_TRANSFER_ACCOUNTS
+  ).filter(
+    (acc) =>
+      acc &&
+      acc.enabled !== false &&
+      acc.bankName?.trim() &&
+      acc.accountNumber?.trim() &&
+      acc.accountHolder?.trim()
+  );
+
+  const isBankTransferAvailable =
+    platformSettings.bankTransferEnabled !== false && configuredBankAccounts.length > 0;
+
+  const isMidtransAvailable = gatewayStatus
+    ? gatewayStatus.midtrans.enabled
+    : platformSettings.midtransEnabled !== false;
+  const isXenditAvailable = gatewayStatus
+    ? gatewayStatus.xendit.enabled
+    : platformSettings.xenditEnabled !== false;
+  const isPaypalAvailable = gatewayStatus
+    ? gatewayStatus.paypal.enabled
+    : platformSettings.paypalEnabled !== false;
+
+  const availableTopupMethods = TOPUP_METHODS.map((m) => {
+    if (m.id === 'bank_transfer') {
+      return {
+        ...m,
+        channels: configuredBankAccounts.map(formatBankTransferChannel),
+      };
+    }
+    if (m.id === 'paypal' && gatewayStatus?.paypal?.businessEmail) {
+      return {
+        ...m,
+        channels: [
+          `PayPal Checkout (${gatewayStatus.paypal.businessEmail})`,
+          'PayPal Balance / Credit Card',
+        ],
+      };
+    }
+    return m;
+  }).filter((m) => {
+    if (m.id === 'bank_transfer') return isBankTransferAvailable;
+    if (m.id === 'midtrans') return isMidtransAvailable;
+    if (m.id === 'xendit') return isXenditAvailable;
+    if (m.id === 'paypal') return isPaypalAvailable;
+    return true;
+  });
+
+  const selectedBankAccount: BankTransferAccount | null =
+    topupMethod === 'bank_transfer'
+      ? configuredBankAccounts.find((acc) => formatBankTransferChannel(acc) === topupChannel) ||
+        configuredBankAccounts[0] ||
+        null
+      : null;
+
+  useEffect(() => {
+    const activeAvailable = availableTopupMethods.find((m) => m.id === topupMethod);
+    if (!activeAvailable && availableTopupMethods[0]) {
+      setTopupMethod(availableTopupMethods[0].id);
+      setTopupChannel(availableTopupMethods[0].channels[0] || '');
+      return;
+    }
+    if (topupMethod === 'bank_transfer') {
+      if (!isBankTransferAvailable) {
+        const fallback = availableTopupMethods[0];
+        if (fallback) {
+          setTopupMethod(fallback.id);
+          setTopupChannel(fallback.channels[0] || '');
+        }
+      } else if (
+        configuredBankAccounts.length > 0 &&
+        !configuredBankAccounts.some((acc) => formatBankTransferChannel(acc) === topupChannel)
+      ) {
+        setTopupChannel(formatBankTransferChannel(configuredBankAccounts[0]));
+      }
+    } else if (
+      activeAvailable &&
+      activeAvailable.channels.length > 0 &&
+      !activeAvailable.channels.includes(topupChannel)
+    ) {
+      setTopupChannel(activeAvailable.channels[0]);
+    }
+  }, [isBankTransferAvailable, configuredBankAccounts, availableTopupMethods, topupMethod, topupChannel]);
+
+  if (!firebaseUser || !profile) return null;
+
+  const usdRate = platformSettings.usdToIdrRate || 16000;
+  const activeMethodConfig =
+    availableTopupMethods.find((m) => m.id === topupMethod) || availableTopupMethods[0] || TOPUP_METHODS[0];
+  const computedTopupUsd = Number((Math.max(0, topupAmountIdr) / usdRate).toFixed(4));
+
+  const handleSelectTopupMethod = (nextMethod: TopupMethod) => {
+    setTopupMethod(nextMethod);
+    const found = availableTopupMethods.find((m) => m.id === nextMethod);
+    if (found && found.channels.length > 0) {
+      setTopupChannel(found.channels[0]);
+    }
+  };
+
+  const executeTopUp = async (
+    numericIdr: number,
+    methodToUse: TopupMethod,
+    channelToUse: string
+  ) => {
+    if (!Number.isFinite(numericIdr) || numericIdr < 50000) {
+      onNotify('error', 'Nominal top up minimal adalah Rp 50.000.');
+      return;
+    }
+
+    const bankAcc =
+      methodToUse === 'bank_transfer'
+        ? configuredBankAccounts.find(
+            (acc) => formatBankTransferChannel(acc) === channelToUse
+          ) ||
+          configuredBankAccounts[0] ||
+          null
+        : null;
+
+    if (methodToUse === 'bank_transfer' && (!isBankTransferAvailable || !bankAcc)) {
+      onNotify('error', 'Metode Transfer Bank sedang tidak tersedia atau belum memiliki rekening aktif.');
+      return;
+    }
+
+    const effectiveChannel =
+      methodToUse === 'bank_transfer' && bankAcc
+        ? formatBankTransferChannel(bankAcc)
+        : channelToUse;
+
+    setTopupCreating(true);
+    try {
+      const amountUsd = Number((numericIdr / usdRate).toFixed(4));
+      const orderId = `top_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      let paymentCode =
+        methodToUse === 'bank_transfer' && bankAcc
+          ? formatBankTransferPaymentCode(bankAcc)
+          : '';
+
+      const idToken = await auth.currentUser?.getIdToken();
+      if (idToken) {
+        const resp = await fetch('/api/topup/checkout', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            orderId,
+            amountIdr: numericIdr,
+            amountUsd,
+            method: methodToUse,
+            channel: effectiveChannel,
+            bankAccountId: bankAcc?.id || '',
+            bankAccount: bankAcc || undefined,
+            email: firebaseUser.email || '',
+            fullName: profile.fullName,
+          }),
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          paymentCode = data.paymentCode || data.redirectUrl || paymentCode;
+        } else {
+          const errJson = await resp.json().catch(() => null);
+          throw new Error(errJson?.error || 'Gagal membuat sesi pembayaran top up.');
+        }
+      }
+
+      const created = await createAdvertiserTopupDoc(profile.uid, {
+        id: orderId,
+        amountIdr: numericIdr,
+        amountUsd,
+        method: methodToUse,
+        channel: effectiveChannel,
+        paymentCode,
+      });
+
+      await writeAuditLog(
+        profile.uid,
+        profile.role,
+        'ADVERTISER_TOPUP_CREATED',
+        'advertiser_topup',
+        created.id,
+        `${methodToUse}:${effectiveChannel} ${formatIdr(numericIdr)}`
+      );
+
+      void recordActivityLog({
+        type: 'topup',
+        title: `Invoice Top Up ${methodToUse.toUpperCase()} (${effectiveChannel})`,
+        description: `Permintaan top up sebesar ${formatIdr(numericIdr)} (+${formatUsdClean(amountUsd)}) dibuat.`,
+        status: 'pending',
+        amountUsd,
+        relatedId: created.id,
+      });
+
+      await loadCampaigns();
+      setConfirmRefCode('');
+      setActiveTopupModal(created);
+      onNotify('success', `Invoice top-up ${formatIdr(numericIdr)} dibuat. Silakan selesaikan pembayaran.`);
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal memproses permintaan top-up.');
+    } finally {
+      setTopupCreating(false);
+    }
+  };
+
+  const handleCreateTopup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const numericIdr = Math.round(Number(topupCustomInput || topupAmountIdr));
+    await executeTopUp(numericIdr, topupMethod, topupChannel);
+  };
+
+  const handleConfirmTopupPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeTopupModal) return;
+    const cleanRef = confirmRefCode.trim();
+    if (cleanRef.length < 3) {
+      onNotify('error', 'Masukkan nomor referensi, ID transaksi, atau nama pengirim transfer.');
+      return;
+    }
+
+    setConfirmingPayment(true);
+    try {
+      await confirmAdvertiserTopupPaymentDoc(activeTopupModal.id, cleanRef);
+      await writeAuditLog(
+        profile.uid,
+        profile.role,
+        'ADVERTISER_TOPUP_CONFIRMED',
+        'advertiser_topup',
+        activeTopupModal.id,
+        cleanRef
+      );
+      void recordActivityLog({
+        type: 'topup',
+        title: `Konfirmasi Top Up ${activeTopupModal.method.toUpperCase()}`,
+        description: `Bukti/referensi pembayaran (${cleanRef}) dikirim untuk verifikasi (+${formatUsdClean(activeTopupModal.amountUsd)}).`,
+        status: 'awaiting_verification',
+        amountUsd: activeTopupModal.amountUsd,
+        relatedId: activeTopupModal.id,
+      });
+      const updatedModal: AdvertiserTopup = {
+        ...activeTopupModal,
+        status: 'awaiting_verification',
+        referenceCode: cleanRef,
+        updatedAt: new Date().toISOString(),
+      };
+      setActiveTopupModal(updatedModal);
+      await loadCampaigns();
+      await refreshAccount();
+      onNotify('success', 'Konfirmasi pembayaran dikirim. Saldo iklan akan dikreditkan setelah verifikasi.');
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal mengirim konfirmasi pembayaran.');
+    } finally {
+      setConfirmingPayment(false);
+    }
+  };
+
+  const handleExportCampaignsCsv = () => {
+    if (campaigns.length === 0) {
+      onNotify('info', 'Belum ada data kampanye untuk diekspor ke CSV.');
+      return;
+    }
+
+    const csvEscape = (val: unknown): string => {
+      const s = String(val ?? '');
+      if (/[",\n\r]/.test(s)) {
+        return `"${s.replace(/"/g, '""')}"`;
+      }
+      return s;
+    };
+
+    const headers = [
+      'Campaign ID',
+      'Campaign Name',
+      'Ad Title',
+      'Ad Type',
+      'Banner Size',
+      'Pricing Model',
+      'Bidding Strategy',
+      'Bid Rate (USD)',
+      'Daily Budget (USD)',
+      'Impressions',
+      'Valid Clicks',
+      'CTR / Conversion Rate (%)',
+      'Spent Budget (USD)',
+      'Total Budget (USD)',
+      'Status',
+      'Start Date',
+      'End Date',
+      'Destination URL',
+      'Created At',
+    ];
+
+    const rows = campaigns.map((c) => {
+      const imps = Number(c.impressions || 0);
+      const clks = Number(c.validClicks || 0);
+      const ctr = imps > 0 ? ((clks / imps) * 100).toFixed(2) : '0.00';
+      return [
+        c.id,
+        c.name,
+        c.title,
+        c.adType,
+        c.bannerSize || 'responsive',
+        c.pricingModel.toUpperCase(),
+        c.biddingStrategy === 'auto_optimize_conversions'
+          ? 'Auto-Optimize for Conversions'
+          : 'Manual CPC',
+        Number(c.bidRate || 0).toFixed(2),
+        Number(c.dailyBudget || 0).toFixed(2),
+        imps,
+        clks,
+        ctr,
+        Number(c.spentBudget || 0).toFixed(4),
+        Number(c.totalBudget || 0).toFixed(2),
+        c.status,
+        c.startDate || '',
+        c.endDate || '',
+        c.destinationUrl,
+        c.createdAt,
+      ]
+        .map(csvEscape)
+        .join(',');
+    });
+
+    const csvContent = '\uFEFF' + [headers.map(csvEscape).join(','), ...rows].join('\r\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `shortlinku-campaigns-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    onNotify('success', `Laporan ${campaigns.length} kampanye berhasil diekspor ke CSV.`);
+  };
+
+  const handleToggleCampaignStatus = async (campaign: AdCampaign) => {
+    if (campaign.status !== 'active' && campaign.status !== 'paused') return;
+    const nextStatus = campaign.status === 'active' ? 'paused' : 'active';
+    setTogglingCampaignId(campaign.id);
+    try {
+      await updateDoc(doc(db, 'ad_campaigns', campaign.id), {
+        status: nextStatus,
+        updatedAt: new Date().toISOString(),
+      });
+      void recordActivityLog({
+        type: 'campaign_status',
+        title: `Status Kampanye: ${campaign.name}`,
+        description: `Kampanye diubah dari ${campaign.status} menjadi ${nextStatus}.`,
+        status: nextStatus,
+        relatedId: campaign.id,
+      });
+      await loadCampaigns();
+      onNotify(
+        'info',
+        nextStatus === 'paused'
+          ? `Kampanye "${campaign.name}" dijeda.`
+          : `Kampanye "${campaign.name}" diaktifkan kembali.`
+      );
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal memperbarui status kampanye.');
+    } finally {
+      setTogglingCampaignId(null);
+    }
+  };
+
+  const handleChangeBiddingStrategy = async (
+    campaign: AdCampaign,
+    nextStrategy: BiddingStrategy
+  ) => {
+    const currentStrategy: BiddingStrategy =
+      campaign.biddingStrategy || 'manual_cpc';
+    if (currentStrategy === nextStrategy) return;
+    if (campaign.status === 'rejected' || campaign.status === 'completed') {
+      onNotify('error', 'Strategi bidding tidak dapat diubah pada kampanye yang telah selesai atau ditolak.');
+      return;
+    }
+    setUpdatingBiddingId(campaign.id);
+    try {
+      await updateDoc(doc(db, 'ad_campaigns', campaign.id), {
+        biddingStrategy: nextStrategy,
+        updatedAt: new Date().toISOString(),
+      });
+      const label =
+        nextStrategy === 'auto_optimize_conversions'
+          ? 'Auto-Optimize for Conversions'
+          : 'Manual CPC';
+      void recordActivityLog({
+        type: 'campaign_status',
+        title: `Strategi Bidding: ${campaign.name}`,
+        description: `Strategi bidding diubah ke ${label}.`,
+        status: campaign.status,
+        relatedId: campaign.id,
+      });
+      await loadCampaigns();
+      onNotify('success', `Strategi bidding "${campaign.name}" diubah ke ${label}.`);
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal mengubah strategi bidding.');
+    } finally {
+      setUpdatingBiddingId(null);
+    }
+  };
+
+  const handleRequestBrowserPush = async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setBrowserPushPermission('unsupported');
+      onNotify('info', 'Browser ini tidak mendukung Web Push Notification.');
+      return;
+    }
+    try {
+      const perm = await Notification.requestPermission();
+      setBrowserPushPermission(perm);
+      if (perm === 'granted') {
+        onNotify('success', 'Push notifikasi browser diaktifkan untuk peringatan 80% budget.');
+        try {
+          new Notification('Shortlinku Advertiser Alerts Aktif', {
+            body: 'Anda akan menerima notifikasi otomatis saat kampanye mencapai 80% total anggaran.',
+          });
+        } catch {
+          // ignore sandbox notification error
+        }
+      } else {
+        onNotify('info', 'Izin push browser belum diberikan. Peringatan tetap tampil di dashboard.');
+      }
+    } catch {
+      onNotify('info', 'Browser membatasi izin push notification. Peringatan dashboard tetap aktif.');
+    }
+  };
+
+  const handleAcknowledgeBudgetAlert = async (campaignId: string) => {
+    setAcknowledgedAlertIds((prev) => ({ ...prev, [campaignId]: true }));
+    try {
+      const idToken = await auth.currentUser?.getIdToken();
+      if (idToken) {
+        await fetch(`/api/advertiser/budget-alerts/${encodeURIComponent(campaignId)}/acknowledge`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+      }
+    } catch {
+      // keep local dismissal active
+    }
+  };
+
+  const copyText = (value: string, label = 'Disalin ke clipboard') => {
+    navigator.clipboard?.writeText(value);
+    onNotify('success', label);
+  };
+
+  const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 350 * 1024) {
+      void handleCreativeFileUpload(file, 'image');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') setImageUrl(reader.result);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleCreativeFileUpload = async (file: File, kind: 'image' | 'video') => {
+    if (!auth.currentUser) {
+      onNotify('error', 'Sesi login tidak ditemukan.');
+      return;
+    }
+    if (file.size > 80 * 1024 * 1024) {
+      onNotify('error', 'Ukuran file maksimal 80MB.');
+      return;
+    }
+    setUploadingCreative(kind);
+    try {
+      const idToken = await auth.currentUser.getIdToken();
+      const resp = await fetch('/api/advertiser/upload-creative', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': file.type || (kind === 'video' ? 'video/mp4' : 'image/png'),
+          'x-file-name': encodeURIComponent(file.name),
+        },
+        body: file,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data?.url) {
+        throw new Error(data?.error || 'Gagal mengunggah file kreatif.');
+      }
+      const absoluteUrl =
+        String(data.url).startsWith('http')
+          ? String(data.url)
+          : `${window.location.origin}${data.url}`;
+      if (kind === 'video') {
+        setVideoUrl(absoluteUrl);
+        onNotify('success', 'Video kreatif berhasil diunggah ke server Shortlinku.');
+      } else {
+        setImageUrl(absoluteUrl);
+        onNotify('success', 'Gambar kreatif berhasil diunggah ke server Shortlinku.');
+      }
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal mengunggah media kreatif.');
+    } finally {
+      setUploadingCreative(null);
+    }
+  };
+
+  const parseCsvList = (val: string) =>
+    val
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  const resetCampaignForm = () => {
+    setEditingCampaignId(null);
+    setCloningFromName(null);
+    setName('');
+    setCampaignObjective('traffic');
+    setAdType('banner');
+    setBannerSize('300x250');
+    setTitle('');
+    setDescription('');
+    setCallToAction('Kunjungi Sekarang');
+    setDestinationUrl('');
+    setImageUrl('');
+    setVideoUrl('');
+    setSkipAfterSeconds('5');
+    setCloseAfterSeconds('5');
+    setDisplayDurationSeconds('8');
+    setPricingModel('cpm');
+    setBiddingStrategy('manual_cpc');
+    setBidRate('2.50');
+    setMaxBidCap('');
+    setBidAdjustmentPct('0');
+    setDailyBudget('10');
+    setTotalBudget('50');
+    setStartDate(new Date().toISOString().slice(0, 10));
+    setEndDate('');
+    setGeoTargetingMode('all');
+    setGeoTargetCountries([]);
+    setTargetRegionsText('');
+    setTargetLanguagesText('');
+    setTargetDevices(['desktop', 'mobile', 'tablet']);
+    setTargetOSText('');
+    setTargetBrowsersText('');
+    setTargetCategoriesText('');
+    setAudienceSegmentsText('');
+    setAdSchedule('24/7');
+  };
+
+  const populateCampaignFormFrom = (cmp: AdCampaign, mode: 'clone' | 'edit') => {
+    if (mode === 'clone') {
+      setEditingCampaignId(null);
+      setCloningFromName(cmp.name);
+      setName(`${cmp.name} (Copy A/B)`);
+    } else {
+      setEditingCampaignId(cmp.id);
+      setCloningFromName(null);
+      setName(cmp.name);
+    }
+    setCampaignObjective(cmp.campaignObjective || 'traffic');
+    setAdType(cmp.adType || 'banner');
+    setBannerSize(cmp.bannerSize || '300x250');
+    setTitle(cmp.title || '');
+    setDescription(cmp.description || '');
+    setCallToAction(cmp.callToAction || 'Kunjungi Sekarang');
+    setDestinationUrl(cmp.destinationUrl || '');
+    setImageUrl(cmp.imageUrl || '');
+    setVideoUrl(cmp.videoUrl || '');
+    setSkipAfterSeconds(String(cmp.skipAfterSeconds ?? 5));
+    setCloseAfterSeconds(String(cmp.closeAfterSeconds ?? 5));
+    setDisplayDurationSeconds(String(cmp.displayDurationSeconds ?? 8));
+    setPricingModel(cmp.pricingModel || 'cpm');
+    setBiddingStrategy(cmp.biddingStrategy || 'manual_cpc');
+    setBidRate(String(cmp.bidRate ?? 2.5));
+    setMaxBidCap(cmp.maxBidCap ? String(cmp.maxBidCap) : '');
+    setBidAdjustmentPct(String(cmp.bidAdjustmentPct ?? 0));
+    setDailyBudget(String(cmp.dailyBudget ?? 10));
+    setTotalBudget(String(cmp.totalBudget ?? 50));
+    setStartDate(cmp.startDate || new Date().toISOString().slice(0, 10));
+    setEndDate(cmp.endDate || '');
+    setGeoTargetingMode(cmp.geoTargetingMode || 'all');
+    setGeoTargetCountries(Array.isArray(cmp.geoTargetCountries) ? [...cmp.geoTargetCountries] : []);
+    setTargetRegionsText((cmp.targetRegions || []).join(', '));
+    setTargetLanguagesText((cmp.targetLanguages || []).join(', '));
+    setTargetDevices(
+      Array.isArray(cmp.targetDevices) && cmp.targetDevices.length > 0
+        ? [...cmp.targetDevices]
+        : ['desktop', 'mobile', 'tablet']
+    );
+    setTargetOSText((cmp.targetOS || []).join(', '));
+    setTargetBrowsersText((cmp.targetBrowsers || []).join(', '));
+    setTargetCategoriesText((cmp.targetCategories || []).join(', '));
+    setAudienceSegmentsText((cmp.audienceSegments || []).join(', '));
+    setAdSchedule(cmp.adSchedule || '24/7');
+    setTab('create');
+  };
+
+  const handleCloneCampaign = (cmp: AdCampaign) => {
+    populateCampaignFormFrom(cmp, 'clone');
+    onNotify(
+      'info',
+      `Pengaturan kampanye "${cmp.name}" disalin untuk A/B testing. Ubah variasi iklan lalu ajukan.`
+    );
+  };
+
+  const handleEditCampaign = (cmp: AdCampaign) => {
+    populateCampaignFormFrom(cmp, 'edit');
+  };
+
+  const handleCreateCampaign = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (adType === 'popup' && !platformSettings.popupAdsEnabled) {
+      onNotify('error', 'Pop-up Ads saat ini dinonaktifkan oleh kebijakan platform Admin.');
+      return;
+    }
+    const safety = isSafeHttpUrl(destinationUrl, platformSettings.blockedDomains);
+    if (!safety.valid || !safety.normalized) {
+      onNotify('error', safety.reason || 'Destination URL tidak valid.');
+      void reportUserViolation(
+        firebaseUser,
+        safety.reason || 'Mencoba membuat kampanye iklan dengan domain terlarang/phishing.',
+        true
+      ).then((res) => {
+        if (res?.status === 'suspended' || res?.status === 'banned') void refreshAccount();
+      });
+      return;
+    }
+
+    const numericBid = Number(bidRate) || 1;
+    const numericDaily = Number(dailyBudget) || 5;
+    const numericTotal = Number(totalBudget) || 25;
+    const numericMaxBidCap = maxBidCap.trim() ? Number(maxBidCap) : undefined;
+    const numericBidAdj = Number(bidAdjustmentPct) || 0;
+    const normalizedCountries =
+      geoTargetingMode === 'all' ? [] : geoTargetCountries.slice(0, 250);
+    const numSkipSec = Math.max(0, Math.min(60, Math.round(Number(skipAfterSeconds) || 5)));
+    const numCloseSec = Math.max(0, Math.min(60, Math.round(Number(closeAfterSeconds) || 5)));
+    const numDisplaySec = Math.max(1, Math.min(120, Math.round(Number(displayDurationSeconds) || 8)));
+
+    const extendedTargetPayload = {
+      campaignObjective,
+      callToAction: callToAction.trim() || 'Kunjungi Sekarang',
+      videoUrl: videoUrl.trim() || undefined,
+      skipAfterSeconds: numSkipSec,
+      closeAfterSeconds: numCloseSec,
+      displayDurationSeconds: numDisplaySec,
+      maxBidCap: Number.isFinite(numericMaxBidCap) ? numericMaxBidCap : undefined,
+      bidAdjustmentPct: numericBidAdj,
+      targetRegions: parseCsvList(targetRegionsText),
+      targetLanguages: parseCsvList(targetLanguagesText),
+      targetDevices: targetDevices.length > 0 ? targetDevices : (['desktop', 'mobile', 'tablet'] as ('desktop' | 'mobile' | 'tablet')[]),
+      targetOS: parseCsvList(targetOSText),
+      targetBrowsers: parseCsvList(targetBrowsersText),
+      targetCategories: parseCsvList(targetCategoriesText),
+      audienceSegments: parseCsvList(audienceSegmentsText),
+      adSchedule: adSchedule.trim() || '24/7',
+    };
+
+    setSubmitting(true);
+    try {
+      if (editingCampaignId) {
+        const existingCmp = campaigns.find((c) => c.id === editingCampaignId);
+        const now = new Date().toISOString();
+        const bidChanged =
+          !existingCmp ||
+          Number(existingCmp.bidRate ?? 0) !== numericBid ||
+          existingCmp.pricingModel !== pricingModel;
+
+        await updateDoc(doc(db, 'ad_campaigns', editingCampaignId), {
+          name: name.trim(),
+          adType,
+          bannerSize,
+          title: title.trim(),
+          description: description.trim(),
+          destinationUrl: safety.normalized,
+          imageUrl: imageUrl.trim(),
+          pricingModel,
+          biddingStrategy,
+          bidRate: numericBid,
+          dailyBudget: numericDaily,
+          totalBudget: numericTotal,
+          startDate,
+          endDate: endDate || '',
+          geoTargetingMode,
+          geoTargetCountries: normalizedCountries,
+          ...extendedTargetPayload,
+          videoUrl: videoUrl.trim(),
+          ...(maxBidCap.trim() ? { maxBidCap: Number(maxBidCap) } : {}),
+          ...(bidChanged ? { cpcLastUpdatedAt: now } : {}),
+          updatedAt: now,
+        });
+
+        await writeAuditLog(
+          profile.uid,
+          profile.role,
+          'CAMPAIGN_UPDATED',
+          'ad_campaign',
+          editingCampaignId,
+          `${name.trim()} (${geoTargetingMode})`
+        );
+        void recordActivityLog({
+          type: 'campaign_status',
+          title: `Kampanye Diperbarui: ${name.trim()}`,
+          description: bidChanged
+            ? `Pengaturan & CPC/Bid diperbarui ke ${pricingModel.toUpperCase()} $${numericBid.toFixed(2)}.`
+            : `Pengaturan & targeting kampanye diperbarui.`,
+          status: existingCmp?.status || 'active',
+          relatedId: editingCampaignId,
+        });
+        resetCampaignForm();
+        await loadCampaigns();
+        setTab('campaigns');
+        onNotify('success', 'Perubahan kampanye iklan berhasil disimpan.');
+      } else {
+        const wasCloneSource = cloningFromName;
+        const cmp = await createAdCampaignDoc(
+          profile.uid,
+          {
+            name: name.trim(),
+            adType,
+            bannerSize,
+            title: title.trim(),
+            description: description.trim(),
+            destinationUrl: safety.normalized,
+            imageUrl: imageUrl.trim() || undefined,
+            pricingModel,
+            biddingStrategy,
+            bidRate: numericBid,
+            dailyBudget: numericDaily,
+            totalBudget: numericTotal,
+            geoTargetingMode,
+            geoTargetCountries: normalizedCountries,
+            startDate,
+            endDate: endDate || undefined,
+            ...extendedTargetPayload,
+          },
+          isSuperAdminAccount || isAdmin
+        );
+        await writeAuditLog(
+          profile.uid,
+          profile.role,
+          wasCloneSource ? 'CAMPAIGN_CLONED' : 'CAMPAIGN_CREATED',
+          'ad_campaign',
+          cmp.id,
+          wasCloneSource ? `Clone from ${wasCloneSource} -> ${cmp.name}` : cmp.name
+        );
+        void recordActivityLog({
+          type: 'campaign_status',
+          title: wasCloneSource ? `Clone A/B Dibuat: ${cmp.name}` : `Kampanye Dibuat: ${cmp.name}`,
+          description: `Kampanye baru diajukan (${biddingStrategy === 'auto_optimize_conversions' ? 'Auto-Optimize for Conversions' : 'Manual CPC'}, Budget $${Number(cmp.totalBudget || 0).toFixed(2)}).`,
+          status: cmp.status,
+          relatedId: cmp.id,
+        });
+        resetCampaignForm();
+        await loadCampaigns();
+        setTab('campaigns');
+        onNotify(
+          'success',
+          cmp.status === 'active'
+            ? 'Kampanye iklan dibuat dan langsung aktif tayang di jaringan Shortlinku.'
+            : wasCloneSource
+            ? 'Kampanye A/B hasil clone dibuat dan menunggu persetujuan Admin.'
+            : 'Kampanye iklan dibuat dan menunggu persetujuan Admin sebelum dipublikasikan.'
+        );
+      }
+    } catch (err: any) {
+      onNotify('error', err.message || 'Gagal menyimpan kampanye iklan.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const campaignsAt80Pct = campaigns
+    .filter((c) => {
+      const total = Number(c.totalBudget || 0);
+      const spent = Number(c.spentBudget || 0);
+      return c.status === 'active' && total > 0 && spent / total >= 0.8 && !acknowledgedAlertIds[c.id];
+    })
+    .map((c) => ({
+      campaign: c,
+      pct: Math.min(100, Math.round((Number(c.spentBudget || 0) / Number(c.totalBudget)) * 100)),
+    }));
+
+  const staleCpcCampaigns = campaigns
+    .filter((c) => c.status === 'active')
+    .map((c) => {
+      const refIso = c.cpcLastUpdatedAt || c.createdAt;
+      const refMs = refIso ? Date.parse(refIso) : NaN;
+      const daysSince = Number.isFinite(refMs) ? Math.max(0, Math.floor((Date.now() - refMs) / 86400000)) : 0;
+      return { campaign: c, daysSince };
+    })
+    .filter((item) => item.daysSince > 7);
+
+  const visibleHealthCampaigns = staleCpcCampaigns.filter(
+    (item) => !dismissedHealthIds[item.campaign.id]
+  );
+
+  const hasActiveSearchFilter = Boolean(
+    searchQuery.trim() || statusFilter !== 'all' || dateFrom || dateTo
+  );
+
+  const filteredCampaigns = campaigns.filter((c) => {
+    if (statusFilter !== 'all' && c.status !== statusFilter) return false;
+    const q = searchQuery.trim().toLowerCase();
+    if (q) {
+      const hay = `${c.name} ${c.title} ${c.id} ${c.destinationUrl} ${c.adType}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    const cmpDate = (c.startDate || c.createdAt || '').slice(0, 10);
+    if (dateFrom && cmpDate && cmpDate < dateFrom) return false;
+    if (dateTo && cmpDate && cmpDate > dateTo) return false;
+    return true;
+  });
+
+  const totalImpressions = campaigns.reduce((s, c) => s + (c.impressions || 0), 0);
+  const totalClicks = campaigns.reduce((s, c) => s + (c.validClicks || 0), 0);
+  const totalSpent = campaigns.reduce((s, c) => s + (c.spentBudget || 0), 0);
+  const totalBudgetPool = campaigns.reduce((s, c) => s + Number(c.totalBudget || 0), 0);
+  const remainingBudgetPool = Math.max(0, totalBudgetPool - totalSpent);
+  const budgetUtilizationPct =
+    totalBudgetPool > 0 ? Math.min(100, (totalSpent / totalBudgetPool) * 100) : 0;
+  const totalConversions = campaigns.reduce((s, c) => s + (c.conversions || 0), 0);
+  const activeCampaignsCount = campaigns.filter((c) => c.status === 'active').length;
+  const pendingCampaignsCount = campaigns.filter((c) => c.status === 'pending_review').length;
+  const pausedCampaignsCount = campaigns.filter((c) => c.status === 'paused').length;
+  const avgCtr = totalImpressions > 0 ? (totalClicks / totalImpressions) * 100 : 0;
+  const avgCpc = totalClicks > 0 ? totalSpent / totalClicks : 0;
+  const avgCpm = totalImpressions > 0 ? (totalSpent / totalImpressions) * 1000 : 0;
+  const conversionRatePct = totalClicks > 0 ? (totalConversions / totalClicks) * 100 : 0;
+
+  const sortedCampaigns = [...filteredCampaigns].sort((a, b) => {
+    const dir = sortDir === 'asc' ? 1 : -1;
+    const ctrA = a.impressions > 0 ? (a.validClicks / a.impressions) * 100 : 0;
+    const ctrB = b.impressions > 0 ? (b.validClicks / b.impressions) * 100 : 0;
+    const cpmA = a.impressions > 0 ? (a.spentBudget / a.impressions) * 1000 : 0;
+    const cpmB = b.impressions > 0 ? (b.spentBudget / b.impressions) * 1000 : 0;
+    const remA = Math.max(0, Number(a.totalBudget || 0) - Number(a.spentBudget || 0));
+    const remB = Math.max(0, Number(b.totalBudget || 0) - Number(b.spentBudget || 0));
+
+    switch (sortField) {
+      case 'name':
+        return a.name.localeCompare(b.name) * dir;
+      case 'status':
+        return a.status.localeCompare(b.status) * dir;
+      case 'impressions':
+        return ((a.impressions || 0) - (b.impressions || 0)) * dir;
+      case 'validClicks':
+        return ((a.validClicks || 0) - (b.validClicks || 0)) * dir;
+      case 'ctr':
+        return (ctrA - ctrB) * dir;
+      case 'cpm':
+        return (cpmA - cpmB) * dir;
+      case 'conversions':
+        return (Number(a.conversions || 0) - Number(b.conversions || 0)) * dir;
+      case 'spentBudget':
+        return (Number(a.spentBudget || 0) - Number(b.spentBudget || 0)) * dir;
+      case 'remainingBudget':
+        return (remA - remB) * dir;
+      default:
+        return 0;
+    }
+  });
+
+  const handleSortColumn = (field: typeof sortField) => {
+    if (sortField === field) {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortField(field);
+      setSortDir(field === 'name' || field === 'status' ? 'asc' : 'desc');
+    }
+  };
+
+  const isLowBalanceWarningActive = Boolean(
+    (lowBalanceAlertConfig?.enabled ?? profile.lowBalanceAlertEnabled ?? true) &&
+      (profile.advertiserBalance || 0) <
+        (lowBalanceAlertConfig?.thresholdUsd ?? profile.lowBalanceThreshold ?? 10)
+  );
+
+  useEffect(() => {
+    if (!profile?.uid || isLowBalanceWarningActive) return;
+    setLowBalanceNotifRead(false);
+    try {
+      localStorage.removeItem(`shortlinku_adv_lba_read_${profile.uid}`);
+    } catch {
+      // ignore storage errors
+    }
+  }, [isLowBalanceWarningActive, profile?.uid]);
+
+  const unreadNotifications = notifications.filter(
+    (n) => !n.isRead && !readNotifIds[n.id]
+  );
+  const hasUnreadLowBalance = isLowBalanceWarningActive && !lowBalanceNotifRead;
+  const unreadNotifCount =
+    unreadNotifications.length + (hasUnreadLowBalance ? 1 : 0) + campaignsAt80Pct.length;
+
+  useEffect(() => {
+    if (unreadNotifCount === 0 && notifMenuOpen) {
+      setNotifMenuOpen(false);
+    }
+  }, [unreadNotifCount, notifMenuOpen]);
+
+  const persistReadNotifIds = (ids: string[]) => {
+    if (ids.length === 0) return;
+    setReadNotifIds((prev) => {
+      const next = { ...prev };
+      for (const id of ids) next[id] = true;
+      try {
+        localStorage.setItem(`shortlinku_adv_read_notifs_${profile.uid}`, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const handleDashboardAlertToggle = (enabled: boolean) => {
+    setDashboardAlertEnabled(enabled);
+    try {
+      localStorage.setItem(`shortlinku_adv_dash_alert_${profile.uid}`, String(enabled));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleMarkNotificationRead = async (notif: NotificationItem) => {
+    persistReadNotifIds([notif.id]);
+    setNotifications((prev) =>
+      prev.map((item) => (item.id === notif.id ? { ...item, isRead: true } : item))
+    );
+    if (notif.userId === profile.uid) {
+      await updateDoc(doc(db, 'notifications', notif.id), { isRead: true }).catch(() => {});
+    }
+  };
+
+  const handleMarkLowBalanceNotifRead = () => {
+    setLowBalanceNotifRead(true);
+    try {
+      localStorage.setItem(`shortlinku_adv_lba_read_${profile.uid}`, 'true');
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleMarkAllNotificationsRead = async () => {
+    const idsToMark = unreadNotifications.map((n) => n.id);
+    setNotifMenuOpen(false);
+    if (idsToMark.length > 0) {
+      persistReadNotifIds(idsToMark);
+      setNotifications((prev) =>
+        prev.map((item) => (idsToMark.includes(item.id) ? { ...item, isRead: true } : item))
+      );
+      await Promise.allSettled(
+        unreadNotifications
+          .filter((n) => n.userId === profile.uid)
+          .map((n) => updateDoc(doc(db, 'notifications', n.id), { isRead: true }))
+      );
+    }
+
+    if (isLowBalanceWarningActive) {
+      handleMarkLowBalanceNotifRead();
+    }
+
+    if (campaignsAt80Pct.length > 0) {
+      await Promise.allSettled(
+        campaignsAt80Pct.map(({ campaign }) => handleAcknowledgeBudgetAlert(campaign.id))
+      );
+    }
+  };
+
+  const handleSwitchWorkspaceToPublisher = async () => {
+    try {
+      await updateDoc(doc(db, 'users', profile.uid), {
+        activeWorkspace: 'publisher',
+        updatedAt: new Date().toISOString(),
+      });
+    } catch {
+      // non-fatal workspace preference update
+    }
+    onNavigate('dashboard');
+  };
+
+  const handleLogout = async () => {
+    try {
+      await logout();
+      onNotify('info', 'Anda telah keluar dari akun.');
+      onNavigate('landing');
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal keluar dari akun.');
+    }
+  };
+
+  const activeMenuLabel = ADV_MENU_ITEMS.find((item) => item.id === tab)?.label || 'Kampanye Saya';
+
+  const topbarSearchResults = (() => {
+    const q = topbarSearch.trim().toLowerCase();
+    if (!q) return [];
+    const results: { id: string; label: string; sub: string; kind: string; onSelect: () => void }[] = [];
+    for (const c of campaigns) {
+      if (`${c.name} ${c.title} ${c.destinationUrl} ${c.adType}`.toLowerCase().includes(q)) {
+        results.push({
+          id: `cmp-${c.id}`,
+          label: c.name,
+          sub: `${c.adType.toUpperCase()} · ${c.status} · ${c.title}`,
+          kind: 'Kampanye',
+          onSelect: () => {
+            setSearchQuery(c.name);
+            setTab('campaigns');
+          },
+        });
+      }
+      if (results.length >= 4) break;
+    }
+    for (const tp of topups) {
+      if (`${tp.id} ${tp.channel} ${tp.method} ${tp.referenceCode || ''}`.toLowerCase().includes(q)) {
+        results.push({
+          id: `tp-${tp.id}`,
+          label: `Invoice ${tp.method.toUpperCase()} (${formatIdr(tp.amountIdr)})`,
+          sub: `${tp.channel} · ${tp.status}`,
+          kind: 'Invoice',
+          onSelect: () => {
+            setActiveTopupModal(tp);
+            setTab('billing');
+          },
+        });
+      }
+      if (results.length >= 6) break;
+    }
+    for (const art of SEEDED_HELP_ARTICLES) {
+      if (`${art.title} ${art.excerpt} ${art.category}`.toLowerCase().includes(q)) {
+        results.push({
+          id: `help-${art.id}`,
+          label: art.title,
+          sub: art.category,
+          kind: 'Panduan',
+          onSelect: () => setTab('support'),
+        });
+      }
+      if (results.length >= 8) break;
+    }
+    return results.slice(0, 8);
+  })();
+
+  return (
+    <div className="min-h-screen bg-[#F7F9FE] dark:bg-slate-950 dark:text-slate-100 flex transition-colors">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:flex lg:flex-col w-64 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 shrink-0">
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <BrandMark onClick={() => onNavigate('landing')} />
+        </div>
+
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => setTab('account_settings')}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              setTab('account_settings');
+            }
+          }}
+          className="px-4 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-3 text-left hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+          title="Buka Pengaturan Akun"
+        >
+          {profile.avatarUrl && !avatarLoadError ? (
+            <img
+              src={profile.avatarUrl}
+              alt={profile.fullName}
+              referrerPolicy="no-referrer"
+              onError={() => setAvatarLoadError(true)}
+              className="w-10 h-10 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0 bg-slate-100 dark:bg-slate-800"
+            />
+          ) : (
+            <div className="w-10 h-10 rounded-full bg-blue-700 text-white text-sm font-bold flex items-center justify-center shrink-0">
+              {(profile.fullName || profile.username || 'A').charAt(0).toUpperCase()}
+            </div>
+          )}
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1 min-w-0">
+              <p data-no-translate="true" className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                {profile.fullName}
+              </p>
+              <VerificationBadge user={profile} size="sm" />
+            </div>
+            <p data-no-translate="true" className="text-[11px] text-slate-500 dark:text-slate-400 truncate font-mono">
+              @{profile.username}
+            </p>
+          </div>
+        </div>
+
+        <nav className="flex-1 overflow-y-auto p-3 space-y-0.5" aria-label="Menu Advertiser">
+          {ADV_MENU_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = tab === item.id;
+            const href = getAdvertiserTabFullPath(item.id);
+            return (
+              <a
+                key={item.id}
+                href={href}
+                onClick={(e) => {
+                  if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                    e.preventDefault();
+                    setTab(item.id);
+                  }
+                }}
+                className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-gradient-to-r from-blue-600 to-blue-500 text-white shadow-[0_4px_14px_rgba(37,99,235,0.28)]'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span className="truncate">{item.label}</span>
+              </a>
+            );
+          })}
+        </nav>
+
+        <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+          <CurrencyMenu variant="sidebar" />
+          <LanguageMenu variant="sidebar" />
+          <button
+            type="button"
+            onClick={toggleTheme}
+            aria-label={theme === 'dark' ? 'Aktifkan Mode Terang' : 'Aktifkan Mode Malam'}
+            className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100/80 dark:bg-slate-800 hover:bg-slate-200/80 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+          >
+            <span className="flex items-center gap-2">
+              {theme === 'dark' ? (
+                <Sun className="w-4 h-4 text-amber-400" />
+              ) : (
+                <Moon className="w-4 h-4 text-slate-700" />
+              )}
+              <span>{theme === 'dark' ? 'Mode Terang' : 'Mode Malam'}</span>
+            </span>
+            <span className="text-[10px] font-mono uppercase text-slate-500 dark:text-slate-400">
+              {theme === 'dark' ? 'DARK' : 'LIGHT'}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleSwitchWorkspaceToPublisher()}
+            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+          >
+            {profile.role === 'both' ? (
+              <ArrowLeftRight className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0" />
+            ) : (
+              <LayoutDashboard className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0" />
+            )}
+            <span>{profile.role === 'both' ? 'Pindah ke Publisher' : 'Publisher Dashboard'}</span>
+          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => onNavigate('admin')}
+              className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/60 cursor-pointer"
+            >
+              <ShieldCheck className="w-4 h-4 shrink-0" />
+              <span>Admin Panel</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 cursor-pointer"
+          >
+            <LogOut className="w-4 h-4 shrink-0" />
+            <span>Keluar</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Mobile Drawer */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div className="fixed inset-0 bg-slate-900/50" onClick={() => setMobileMenuOpen(false)} />
+          <aside className="relative w-72 max-w-[80vw] bg-white dark:bg-slate-900 h-full flex flex-col border-r border-slate-200 dark:border-slate-800 z-10">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <BrandMark onClick={() => onNavigate('landing')} />
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                className="text-slate-500 dark:text-slate-400 cursor-pointer"
+                aria-label="Tutup menu"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div
+              role="button"
+              tabIndex={0}
+              onClick={() => {
+                setTab('account_settings');
+                setMobileMenuOpen(false);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setTab('account_settings');
+                  setMobileMenuOpen(false);
+                }
+              }}
+              className="px-4 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-3 text-left hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+            >
+              {profile.avatarUrl && !avatarLoadError ? (
+                <img
+                  src={profile.avatarUrl}
+                  alt={profile.fullName}
+                  referrerPolicy="no-referrer"
+                  onError={() => setAvatarLoadError(true)}
+                  className="w-10 h-10 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0 bg-slate-100 dark:bg-slate-800"
+                />
+              ) : (
+                <div className="w-10 h-10 rounded-full bg-blue-700 text-white text-sm font-bold flex items-center justify-center shrink-0">
+                  {(profile.fullName || profile.username || 'A').charAt(0).toUpperCase()}
+                </div>
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1 min-w-0">
+                  <p data-no-translate="true" className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                    {profile.fullName}
+                  </p>
+                  <VerificationBadge user={profile} size="sm" />
+                </div>
+                <p data-no-translate="true" className="text-[11px] text-slate-500 dark:text-slate-400 truncate font-mono">
+                  @{profile.username}
+                </p>
+              </div>
+            </div>
+
+            <nav className="flex-1 overflow-y-auto p-3 space-y-0.5" aria-label="Menu Mobile Advertiser">
+              {ADV_MENU_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const active = tab === item.id;
+                const href = getAdvertiserTabFullPath(item.id);
+                return (
+                  <a
+                    key={item.id}
+                    href={href}
+                    onClick={(e) => {
+                      if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                        e.preventDefault();
+                        setTab(item.id);
+                        setMobileMenuOpen(false);
+                      }
+                    }}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium cursor-pointer ${
+                      active
+                        ? 'bg-gradient-to-r from-blue-600 to-blue-500 text-white shadow-sm'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span>{item.label}</span>
+                  </a>
+                );
+              })}
+            </nav>
+
+            <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+              <CurrencyMenu variant="sidebar" />
+              <LanguageMenu variant="sidebar" onSelectComplete={() => setMobileMenuOpen(false)} />
+              <button
+                type="button"
+                onClick={toggleTheme}
+                aria-label={theme === 'dark' ? 'Aktifkan Mode Terang' : 'Aktifkan Mode Malam'}
+                className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100/80 dark:bg-slate-800 hover:bg-slate-200/80 dark:hover:bg-slate-700 cursor-pointer"
+              >
+                <span className="flex items-center gap-2">
+                  {theme === 'dark' ? (
+                    <Sun className="w-4 h-4 text-amber-400" />
+                  ) : (
+                    <Moon className="w-4 h-4 text-slate-700" />
+                  )}
+                  <span>{theme === 'dark' ? 'Mode Terang' : 'Mode Malam'}</span>
+                </span>
+                <span className="text-[10px] font-mono uppercase text-slate-500 dark:text-slate-400">
+                  {theme === 'dark' ? 'DARK' : 'LIGHT'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  void handleSwitchWorkspaceToPublisher();
+                }}
+                className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <LayoutDashboard className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0" />
+                <span>{profile.role === 'both' ? 'Pindah ke Publisher' : 'Publisher Dashboard'}</span>
+              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onNavigate('admin');
+                  }}
+                  className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/60 cursor-pointer"
+                >
+                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                  <span>Admin Panel</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={async () => {
+                  setMobileMenuOpen(false);
+                  await handleLogout();
+                }}
+                className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 cursor-pointer"
+              >
+                <LogOut className="w-4 h-4 shrink-0" />
+                <span>Keluar</span>
+              </button>
+            </div>
+          </aside>
+        </div>
+      )}
+
+      {/* Main Content */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Top Bar */}
+        <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800 px-3 sm:px-6 lg:px-8 py-2.5 sm:py-3 flex items-center justify-between gap-2 sm:gap-3">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1 lg:flex-initial">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="lg:hidden p-1.5 sm:p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+              aria-label="Buka menu"
+            >
+              <Menu className="w-4 h-4" />
+            </button>
+            <div className="lg:hidden min-w-0 shrink-0">
+              <BrandMark compactOnMobile onClick={() => onNavigate('landing')} />
+            </div>
+            <h1 className="hidden lg:block text-sm sm:text-base font-bold text-[#14264B] dark:text-white truncate">
+              Dashboard Advertiser
+              {tab !== 'campaigns' && (
+                <span className="font-normal text-slate-400 dark:text-slate-500">
+                  {' '}
+                  · {activeMenuLabel}
+                </span>
+              )}
+            </h1>
+          </div>
+
+          {/* Global Navigation Search Bar */}
+          <div className="hidden md:block relative flex-1 max-w-xs lg:max-w-sm">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={topbarSearch}
+              onFocus={() => setTopbarSearchOpen(true)}
+              onBlur={() => window.setTimeout(() => setTopbarSearchOpen(false), 180)}
+              onChange={(e) => {
+                setTopbarSearch(e.target.value);
+                setTopbarSearchOpen(true);
+              }}
+              placeholder="Cari kampanye, invoice, atau panduan..."
+              aria-label="Pencarian cepat dashboard advertiser"
+              className="w-full pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F7F9FE] dark:bg-slate-800 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#1769FF]"
+            />
+            {topbarSearchOpen && topbarSearch.trim().length > 0 && (
+              <div className="absolute left-0 right-0 mt-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-xl z-50 overflow-hidden divide-y divide-slate-100 dark:divide-slate-800">
+                {topbarSearchResults.length === 0 ? (
+                  <p className="p-3 text-xs text-slate-500">Tidak ada hasil untuk &ldquo;{topbarSearch}&rdquo;</p>
+                ) : (
+                  topbarSearchResults.map((res) => (
+                    <button
+                      key={res.id}
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        res.onSelect();
+                        setTopbarSearch('');
+                        setTopbarSearchOpen(false);
+                      }}
+                      className="w-full text-left px-3 py-2.5 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between gap-2 cursor-pointer"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">{res.label}</p>
+                        <p className="text-[11px] text-slate-500 truncate">{res.sub}</p>
+                      </div>
+                      <span className="text-[10px] font-mono uppercase text-[#1769FF] dark:text-blue-400 shrink-0">
+                        {res.kind}
+                      </span>
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1 sm:gap-2 shrink-0 justify-end">
+            <div className="hidden sm:block">
+              <CurrencyMenu variant="header" />
+            </div>
+
+            {/* Help Center Icon */}
+            <button
+              type="button"
+              onClick={() => setTab('support')}
+              title="Pusat Bantuan Advertiser"
+              aria-label="Pusat Bantuan"
+              className="p-1.5 sm:p-2 rounded-full text-slate-600 dark:text-slate-300 hover:bg-[#1769FF]/10 hover:text-[#1769FF] dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+            >
+              <HelpCircle className="w-4 h-4 sm:w-[18px] sm:h-[18px]" />
+            </button>
+
+            {/* Notification Bell with Unread Badge & Dropdown */}
+            <div className="relative">
+              <button
+                type="button"
+                disabled={unreadNotifCount === 0}
+                onClick={() => {
+                  if (unreadNotifCount === 0) return;
+                  setNotifMenuOpen((prev) => !prev);
+                  setProfileMenuOpen(false);
+                }}
+                title={
+                  unreadNotifCount > 0 ? 'Notifikasi Advertiser' : 'Tidak ada notifikasi belum dibaca'
+                }
+                aria-label="Notifikasi"
+                aria-disabled={unreadNotifCount === 0}
+                aria-expanded={unreadNotifCount > 0 && notifMenuOpen}
+                className="relative p-1.5 sm:p-2 rounded-full text-slate-600 dark:text-slate-300 hover:bg-[#1769FF]/10 hover:text-[#1769FF] dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0 disabled:opacity-50 disabled:cursor-default disabled:hover:bg-transparent disabled:hover:text-slate-600 dark:disabled:hover:bg-transparent dark:disabled:hover:text-slate-300"
+              >
+                <Bell className="w-4 h-4 sm:w-[18px] sm:h-[18px]" />
+                {unreadNotifCount > 0 && (
+                  <span className="absolute top-0.5 right-0.5 sm:top-1 sm:right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-[#1769FF] text-white text-[9px] font-bold flex items-center justify-center leading-none shadow-xs">
+                    {unreadNotifCount > 9 ? '9+' : unreadNotifCount}
+                  </span>
+                )}
+              </button>
+
+              {notifMenuOpen && unreadNotifCount > 0 && (
+                <>
+                  <div
+                    className="fixed inset-0 z-40"
+                    onClick={() => setNotifMenuOpen(false)}
+                    aria-hidden="true"
+                  />
+                  <div className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-2rem)] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xl z-50 overflow-hidden">
+                    <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-bold text-[#14264B] dark:text-white">
+                          Notifikasi ({unreadNotifCount} baru)
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNotifMenuOpen(false);
+                            setTab('activity_log');
+                          }}
+                          className="text-[11px] font-semibold text-[#1769FF] hover:underline cursor-pointer"
+                        >
+                          Log Aktivitas
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleMarkAllNotificationsRead()}
+                        className="w-full py-1.5 px-2.5 rounded-lg bg-[#1769FF]/10 hover:bg-[#1769FF]/15 text-[#1769FF] dark:text-blue-400 text-[11px] font-semibold transition-colors cursor-pointer text-center"
+                      >
+                        Tandai semua telah dibaca
+                      </button>
+                    </div>
+                    <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                      {hasUnreadLowBalance && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleMarkLowBalanceNotifRead();
+                            setNotifMenuOpen(false);
+                            setTab('billing');
+                          }}
+                          className="w-full text-left px-4 py-3 bg-[#F59E0B]/10 hover:bg-[#F59E0B]/15 transition-colors cursor-pointer"
+                        >
+                          <p className="text-xs font-bold text-[#14264B] dark:text-amber-200">
+                            Saldo Iklan di Bawah Threshold
+                          </p>
+                          <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
+                            Saldo saat ini {formatMoney(profile.advertiserBalance || 0)}. Klik untuk top up.
+                          </p>
+                        </button>
+                      )}
+                      {campaignsAt80Pct.map(({ campaign: c, pct }) => (
+                        <button
+                          key={`cmp80-${c.id}`}
+                          type="button"
+                          onClick={() => {
+                            void handleAcknowledgeBudgetAlert(c.id);
+                            setNotifMenuOpen(false);
+                            setTab('campaigns');
+                          }}
+                          className="w-full text-left px-4 py-3 bg-[#1769FF]/5 dark:bg-blue-950/30 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="text-xs font-semibold text-[#14264B] dark:text-white line-clamp-1">
+                              Budget Kampanye {pct}% · {c.name}
+                            </p>
+                            <span className="w-2 h-2 rounded-full bg-[#1769FF] shrink-0 mt-1" />
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2 mt-0.5">
+                            Terpakai {formatMoney(Number(c.spentBudget || 0))} dari{' '}
+                            {formatMoney(Number(c.totalBudget || 0))}.
+                          </p>
+                        </button>
+                      ))}
+                      {unreadNotifications.slice(0, 6).map((n) => (
+                        <button
+                          key={n.id}
+                          type="button"
+                          onClick={() => {
+                            void handleMarkNotificationRead(n);
+                            setNotifMenuOpen(false);
+                          }}
+                          className="w-full text-left px-4 py-3 bg-[#1769FF]/5 dark:bg-blue-950/30 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="text-xs font-semibold text-[#14264B] dark:text-white line-clamp-1">
+                              {n.title}
+                            </p>
+                            <span className="w-2 h-2 rounded-full bg-[#1769FF] shrink-0 mt-1" />
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2 mt-0.5">
+                            {n.message}
+                          </p>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* Balance Chip */}
+            <button
+              type="button"
+              onClick={() => setTab('billing')}
+              className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#F7F9FE] dark:bg-slate-800 border border-slate-200/90 dark:border-slate-700 text-xs hover:border-[#1769FF]/50 transition-colors cursor-pointer"
+              title="Kelola Saldo & Invoice"
+            >
+              <Wallet className="w-3.5 h-3.5 text-[#1769FF]" />
+              <span className="font-bold font-mono tabular-nums text-[#14264B] dark:text-white">
+                {formatMoney(profile.advertiserBalance || 0)}
+              </span>
+            </button>
+
+            {/* Advertiser Profile Avatar & Dropdown */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setProfileMenuOpen((prev) => !prev);
+                  setNotifMenuOpen(false);
+                }}
+                aria-expanded={profileMenuOpen}
+                aria-label="Menu Profil Advertiser"
+                className="flex items-center gap-1.5 sm:gap-2 pl-1 pr-1.5 sm:pr-2 py-1 rounded-full border border-slate-200/90 dark:border-slate-700 bg-[#F7F9FE] dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer shrink-0"
+              >
+                {profile.avatarUrl && !avatarLoadError ? (
+                  <img
+                    src={profile.avatarUrl}
+                    alt={profile.fullName}
+                    referrerPolicy="no-referrer"
+                    onError={() => setAvatarLoadError(true)}
+                    className="w-7 h-7 rounded-full object-cover shrink-0"
+                  />
+                ) : (
+                  <div className="w-7 h-7 rounded-full bg-[#1769FF] text-white text-xs font-bold flex items-center justify-center shrink-0">
+                    {(profile.fullName || profile.username || 'A').charAt(0).toUpperCase()}
+                  </div>
+                )}
+                <span data-no-translate="true" className="hidden xl:inline text-xs font-semibold text-[#14264B] dark:text-white max-w-[120px] truncate">
+                  {profile.fullName}
+                </span>
+                <span className="hidden sm:inline-flex">
+                  <VerificationBadge user={profile} size="sm" />
+                </span>
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              </button>
+
+              {profileMenuOpen && (
+                <>
+                  <div
+                    className="fixed inset-0 z-40"
+                    onClick={() => setProfileMenuOpen(false)}
+                    aria-hidden="true"
+                  />
+                  <div className="absolute right-0 mt-2 w-60 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xl z-50 overflow-hidden py-1.5 text-xs">
+                  <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800">
+                    <p data-no-translate="true" className="font-bold text-[#14264B] dark:text-white truncate">
+                      {profile.fullName}
+                    </p>
+                    <p data-no-translate="true" className="text-[11px] font-mono text-slate-500 truncate">
+                      @{profile.username}
+                    </p>
+                    <p className="text-[11px] font-mono font-bold text-[#1769FF] dark:text-blue-400 mt-1">
+                      Saldo: {formatMoney(profile.advertiserBalance || 0)}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileMenuOpen(false);
+                      setTab('account_settings');
+                    }}
+                    className="w-full text-left px-4 py-2 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
+                  >
+                    <Settings className="w-3.5 h-3.5 text-slate-400" />
+                    <span>Pengaturan Akun</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileMenuOpen(false);
+                      setTab('billing');
+                    }}
+                    className="w-full text-left px-4 py-2 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
+                  >
+                    <Wallet className="w-3.5 h-3.5 text-slate-400" />
+                    <span>Saldo &amp; Invoice</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileMenuOpen(false);
+                      setTab('reports');
+                    }}
+                    className="w-full text-left px-4 py-2 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
+                  >
+                    <FileBarChart2 className="w-3.5 h-3.5 text-slate-400" />
+                    <span>Laporan Performa</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileMenuOpen(false);
+                      void handleSwitchWorkspaceToPublisher();
+                    }}
+                    className="w-full text-left px-4 py-2 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
+                  >
+                    <ArrowLeftRight className="w-3.5 h-3.5 text-[#1769FF]" />
+                    <span>{profile.role === 'both' ? 'Pindah ke Publisher' : 'Publisher Dashboard'}</span>
+                  </button>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfileMenuOpen(false);
+                        onNavigate('admin');
+                      }}
+                      className="w-full text-left px-4 py-2 text-[#1769FF] dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 flex items-center gap-2 font-semibold cursor-pointer"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      <span>Admin Panel</span>
+                    </button>
+                  )}
+                  <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setProfileMenuOpen(false);
+                      await handleLogout();
+                    }}
+                    className="w-full text-left px-4 py-2 text-[#EF4444] hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center gap-2 font-semibold cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>Keluar</span>
+                  </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </header>
+
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 pb-[calc(7rem+env(safe-area-inset-bottom,0px))] lg:pb-8 max-w-7xl w-full mx-auto space-y-6">
+          {loading && campaigns.length === 0 && topups.length === 0 ? (
+            <AdvertiserDashboardSkeleton />
+          ) : (
+            <>
+          {tab === 'campaigns' && (
+            <>
+              {/* Electric Blue Welcome Banner with Inline Vector Analytics Illustration */}
+              <section
+                aria-label="Sambutan Dashboard Advertiser"
+                className="relative overflow-hidden rounded-2xl bg-gradient-to-br from-[#1769FF] via-[#155EE8] to-[#14264B] text-white p-5 sm:p-7 shadow-[0_12px_32px_rgba(23,105,255,0.22)]"
+              >
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
+                  <div className="lg:col-span-7 space-y-4">
+                    <div>
+                      <h2 className="text-xl sm:text-2xl font-extrabold tracking-tight text-white">
+                        Halo, Advertiser! 👋
+                      </h2>
+                      <p className="text-xs sm:text-sm text-blue-100/95 mt-1.5 max-w-xl leading-relaxed">
+                        Pantau performa kampanye dan optimalkan anggaran iklan Anda.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resetCampaignForm();
+                          setTab('create');
+                        }}
+                        className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-white hover:bg-blue-50 text-[#1769FF] text-xs font-bold rounded-xl cursor-pointer shadow-sm transition-colors"
+                      >
+                        <Plus className="w-4 h-4" />
+                        <span>Buat Kampanye Baru</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDiagModalOpen(true)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 bg-white/15 hover:bg-white/25 text-white text-xs font-semibold rounded-xl cursor-pointer transition-colors"
+                      >
+                        <Activity className="w-3.5 h-3.5" />
+                        <span>Test Ad Placement</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBulkCsvOpen(true)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 bg-white/15 hover:bg-white/25 text-white text-xs font-semibold rounded-xl cursor-pointer transition-colors"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Import CSV</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={downloadingSdkErrors}
+                        onClick={async () => {
+                          setDownloadingSdkErrors(true);
+                          try {
+                            const count = await downloadSdkErrorLogsJson();
+                            onNotify('success', `Berhasil mengekspor ${count} log error SDK terbaru (.json).`);
+                          } catch (err: any) {
+                            onNotify('error', err?.message || 'Gagal mengunduh log error SDK.');
+                          } finally {
+                            setDownloadingSdkErrors(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 bg-white/10 hover:bg-white/20 text-blue-50 text-xs font-semibold rounded-xl cursor-pointer disabled:opacity-60 transition-colors"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>{downloadingSdkErrors ? 'Mengunduh...' : 'Error Logs (.json)'}</span>
+                      </button>
+                      {isSuperAdminAccount && (
+                        <button
+                          type="button"
+                          disabled={seedingSuperAdmin}
+                          onClick={() => void seedSuperAdmin20Campaigns({ manual: true })}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 bg-amber-400/20 hover:bg-amber-400/30 border border-amber-300/40 text-amber-100 text-xs font-semibold rounded-xl cursor-pointer disabled:opacity-60 transition-colors"
+                        >
+                          <Crown className="w-3.5 h-3.5 text-amber-300" />
+                          <span>{seedingSuperAdmin ? 'Menyinkronkan...' : '20 Promo Super Admin'}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Modern Inline SVG Advertising Analytics Illustration */}
+                  <div className="lg:col-span-5 hidden sm:flex justify-end">
+                    <svg
+                      viewBox="0 0 360 175"
+                      className="w-full max-w-[340px] h-auto"
+                      role="img"
+                      aria-label="Ilustrasi Analitik Periklanan Digital dan Targeting Kampanye"
+                    >
+                      <defs>
+                        <linearGradient id="advHeroCard" x1="0" y1="0" x2="1" y2="1">
+                          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.22" />
+                          <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0.06" />
+                        </linearGradient>
+                        <linearGradient id="advGrowthLine" x1="0" y1="0" x2="1" y2="0">
+                          <stop offset="0%" stopColor="#93C5FD" />
+                          <stop offset="100%" stopColor="#16B879" />
+                        </linearGradient>
+                      </defs>
+
+                      <rect
+                        x="18"
+                        y="14"
+                        width="270"
+                        height="146"
+                        rx="16"
+                        fill="url(#advHeroCard)"
+                        stroke="rgba(255,255,255,0.24)"
+                      />
+                      <circle cx="40" cy="34" r="4" fill="#93C5FD" />
+                      <rect x="52" y="30" width="76" height="8" rx="4" fill="rgba(255,255,255,0.45)" />
+                      <rect x="210" y="28" width="58" height="12" rx="6" fill="#16B879" fillOpacity="0.88" />
+
+                      {/* Growth Bars */}
+                      <rect x="42" y="102" width="18" height="40" rx="5" fill="rgba(255,255,255,0.28)" />
+                      <rect x="70" y="88" width="18" height="54" rx="5" fill="rgba(255,255,255,0.38)" />
+                      <rect x="98" y="94" width="18" height="48" rx="5" fill="rgba(255,255,255,0.34)" />
+                      <rect x="126" y="72" width="18" height="70" rx="5" fill="rgba(255,255,255,0.52)" />
+                      <rect x="154" y="58" width="18" height="84" rx="5" fill="#93C5FD" />
+                      <rect x="182" y="48" width="18" height="94" rx="5" fill="#FFFFFF" />
+
+                      {/* Trend Line */}
+                      <path
+                        d="M46 96 L80 78 L112 82 L144 58 L174 44 L214 34"
+                        fill="none"
+                        stroke="url(#advGrowthLine)"
+                        strokeWidth="3.5"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                      <circle cx="214" cy="34" r="5" fill="#16B879" stroke="#FFFFFF" strokeWidth="2" />
+
+                      {/* Campaign Targeting Reticle */}
+                      <g transform="translate(292, 92)">
+                        <circle cx="0" cy="0" r="44" fill="#14264B" fillOpacity="0.65" stroke="rgba(255,255,255,0.25)" />
+                        <circle cx="0" cy="0" r="29" fill="none" stroke="#60A5FA" strokeWidth="2.5" strokeDasharray="5 4" />
+                        <circle cx="0" cy="0" r="15" fill="#1769FF" stroke="#FFFFFF" strokeWidth="2" />
+                        <circle cx="0" cy="0" r="5" fill="#F59E0B" />
+                      </g>
+                    </svg>
+                  </div>
+                </div>
+              </section>
+
+              {/* TOP STATISTICS SECTION — 6 Responsive KPI Cards */}
+              <section aria-label="Statistik Utama Advertiser">
+                <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3.5">
+                  {/* CARD 1: Advertising Balance */}
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 shadow-[0_2px_12px_rgba(20,38,75,0.04)] flex flex-col justify-between gap-3 min-w-0">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        Advertising Balance
+                      </span>
+                      <span className="w-8 h-8 rounded-xl bg-[#1769FF]/10 text-[#1769FF] dark:text-blue-400 flex items-center justify-center shrink-0">
+                        <Wallet className="w-4 h-4" />
+                      </span>
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-lg sm:text-xl font-extrabold text-[#14264B] dark:text-white font-mono tabular-nums truncate">
+                        {formatMoney(profile.advertiserBalance || 0)}
+                      </p>
+                      <div className="flex items-center justify-between gap-1 mt-1 text-[11px]">
+                        <span
+                          className={`font-semibold ${
+                            isLowBalanceWarningActive
+                              ? 'text-[#EF4444]'
+                              : 'text-[#16B879]'
+                          }`}
+                        >
+                          {isLowBalanceWarningActive ? 'Saldo Menipis' : 'Status Sehat'}
+                        </span>
+                        <span className="font-mono tabular-nums text-slate-400 truncate">
+                          Promo {formatMoney(profile.promoCreditBalance || 0)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* CARD 2: Kampanye Aktif */}
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 shadow-[0_2px_12px_rgba(20,38,75,0.04)] flex flex-col justify-between gap-3 min-w-0">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        Kampanye Aktif
+                      </span>
+                      <span className="w-8 h-8 rounded-xl bg-[#1769FF]/10 text-[#1769FF] dark:text-blue-400 flex items-center justify-center shrink-0">
+                        <Megaphone className="w-4 h-4" />
+                      </span>
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-lg sm:text-xl font-extrabold text-[#14264B] dark:text-white font-mono tabular-nums">
+                        {activeCampaignsCount} <span className="text-xs font-medium text-slate-400">/ {campaigns.length}</span>
+                      </p>
+                      <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1 truncate font-mono tabular-nums">
+                        {activeCampaignsCount} Run · {pendingCampaignsCount} Pend · {pausedCampaignsCount} Pause
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* CARD 3: Impressions & CPM */}
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 shadow-[0_2px_12px_rgba(20,38,75,0.04)] flex flex-col justify-between gap-3 min-w-0">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        Impressions &amp; CPM
+                      </span>
+                      <span className="w-8 h-8 rounded-xl bg-[#1769FF]/10 text-[#1769FF] dark:text-blue-400 flex items-center justify-center shrink-0">
+                        <Eye className="w-4 h-4" />
+                      </span>
+                    </div>
+                    <div className="flex items-end justify-between gap-2 min-w-0">
+                      <div className="min-w-0">
+                        <p className="text-lg sm:text-xl font-extrabold text-[#14264B] dark:text-white font-mono tabular-nums truncate">
+                          {totalImpressions.toLocaleString('id-ID')}
+                        </p>
+                        <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-1 truncate">
+                          CPM {formatMoney(avgCpm)}
+                        </p>
+                      </div>
+                      <svg viewBox="0 0 56 22" className="w-14 h-6 shrink-0" aria-hidden="true">
+                        <polyline
+                          fill="none"
+                          stroke="#1769FF"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          points={
+                            totalImpressions > 0
+                              ? '2,18 12,15 22,16 32,10 42,11 54,4'
+                              : '2,18 54,18'
+                          }
+                        />
+                      </svg>
+                    </div>
+                  </div>
+
+                  {/* CARD 4: Valid Clicks & CTR */}
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 shadow-[0_2px_12px_rgba(20,38,75,0.04)] flex flex-col justify-between gap-3 min-w-0">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        Valid Clicks &amp; CTR
+                      </span>
+                      <span className="w-8 h-8 rounded-xl bg-[#16B879]/10 text-[#16B879] dark:text-emerald-400 flex items-center justify-center shrink-0">
+                        <MousePointerClick className="w-4 h-4" />
+                      </span>
+                    </div>
+                    <div className="flex items-end justify-between gap-2 min-w-0">
+                      <div className="min-w-0">
+                        <p className="text-lg sm:text-xl font-extrabold text-[#14264B] dark:text-white font-mono tabular-nums truncate">
+                          {totalClicks.toLocaleString('id-ID')}{' '}
+                          <span className="text-xs font-semibold text-[#16B879]">
+                            ({avgCtr.toFixed(2)}%)
+                          </span>
+                        </p>
+                        <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-1 truncate">
+                          CPC {formatMoney(avgCpc)}
+                        </p>
+                      </div>
+                      <svg viewBox="0 0 56 22" className="w-14 h-6 shrink-0" aria-hidden="true">
+                        <polyline
+                          fill="none"
+                          stroke="#16B879"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          points={
+                            totalClicks > 0
+                              ? '2,17 12,16 22,12 32,13 42,7 54,3'
+                              : '2,18 54,18'
+                          }
+                        />
+                      </svg>
+                    </div>
+                  </div>
+
+                  {/* CARD 5: Konversi & Rate */}
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 shadow-[0_2px_12px_rgba(20,38,75,0.04)] flex flex-col justify-between gap-3 min-w-0">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        Konversi &amp; Rate
+                      </span>
+                      <span className="w-8 h-8 rounded-xl bg-[#F59E0B]/10 text-[#F59E0B] dark:text-amber-400 flex items-center justify-center shrink-0">
+                        <Target className="w-4 h-4" />
+                      </span>
+                    </div>
+                    <div className="flex items-end justify-between gap-2 min-w-0">
+                      <div className="min-w-0">
+                        <p className="text-lg sm:text-xl font-extrabold text-[#16B879] dark:text-emerald-400 font-mono tabular-nums truncate">
+                          {totalConversions.toLocaleString('id-ID')}
+                        </p>
+                        <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-1 truncate">
+                          Rate {conversionRatePct.toFixed(2)}%
+                        </p>
+                      </div>
+                      <svg viewBox="0 0 56 22" className="w-14 h-6 shrink-0" aria-hidden="true">
+                        <polyline
+                          fill="none"
+                          stroke="#F59E0B"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          points={
+                            totalConversions > 0
+                              ? '2,18 14,15 24,11 36,12 46,6 54,4'
+                              : '2,18 54,18'
+                          }
+                        />
+                      </svg>
+                    </div>
+                  </div>
+
+                  {/* CARD 6: Total Anggaran Terpakai */}
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 shadow-[0_2px_12px_rgba(20,38,75,0.04)] flex flex-col justify-between gap-3 min-w-0">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        Total Anggaran Terpakai
+                      </span>
+                      <span className="w-8 h-8 rounded-xl bg-[#1769FF]/10 text-[#1769FF] dark:text-blue-400 flex items-center justify-center shrink-0">
+                        <ChartNoAxesCombined className="w-4 h-4" />
+                      </span>
+                    </div>
+                    <div className="min-w-0 space-y-1.5">
+                      <p className="text-lg sm:text-xl font-extrabold text-[#14264B] dark:text-white font-mono tabular-nums truncate">
+                        {formatMoney(totalSpent)}
+                      </p>
+                      <div className="h-1.5 w-full bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
+                        <div
+                          className={`h-full rounded-full ${
+                            budgetUtilizationPct >= 85 ? 'bg-[#F59E0B]' : 'bg-[#1769FF]'
+                          }`}
+                          style={{ width: `${Math.max(totalSpent > 0 ? 4 : 0, Math.round(budgetUtilizationPct))}%` }}
+                        />
+                      </div>
+                      <p className="text-[10.5px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
+                        Sisa {formatMoney(remainingBudgetPool)} ({budgetUtilizationPct.toFixed(0)}%)
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              {dashboardAlertEnabled &&
+                lowBalanceAlertConfig?.enabled &&
+                (profile.advertiserBalance || 0) < lowBalanceAlertConfig.thresholdUsd && (
+                  <div className="bg-[#F59E0B]/10 border border-[#F59E0B]/30 rounded-2xl px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-2.5 text-xs text-amber-950 dark:text-amber-200">
+                      <AlertTriangle className="w-4 h-4 text-[#F59E0B] shrink-0 mt-0.5" />
+                      <div>
+                        <p className="font-bold">Saldo Iklan di Bawah Batas Peringatan</p>
+                        <p className="mt-0.5 opacity-90">
+                          Advertising Balance Anda saat ini{' '}
+                          <span className="font-mono font-bold tabular-nums">
+                            {formatMoney(profile.advertiserBalance || 0)}
+                          </span>{' '}
+                          (batas alert:{' '}
+                          <span className="font-mono font-bold tabular-nums">
+                            {formatMoney(lowBalanceAlertConfig.thresholdUsd)}
+                          </span>
+                          ). Segera isi saldo agar kampanye tetap berjalan.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setTab('billing')}
+                      className="px-3.5 py-2 bg-[#F59E0B] hover:bg-amber-600 text-white text-xs font-semibold rounded-xl cursor-pointer whitespace-nowrap shrink-0 self-start sm:self-center"
+                    >
+                      Top Up &amp; Atur Alert
+                    </button>
+                  </div>
+                )}
+              {campaignsAt80Pct.length > 0 && (
+                <div className="bg-[#1769FF]/5 dark:bg-blue-950/35 border border-[#1769FF]/25 dark:border-blue-800 rounded-2xl p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs text-[#14264B] dark:text-blue-100">
+                      <Bell className="w-4 h-4 text-[#1769FF] dark:text-blue-400 shrink-0" />
+                      <span className="font-bold">
+                        Peringatan Otomatis 80% Total Budget ({campaignsAt80Pct.length} Kampanye Aktif)
+                      </span>
+                    </div>
+                    {browserPushPermission === 'default' && (
+                      <button
+                        type="button"
+                        onClick={handleRequestBrowserPush}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white dark:bg-slate-900 border border-[#1769FF]/30 text-[#1769FF] dark:text-blue-300 text-[11px] font-semibold rounded-lg cursor-pointer"
+                      >
+                        <Bell className="w-3 h-3" />
+                        <span>Aktifkan Push Browser</span>
+                      </button>
+                    )}
+                    {browserPushPermission === 'granted' && (
+                      <span className="text-[11px] font-medium text-[#16B879] dark:text-emerald-400">
+                        Push Browser Aktif
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="space-y-2">
+                    {campaignsAt80Pct.map(({ campaign: c, pct }) => (
+                      <div
+                        key={c.id}
+                        className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-xl px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-bold text-[#14264B] dark:text-white truncate">
+                            {c.name}{' '}
+                            <span className="font-mono tabular-nums text-[#F59E0B]">
+                              ({pct}% terpakai)
+                            </span>
+                          </p>
+                          <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-0.5">
+                            Anggaran terpakai: {formatMoney(Number(c.spentBudget || 0))} / {formatMoney(Number(c.totalBudget || 0))}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={togglingCampaignId === c.id}
+                            onClick={() => void handleToggleCampaignStatus(c)}
+                            className="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11px] font-semibold rounded-lg cursor-pointer"
+                          >
+                            Jeda Kampanye
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setTab('billing')}
+                            className="px-2.5 py-1.5 bg-[#1769FF] hover:bg-[#1255CC] text-white text-[11px] font-semibold rounded-lg cursor-pointer"
+                          >
+                            Top Up
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleAcknowledgeBudgetAlert(c.id)}
+                            aria-label={`Tutup alert ${c.name}`}
+                            className="px-2 py-1.5 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white text-[11px] font-medium cursor-pointer"
+                          >
+                            Tutup
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {visibleHealthCampaigns.length > 0 && (
+                <div className="bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-2xl p-4 space-y-2.5">
+                  <div className="flex items-center gap-2 text-xs text-amber-950 dark:text-amber-100">
+                    <Activity className="w-4 h-4 text-[#F59E0B] shrink-0" />
+                    <span className="font-bold">
+                      Campaign Health Alert: Bid / CPC Tidak Berubah &gt; 7 Hari ({visibleHealthCampaigns.length} Kampanye)
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {visibleHealthCampaigns.map(({ campaign: c, daysSince }) => (
+                      <div
+                        key={c.id}
+                        className="bg-white dark:bg-slate-900 border border-amber-200/80 dark:border-slate-800 rounded-xl px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-bold text-[#14264B] dark:text-white truncate">
+                            {c.name}{' '}
+                            <span className="font-mono tabular-nums text-[#F59E0B]">
+                              ({daysSince} hari tanpa perubahan CPC)
+                            </span>
+                          </p>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                            Bid saat ini: {c.pricingModel.toUpperCase()} {formatMoney(Number(c.bidRate || 0))}. Lakukan evaluasi &amp; optimasi manual untuk menjaga performa konversi.
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleEditCampaign(c)}
+                            className="px-3 py-1.5 bg-[#F59E0B] hover:bg-amber-600 text-white text-[11px] font-semibold rounded-lg cursor-pointer"
+                          >
+                            Optimalkan CPC
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDismissedHealthIds((prev) => ({ ...prev, [c.id]: true }))
+                            }
+                            className="px-2 py-1.5 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white text-[11px] font-medium cursor-pointer"
+                          >
+                            Tutup
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+
+        {/* Campaigns Homepage View */}
+        {tab === 'campaigns' && (
+          <div className="space-y-6">
+            {/* Campaign Performance Analytics & Daily Trends */}
+            <AdvertiserPerformanceCharts
+              campaigns={campaigns}
+              loading={loading}
+              onCreateCampaign={() => setTab('create')}
+            />
+
+            {/* Weekly Activity Heatmap (7 Days x 24 Hours) */}
+            <WeeklyImpressionsHeatmap campaigns={campaigns} loading={loading} />
+
+            {/* Advertiser Balance Management: Low Balance Threshold (Card A) + Quick Top Up Saldo (Card B) */}
+            <QuickTopUpWidget
+              userUid={profile.uid}
+              currentBalanceUsd={profile.advertiserBalance || 0}
+              usdRate={usdRate}
+              recipientEmail={privateInfo?.email || firebaseUser.email || profile.email || ''}
+              profileThreshold={profile.lowBalanceThreshold}
+              profileAlertEnabled={profile.lowBalanceAlertEnabled}
+              availableMethods={availableTopupMethods}
+              alertConfig={lowBalanceAlertConfig}
+              latestTopup={topups[0] || null}
+              dashboardAlertEnabled={dashboardAlertEnabled}
+              onDashboardAlertToggle={handleDashboardAlertToggle}
+              topupCreating={topupCreating}
+              onQuickTopUp={executeTopUp}
+              onOpenFullBilling={() => setTab('billing')}
+              onThresholdSaved={(cfg, smtpReady, nextSmtpStatus) => {
+                setLowBalanceAlertConfig(cfg);
+                setSmtpConfigured(smtpReady);
+                if (nextSmtpStatus !== undefined) setSmtpStatus(nextSmtpStatus);
+              }}
+              onProfileRefreshed={refreshAccount}
+              onNotify={onNotify}
+            />
+
+            {/* ACTIVE CAMPAIGN OVERVIEW TABLE */}
+            <section
+              aria-label="Tabel Kampanye Aktif"
+              className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl shadow-[0_2px_12px_rgba(20,38,75,0.04)] overflow-hidden"
+            >
+              <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-base sm:text-lg font-bold text-[#14264B] dark:text-white">
+                    Kampanye Aktif ({filteredCampaigns.length}
+                    {hasActiveSearchFilter ? ` / ${campaigns.length}` : ''})
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Daftar ringkas performa seluruh kampanye dengan pengurutan kolom &amp; kontrol cepat.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setBulkCsvOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-xl cursor-pointer transition-colors"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Import CSV</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportCampaignsCsv}
+                    disabled={campaigns.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-xl cursor-pointer transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Ekspor CSV</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resetCampaignForm();
+                      setTab('create');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-[#1769FF] hover:bg-[#1255CC] text-white text-xs font-semibold rounded-xl cursor-pointer shadow-xs"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Buat Kampanye</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Search, Status & Date Range Controls */}
+              <div className="px-5 py-3 bg-[#F7F9FE] dark:bg-slate-800/40 border-b border-slate-100 dark:border-slate-800">
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-center">
+                  <div className="md:col-span-5 relative">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Cari kampanye (nama, judul, URL, ID)..."
+                      aria-label="Pencarian global kampanye"
+                      className="w-full pl-9 pr-3 py-2 border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 dark:text-slate-100 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-[#1769FF]"
+                    />
+                  </div>
+                  <div className="md:col-span-3">
+                    <select
+                      value={statusFilter}
+                      onChange={(e) =>
+                        setStatusFilter(e.target.value as 'all' | AdCampaign['status'])
+                      }
+                      aria-label="Filter status kampanye"
+                      className="w-full px-3 py-2 border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 dark:text-slate-100 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-[#1769FF]"
+                    >
+                      <option value="all">Semua Status</option>
+                      <option value="active">Active</option>
+                      <option value="paused">Paused</option>
+                      <option value="pending_review">Pending Review</option>
+                      <option value="completed">Completed</option>
+                      <option value="rejected">Rejected</option>
+                    </select>
+                  </div>
+                  <div className="md:col-span-2">
+                    <input
+                      type="date"
+                      value={dateFrom}
+                      onChange={(e) => setDateFrom(e.target.value)}
+                      title="Dari tanggal mulai"
+                      aria-label="Dari tanggal"
+                      className="w-full px-2.5 py-2 border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 dark:text-slate-100 rounded-xl text-xs"
+                    />
+                  </div>
+                  <div className="md:col-span-2">
+                    <input
+                      type="date"
+                      value={dateTo}
+                      onChange={(e) => setDateTo(e.target.value)}
+                      title="Sampai tanggal mulai"
+                      aria-label="Sampai tanggal"
+                      className="w-full px-2.5 py-2 border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 dark:text-slate-100 rounded-xl text-xs"
+                    />
+                  </div>
+                </div>
+                {hasActiveSearchFilter && (
+                  <div className="mt-2 pt-2 border-t border-slate-200/70 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-slate-600 dark:text-slate-300 font-mono tabular-nums">
+                      Menampilkan <strong>{filteredCampaigns.length}</strong> dari {campaigns.length} kampanye
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchQuery('');
+                        setStatusFilter('all');
+                        setDateFrom('');
+                        setDateTo('');
+                      }}
+                      className="font-semibold text-[#1769FF] hover:underline cursor-pointer"
+                    >
+                      Reset Filter
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {!loading && (
+                <CampaignDailyBudgetWarning
+                  campaigns={campaigns}
+                  togglingCampaignId={togglingCampaignId}
+                  onTogglePauseResume={handleToggleCampaignStatus}
+                />
+              )}
+
+              {loading ? (
+                <div className="p-6">
+                  <AdvertiserDashboardSkeleton />
+                </div>
+              ) : campaigns.length === 0 ? (
+                <div className="p-10 text-center space-y-3">
+                  <Megaphone className="w-8 h-8 text-slate-300 dark:text-slate-600 mx-auto" />
+                  <p className="text-sm font-medium text-slate-600 dark:text-slate-300">
+                    Anda belum memiliki kampanye iklan.
+                  </p>
+                  <div className="flex items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setBulkCsvOpen(true)}
+                      className="px-4 py-2 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-xl cursor-pointer"
+                    >
+                      Import Massal CSV
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        resetCampaignForm();
+                        setTab('create');
+                      }}
+                      className="px-4 py-2 bg-[#1769FF] hover:bg-[#1255CC] text-white text-xs font-semibold rounded-xl cursor-pointer"
+                    >
+                      Buat Kampanye Pertama
+                    </button>
+                  </div>
+                </div>
+              ) : sortedCampaigns.length === 0 ? (
+                <div className="p-10 text-center space-y-3">
+                  <Search className="w-8 h-8 text-slate-300 dark:text-slate-600 mx-auto" />
+                  <p className="text-sm text-slate-600 dark:text-slate-300">
+                    Tidak ada kampanye yang cocok dengan filter pencarian saat ini.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setStatusFilter('all');
+                      setDateFrom('');
+                      setDateTo('');
+                    }}
+                    className="px-4 py-2 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-xl cursor-pointer"
+                  >
+                    Reset Filter Pencarian
+                  </button>
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs min-w-[1080px]">
+                    <thead>
+                      <tr className="bg-[#F7F9FE] dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+                        <th className="py-3 px-4 font-semibold">
+                          <button
+                            type="button"
+                            onClick={() => handleSortColumn('name')}
+                            className="inline-flex items-center gap-1 hover:text-[#1769FF] cursor-pointer whitespace-nowrap"
+                          >
+                            <span>Campaign Name</span>
+                            <ArrowUpDown className="w-3 h-3" />
+                          </button>
+                        </th>
+                        <th className="py-3 px-3 font-semibold whitespace-nowrap">Campaign ID</th>
+                        <th className="py-3 px-3 font-semibold whitespace-nowrap">Destination URL</th>
+                        <th className="py-3 px-3 font-semibold">
+                          <button
+                            type="button"
+                            onClick={() => handleSortColumn('status')}
+                            className="inline-flex items-center gap-1 hover:text-[#1769FF] cursor-pointer whitespace-nowrap"
+                          >
+                            <span>Campaign Status</span>
+                            <ArrowUpDown className="w-3 h-3" />
+                          </button>
+                        </th>
+                        <th className="py-3 px-3 font-semibold text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleSortColumn('impressions')}
+                            className="inline-flex items-center gap-1 hover:text-[#1769FF] cursor-pointer whitespace-nowrap"
+                          >
+                            <span>Impressions</span>
+                            <ArrowUpDown className="w-3 h-3" />
+                          </button>
+                        </th>
+                        <th className="py-3 px-3 font-semibold text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleSortColumn('validClicks')}
+                            className="inline-flex items-center gap-1 hover:text-[#1769FF] cursor-pointer whitespace-nowrap"
+                          >
+                            <span>Valid Clicks</span>
+                            <ArrowUpDown className="w-3 h-3" />
+                          </button>
+                        </th>
+                        <th className="py-3 px-3 font-semibold text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleSortColumn('ctr')}
+                            className="inline-flex items-center gap-1 hover:text-[#1769FF] cursor-pointer whitespace-nowrap"
+                          >
+                            <span>CTR</span>
+                            <ArrowUpDown className="w-3 h-3" />
+                          </button>
+                        </th>
+                        <th className="py-3 px-3 font-semibold text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleSortColumn('cpm')}
+                            className="inline-flex items-center gap-1 hover:text-[#1769FF] cursor-pointer whitespace-nowrap"
+                          >
+                            <span>CPM</span>
+                            <ArrowUpDown className="w-3 h-3" />
+                          </button>
+                        </th>
+                        <th className="py-3 px-3 font-semibold text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleSortColumn('conversions')}
+                            className="inline-flex items-center gap-1 hover:text-[#1769FF] cursor-pointer whitespace-nowrap"
+                          >
+                            <span>Conversions</span>
+                            <ArrowUpDown className="w-3 h-3" />
+                          </button>
+                        </th>
+                        <th className="py-3 px-3 font-semibold text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleSortColumn('spentBudget')}
+                            className="inline-flex items-center gap-1 hover:text-[#1769FF] cursor-pointer whitespace-nowrap"
+                          >
+                            <span>Budget Spent</span>
+                            <ArrowUpDown className="w-3 h-3" />
+                          </button>
+                        </th>
+                        <th className="py-3 px-3 font-semibold text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleSortColumn('remainingBudget')}
+                            className="inline-flex items-center gap-1 hover:text-[#1769FF] cursor-pointer whitespace-nowrap"
+                          >
+                            <span>Remaining Budget</span>
+                            <ArrowUpDown className="w-3 h-3" />
+                          </button>
+                        </th>
+                        <th className="py-3 px-4 font-semibold text-right whitespace-nowrap">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {sortedCampaigns.map((c) => {
+                        const impressions = Number(c.impressions || 0);
+                        const clicks = Number(c.validClicks || 0);
+                        const conversions = Number(c.conversions || 0);
+                        const ctr = impressions > 0 ? ((clicks / impressions) * 100).toFixed(2) : '0.00';
+                        const spent = Number(c.spentBudget || 0);
+                        const totalB = Number(c.totalBudget || 0);
+                        const remainingB = Math.max(0, totalB - spent);
+                        const cpm = impressions > 0 ? (spent / impressions) * 1000 : Number(c.bidRate || 0);
+                        const totalPct = totalB > 0 ? Math.min(100, Math.round((spent / totalB) * 100)) : 0;
+                        const dailyMetrics = estimateDailyBudgetUsage(c);
+                        const canEditBidding = c.status !== 'rejected' && c.status !== 'completed';
+                        const canToggleStatus = c.status === 'active' || c.status === 'paused';
+                        const isActive = c.status === 'active';
+                        const isToggling = togglingCampaignId === c.id;
+
+                        return (
+                          <tr
+                            key={c.id}
+                            className="hover:bg-[#F7F9FE]/80 dark:hover:bg-slate-800/60 transition-colors"
+                          >
+                            {/* Campaign Name */}
+                            <td className="py-3 px-4 max-w-[230px]">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                {c.imageUrl ? (
+                                  <img
+                                    src={c.imageUrl}
+                                    alt={c.title}
+                                    referrerPolicy="no-referrer"
+                                    className="w-10 h-8 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0 bg-slate-100 dark:bg-slate-800"
+                                  />
+                                ) : (
+                                  <div className="w-10 h-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 flex items-center justify-center shrink-0">
+                                    <ImageIcon className="w-3.5 h-3.5 text-slate-400" />
+                                  </div>
+                                )}
+                                <div className="min-w-0">
+                                  <p className="font-bold text-[#14264B] dark:text-white truncate">
+                                    {c.name}
+                                  </p>
+                                  <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                    {c.adType} · {c.pricingModel.toUpperCase()}
+                                  </p>
+                                </div>
+                              </div>
+                            </td>
+
+                            {/* Campaign ID */}
+                            <td className="py-3 px-3 whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => copyText(c.id, `ID ${c.id} disalin.`)}
+                                title="Salin Campaign ID"
+                                className="inline-flex items-center gap-1 font-mono text-[11px] text-slate-600 dark:text-slate-300 hover:text-[#1769FF] cursor-pointer"
+                              >
+                                <span>{c.id.length > 14 ? `${c.id.slice(0, 14)}…` : c.id}</span>
+                                <Copy className="w-3 h-3 text-slate-400" />
+                              </button>
+                            </td>
+
+                            {/* Destination URL */}
+                            <td className="py-3 px-3 max-w-[175px]">
+                              {c.destinationUrl ? (
+                                <a
+                                  href={c.destinationUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-[11px] font-mono text-[#1769FF] dark:text-blue-400 hover:underline max-w-full"
+                                >
+                                  <span className="truncate">{c.destinationUrl}</span>
+                                  <ExternalLink className="w-3 h-3 shrink-0" />
+                                </a>
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
+
+                            {/* Campaign Status */}
+                            <td className="py-3 px-3 whitespace-nowrap">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold ${
+                                    c.status === 'active'
+                                      ? 'bg-[#16B879]/10 text-[#16B879] dark:text-emerald-400'
+                                      : c.status === 'paused'
+                                      ? 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                                      : c.status === 'rejected'
+                                      ? 'bg-[#EF4444]/10 text-[#EF4444]'
+                                      : 'bg-[#F59E0B]/10 text-[#F59E0B]'
+                                  }`}
+                                >
+                                  {c.status === 'active'
+                                    ? 'Active'
+                                    : c.status === 'paused'
+                                    ? 'Paused'
+                                    : c.status.replace('_', ' ')}
+                                </span>
+                                {canToggleStatus && (
+                                  <button
+                                    type="button"
+                                    role="switch"
+                                    aria-checked={isActive}
+                                    aria-label={`Toggle status kampanye ${c.name}`}
+                                    disabled={isToggling}
+                                    onClick={() => void handleToggleCampaignStatus(c)}
+                                    className={`relative inline-flex h-4.5 w-8 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50 ${
+                                      isActive ? 'bg-[#16B879]' : 'bg-slate-300 dark:bg-slate-700'
+                                    }`}
+                                  >
+                                    <span
+                                      className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
+                                        isActive ? 'translate-x-4' : 'translate-x-1'
+                                      }`}
+                                    />
+                                  </button>
+                                )}
+                              </div>
+                              {c.rejectionReason && (c.status === 'paused' || c.status === 'rejected') && (
+                                <p className="text-[10px] text-amber-600 dark:text-amber-400 mt-1 max-w-[180px] truncate" title={c.rejectionReason}>
+                                  {c.rejectionReason}
+                                </p>
+                              )}
+                            </td>
+
+                            {/* Impressions */}
+                            <td className="py-3 px-3 text-right font-mono tabular-nums font-semibold text-[#14264B] dark:text-slate-100 whitespace-nowrap">
+                              <p>{impressions.toLocaleString('id-ID')}</p>
+                              {(Number(c.videoStarts || 0) > 0 || Number(c.interstitialCloses || 0) > 0 || Number(c.nativeEngagements || 0) > 0) && (
+                                <p className="text-[10px] font-normal text-slate-400">
+                                  {c.adType === 'video'
+                                    ? `Play ${c.videoStarts || 0} · Fin ${c.videoCompletions || 0}`
+                                    : c.adType === 'interstitial'
+                                    ? `Close ${c.interstitialCloses || 0}`
+                                    : `Engage ${c.nativeEngagements || 0}`}
+                                </p>
+                              )}
+                            </td>
+
+                            {/* Valid Clicks */}
+                            <td className="py-3 px-3 text-right font-mono tabular-nums font-semibold text-[#14264B] dark:text-slate-100 whitespace-nowrap">
+                              <p>{clicks.toLocaleString('id-ID')}</p>
+                              {Number(c.invalidClicks || 0) > 0 && (
+                                <p className="text-[10px] font-normal text-amber-600 dark:text-amber-400">
+                                  Invalid {c.invalidClicks}
+                                </p>
+                              )}
+                            </td>
+
+                            {/* CTR */}
+                            <td className="py-3 px-3 text-right font-mono tabular-nums font-semibold text-[#16B879] dark:text-emerald-400 whitespace-nowrap">
+                              {ctr}%
+                            </td>
+
+                            {/* CPM */}
+                            <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                              {formatMoney(cpm)}
+                            </td>
+
+                            {/* Conversions */}
+                            <td className="py-3 px-3 text-right font-mono tabular-nums font-semibold text-[#14264B] dark:text-slate-100 whitespace-nowrap">
+                              {conversions.toLocaleString('id-ID')}
+                            </td>
+
+                            {/* Budget Spent */}
+                            <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                              <p className="font-semibold text-[#14264B] dark:text-white">
+                                {formatMoney(spent)}
+                              </p>
+                              <p
+                                className={`text-[10px] ${
+                                  totalPct >= 80
+                                    ? 'text-[#F59E0B] font-bold'
+                                    : 'text-slate-400 dark:text-slate-500'
+                                }`}
+                              >
+                                {totalPct}% · Harian {dailyMetrics.dailyPct}%
+                              </p>
+                            </td>
+
+                            {/* Remaining Budget */}
+                            <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                              <p className="font-semibold text-slate-700 dark:text-slate-200">
+                                {formatMoney(remainingB)}
+                              </p>
+                              <p className="text-[10px] text-slate-400">
+                                Total {formatMoney(totalB)}
+                              </p>
+                            </td>
+
+                            {/* Actions */}
+                            <td className="py-3 px-4 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewCampaign(c)}
+                                  title="View details / Pratinjau Iklan"
+                                  className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 cursor-pointer"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setReportFocusCampaignId(c.id);
+                                    setTab('reports');
+                                  }}
+                                  title="View performance"
+                                  className="p-1.5 rounded-lg border border-[#1769FF]/25 hover:bg-[#1769FF]/10 text-[#1769FF] dark:text-blue-400 cursor-pointer"
+                                >
+                                  <BarChart3 className="w-3.5 h-3.5" />
+                                </button>
+                                {canToggleStatus && (
+                                  <button
+                                    type="button"
+                                    disabled={isToggling}
+                                    onClick={() => void handleToggleCampaignStatus(c)}
+                                    title={isActive ? 'Pause Kampanye' : 'Resume Kampanye'}
+                                    className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-50"
+                                  >
+                                    {isActive ? (
+                                      <Pause className="w-3.5 h-3.5" />
+                                    ) : (
+                                      <Play className="w-3.5 h-3.5 text-[#16B879]" />
+                                    )}
+                                  </button>
+                                )}
+                                {canEditBidding && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleEditCampaign(c)}
+                                    title="Edit Kampanye"
+                                    className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-[#1769FF] cursor-pointer"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleCloneCampaign(c)}
+                                  title="Clone Campaign"
+                                  className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-[#1769FF] cursor-pointer"
+                                >
+                                  <CopyPlus className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setInvoiceCampaign(c)}
+                                  title="Invoice"
+                                  className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-[#1769FF] dark:text-blue-400 cursor-pointer"
+                                >
+                                  <Printer className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await deleteDoc(doc(db, 'ad_campaigns', c.id));
+                                    if (c.id.startsWith('cmp_sa_promo_')) {
+                                      try {
+                                        const STORAGE_KEY = 'shortlinku_sa_deleted_seeds';
+                                        const prev = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+                                        const next = Array.from(new Set([...(Array.isArray(prev) ? prev : []), c.id]));
+                                        localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+                                        const idToken = await auth.currentUser?.getIdToken().catch(() => '');
+                                        if (idToken) {
+                                          await fetch('/api/advertiser/dismiss-super-admin-seed', {
+                                            method: 'POST',
+                                            headers: {
+                                              'Content-Type': 'application/json',
+                                              Authorization: `Bearer ${idToken}`,
+                                            },
+                                            body: JSON.stringify({ campaignId: c.id }),
+                                          }).catch(() => {});
+                                        }
+                                      } catch {
+                                        // ignore storage errors
+                                      }
+                                    }
+                                    void recordActivityLog({
+                                      type: 'campaign_status',
+                                      title: `Kampanye Dihapus: ${c.name}`,
+                                      description: `Kampanye "${c.name}" dihapus oleh advertiser.`,
+                                      status: 'deleted',
+                                      relatedId: c.id,
+                                    });
+                                    await loadCampaigns();
+                                    onNotify('info', 'Kampanye dihapus.');
+                                  }}
+                                  title="Hapus"
+                                  className="p-1.5 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 text-[#EF4444] cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {/* Create / Clone / Edit Campaign Tab + Live Multi-Device Preview */}
+        {tab === 'create' && (
+          <div className="space-y-6">
+            <div>
+              <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
+                {editingCampaignId
+                  ? 'Edit & Optimalkan Kampanye Iklan'
+                  : cloningFromName
+                  ? 'Clone Kampanye untuk A/B Testing'
+                  : 'Buat Kampanye'}
+              </h1>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Konfigurasikan materi kreatif, format iklan, target audiens, serta batas anggaran harian &amp; total kampanye Anda.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <form onSubmit={handleCreateCampaign} className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-3">
+                <div>
+                  <h2 className="text-lg font-bold text-slate-900 dark:text-white">
+                    {editingCampaignId
+                      ? 'Edit & Optimalkan Kampanye Iklan'
+                      : cloningFromName
+                      ? 'Clone Kampanye untuk A/B Testing'
+                      : 'Buat Kampanye Iklan Baru'}
+                  </h2>
+                  {cloningFromName && (
+                    <p className="text-xs text-blue-700 dark:text-blue-400 mt-0.5">
+                      Menyalin konfigurasi dari &ldquo;{cloningFromName}&rdquo; — sesuaikan copy iklan, banner, atau bid untuk A/B testing.
+                    </p>
+                  )}
+                </div>
+                {(editingCampaignId || cloningFromName) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resetCampaignForm();
+                      if (editingCampaignId) setTab('campaigns');
+                    }}
+                    className="px-3 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    {editingCampaignId ? 'Batal Edit' : 'Reset Form'}
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Nama Kampanye *</label>
+                  <input
+                    type="text"
+                    required
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="Promo Produk Q4"
+                    className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Objective Kampanye</label>
+                  <select
+                    value={campaignObjective}
+                    onChange={(e) => setCampaignObjective(e.target.value as CampaignObjective)}
+                    className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
+                  >
+                    <option value="traffic">Website Traffic</option>
+                    <option value="awareness">Brand Awareness</option>
+                    <option value="conversions">Conversions / Sales</option>
+                    <option value="leads">Lead Generation</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Jenis &amp; Format Iklan</label>
+                  <select
+                    value={adType}
+                    onChange={(e) => setAdType(e.target.value as AdType)}
+                    className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
+                  >
+                    <option value="banner">Banner / Display Ads</option>
+                    <option value="display">Display Ads</option>
+                    <option value="video">Video Ads (Fullscreen Portrait 9:16)</option>
+                    <option value="interstitial">Interstitial Ads (Fullscreen Overlay)</option>
+                    <option value="native">Native Ads (Editorial / Fullscreen)</option>
+                    <option value="image">Image Ads</option>
+                    <option value="text">Text Ads</option>
+                    <option value="sponsored_link">Sponsored Link</option>
+                    {platformSettings.popupAdsEnabled && <option value="popup">Pop-up Ads</option>}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Ukuran Banner / Slot</label>
+                  <select
+                    value={bannerSize}
+                    onChange={(e) => setBannerSize(e.target.value as BannerSize)}
+                    className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
+                  >
+                    <option value="300x250">300x250 (Medium Rectangle)</option>
+                    <option value="336x280">336x280 (Large Rectangle)</option>
+                    <option value="728x90">728x90 (Leaderboard)</option>
+                    <option value="970x90">970x90 (Large Leaderboard)</option>
+                    <option value="970x250">970x250 (Billboard)</option>
+                    <option value="320x50">320x50 (Mobile Banner)</option>
+                    <option value="320x100">320x100 (Large Mobile Banner)</option>
+                    <option value="300x600">300x600 (Half Page)</option>
+                    <option value="160x600">160x600 (Wide Skyscraper)</option>
+                    <option value="468x60">468x60 (Banner)</option>
+                    <option value="responsive">Responsive (Otomatis)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Judul Iklan *</label>
+                  <input
+                    type="text"
+                    required
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value)}
+                    placeholder="Diskon Hosting Cloud 50%"
+                    className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Destination URL *</label>
+                  <input
+                    type="text"
+                    required
+                    value={destinationUrl}
+                    onChange={(e) => setDestinationUrl(e.target.value)}
+                    placeholder="https://bisnisanda.com/promo"
+                    className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Teks Tombol CTA</label>
+                  <input
+                    type="text"
+                    value={callToAction}
+                    onChange={(e) => setCallToAction(e.target.value)}
+                    placeholder="Kunjungi Sekarang / Daftar Gratis"
+                    className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    URL Video Portrait 9:16 (MP4/WebM/MOV)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={videoUrl}
+                      onChange={(e) => setVideoUrl(e.target.value)}
+                      placeholder="https://cdn.domain.com/video-9x16.mp4"
+                      className="flex-1 min-w-0 px-3.5 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm"
+                    />
+                    <label className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap shrink-0">
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>{uploadingCreative === 'video' ? 'Mengunggah...' : 'Upload Video'}</span>
+                      <input
+                        type="file"
+                        accept="video/mp4,video/webm,video/quicktime"
+                        disabled={uploadingCreative !== null}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) void handleCreativeFileUpload(f, 'video');
+                        }}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              {(adType === 'video' || adType === 'interstitial' || adType === 'native') && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Skip Video (detik)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="60"
+                      value={skipAfterSeconds}
+                      onChange={(e) => setSkipAfterSeconds(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Tutup Interstitial (detik)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="60"
+                      value={closeAfterSeconds}
+                      onChange={(e) => setCloseAfterSeconds(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Durasi Native (detik)
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      max="120"
+                      value={displayDurationSeconds}
+                      onChange={(e) => setDisplayDurationSeconds(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Deskripsi Iklan</label>
+                <textarea
+                  rows={2}
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder="Penawaran singkat dan jelas untuk pengunjung..."
+                  className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">URL Gambar / Poster (Opsional)</label>
+                  <input
+                    type="text"
+                    value={imageUrl}
+                    onChange={(e) => setImageUrl(e.target.value)}
+                    placeholder="https://... atau upload file di samping"
+                    className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="inline-flex items-center gap-2 px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer">
+                    <ImageIcon className="w-4 h-4" />
+                    <span>{uploadingCreative === 'image' ? 'Mengunggah Gambar...' : 'Upload Gambar Kreatif (Max 80MB)'}</span>
+                    <input type="file" accept="image/*" disabled={uploadingCreative !== null} onChange={handleImageUpload} className="hidden" />
+                  </label>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Model Harga</label>
+                  <select
+                    value={pricingModel}
+                    onChange={(e) => setPricingModel(e.target.value as PricingModel)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
+                  >
+                    <option value="cpm">CPM (Per 1K Impresi)</option>
+                    <option value="cpc">CPC (Per Klik Valid)</option>
+                    <option value="vcpm">vCPM (Viewable CPM)</option>
+                    <option value="cpa">CPA (Per Konversi)</option>
+                    <option value="fixed">Fixed Placement</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Bid Rate (USD)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    required
+                    value={bidRate}
+                    onChange={(e) => setBidRate(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Max Bid Cap (USD)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={maxBidCap}
+                    onChange={(e) => setMaxBidCap(e.target.value)}
+                    placeholder="Opsional"
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Bid Adjustment (%)</label>
+                  <input
+                    type="number"
+                    step="1"
+                    value={bidAdjustmentPct}
+                    onChange={(e) => setBidAdjustmentPct(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Daily Budget (USD)</label>
+                  <input
+                    type="number"
+                    step="1"
+                    required
+                    value={dailyBudget}
+                    onChange={(e) => setDailyBudget(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Total Budget (USD)</label>
+                  <input
+                    type="number"
+                    step="1"
+                    required
+                    value={totalBudget}
+                    onChange={(e) => setTotalBudget(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
+                  />
+                </div>
+              </div>
+
+              {/* Automated Bidding Strategy Setting */}
+              <div className="space-y-2">
+                <div className="flex items-center gap-1.5">
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    Automated Bidding Strategy
+                  </label>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setBiddingStrategy('manual_cpc')}
+                    className={`p-3.5 rounded-lg border text-left transition-all cursor-pointer ${
+                      biddingStrategy === 'manual_cpc'
+                        ? 'border-blue-700 bg-blue-50/70 dark:bg-blue-950/50 ring-1 ring-blue-700'
+                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-slate-300 dark:hover:border-slate-600'
+                    }`}
+                  >
+                    <p className="text-xs font-bold text-slate-900 dark:text-white">Manual CPC</p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                      Kendalikan batas maksimal biaya bid secara tetap sesuai nominal Bid Rate Anda.
+                    </p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBiddingStrategy('auto_optimize_conversions')}
+                    className={`p-3.5 rounded-lg border text-left transition-all cursor-pointer ${
+                      biddingStrategy === 'auto_optimize_conversions'
+                        ? 'border-blue-700 bg-blue-50/70 dark:bg-blue-950/50 ring-1 ring-blue-700'
+                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-slate-300 dark:hover:border-slate-600'
+                    }`}
+                  >
+                    <p className="text-xs font-bold text-slate-900 dark:text-white">
+                      Auto-Optimize for Conversions
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                      Sesuaikan penawaran otomatis untuk memaksimalkan klik valid dan konversi terbaik.
+                    </p>
+                  </button>
+                </div>
+              </div>
+
+              {/* Geo-Targeting Rules */}
+              <GeoTargetingSelector
+                mode={geoTargetingMode}
+                selectedCountries={geoTargetCountries}
+                onModeChange={setGeoTargetingMode}
+                onCountriesChange={setGeoTargetCountries}
+              />
+
+              {/* Advanced Device, OS, Browser, Language & Schedule Targeting */}
+              <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3 bg-slate-50/60 dark:bg-slate-800/30">
+                <p className="text-xs font-bold text-slate-900 dark:text-white">
+                  Targeting Lanjutan (Perangkat, Bahasa, Kategori &amp; Jadwal)
+                </p>
+                <div className="flex flex-wrap gap-3 text-xs">
+                  {(['desktop', 'mobile', 'tablet'] as const).map((dev) => {
+                    const checked = targetDevices.includes(dev);
+                    return (
+                      <label key={dev} className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) =>
+                            setTargetDevices((prev) =>
+                              e.target.checked
+                                ? Array.from(new Set([...prev, dev]))
+                                : prev.filter((d) => d !== dev)
+                            )
+                          }
+                        />
+                        <span className="capitalize font-medium text-slate-700 dark:text-slate-200">{dev}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
+                      Target Wilayah / Kota (pisahkan koma)
+                    </label>
+                    <input
+                      type="text"
+                      value={targetRegionsText}
+                      onChange={(e) => setTargetRegionsText(e.target.value)}
+                      placeholder="Jakarta, Surabaya, Singapore"
+                      className="w-full px-3 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
+                      Target Bahasa (pisahkan koma)
+                    </label>
+                    <input
+                      type="text"
+                      value={targetLanguagesText}
+                      onChange={(e) => setTargetLanguagesText(e.target.value)}
+                      placeholder="id, en, ms"
+                      className="w-full px-3 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
+                      Target OS (pisahkan koma)
+                    </label>
+                    <input
+                      type="text"
+                      value={targetOSText}
+                      onChange={(e) => setTargetOSText(e.target.value)}
+                      placeholder="Android, iOS, Windows, macOS"
+                      className="w-full px-3 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
+                      Target Browser (pisahkan koma)
+                    </label>
+                    <input
+                      type="text"
+                      value={targetBrowsersText}
+                      onChange={(e) => setTargetBrowsersText(e.target.value)}
+                      placeholder="Chrome, Safari, Firefox, Edge"
+                      className="w-full px-3 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
+                      Kategori Website Publisher (pisahkan koma)
+                    </label>
+                    <input
+                      type="text"
+                      value={targetCategoriesText}
+                      onChange={(e) => setTargetCategoriesText(e.target.value)}
+                      placeholder="Teknologi & SaaS, Keuangan & Bisnis"
+                      className="w-full px-3 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
+                      Segmen Audiens &amp; Jadwal Tayang
+                    </label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={audienceSegmentsText}
+                        onChange={(e) => setAudienceSegmentsText(e.target.value)}
+                        placeholder="Tech Buyers, SaaS"
+                        className="w-full px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800"
+                      />
+                      <input
+                        type="text"
+                        value={adSchedule}
+                        onChange={(e) => setAdSchedule(e.target.value)}
+                        placeholder="24/7 atau 08:00-22:00"
+                        className="w-full px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Tanggal Mulai</label>
+                  <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm" />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Tanggal Berakhir (Opsional)</label>
+                  <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm" />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={submitting}
+                className="px-5 py-2.5 bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold rounded-lg cursor-pointer"
+              >
+                {submitting
+                  ? 'Menyimpan Kampanye...'
+                  : editingCampaignId
+                  ? 'Simpan Perubahan Kampanye'
+                  : cloningFromName
+                  ? 'Ajukan Kampanye Clone (A/B Test)'
+                  : 'Ajukan Kampanye Iklan'}
+              </button>
+            </form>
+
+            {/* Live Multi-Device Creative Preview */}
+            <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4 lg:sticky lg:top-6">
+              <div className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Pratinjau Kreatif Real-Time
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {adType.toUpperCase()} · {bannerSize} · {campaignObjective.toUpperCase()}
+                  </p>
+                </div>
+                <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setLivePreviewDevice('desktop')}
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded cursor-pointer ${
+                      livePreviewDevice === 'desktop'
+                        ? 'bg-white dark:bg-slate-900 font-bold text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    <Monitor className="w-3 h-3" />
+                    <span>Desktop</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLivePreviewDevice('mobile')}
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded cursor-pointer ${
+                      livePreviewDevice === 'mobile'
+                        ? 'bg-white dark:bg-slate-900 font-bold text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    <Smartphone className="w-3 h-3" />
+                    <span>Mobile</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLivePreviewDevice('responsive')}
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded cursor-pointer ${
+                      livePreviewDevice === 'responsive'
+                        ? 'bg-white dark:bg-slate-900 font-bold text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    <Tablet className="w-3 h-3" />
+                    <span>Resp</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex justify-center">
+                <div
+                  className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden shadow-xs transition-all ${
+                    livePreviewDevice === 'mobile'
+                      ? 'w-full max-w-[300px]'
+                      : livePreviewDevice === 'responsive'
+                      ? 'w-full max-w-[420px]'
+                      : 'w-full'
+                  }`}
+                >
+                  <div className="px-3 py-1.5 bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between text-[10px] font-mono text-slate-500">
+                    <span>{livePreviewDevice === 'mobile' ? 'm.publisher.site' : 'publisher-network.site'}</span>
+                    <span>Shortlinku Ads</span>
+                  </div>
+                  <div className="p-3 space-y-2.5">
+                    {adType === 'video' || videoUrl.trim() ? (
+                      <div className="relative rounded-xl overflow-hidden bg-slate-950 p-3 flex flex-col items-center">
+                        {imageUrl.trim() && (
+                          <img
+                            src={imageUrl.trim()}
+                            alt=""
+                            aria-hidden="true"
+                            referrerPolicy="no-referrer"
+                            className="absolute inset-0 w-full h-full object-cover blur-xl opacity-35 scale-110 pointer-events-none"
+                          />
+                        )}
+                        <div className="relative z-10 w-full flex items-center justify-between text-[10px] font-mono text-slate-200 mb-2">
+                          <span>9:16 Portrait Video</span>
+                          <span className="px-2 py-0.5 rounded-full bg-slate-900/90 border border-white/15">
+                            Lewati {skipAfterSeconds || 5}d
+                          </span>
+                        </div>
+                        <div className="relative z-10 aspect-[9/16] w-[180px] bg-black rounded-lg overflow-hidden border border-white/15 shadow-xl flex flex-col justify-between">
+                          {videoUrl.trim() ? (
+                            <video
+                              src={videoUrl.trim()}
+                              poster={imageUrl.trim() || undefined}
+                              autoPlay
+                              muted
+                              playsInline
+                              className="w-full h-full object-contain bg-black"
+                            />
+                          ) : imageUrl.trim() ? (
+                            <img
+                              src={imageUrl.trim()}
+                              alt={title || 'Video Ad Preview'}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-contain bg-black"
+                            />
+                          ) : (
+                            <div className="w-full h-full flex items-center justify-center p-3 text-center bg-gradient-to-b from-slate-900 to-blue-950 text-white">
+                              <span className="text-[11px] font-bold line-clamp-3">
+                                {title.trim() || 'Video Portrait 9:16'}
+                              </span>
+                            </div>
+                          )}
+                          <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/70 to-transparent p-2.5 text-white space-y-1">
+                            <p className="text-[11px] font-bold line-clamp-1">
+                              {title.trim() || 'Judul Video Iklan'}
+                            </p>
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-[9px] text-slate-300">Ads by Shortlinku</span>
+                              <span className="px-2 py-0.5 bg-[#1769FF] rounded text-[9px] font-semibold shrink-0">
+                                {callToAction.trim() || 'Kunjungi'}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ) : adType === 'interstitial' ? (
+                      <div className="bg-slate-950/90 p-3 rounded-xl text-white space-y-2">
+                        <div className="flex items-center justify-between text-[10px] font-mono text-slate-300">
+                          <span>FULLSCREEN INTERSTITIAL</span>
+                          <span>Tutup {closeAfterSeconds || 5}d</span>
+                        </div>
+                        <div className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white rounded-lg overflow-hidden border border-slate-700">
+                          {imageUrl.trim() ? (
+                            <img
+                              src={imageUrl.trim()}
+                              alt={title || 'Interstitial Preview'}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-32 object-cover"
+                            />
+                          ) : (
+                            <div className="w-full h-24 bg-gradient-to-br from-blue-700 to-slate-900 text-white p-3 flex items-end">
+                              <p className="text-xs font-bold line-clamp-2">{title.trim() || 'Judul Interstitial'}</p>
+                            </div>
+                          )}
+                          <div className="p-2.5 flex items-center justify-between gap-2">
+                            <span className="text-[10px] text-slate-500">Ads by Shortlinku</span>
+                            <span className="px-2.5 py-1 bg-[#1769FF] text-white text-[10px] font-semibold rounded">
+                              {callToAction.trim() || 'Kunjungi'}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        {imageUrl.trim() ? (
+                          <img
+                            src={imageUrl.trim()}
+                            alt={title || 'Ad Preview'}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-36 object-cover rounded border border-slate-200 dark:border-slate-700"
+                          />
+                        ) : (
+                          <div className="w-full h-28 rounded bg-gradient-to-br from-slate-900 via-blue-900 to-blue-700 text-white p-3.5 flex flex-col justify-between">
+                            <span className="text-[10px] font-mono uppercase text-blue-200">
+                              Sponsored · {adType} ({bannerSize})
+                            </span>
+                            <p className="text-sm font-bold line-clamp-2">
+                              {title.trim() || 'Judul Kampanye Iklan Anda'}
+                            </p>
+                          </div>
+                        )}
+                        <div className="space-y-1">
+                          <p className="text-xs font-bold text-slate-900 dark:text-white line-clamp-1">
+                            {title.trim() || 'Diskon Layanan & Promo Spesial'}
+                          </p>
+                          <p className="text-[11px] text-slate-600 dark:text-slate-300 line-clamp-2">
+                            {description.trim() || 'Deskripsi singkat iklan Anda akan muncul di slot publisher terverifikasi.'}
+                          </p>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+                          <span className="text-[10px] font-mono text-slate-500 truncate">
+                            Ads by Shortlinku · {destinationUrl.trim() || 'https://bisnisanda.com'}
+                          </span>
+                          <span className="px-2.5 py-1 bg-blue-700 text-white text-[11px] font-semibold rounded shrink-0">
+                            {callToAction.trim() || 'Kunjungi'}
+                          </span>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 space-y-1 font-mono">
+                <p>Model: {pricingModel.toUpperCase()} @ {formatMoney(Number(bidRate || 0))}</p>
+                <p>Budget: {formatMoney(Number(dailyBudget || 0))}/hr · Total {formatMoney(Number(totalBudget || 0))}</p>
+                <p>Perangkat: {targetDevices.join(', ') || 'all'}</p>
+              </div>
+            </div>
+          </div>
+          </div>
+        )}
+
+        {/* Ad Conversion Tracking Tab */}
+        {tab === 'conversion_tracking' && (
+          <div className="space-y-6">
+            <div>
+              <h1 className="text-2xl font-bold text-slate-900 dark:text-white">Tracking Konversi</h1>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Pasang pixel pelacakan pasca-klik untuk mengukur pembelian, lead, dan registrasi secara akurat.
+              </p>
+            </div>
+            <AdConversionTrackingTab campaigns={campaigns} onNotify={onNotify} />
+          </div>
+        )}
+
+        {/* Billing & Invoice Tab */}
+        {tab === 'billing' && (
+          <div className="space-y-6">
+            <div>
+              <h1 className="text-2xl font-bold text-slate-900 dark:text-white">Saldo &amp; Invoice</h1>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Kelola top-up saldo iklan, ajukan refund, dan pantau mutasi wallet serta invoice resmi Anda.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              {/* Self-Service Top-Up Card */}
+              <form
+                onSubmit={handleCreateTopup}
+                className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-4">
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-9 h-9 rounded-lg bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-400 flex items-center justify-center">
+                      <Wallet className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h2 className="text-base font-bold text-slate-900 dark:text-white">Top Up Saldo Iklan</h2>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Minimal top up Rp 50.000 · Kurs 1 USD = {formatIdr(usdRate)}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="text-right space-y-1">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">Saldo Saat Ini</p>
+                    <p className="text-lg font-bold font-mono text-slate-900 dark:text-white tabular-nums">
+                      {formatMoney(profile.advertiserBalance || 0)}
+                    </p>
+                    <p className="text-[11px] font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                      Promo Credit: {formatMoney(profile.promoCreditBalance || 0)}
+                    </p>
+                    {platformSettings.advertiserBalanceWithdrawEnabled !== false && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRefundAmount('');
+                          setRefundReason('');
+                          setRefundModalOpen(true);
+                        }}
+                        className="mt-1 inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 dark:border-slate-700 rounded text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        Ajukan Refund Saldo
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Preset Nominals */}
+                <div className="space-y-2">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    1. Pilih Nominal Top Up
+                  </label>
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                    {TOPUP_PRESETS_IDR.map((preset) => {
+                      const active = Number(topupCustomInput) === preset.amountIdr;
+                      return (
+                        <button
+                          key={preset.amountIdr}
+                          type="button"
+                          onClick={() => {
+                            setTopupAmountIdr(preset.amountIdr);
+                            setTopupCustomInput(String(preset.amountIdr));
+                          }}
+                          className={`px-3 py-2.5 rounded-lg border text-xs font-bold transition-all cursor-pointer text-center ${
+                            active
+                              ? 'border-blue-700 bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 shadow-xs'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-slate-300 dark:hover:border-slate-600'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Custom Nominal + USD Conversion Preview */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Atau Nominal Custom (IDR, Min Rp 50.000)
+                    </label>
+                    <input
+                      type="number"
+                      min={50000}
+                      step={1000}
+                      required
+                      value={topupCustomInput}
+                      onChange={(e) => {
+                        setTopupCustomInput(e.target.value);
+                        setTopupAmountIdr(Number(e.target.value) || 0);
+                      }}
+                      className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
+                    />
+                  </div>
+                  <div className="bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-lg px-4 py-2.5 flex flex-col justify-center">
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">Estimasi Saldo Iklan Diterima</span>
+                    <span className="text-base font-bold font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+                      +{formatUsdClean(computedTopupUsd)} USD
+                    </span>
+                  </div>
+                </div>
+
+                {/* Payment Methods */}
+                <div className="space-y-2">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    2. Pilih Metode Pembayaran
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {availableTopupMethods.map((m) => {
+                      const active = topupMethod === m.id;
+                      const Icon =
+                        m.id === 'midtrans'
+                          ? QrCode
+                          : m.id === 'xendit'
+                          ? CreditCard
+                          : m.id === 'bank_transfer'
+                          ? Building2
+                          : Globe;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => handleSelectTopupMethod(m.id)}
+                          className={`p-3 rounded-lg border text-left transition-all cursor-pointer flex items-start gap-2.5 ${
+                            active
+                              ? 'border-blue-700 bg-blue-50/70 dark:bg-blue-950/50 ring-1 ring-blue-700'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-slate-300 dark:hover:border-slate-600'
+                          }`}
+                        >
+                          <Icon className={`w-4 h-4 mt-0.5 shrink-0 ${active ? 'text-blue-700 dark:text-blue-400' : 'text-slate-500 dark:text-slate-400'}`} />
+                          <div>
+                            <p className="text-xs font-bold text-slate-900 dark:text-white">{m.name}</p>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug mt-0.5">{m.description}</p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Channel Selection */}
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                    3. Pilih Kanal / Rekening Tujuan ({activeMethodConfig.name})
+                  </label>
+                  {topupMethod === 'bank_transfer' ? (
+                    <div className="space-y-2">
+                      {configuredBankAccounts.map((acc) => {
+                        const channelVal = formatBankTransferChannel(acc);
+                        const isSelected = selectedBankAccount?.id === acc.id;
+                        return (
+                          <button
+                            key={acc.id}
+                            type="button"
+                            onClick={() => setTopupChannel(channelVal)}
+                            className={`w-full p-3 rounded-lg border text-left transition-all cursor-pointer flex items-center justify-between gap-3 ${
+                              isSelected
+                                ? 'border-blue-700 bg-blue-50/70 dark:bg-blue-950/50 ring-1 ring-blue-700'
+                                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-slate-300 dark:hover:border-slate-600'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <p className="text-xs font-bold text-slate-900 dark:text-white">{acc.bankName}</p>
+                              <p className="text-xs font-mono font-semibold text-blue-700 dark:text-blue-400 tabular-nums mt-0.5">
+                                {acc.accountNumber}
+                              </p>
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                Penerima: <span className="font-medium text-slate-700 dark:text-slate-300">{acc.accountHolder}</span>
+                              </p>
+                            </div>
+                            <span
+                              className={`shrink-0 text-[11px] font-semibold ${
+                                isSelected ? 'text-blue-700 dark:text-blue-400' : 'text-slate-400 dark:text-slate-500'
+                              }`}
+                            >
+                              {isSelected ? 'Dipilih' : 'Pilih'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <select
+                      value={topupChannel}
+                      onChange={(e) => setTopupChannel(e.target.value)}
+                      className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
+                    >
+                      {activeMethodConfig.channels.map((ch) => (
+                        <option key={ch} value={ch}>
+                          {ch}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={topupCreating || Number(topupCustomInput) < 50000}
+                  className="w-full py-2.5 px-5 bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-sm font-semibold rounded-lg cursor-pointer transition-colors"
+                >
+                  {topupCreating
+                    ? 'Membuat Invoice Pembayaran...'
+                    : `Buat Invoice Top Up (${formatIdr(Number(topupCustomInput || 0))})`}
+                </button>
+              </form>
+
+              {/* Top-Up & Campaign Invoices Summary */}
+              <div className="lg:col-span-5 space-y-6">
+                {/* Top-Up History */}
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <CreditCard className="w-5 h-5 text-blue-700 dark:text-blue-400" />
+                      <h2 className="text-base font-bold text-slate-900 dark:text-white">Riwayat Top-Up Saldo ({topups.length})</h2>
+                    </div>
+                  </div>
+
+                  {topups.length === 0 ? (
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Belum ada transaksi top-up saldo. Pilih nominal &amp; metode di sebelah kiri untuk membuat invoice pembayaran.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-80 overflow-y-auto pr-1">
+                      {topups.map((tp) => (
+                        <div key={tp.id} className="py-3 flex items-center justify-between gap-3 text-xs">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="font-bold text-slate-900 dark:text-white font-mono">{formatIdr(tp.amountIdr)}</span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                  tp.status === 'paid'
+                                    ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                    : tp.status === 'rejected'
+                                    ? 'bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300'
+                                    : tp.status === 'awaiting_verification'
+                                    ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                                    : 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
+                                }`}
+                              >
+                                {tp.status.replace('_', ' ')}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                              {tp.method.toUpperCase()} · {tp.channel}
+                            </p>
+                            <p className="text-[11px] text-slate-400 dark:text-slate-500 font-mono">
+                              +{formatUsdClean(tp.amountUsd)} · {new Date(tp.createdAt).toLocaleDateString('id-ID')}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmRefCode(tp.referenceCode || '');
+                              setActiveTopupModal(tp);
+                            }}
+                            className="shrink-0 px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md text-[11px] font-semibold text-blue-700 dark:text-blue-400 cursor-pointer"
+                          >
+                            {tp.status === 'pending' ? 'Bayar / Konfirmasi' : 'Invoice'}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Campaign Invoices */}
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+                  <div className="flex items-center gap-2">
+                    <BarChart3 className="w-5 h-5 text-slate-700 dark:text-slate-300" />
+                    <h2 className="text-base font-bold text-slate-900 dark:text-white">Invoice Kampanye</h2>
+                  </div>
+                  {campaigns.length === 0 ? (
+                    <p className="text-xs text-slate-500 dark:text-slate-400">Belum ada invoice kampanye.</p>
+                  ) : (
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {campaigns.map((c) => (
+                        <div key={c.id} className="py-2.5 flex items-center justify-between text-xs">
+                          <div>
+                            <p className="font-semibold text-slate-900 dark:text-white">{c.name}</p>
+                            <p className="text-slate-500 dark:text-slate-400 font-mono">
+                              Budget: ${Number(c.totalBudget).toFixed(2)} ({formatIdr(c.totalBudget * usdRate)})
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setInvoiceCampaign(c)}
+                            className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-400 hover:underline font-semibold cursor-pointer"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            <span>Invoice</span>
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <LowBalanceAlertCard
+              userUid={profile.uid}
+              currentBalanceUsd={profile.advertiserBalance || 0}
+              defaultEmail={privateInfo?.email || firebaseUser.email || profile.email || ''}
+              profileThreshold={profile.lowBalanceThreshold}
+              profileAlertEnabled={profile.lowBalanceAlertEnabled}
+              alertConfig={lowBalanceAlertConfig}
+              smtpConfigured={smtpConfigured}
+              smtpStatus={smtpStatus}
+              loadingConfig={loadingAlertConfig}
+              onConfigUpdated={(cfg, smtpReady, nextSmtpStatus) => {
+                setLowBalanceAlertConfig(cfg);
+                setSmtpConfigured(smtpReady);
+                if (nextSmtpStatus !== undefined) setSmtpStatus(nextSmtpStatus);
+              }}
+              onProfileSaved={refreshAccount}
+              onNotify={onNotify}
+            />
+
+            {/* Wallet Ledger Mutasi Advertiser */}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Buku Besar Wallet Ledger ({ledger.length})
+                  </h2>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Catatan historis top-up, belanja iklan, promo credit, dan refund saldo advertiser.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={ledger.length === 0}
+                    onClick={() =>
+                      downloadCsvFile(
+                        'advertiser-wallet-ledger.csv',
+                        ['Waktu', 'Tipe', 'Nominal USD', 'Saldo Akhir USD', 'Status', 'Keterangan'],
+                        ledger.map((t) => [
+                          t.createdAt,
+                          t.type,
+                          Number(t.amountUsd || 0).toFixed(4),
+                          Number(t.balanceAfterUsd || 0).toFixed(4),
+                          t.status,
+                          t.description,
+                        ])
+                      )
+                    }
+                    className="px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-50 cursor-pointer"
+                  >
+                    CSV
+                  </button>
+                  <button
+                    type="button"
+                    disabled={ledger.length === 0}
+                    onClick={() =>
+                      downloadExcelFile(
+                        'advertiser-wallet-ledger.xls',
+                        'Wallet Ledger',
+                        ['Waktu', 'Tipe', 'Nominal USD', 'Saldo Akhir USD', 'Status', 'Keterangan'],
+                        ledger.map((t) => [
+                          t.createdAt,
+                          t.type,
+                          Number(t.amountUsd || 0).toFixed(4),
+                          Number(t.balanceAfterUsd || 0).toFixed(4),
+                          t.status,
+                          t.description,
+                        ])
+                      )
+                    }
+                    className="px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-50 cursor-pointer"
+                  >
+                    Excel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={ledger.length === 0}
+                    onClick={() =>
+                      exportPrintablePdfReport(
+                        'Wallet Ledger Advertiser — Shortlinku',
+                        `Akun: ${profile.fullName} (@${profile.username})`,
+                        ['Waktu', 'Tipe', 'Nominal', 'Saldo Akhir', 'Status', 'Keterangan'],
+                        ledger.map((t) => [
+                          new Date(t.createdAt).toLocaleString('id-ID'),
+                          t.type,
+                          formatMoney(t.amountUsd),
+                          formatMoney(t.balanceAfterUsd),
+                          t.status,
+                          t.description,
+                        ])
+                      )
+                    }
+                    className="px-2.5 py-1.5 bg-slate-900 dark:bg-blue-700 text-white rounded-lg text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                  >
+                    PDF
+                  </button>
+                </div>
+              </div>
+              {ledger.length === 0 ? (
+                <p className="p-6 text-xs text-slate-500 dark:text-slate-400">
+                  Belum ada mutasi ledger tercatat pada akun Advertiser ini.
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                        <th className="py-2.5 px-4">Waktu</th>
+                        <th className="py-2.5 px-4">Tipe</th>
+                        <th className="py-2.5 px-4">Keterangan</th>
+                        <th className="py-2.5 px-4 text-right">Nominal</th>
+                        <th className="py-2.5 px-4 text-right">Saldo Akhir</th>
+                        <th className="py-2.5 px-4">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {ledger.slice(0, 40).map((t) => (
+                        <tr key={t.id}>
+                          <td className="py-2.5 px-4 font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                            {new Date(t.createdAt).toLocaleString('id-ID')}
+                          </td>
+                          <td className="py-2.5 px-4 font-mono uppercase text-slate-700 dark:text-slate-300">
+                            {t.type.replace('_', ' ')}
+                          </td>
+                          <td className="py-2.5 px-4 text-slate-800 dark:text-slate-200">{t.description}</td>
+                          <td
+                            className={`py-2.5 px-4 text-right font-mono tabular-nums font-bold ${
+                              t.amountUsd >= 0
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-red-700 dark:text-red-400'
+                            }`}
+                          >
+                            {t.amountUsd >= 0 ? '+' : ''}
+                            {formatMoney(t.amountUsd)}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                            {formatMoney(t.balanceAfterUsd)}
+                          </td>
+                          <td className="py-2.5 px-4 font-mono uppercase text-slate-600 dark:text-slate-300">
+                            {t.status}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Reports Tab (D3.js CTR/Conversions + Recharts Ad Performance Analytics) */}
+        {tab === 'reports' && (
+          <div className="space-y-6">
+            <div>
+              <h1 className="text-2xl font-bold text-slate-900 dark:text-white">Laporan Performa</h1>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Analisis tren impresi, klik valid, CTR, konversi, dan ekspor data performa kampanye Anda.
+              </p>
+            </div>
+            <CampaignAnalyticsD3 campaigns={campaigns} />
+            <AdvertiserReportsTab
+              profile={profile}
+              campaigns={campaigns}
+              topups={topups}
+              ledger={ledger}
+              initialCampaignId={reportFocusCampaignId}
+            />
+          </div>
+        )}
+
+        {/* Webhooks Tab */}
+        {tab === 'webhooks' && <AdvertiserWebhooksTab onNotify={onNotify} />}
+
+        {/* Activity Log Tab */}
+        {tab === 'activity_log' && (
+          <AdvertiserActivityLogTab
+            uid={profile.uid}
+            campaigns={campaigns}
+            topups={topups}
+          />
+        )}
+
+        {/* Premium Membership Tab */}
+        {tab === 'premium' && (
+          <PublisherPremiumTab
+            roleContext="advertiser"
+            profile={profile}
+            onRefresh={async () => {
+              await refreshAccount({ keepInDashboard: true });
+              await loadCampaigns();
+            }}
+            onNotify={onNotify}
+          />
+        )}
+
+        {/* Support Center Tab with Live Chat */}
+        {tab === 'support' && (
+          <div className="space-y-6">
+            <div>
+              <h1 className="text-xl font-bold text-slate-900 dark:text-white">
+                Support Center &amp; Live Chat Advertiser
+              </h1>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Ajukan tiket bantuan terkait review kampanye, top-up saldo, atau pelacakan konversi dan berkomunikasi langsung secara real-time.
+              </p>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!ticketSubject.trim() || !ticketMessage.trim()) return;
+                setSubmittingTicket(true);
+                try {
+                  const id = `tkt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+                  const now = new Date().toISOString();
+                  const ticketPayload = {
+                    id,
+                    userId: profile.uid,
+                    subject: ticketSubject.trim(),
+                    category: ticketCategory,
+                    priority: ticketPriority,
+                    message: ticketMessage.trim(),
+                    status: 'open' as const,
+                    createdAt: now,
+                    updatedAt: now,
+                  };
+                  await setDoc(doc(db, 'support_tickets', id), ticketPayload);
+                  try {
+                    const idToken = await auth.currentUser?.getIdToken().catch(() => '');
+                    if (idToken) {
+                      await fetch('/api/support/tickets', {
+                        method: 'POST',
+                        headers: {
+                          'Content-Type': 'application/json',
+                          Authorization: `Bearer ${idToken}`,
+                        },
+                        body: JSON.stringify(ticketPayload),
+                      });
+                    }
+                  } catch {
+                    // non-fatal mirror sync
+                  }
+                  setTicketSubject('');
+                  setTicketMessage('');
+                  setTicketPriority('medium');
+                  await loadCampaigns();
+                  onNotify('success', 'Tiket dukungan berhasil dikirim. Tim Support akan segera merespons.');
+                } catch (err: any) {
+                  onNotify('error', err?.message || 'Gagal mengirim tiket dukungan.');
+                } finally {
+                  setSubmittingTicket(false);
+                }
+              }}
+              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4 max-w-2xl"
+            >
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white">Buat Tiket Bantuan Baru</h2>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Subjek Tiket *</label>
+                  <input
+                    type="text"
+                    required
+                    value={ticketSubject}
+                    onChange={(e) => setTicketSubject(e.target.value)}
+                    placeholder="Contoh: Verifikasi top up atau pertanyaan review iklan"
+                    className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Prioritas</label>
+                  <select
+                    value={ticketPriority}
+                    onChange={(e) => setTicketPriority(e.target.value as 'low' | 'medium' | 'high' | 'urgent')}
+                    className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
+                  >
+                    <option value="low">Low</option>
+                    <option value="medium">Medium</option>
+                    <option value="high">High</option>
+                    <option value="urgent">Urgent</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Kategori</label>
+                <select
+                  value={ticketCategory}
+                  onChange={(e) => setTicketCategory(e.target.value)}
+                  className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
+                >
+                  <option value="Kampanye & Iklan">Kampanye &amp; Iklan</option>
+                  <option value="Top Up & Invoice">Top Up &amp; Invoice</option>
+                  <option value="Tracking Konversi">Tracking Konversi</option>
+                  <option value="Keamanan Akun">Keamanan Akun</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Pesan Detail *</label>
+                <textarea
+                  rows={3}
+                  required
+                  value={ticketMessage}
+                  onChange={(e) => setTicketMessage(e.target.value)}
+                  placeholder="Jelaskan kendala atau pertanyaan Anda secara rinci..."
+                  className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={submittingTicket}
+                className="px-5 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-60"
+              >
+                {submittingTicket ? 'Mengirim...' : 'Kirim Tiket Bantuan'}
+              </button>
+            </form>
+
+            <div className="space-y-4">
+              {tickets.length === 0 ? (
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 text-xs text-slate-500">
+                  Belum ada tiket dukungan yang dibuat.
+                </div>
+              ) : (
+                tickets.map((t) => (
+                  <div
+                    key={t.id}
+                    className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-bold text-slate-900 dark:text-white">{t.subject}</h3>
+                        <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                          {t.category || 'Umum'} · {new Date(t.createdAt).toLocaleString('id-ID')}
+                        </p>
+                      </div>
+                      <span
+                        className={`text-xs font-mono font-bold uppercase ${
+                          t.status === 'closed'
+                            ? 'text-slate-500'
+                            : t.status === 'answered'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-amber-700 dark:text-amber-400'
+                        }`}
+                      >
+                        {t.status}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-700 dark:text-slate-300 whitespace-pre-wrap">{t.message}</p>
+                    {t.adminReply && (
+                      <div className="bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 rounded-lg p-3 text-xs text-blue-950 dark:text-blue-100">
+                        <p className="font-bold mb-0.5">Balasan Admin:</p>
+                        <p>{t.adminReply}</p>
+                      </div>
+                    )}
+                    <SupportLiveChatPanel
+                      ticket={t}
+                      targetUserId={profile.uid}
+                      onRefresh={loadCampaigns}
+                      onNotify={onNotify}
+                    />
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Pengaturan Akun Advertiser Tab (Umum, Ubah Kata Sandi, Autentikasi & Keamanan) */}
+        {tab === 'account_settings' && (
+          <AdvertiserAccountSettingsTab
+            profile={profile}
+            privateInfo={privateInfo}
+            onRefresh={async (opts) => {
+              await refreshAccount({
+                keepInDashboard:
+                  opts?.keepInDashboard ?? profile.deletionStatus === 'pending_deletion',
+              });
+              await loadCampaigns();
+            }}
+            onNotify={onNotify}
+            onLogoutAll={async () => {
+              await updateDoc(doc(db, 'users', profile.uid), {
+                sessionEpoch: (profile.sessionEpoch || 1) + 1,
+                updatedAt: new Date().toISOString(),
+              });
+              await logout();
+              onNavigate('landing');
+            }}
+          />
+        )}
+            </>
+          )}
+      </main>
+      </div>
+
+      {/* Top-Up Payment Instruction & Invoice Modal */}
+      {activeTopupModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl max-w-lg w-full p-6 space-y-4 my-auto">
+            <div className="flex items-start justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-3">
+              <div>
+                <h3 className="text-lg font-bold text-slate-900 dark:text-white">
+                  Invoice Top-Up Saldo Shortlinku
+                </h3>
+                <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                  INV-{activeTopupModal.id.toUpperCase()}
+                </p>
+              </div>
+              <span
+                className={`px-2 py-1 rounded text-[11px] font-bold uppercase ${
+                  activeTopupModal.status === 'paid'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                    : activeTopupModal.status === 'rejected'
+                    ? 'bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300'
+                    : activeTopupModal.status === 'awaiting_verification'
+                    ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                    : 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
+                }`}
+              >
+                {activeTopupModal.status.replace('_', ' ')}
+              </span>
+            </div>
+
+            <div className="bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-lg p-4 space-y-1.5 text-xs">
+              <div className="flex justify-between">
+                <span className="text-slate-500 dark:text-slate-400">Nominal Pembayaran</span>
+                <span className="font-bold font-mono text-slate-900 dark:text-white">{formatIdr(activeTopupModal.amountIdr)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500 dark:text-slate-400">Kredit Saldo Iklan</span>
+                <span className="font-bold font-mono text-emerald-700 dark:text-emerald-400">+{formatUsdClean(activeTopupModal.amountUsd)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500 dark:text-slate-400">Metode &amp; Kanal</span>
+                <span className="font-semibold text-slate-900 dark:text-white text-right">
+                  {activeTopupModal.method.toUpperCase()} · {activeTopupModal.channel}
+                </span>
+              </div>
+            </div>
+
+            {/* QRIS or VA/Account Payment Instructions */}
+            {activeTopupModal.paymentCode && (
+              <div className="border border-slate-200 dark:border-slate-700 rounded-lg p-4 space-y-3">
+                {activeTopupModal.paymentCode.startsWith('000201') ? (
+                  <div className="flex flex-col items-center text-center space-y-2">
+                    <p className="text-xs font-bold text-slate-900 dark:text-white">Scan QRIS (GoPay, OVO, DANA, ShopeePay, Mobile Banking)</p>
+                    <div className="p-3 bg-white border border-slate-200 rounded-lg inline-block">
+                      <QRCodeSVG value={activeTopupModal.paymentCode} size={172} />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => copyText(activeTopupModal.paymentCode || '', 'String QRIS disalin.')}
+                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Salin String QRIS</span>
+                    </button>
+                  </div>
+                ) : activeTopupModal.paymentCode.startsWith('https://') ? (
+                  <div className="space-y-2 text-center">
+                    <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                      Link pembayaran payment gateway siap dibuka:
+                    </p>
+                    <a
+                      href={activeTopupModal.paymentCode}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 bg-blue-700 text-white text-xs font-semibold rounded-lg"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Buka Halaman Pembayaran</span>
+                    </a>
+                  </div>
+                ) : activeTopupModal.method === 'bank_transfer' && parseBankTransferPaymentCode(activeTopupModal.paymentCode) ? (
+                  (() => {
+                    const bankInfo = parseBankTransferPaymentCode(activeTopupModal.paymentCode)!;
+                    return (
+                      <div className="space-y-2.5 text-xs">
+                        <p className="font-bold text-slate-900 dark:text-white">
+                          Detail Rekening Tujuan Transfer Bank:
+                        </p>
+                        <div className="bg-slate-100 dark:bg-slate-800 rounded-lg p-3 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-slate-500 dark:text-slate-400">Nama Bank</span>
+                            <span className="font-bold text-slate-900 dark:text-white">{bankInfo.bankName}</span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-slate-500 dark:text-slate-400">Nomor Rekening</span>
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono font-bold text-sm text-blue-700 dark:text-blue-400 tabular-nums">
+                                {bankInfo.accountNumber}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => copyText(bankInfo.accountNumber, 'Nomor rekening bank disalin.')}
+                                className="inline-flex items-center gap-1 px-2 py-1 bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 rounded text-[11px] font-semibold text-slate-700 dark:text-slate-100 cursor-pointer"
+                              >
+                                <Copy className="w-3 h-3" />
+                                <span>Salin</span>
+                              </button>
+                            </div>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-slate-500 dark:text-slate-400">Nama Penerima</span>
+                            <span className="font-semibold text-slate-900 dark:text-white">{bankInfo.accountHolder}</span>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()
+                ) : (
+                  <div className="space-y-1.5">
+                    <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                      Nomor Virtual Account / Rekening / Tujuan Pembayaran:
+                    </p>
+                    <div className="flex items-center justify-between gap-2 bg-slate-100 dark:bg-slate-800 rounded-md px-3 py-2">
+                      <span className="text-sm font-mono font-bold text-slate-900 dark:text-white break-all">
+                        {activeTopupModal.paymentCode}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => copyText(activeTopupModal.paymentCode || '', 'Nomor pembayaran disalin.')}
+                        className="shrink-0 inline-flex items-center gap-1 px-2 py-1 bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 rounded text-[11px] font-semibold text-slate-700 dark:text-slate-100 cursor-pointer"
+                      >
+                        <Copy className="w-3 h-3" />
+                        <span>Salin</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Self-service Confirmation State */}
+            {activeTopupModal.status === 'pending' && (
+              <form onSubmit={handleConfirmTopupPayment} className="bg-blue-50/70 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-lg p-4 space-y-3">
+                <p className="text-xs font-bold text-blue-900 dark:text-blue-200">
+                  Sudah menyelesaikan transfer / pembayaran?
+                </p>
+                <input
+                  type="text"
+                  required
+                  value={confirmRefCode}
+                  onChange={(e) => setConfirmRefCode(e.target.value)}
+                  placeholder="Masukkan No. Referensi / Nama Pengirim / ID PayPal"
+                  className="w-full px-3 py-2 border border-blue-200 dark:border-blue-800 bg-white dark:bg-slate-800 dark:text-slate-100 rounded-lg text-xs font-mono"
+                />
+                <button
+                  type="submit"
+                  disabled={confirmingPayment}
+                  className="w-full py-2 px-4 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                >
+                  {confirmingPayment ? 'Mengirim Konfirmasi...' : 'Saya Sudah Membayar (Ajukan Verifikasi)'}
+                </button>
+              </form>
+            )}
+
+            {activeTopupModal.status === 'awaiting_verification' && (
+              <div className="bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-lg p-3.5 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+                <Clock className="w-4 h-4 shrink-0 mt-0.5 text-amber-700 dark:text-amber-400" />
+                <div>
+                  <p className="font-bold">Menunggu Verifikasi Pembayaran</p>
+                  <p className="mt-0.5">
+                    Referensi Anda: <span className="font-mono font-semibold">{activeTopupModal.referenceCode || '-'}</span>. Admin akan memverifikasi dan mengkreditkan saldo iklan Anda.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {activeTopupModal.status === 'paid' && (
+              <div className="bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 rounded-lg p-3.5 flex items-start gap-2.5 text-xs text-emerald-900 dark:text-emerald-200">
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700 dark:text-emerald-400" />
+                <div>
+                  <p className="font-bold">Pembayaran Terverifikasi &amp; Lunas</p>
+                  <p className="mt-0.5">
+                    Saldo sebesar <span className="font-mono font-semibold">+{formatUsdClean(activeTopupModal.amountUsd)}</span> telah ditambahkan ke Advertising Balance Anda.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {activeTopupModal.status === 'rejected' && (
+              <div className="bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 rounded-lg p-3.5 text-xs text-red-800 dark:text-red-300">
+                <p className="font-bold">Pembayaran Ditolak</p>
+                <p className="mt-0.5">{activeTopupModal.adminNote || 'Silakan buat invoice top-up baru atau hubungi Support.'}</p>
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Cetak Invoice</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTopupModal(null)}
+                className="px-4 py-2 bg-slate-900 dark:bg-blue-700 text-white rounded-lg text-xs font-semibold cursor-pointer"
+              >
+                Tutup
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {invoiceCampaign && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl max-w-md w-full p-6 space-y-4">
+            <h3 className="text-lg font-bold text-slate-900 dark:text-white">Invoice Kampanye Iklan Shortlinku</h3>
+            <div className="text-xs font-mono space-y-2 border-y border-slate-200 dark:border-slate-700 py-4 text-slate-700 dark:text-slate-300">
+              <p>Invoice ID: INV-{invoiceCampaign.id.toUpperCase()}</p>
+              <p>Kampanye: {invoiceCampaign.name}</p>
+              <p>Format: {invoiceCampaign.adType} ({invoiceCampaign.bannerSize})</p>
+              <p>Model: {invoiceCampaign.pricingModel.toUpperCase()} @ ${invoiceCampaign.bidRate}</p>
+              <p>Total Budget: ${Number(invoiceCampaign.totalBudget).toFixed(2)}</p>
+              <p>Terpakai: ${Number(invoiceCampaign.spentBudget).toFixed(2)}</p>
+              <p>Status: {invoiceCampaign.status.toUpperCase()}</p>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => window.print()} className="px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+                Cetak PDF
+              </button>
+              <button type="button" onClick={() => setInvoiceCampaign(null)} className="px-4 py-2 bg-slate-900 dark:bg-blue-700 text-white rounded-lg text-xs font-semibold cursor-pointer">
+                Tutup
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      <CampaignPreviewModal
+        campaign={previewCampaign}
+        onClose={() => setPreviewCampaign(null)}
+      />
+      <BulkCsvCampaignModal
+        open={bulkCsvOpen}
+        onClose={() => setBulkCsvOpen(false)}
+        advertiserId={profile.uid}
+        userRole={profile.role}
+        blockedDomains={platformSettings.blockedDomains || ''}
+        popupAdsEnabled={Boolean(platformSettings.popupAdsEnabled)}
+        onRecordActivity={recordActivityLog}
+        onImported={loadCampaigns}
+        onNotify={onNotify}
+      />
+
+      {/* Advertiser Refund Request Modal */}
+      {refundModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const numAmt = Number(refundAmount);
+              if (!Number.isFinite(numAmt) || numAmt <= 0) {
+                onNotify('error', 'Masukkan nominal refund (USD) yang valid.');
+                return;
+              }
+              if (!auth.currentUser) return;
+              setRefundBusy(true);
+              try {
+                const idToken = await auth.currentUser.getIdToken();
+                const resp = await fetch('/api/advertiser/refund-request', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${idToken}`,
+                  },
+                  body: JSON.stringify({
+                    amountUsd: numAmt,
+                    method: refundMethod,
+                    accountDetails: refundAccount.trim(),
+                    reason: refundReason.trim() || 'Penarikan sisa saldo advertiser',
+                  }),
+                });
+                const data = await resp.json();
+                if (!resp.ok) throw new Error(data?.error || 'Gagal mengajukan refund saldo.');
+                setRefundModalOpen(false);
+                await refreshAccount({ keepInDashboard: true });
+                await loadCampaigns();
+                onNotify('success', 'Permintaan refund saldo dikirim dan sedang menunggu persetujuan Admin Finance.');
+              } catch (err: any) {
+                onNotify('error', err?.message || 'Gagal mengajukan refund saldo.');
+              } finally {
+                setRefundBusy(false);
+              }
+            }}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl max-w-md w-full p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                Ajukan Refund / Tarik Sisa Saldo
+              </h3>
+              <button
+                type="button"
+                onClick={() => setRefundModalOpen(false)}
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Saldo tersedia dapat ditarik kembali:{' '}
+              <strong className="font-mono text-slate-900 dark:text-white">
+                {formatMoney(profile.advertiserBalance || 0)}
+              </strong>{' '}
+              (Promo Credit tidak dapat diuangkan).
+            </p>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Nominal Refund (USD) *
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0.01"
+                max={Number(profile.advertiserBalance || 0)}
+                required
+                value={refundAmount}
+                onChange={(e) => setRefundAmount(e.target.value)}
+                placeholder="10.00"
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Metode Pengembalian *
+              </label>
+              <select
+                value={refundMethod}
+                onChange={(e) => setRefundMethod(e.target.value)}
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
+              >
+                <option value="Bank Transfer">Bank Transfer</option>
+                <option value="PayPal">PayPal</option>
+                <option value="E-Wallet">E-Wallet</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Rekening / Email Penerima *
+              </label>
+              <input
+                type="text"
+                required
+                value={refundAccount}
+                onChange={(e) => setRefundAccount(e.target.value)}
+                placeholder="Contoh: BCA 1234567890 a/n Nama Anda"
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Alasan Refund (Opsional)
+              </label>
+              <input
+                type="text"
+                value={refundReason}
+                onChange={(e) => setRefundReason(e.target.value)}
+                placeholder="Kampanye sudah selesai / penyesuaian anggaran"
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setRefundModalOpen(false)}
+                className="px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={refundBusy}
+                className="px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {refundBusy ? 'Mengirim...' : 'Ajukan Refund'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+      {diagModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4" onClick={() => setDiagModalOpen(false)}>
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl max-w-2xl w-full p-6 space-y-4 max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                  Test Ad Placement &amp; SDK Diagnostic Utility
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Verifikasi kesiapan CORS, domain target, pengiriman sinyal <code>diagnostic-ping</code>, dan pratinjau slot iklan.
+                </p>
+              </div>
+              <button type="button" onClick={() => setDiagModalOpen(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!diagTargetUrl.trim()) return;
+                setDiagBusy(true);
+                setDiagLogs([]);
+                setDiagResult(null);
+                try {
+                  const res = await runAdSdkDiagnostics({
+                    targetUrl: diagTargetUrl.trim(),
+                    unitId: diagUnitId.trim(),
+                    mountContainer: diagUnitId.trim() ? diagMountRef.current : null,
+                    onLog: (line) => setDiagLogs((prev) => [...prev.slice(-24), line]),
+                  });
+                  setDiagResult(res);
+                } finally {
+                  setDiagBusy(false);
+                }
+              }}
+              className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end"
+            >
+              <div className="sm:col-span-6">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  URL Website Target *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={diagTargetUrl}
+                  onChange={(e) => setDiagTargetUrl(e.target.value)}
+                  placeholder="https://websitepublisher.com"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-xl text-xs bg-white dark:bg-slate-800 dark:text-slate-100"
+                />
+              </div>
+              <div className="sm:col-span-3">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Ad Unit ID (Opsional)
+                </label>
+                <input
+                  type="text"
+                  value={diagUnitId}
+                  onChange={(e) => setDiagUnitId(e.target.value)}
+                  placeholder="adu_xxxx"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-mono bg-white dark:bg-slate-800 dark:text-slate-100"
+                />
+              </div>
+              <div className="sm:col-span-3">
+                <button
+                  type="submit"
+                  disabled={diagBusy}
+                  className="w-full py-2 px-3 bg-gradient-to-r from-blue-600 to-blue-500 text-white rounded-xl text-xs font-semibold cursor-pointer disabled:opacity-60"
+                >
+                  {diagBusy ? 'Menguji...' : 'Jalankan Test'}
+                </button>
+              </div>
+            </form>
+
+            {diagUnitId.trim() && (
+              <div ref={diagMountRef} className="min-h-[90px] flex items-center justify-center bg-slate-50 dark:bg-slate-950 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl p-3" />
+            )}
+
+            {diagResult && (
+              <div className="space-y-2">
+                {diagResult.checks.map((chk) => (
+                  <div
+                    key={chk.key}
+                    className={`p-2.5 rounded-xl border text-xs ${
+                      chk.status === 'pass'
+                        ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+                        : chk.status === 'warn'
+                        ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+                        : 'bg-red-50/70 dark:bg-red-950/30 border-red-200 dark:border-red-800 text-red-900 dark:text-red-200'
+                    }`}
+                  >
+                    <p className="font-bold">{chk.label}</p>
+                    <p className="opacity-90">{chk.detail}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {diagLogs.length > 0 && (
+              <div className="bg-slate-950 text-slate-300 rounded-xl p-3 font-mono text-[11px] max-h-40 overflow-y-auto space-y-1">
+                {diagLogs.map((l, idx) => (
+                  <div key={idx}>
+                    <span className="text-blue-400">[{l.step}]</span> {l.message}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      <BottomNavigation
+        activeTab={tab}
+        onNavigateTab={(nextTab) => {
+          if (nextTab === 'create') {
+            resetCampaignForm();
+          }
+          setTab(nextTab);
+        }}
+      />
+
+      <QuickHelpWidget role="advertiser" activeTab={tab} />
+    </div>
+  );
+}

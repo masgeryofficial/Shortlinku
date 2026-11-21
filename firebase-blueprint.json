@@ -1,0 +1,896 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Operational publisher, advertiser, or admin profile",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "username": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "avatarUrl": { "type": "string", "maxLength": 350000 },
+        "role": { "type": "string", "enum": ["publisher", "advertiser", "both", "admin", "super_admin"] },
+        "adminSubRole": { "type": "string", "maxLength": 48 },
+        "activeWorkspace": { "type": "string", "enum": ["publisher", "advertiser"] },
+        "status": { "type": "string", "enum": ["active", "pending", "suspended", "banned"] },
+        "referralCode": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "referredBy": { "type": "string", "maxLength": 128 },
+        "availableBalance": { "type": "number" },
+        "pendingBalance": { "type": "number" },
+        "totalPaid": { "type": "number" },
+        "totalEarnings": { "type": "number" },
+        "advertiserBalance": { "type": "number" },
+        "promoCreditBalance": { "type": "number" },
+        "lowBalanceThreshold": { "type": "number" },
+        "lowBalanceAlertEnabled": { "type": "boolean" },
+        "customCpmOverride": { "type": "number" },
+        "sessionEpoch": { "type": "number" },
+        "taxId": { "type": "string", "maxLength": 64 },
+        "taxCountry": { "type": "string", "maxLength": 80 },
+        "autoPayoutEnabled": { "type": "boolean" },
+        "autoPayoutMethod": { "type": "string", "maxLength": 64 },
+        "autoPayoutAccountName": { "type": "string", "maxLength": 120 },
+        "autoPayoutAccountNumber": { "type": "string", "maxLength": 120 },
+        "preferredCurrency": { "type": "string", "enum": ["USD", "IDR", "EUR", "GBP", "SGD"] },
+        "premiumPlanId": { "type": "string", "maxLength": 128 },
+        "premiumPlanName": { "type": "string", "maxLength": 120 },
+        "premiumExpiresAt": { "type": "string", "maxLength": 64 },
+        "deletionStatus": { "type": "string", "enum": ["none", "pending_deletion", "deleted"] },
+        "deletionRequestedAt": { "type": "string", "format": "date-time" },
+        "scheduledDeletionAt": { "type": "string", "format": "date-time" },
+        "scheduledDeletionMs": { "type": "number" },
+        "deletedAt": { "type": "string", "format": "date-time" },
+        "deletionReason": { "type": "string", "maxLength": 500 },
+        "identityVerified": { "type": "boolean" },
+        "identityVerificationStatus": { "type": "string", "enum": ["unverified", "pending", "approved", "rejected"] },
+        "identityVerifiedAt": { "type": "string", "format": "date-time" },
+        "identityVerificationId": { "type": "string", "maxLength": 128 },
+        "identityReviewedByType": { "type": "string", "enum": ["system", "admin", ""] },
+        "identityRejectionReason": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "fullName", "role", "status", "referralCode", "createdAt", "updatedAt"]
+    },
+    "UserPrivate": {
+      "title": "UserPrivate",
+      "description": "Isolated PII and security settings for a user",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "country": { "type": "string", "maxLength": 80 },
+        "language": { "type": "string", "maxLength": 20 },
+        "timezone": { "type": "string", "maxLength": 64 },
+        "twoFactorEnabled": { "type": "boolean" },
+        "emailNotifications": { "type": "boolean" },
+        "privacyPublicProfile": { "type": "boolean" },
+        "emailVerified": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "ShortLink": {
+      "title": "ShortLink",
+      "description": "Shortened URL with smart redirect and monetization settings",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 64 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "originalUrl": { "type": "string", "maxLength": 2048 },
+        "slug": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 200 },
+        "redirectMode": { "type": "string", "enum": ["direct", "monetized", "smart"] },
+        "countryRules": { "type": "string", "maxLength": 2000 },
+        "deviceRules": { "type": "string", "maxLength": 1000 },
+        "hasPassword": { "type": "boolean" },
+        "expiresAt": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["active", "inactive", "blocked"] },
+        "totalClicks": { "type": "number" },
+        "validClicks": { "type": "number" },
+        "uniqueVisitors": { "type": "number" },
+        "earnings": { "type": "number" },
+        "securityStatus": { "type": "string", "enum": ["safe", "flagged"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "originalUrl", "slug", "redirectMode", "status", "createdAt", "updatedAt"]
+    },
+    "PublicLink": {
+      "title": "PublicLink",
+      "description": "Non-PII public routing projection keyed by slug",
+      "type": "object",
+      "properties": {
+        "linkId": { "type": "string", "maxLength": 64 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "slug": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 64 },
+        "originalUrl": { "type": "string", "maxLength": 2048 },
+        "title": { "type": "string", "maxLength": 200 },
+        "redirectMode": { "type": "string", "enum": ["direct", "monetized", "smart"] },
+        "countryRules": { "type": "string", "maxLength": 2000 },
+        "deviceRules": { "type": "string", "maxLength": 1000 },
+        "hasPassword": { "type": "boolean" },
+        "passwordHash": { "type": "string", "maxLength": 128 },
+        "expiresAt": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["active", "inactive", "blocked"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["linkId", "userId", "slug", "originalUrl", "redirectMode", "status", "updatedAt"]
+    },
+    "DirectLink": {
+      "title": "DirectLink",
+      "description": "External website direct link with direct or monetized redirect mode",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 64 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "websiteId": { "type": "string", "maxLength": 128 },
+        "websiteName": { "type": "string", "maxLength": 120 },
+        "websiteUrl": { "type": "string", "maxLength": 512 },
+        "trackingId": { "type": "string", "maxLength": 64 },
+        "destinationUrl": { "type": "string", "maxLength": 2048 },
+        "code": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 64 },
+        "mode": { "type": "string", "enum": ["direct", "monetized"] },
+        "campaignName": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "expiresAt": { "type": "string", "maxLength": 64 },
+        "totalClicks": { "type": "number" },
+        "validClicks": { "type": "number" },
+        "earnings": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "websiteName", "destinationUrl", "code", "mode", "status", "createdAt", "updatedAt"]
+    },
+    "PublicDirectLink": {
+      "title": "PublicDirectLink",
+      "description": "Non-PII public routing projection for direct links keyed by code",
+      "type": "object",
+      "properties": {
+        "directId": { "type": "string", "maxLength": 64 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "code": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 64 },
+        "websiteName": { "type": "string", "maxLength": 120 },
+        "destinationUrl": { "type": "string", "maxLength": 2048 },
+        "mode": { "type": "string", "enum": ["direct", "monetized"] },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "expiresAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["directId", "userId", "code", "websiteName", "destinationUrl", "mode", "status", "updatedAt"]
+    },
+    "LinkClick": {
+      "title": "LinkClick",
+      "description": "Tracked click and anti-fraud telemetry record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "linkId": { "type": "string", "maxLength": 64 },
+        "linkType": { "type": "string", "enum": ["short", "direct"] },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "ipHash": { "type": "string", "maxLength": 128 },
+        "country": { "type": "string", "maxLength": 16 },
+        "device": { "type": "string", "maxLength": 32 },
+        "browser": { "type": "string", "maxLength": 64 },
+        "os": { "type": "string", "maxLength": 64 },
+        "referrer": { "type": "string", "maxLength": 512 },
+        "isValid": { "type": "boolean" },
+        "isBot": { "type": "boolean" },
+        "fraudReason": { "type": "string", "maxLength": 128 },
+        "cpmRate": { "type": "number" },
+        "earnedAmount": { "type": "number" },
+        "credited": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "linkId", "linkType", "ownerId", "country", "device", "isValid", "isBot", "earnedAmount", "credited", "createdAt"]
+    },
+    "Website": {
+      "title": "Website",
+      "description": "Publisher external website integration and domain verification",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "domain": { "type": "string", "maxLength": 255 },
+        "url": { "type": "string", "maxLength": 512 },
+        "category": { "type": "string", "maxLength": 80 },
+        "verificationMethod": { "type": "string", "enum": ["meta", "dns", "js", "api", "html_file"] },
+        "verificationToken": { "type": "string", "maxLength": 128 },
+        "verificationStatus": { "type": "string", "enum": ["pending", "verified", "rejected", "suspended"] },
+        "rejectionReason": { "type": "string", "maxLength": 500 },
+        "trackingEnabled": { "type": "boolean" },
+        "webhookUrl": { "type": "string", "maxLength": 512 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "name", "domain", "url", "verificationMethod", "verificationStatus", "createdAt", "updatedAt"]
+    },
+    "AdSenseIntegration": {
+      "title": "AdSenseIntegration",
+      "description": "Publisher Google AdSense configuration for verified external domains",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "websiteId": { "type": "string", "maxLength": 128 },
+        "websiteUrl": { "type": "string", "maxLength": 512 },
+        "publisherId": { "type": "string", "maxLength": 64 },
+        "clientId": { "type": "string", "maxLength": 64 },
+        "adSlotId": { "type": "string", "maxLength": 64 },
+        "adUnitName": { "type": "string", "maxLength": 120 },
+        "adPlacement": { "type": "string", "enum": ["header", "footer", "sidebar", "in_content", "responsive", "display", "auto"] },
+        "adCode": { "type": "string", "maxLength": 4096 },
+        "autoAds": { "type": "boolean" },
+        "adsTxtContent": { "type": "string", "maxLength": 1024 },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "websiteId", "publisherId", "adUnitName", "adPlacement", "status", "createdAt", "updatedAt"]
+    },
+    "PublisherAdUnit": {
+      "title": "PublisherAdUnit",
+      "description": "Publisher Ad Network placement unit linked to a website",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "websiteId": { "type": "string", "maxLength": 128 },
+        "websiteName": { "type": "string", "maxLength": 120 },
+        "websiteDomain": { "type": "string", "maxLength": 255 },
+        "name": { "type": "string", "maxLength": 120 },
+        "format": { "type": "string", "enum": ["display_banner", "responsive_banner", "in_article", "in_feed", "native", "sticky", "anchor", "multiplex", "interstitial", "video", "mobile"] },
+        "size": { "type": "string", "enum": ["300x250", "336x280", "728x90", "970x90", "970x250", "320x50", "320x100", "300x600", "responsive"] },
+        "category": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["active", "paused"] },
+        "embedToken": { "type": "string", "maxLength": 128 },
+        "codeVersion": { "type": "number" },
+        "impressions": { "type": "number" },
+        "validImpressions": { "type": "number" },
+        "invalidImpressions": { "type": "number" },
+        "clicks": { "type": "number" },
+        "invalidClicks": { "type": "number" },
+        "videoStarts": { "type": "number" },
+        "videoCompletions": { "type": "number" },
+        "videoSkips": { "type": "number" },
+        "interstitialCloses": { "type": "number" },
+        "nativeEngagements": { "type": "number" },
+        "fillRatePct": { "type": "number" },
+        "earningsUsd": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "websiteId", "websiteName", "websiteDomain", "name", "format", "size", "status", "createdAt", "updatedAt"]
+    },
+    "PublicAdUnit": {
+      "title": "PublicAdUnit",
+      "description": "Non-PII public ad slot routing projection keyed by unitId for cross-origin SDK ad delivery",
+      "type": "object",
+      "properties": {
+        "unitId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "websiteId": { "type": "string", "maxLength": 128 },
+        "websiteDomain": { "type": "string", "maxLength": 255 },
+        "websiteStatus": { "type": "string", "enum": ["pending", "verified", "rejected", "suspended"] },
+        "name": { "type": "string", "maxLength": 120 },
+        "format": { "type": "string", "enum": ["display_banner", "responsive_banner", "in_article", "in_feed", "native", "sticky", "anchor", "multiplex", "interstitial", "video", "mobile"] },
+        "size": { "type": "string", "enum": ["300x250", "336x280", "728x90", "970x90", "970x250", "320x50", "320x100", "300x600", "responsive"] },
+        "category": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["active", "paused"] },
+        "embedToken": { "type": "string", "maxLength": 128 },
+        "codeVersion": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["unitId", "userId", "websiteId", "websiteDomain", "name", "format", "size", "status", "updatedAt"]
+    },
+    "PublicAdEvent": {
+      "title": "PublicAdEvent",
+      "description": "Immutable non-PII cross-origin ad impression, click, and diagnostic ping telemetry event",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "unitId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "publisherUid": { "type": "string", "maxLength": 128 },
+        "campaignId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "eventType": { "type": "string", "enum": ["impression", "click", "ping"] },
+        "sourceHost": { "type": "string", "maxLength": 255 },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "unitId", "publisherUid", "campaignId", "eventType", "sourceHost", "createdAtMs", "createdAt"]
+    },
+    "AdCampaign": {
+      "title": "AdCampaign",
+      "description": "Internal advertising network campaign created by advertiser or admin",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "advertiserId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 150 },
+        "campaignObjective": { "type": "string", "enum": ["traffic", "awareness", "conversions", "leads"] },
+        "adType": { "type": "string", "enum": ["banner", "image", "native", "text", "display", "popup", "interstitial", "video", "sponsored_link"] },
+        "bannerSize": { "type": "string", "enum": ["728x90", "970x90", "468x60", "300x250", "336x280", "300x600", "160x600", "320x100", "320x50", "970x250", "responsive"] },
+        "title": { "type": "string", "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 500 },
+        "callToAction": { "type": "string", "maxLength": 64 },
+        "destinationUrl": { "type": "string", "maxLength": 2048 },
+        "imageUrl": { "type": "string", "maxLength": 600000 },
+        "videoUrl": { "type": "string", "maxLength": 2048 },
+        "pricingModel": { "type": "string", "enum": ["cpm", "cpc", "vcpm", "cpa", "fixed"] },
+        "biddingStrategy": { "type": "string", "enum": ["manual_cpc", "auto_optimize_conversions"] },
+        "bidRate": { "type": "number" },
+        "maxBidCap": { "type": "number" },
+        "bidAdjustmentPct": { "type": "number" },
+        "dailyBudget": { "type": "number" },
+        "totalBudget": { "type": "number" },
+        "spentBudget": { "type": "number" },
+        "impressions": { "type": "number" },
+        "validClicks": { "type": "number" },
+        "invalidImpressions": { "type": "number" },
+        "invalidClicks": { "type": "number" },
+        "videoStarts": { "type": "number" },
+        "videoCompletions": { "type": "number" },
+        "videoSkips": { "type": "number" },
+        "videoDurationSumSec": { "type": "number" },
+        "interstitialCloses": { "type": "number" },
+        "nativeEngagements": { "type": "number" },
+        "skipAfterSeconds": { "type": "number" },
+        "closeAfterSeconds": { "type": "number" },
+        "displayDurationSeconds": { "type": "number" },
+        "conversions": { "type": "number" },
+        "startDate": { "type": "string", "maxLength": 32 },
+        "endDate": { "type": "string", "maxLength": 32 },
+        "cpcLastUpdatedAt": { "type": "string", "format": "date-time" },
+        "geoTargetingMode": { "type": "string", "enum": ["all", "include", "exclude"] },
+        "geoTargetCountries": { "type": "array", "description": "Targeted or excluded countries for ad traffic" },
+        "targetRegions": { "type": "array", "description": "Targeted cities or regions" },
+        "targetLanguages": { "type": "array", "description": "Targeted visitor languages" },
+        "targetDevices": { "type": "array", "description": "Targeted device types" },
+        "targetOS": { "type": "array", "description": "Targeted operating systems" },
+        "targetBrowsers": { "type": "array", "description": "Targeted browsers" },
+        "targetCategories": { "type": "array", "description": "Targeted website niche categories" },
+        "audienceSegments": { "type": "array", "description": "Targeted audience interest segments" },
+        "adSchedule": { "type": "string", "maxLength": 240 },
+        "priorityWeight": { "type": "number" },
+        "qualityScore": { "type": "number" },
+        "rejectionReason": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["pending_review", "active", "paused", "rejected", "completed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "advertiserId", "name", "adType", "title", "destinationUrl", "pricingModel", "totalBudget", "status", "createdAt", "updatedAt"]
+    },
+    "Withdrawal": {
+      "title": "Withdrawal",
+      "description": "Publisher payout and withdrawal request",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "amount": { "type": "number" },
+        "amountIdr": { "type": "number" },
+        "method": { "type": "string", "maxLength": 64 },
+        "accountName": { "type": "string", "maxLength": 120 },
+        "accountNumber": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["pending", "approved", "paid", "rejected"] },
+        "receiptUrl": { "type": "string", "maxLength": 1024 },
+        "adminNote": { "type": "string", "maxLength": 500 },
+        "kycVerificationId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "amount", "method", "accountName", "accountNumber", "status", "createdAt", "updatedAt"]
+    },
+    "AdvertiserTopup": {
+      "title": "AdvertiserTopup",
+      "description": "Advertiser balance top-up and payment request",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "amountIdr": { "type": "number" },
+        "amountUsd": { "type": "number" },
+        "method": { "type": "string", "enum": ["midtrans", "xendit", "bank_transfer", "paypal"] },
+        "channel": { "type": "string", "maxLength": 80 },
+        "paymentCode": { "type": "string", "maxLength": 512 },
+        "referenceCode": { "type": "string", "maxLength": 160 },
+        "adminNote": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["pending", "awaiting_verification", "paid", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "amountIdr", "amountUsd", "method", "channel", "status", "createdAt", "updatedAt"]
+    },
+    "ApiKey": {
+      "title": "ApiKey",
+      "description": "Developer API key and secret hash record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 100 },
+        "keyPrefix": { "type": "string", "maxLength": 64 },
+        "keyHash": { "type": "string", "maxLength": 128 },
+        "secretHash": { "type": "string", "maxLength": 128 },
+        "rateLimitPerMin": { "type": "number" },
+        "requestsCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "revoked"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "name", "keyPrefix", "keyHash", "secretHash", "status", "createdAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Platform announcements and user notifications",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["announcement", "maintenance", "payment", "withdrawal", "campaign", "warning", "system"] },
+        "title": { "type": "string", "maxLength": 160 },
+        "message": { "type": "string", "maxLength": 2000 },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "type", "title", "message", "isRead", "createdAt"]
+    },
+    "SupportTicket": {
+      "title": "SupportTicket",
+      "description": "Publisher and advertiser support ticket",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "subject": { "type": "string", "maxLength": 200 },
+        "category": { "type": "string", "maxLength": 64 },
+        "priority": { "type": "string", "enum": ["low", "medium", "high", "urgent"] },
+        "assignedTo": { "type": "string", "maxLength": 120 },
+        "internalNotes": { "type": "string", "maxLength": 4000 },
+        "csatRating": { "type": "number" },
+        "message": { "type": "string", "maxLength": 4000 },
+        "status": { "type": "string", "enum": ["open", "answered", "closed"] },
+        "adminReply": { "type": "string", "maxLength": 4000 },
+        "lastChatMessage": { "type": "string", "maxLength": 300 },
+        "lastChatRole": { "type": "string", "enum": ["user", "admin"] },
+        "lastChatAt": { "type": "string", "format": "date-time" },
+        "messageCount": { "type": "number" },
+        "hasUnreadUserReply": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "subject", "message", "status", "createdAt", "updatedAt"]
+    },
+    "SupportMessage": {
+      "title": "SupportMessage",
+      "description": "Real-time live chat message inside a support ticket",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "ticketId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "roomId": { "type": "string", "maxLength": 160 },
+        "senderId": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 120 },
+        "senderRole": { "type": "string", "enum": ["user", "admin"] },
+        "message": { "type": "string", "maxLength": 2000 },
+        "isInternalNote": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ticketId", "senderId", "senderName", "senderRole", "message", "isInternalNote", "createdAt"]
+    },
+    "CountryCpmRate": {
+      "title": "CountryCpmRate",
+      "description": "Admin-controlled country CPM and CPC rates",
+      "type": "object",
+      "properties": {
+        "countryCode": { "type": "string", "maxLength": 16 },
+        "countryName": { "type": "string", "maxLength": 100 },
+        "cpmRate": { "type": "number" },
+        "cpcRate": { "type": "number" },
+        "mobileMultiplier": { "type": "number" },
+        "desktopMultiplier": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["countryCode", "countryName", "cpmRate", "updatedAt"]
+    },
+    "PlatformSettings": {
+      "title": "PlatformSettings",
+      "description": "Global platform configuration controlled by Super Admin",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "siteName": { "type": "string", "maxLength": 120 },
+        "siteUrl": { "type": "string", "maxLength": 255 },
+        "seoTitle": { "type": "string", "maxLength": 160 },
+        "seoDescription": { "type": "string", "maxLength": 400 },
+        "seoKeywords": { "type": "string", "maxLength": 500 },
+        "seoAuthor": { "type": "string", "maxLength": 120 },
+        "seoRobots": { "type": "string", "enum": ["index, follow", "noindex, follow", "index, nofollow", "noindex, nofollow"] },
+        "canonicalUrl": { "type": "string", "maxLength": 255 },
+        "seoAutoCanonical": { "type": "boolean" },
+        "ogTitle": { "type": "string", "maxLength": 160 },
+        "ogDescription": { "type": "string", "maxLength": 400 },
+        "ogImageUrl": { "type": "string", "maxLength": 400000 },
+        "twitterCardType": { "type": "string", "enum": ["summary_large_image", "summary"] },
+        "twitterHandle": { "type": "string", "maxLength": 64 },
+        "twitterImageUrl": { "type": "string", "maxLength": 400000 },
+        "seoSchemaEnabled": { "type": "boolean" },
+        "minWithdrawalIdr": { "type": "number" },
+        "minDepositUsd": { "type": "number" },
+        "platformFeePct": { "type": "number" },
+        "usdToIdrRate": { "type": "number" },
+        "usdToEurRate": { "type": "number" },
+        "usdToGbpRate": { "type": "number" },
+        "usdToSgdRate": { "type": "number" },
+        "payoutScheduleDays": { "type": "string", "maxLength": 64 },
+        "referralCommissionPct": { "type": "number" },
+        "publisherRevenueSharePct": { "type": "number" },
+        "minCpmFloorUsd": { "type": "number" },
+        "minCpcFloorUsd": { "type": "number" },
+        "frequencyCapPerHour": { "type": "number" },
+        "allowedWebsiteCategories": { "type": "string", "maxLength": 1000 },
+        "advertiserBalanceWithdrawEnabled": { "type": "boolean" },
+        "directModeEnabled": { "type": "boolean" },
+        "monetizedModeEnabled": { "type": "boolean" },
+        "popupAdsEnabled": { "type": "boolean" },
+        "adsenseGlobalEnabled": { "type": "boolean" },
+        "bankTransferEnabled": { "type": "boolean" },
+        "advertiserBankAccounts": {
+          "type": "array",
+          "description": "Receiving bank transfer accounts configured by Admin or Super Admin for Advertiser Top-Up",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string", "maxLength": 64 },
+              "bankName": { "type": "string", "maxLength": 64 },
+              "accountNumber": { "type": "string", "maxLength": 64 },
+              "accountHolder": { "type": "string", "maxLength": 120 },
+              "enabled": { "type": "boolean" }
+            }
+          }
+        },
+        "maintenanceMode": { "type": "boolean" },
+        "maintenanceMessage": { "type": "string", "maxLength": 1000 },
+        "maintenanceDurationMinutes": { "type": "number" },
+        "maintenanceStartedAt": { "type": "string", "maxLength": 64 },
+        "maintenanceEndsAt": { "type": "string", "maxLength": 64 },
+        "themePreset": { "type": "string", "enum": ["classic_cobalt", "midnight_obsidian", "emerald_fintech", "editorial_warm"] },
+        "themeFrontHtml": { "type": "string", "maxLength": 20000 },
+        "themeFooterHtml": { "type": "string", "maxLength": 20000 },
+        "faviconUrl": { "type": "string", "maxLength": 200000 },
+        "blockedDomains": { "type": "string", "maxLength": 4000 },
+        "contactEmail": { "type": "string", "maxLength": 160 },
+        "autoKycApprovalEnabled": { "type": "boolean" },
+        "skipAdAfterSeconds": { "type": "number" },
+        "interstitialCloseAfterSeconds": { "type": "number" },
+        "nativeDisplaySeconds": { "type": "number" },
+        "maxAdsPerVisitorHour": { "type": "number" },
+        "adCooldownSeconds": { "type": "number" },
+        "maxFullscreenPerSession": { "type": "number" },
+        "videoFreqCapPerSession": { "type": "number" },
+        "interstitialFreqCapPerSession": { "type": "number" },
+        "nativeFreqCapPerSession": { "type": "number" },
+        "allowedAdFormats": { "type": "array" },
+        "fallbackAdEnabled": { "type": "boolean" },
+        "fallbackAdTitle": { "type": "string", "maxLength": 160 },
+        "fallbackAdDescription": { "type": "string", "maxLength": 400 },
+        "fallbackAdImageUrl": { "type": "string", "maxLength": 2048 },
+        "fallbackAdUrl": { "type": "string", "maxLength": 2048 },
+        "requireRegistrationApproval": { "type": "boolean" },
+        "requireEmailSmtpVerification": { "type": "boolean" },
+        "registrationSmtpNotifyEnabled": { "type": "boolean" },
+        "midtransEnabled": { "type": "boolean" },
+        "xenditEnabled": { "type": "boolean" },
+        "paypalEnabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "siteName", "minWithdrawalIdr", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable security and financial audit log",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "actorId": { "type": "string", "maxLength": 128 },
+        "actorRole": { "type": "string", "maxLength": 32 },
+        "action": { "type": "string", "maxLength": 120 },
+        "targetType": { "type": "string", "maxLength": 64 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "details": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorId", "action", "targetType", "targetId", "createdAt"]
+    },
+    "DeletedAccount": {
+      "title": "DeletedAccount",
+      "description": "Immutable tombstone for permanently deleted accounts after 30-day grace period",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "emailHash": { "type": "string", "maxLength": 128 },
+        "deletedAt": { "type": "string", "format": "date-time" },
+        "reason": { "type": "string", "maxLength": 500 }
+      },
+      "required": ["uid", "deletedAt"]
+    },
+    "DeletedEmailHash": {
+      "title": "DeletedEmailHash",
+      "description": "Immutable email hash tombstone preventing reuse of permanently deleted accounts",
+      "type": "object",
+      "properties": {
+        "emailHash": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "deletedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["emailHash", "uid", "deletedAt"]
+    },
+    "IdentityVerification": {
+      "title": "IdentityVerification",
+      "description": "Publisher KYC identity verification record (KTP OCR + live face verification) reviewable by System and Admin",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "username": { "type": "string", "maxLength": 64 },
+        "email": { "type": "string", "maxLength": 200 },
+        "nik": { "type": "string", "maxLength": 32 },
+        "fullName": { "type": "string", "maxLength": 160 },
+        "birthDate": { "type": "string", "maxLength": 80 },
+        "address": { "type": "string", "maxLength": 500 },
+        "ktpImageUrl": { "type": "string", "maxLength": 350000 },
+        "selfieImageUrl": { "type": "string", "maxLength": 350000 },
+        "ktpImageData": { "type": "string", "maxLength": 350000 },
+        "selfieImageData": { "type": "string", "maxLength": 350000 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "reviewedByType": { "type": "string", "enum": ["system", "admin"] },
+        "reviewedById": { "type": "string", "maxLength": 128 },
+        "reviewNote": { "type": "string", "maxLength": 600 },
+        "systemScore": { "type": "number" },
+        "systemDetectedSummary": { "type": "string", "maxLength": 600 },
+        "faceMatched": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "username", "nik", "fullName", "birthDate", "address", "ktpImageUrl", "selfieImageUrl", "status", "reviewedByType", "reviewedById", "createdAt", "updatedAt"]
+    },
+    "AdminPanelProfile": {
+      "title": "AdminPanelProfile",
+      "description": "Shared Admin Panel profile avatar and display name",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 64 },
+        "fullName": { "type": "string", "maxLength": 120 },
+        "avatarUrl": { "type": "string", "maxLength": 350000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "updatedAt"]
+    },
+    "Article": {
+      "title": "Article",
+      "description": "Editorial articles across Berita, Sport, Aneka Masak, and Aneka Belanja for direct link monetization",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 240 },
+        "slug": { "type": "string", "maxLength": 200 },
+        "category": { "type": "string", "enum": ["Berita", "Sport", "Aneka Masak", "Aneka Belanja"] },
+        "excerpt": { "type": "string", "maxLength": 800 },
+        "content": { "type": "string", "maxLength": 30000 },
+        "imageUrl": { "type": "string", "maxLength": 350000 },
+        "authorName": { "type": "string", "maxLength": 120 },
+        "readMinutes": { "type": "number" },
+        "status": { "type": "string", "enum": ["published", "draft"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "slug", "category", "excerpt", "content", "imageUrl", "authorName", "status", "createdAt", "updatedAt"]
+    },
+    "HelpArticle": {
+      "title": "HelpArticle",
+      "description": "Help Center tutorials, training modules, publisher/advertiser guides, and security/payout articles",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 240 },
+        "slug": { "type": "string", "maxLength": 200 },
+        "category": { "type": "string", "enum": ["Tutorial", "Pelatihan", "Panduan Publisher", "Panduan Advertiser", "Panduan Keamanan & Pembayaran"] },
+        "targetAudience": { "type": "string", "enum": ["Semua", "Pengunjung", "Publisher", "Advertiser"] },
+        "excerpt": { "type": "string", "maxLength": 800 },
+        "content": { "type": "string", "maxLength": 30000 },
+        "imageUrl": { "type": "string", "maxLength": 350000 },
+        "authorName": { "type": "string", "maxLength": 120 },
+        "readMinutes": { "type": "number" },
+        "status": { "type": "string", "enum": ["published", "draft"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "slug", "category", "excerpt", "content", "imageUrl", "authorName", "status", "createdAt", "updatedAt"]
+    },
+    "AdReport": {
+      "title": "AdReport",
+      "description": "User advertisement feedback and Stop Seeing This Ad report",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "campaignId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "campaignTitle": { "type": "string", "maxLength": 200 },
+        "advertiserId": { "type": "string", "maxLength": 128 },
+        "advertiserName": { "type": "string", "maxLength": 120 },
+        "advertiserCountry": { "type": "string", "maxLength": 80 },
+        "advertiserVerified": { "type": "boolean" },
+        "publisherId": { "type": "string", "maxLength": 128 },
+        "unitId": { "type": "string", "maxLength": 128 },
+        "adType": { "type": "string", "maxLength": 40 },
+        "reporterUserId": { "type": "string", "maxLength": 128 },
+        "reporterType": { "type": "string", "enum": ["logged_in", "guest"] },
+        "reason": { "type": "string", "maxLength": 300 },
+        "details": { "type": "string", "maxLength": 500 },
+        "sourcePath": { "type": "string", "maxLength": 300 },
+        "adStatus": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["open", "reviewed", "warned_advertiser", "ad_disabled", "dismissed"] },
+        "adminNote": { "type": "string", "maxLength": 500 },
+        "reviewedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "campaignId", "reporterUserId", "reason", "status", "createdAt"]
+    },
+    "BlockedAd": {
+      "title": "BlockedAd",
+      "description": "Per-user blocked advertisement record preventing re-display after login",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 160 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "campaignId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "advertiserId": { "type": "string", "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 300 },
+        "sourcePath": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "campaignId", "createdAt"]
+    },
+    "PublicAdvertiser": {
+      "title": "PublicAdvertiser",
+      "description": "Non-PII public advertiser disclosure projection (display name, country, verification status only)",
+      "type": "object",
+      "properties": {
+        "advertiserId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "username": { "type": "string", "maxLength": 64 },
+        "country": { "type": "string", "maxLength": 80 },
+        "identityVerified": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["advertiserId", "displayName", "username", "country", "identityVerified", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Operational user profiles keyed by Firebase UID"
+    },
+    "/users/{uid}/private/info": {
+      "schema": { "$ref": "#/entities/UserPrivate" },
+      "description": "Isolated PII document for each user"
+    },
+    "/short_links/{linkId}": {
+      "schema": { "$ref": "#/entities/ShortLink" },
+      "description": "Shortened URLs managed by users and admins"
+    },
+    "/public_links/{slug}": {
+      "schema": { "$ref": "#/entities/PublicLink" },
+      "description": "Non-PII public routing records keyed by slug"
+    },
+    "/direct_links/{directId}": {
+      "schema": { "$ref": "#/entities/DirectLink" },
+      "description": "Direct and monetized website direct links"
+    },
+    "/public_direct/{code}": {
+      "schema": { "$ref": "#/entities/PublicDirectLink" },
+      "description": "Non-PII public direct link routing records keyed by code"
+    },
+    "/link_clicks/{clickId}": {
+      "schema": { "$ref": "#/entities/LinkClick" },
+      "description": "Tracked click events and anti-fraud analytics"
+    },
+    "/websites/{websiteId}": {
+      "schema": { "$ref": "#/entities/Website" },
+      "description": "Verified external publisher websites"
+    },
+    "/adsense_integrations/{configId}": {
+      "schema": { "$ref": "#/entities/AdSenseIntegration" },
+      "description": "Google AdSense configurations for verified domains"
+    },
+    "/publisher_ad_units/{unitId}": {
+      "schema": { "$ref": "#/entities/PublisherAdUnit" },
+      "description": "Publisher Ad Network units linked to websites"
+    },
+    "/public_ad_units/{unitId}": {
+      "schema": { "$ref": "#/entities/PublicAdUnit" },
+      "description": "Non-PII public ad unit projection for external SDK ad delivery"
+    },
+    "/public_ad_events/{eventId}": {
+      "schema": { "$ref": "#/entities/PublicAdEvent" },
+      "description": "Immutable cross-origin ad impression and click telemetry events"
+    },
+    "/ad_campaigns/{campaignId}": {
+      "schema": { "$ref": "#/entities/AdCampaign" },
+      "description": "Internal advertising network campaigns"
+    },
+    "/withdrawals/{withdrawalId}": {
+      "schema": { "$ref": "#/entities/Withdrawal" },
+      "description": "Publisher withdrawal requests"
+    },
+    "/advertiser_topups/{topupId}": {
+      "schema": { "$ref": "#/entities/AdvertiserTopup" },
+      "description": "Advertiser balance top-up transactions"
+    },
+    "/api_keys/{keyId}": {
+      "schema": { "$ref": "#/entities/ApiKey" },
+      "description": "Developer API keys"
+    },
+    "/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "System announcements and user notifications"
+    },
+    "/support_tickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/SupportTicket" },
+      "description": "User support tickets"
+    },
+    "/support_tickets/{ticketId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/SupportMessage" },
+      "description": "Real-time live chat messages for a support ticket"
+    },
+    "/country_cpm_rates/{countryCode}": {
+      "schema": { "$ref": "#/entities/CountryCpmRate" },
+      "description": "Publicly readable CPM rate table controlled by admin"
+    },
+    "/admin_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/PlatformSettings" },
+      "description": "Platform-wide configuration controlled by admin"
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable audit log entries"
+    },
+    "/deleted_accounts/{uid}": {
+      "schema": { "$ref": "#/entities/DeletedAccount" },
+      "description": "Immutable tombstone records for permanently deleted user accounts"
+    },
+    "/deleted_email_hashes/{emailHash}": {
+      "schema": { "$ref": "#/entities/DeletedEmailHash" },
+      "description": "Immutable SHA-256 email hash tombstones blocking permanently deleted account reuse"
+    },
+    "/identity_verifications/{verificationId}": {
+      "schema": { "$ref": "#/entities/IdentityVerification" },
+      "description": "Private Publisher KYC verification records (KTP & selfie face match)"
+    },
+    "/admin_profile/{docId}": {
+      "schema": { "$ref": "#/entities/AdminPanelProfile" },
+      "description": "Admin Panel profile avatar and display settings accessible only by admins"
+    },
+    "/articles/{articleId}": {
+      "schema": { "$ref": "#/entities/Article" },
+      "description": "Monetization editorial articles across Berita, Sport, Aneka Masak, and Aneka Belanja"
+    },
+    "/help_articles/{articleId}": {
+      "schema": { "$ref": "#/entities/HelpArticle" },
+      "description": "Help Center articles across Tutorial, Pelatihan, Panduan Publisher, Panduan Advertiser, and Panduan Keamanan & Pembayaran"
+    },
+    "/ad_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/AdReport" },
+      "description": "Per-user advertisement report records for Stop Seeing This Ad and Admin moderation"
+    },
+    "/blocked_ads/{blockId}": {
+      "schema": { "$ref": "#/entities/BlockedAd" },
+      "description": "Per-user blocked advertisement preferences"
+    },
+    "/public_advertisers/{advertiserId}": {
+      "schema": { "$ref": "#/entities/PublicAdvertiser" },
+      "description": "Non-PII advertiser transparency disclosure projection for Why This Ad and Ad Blocked views"
+    }
+  }
+}

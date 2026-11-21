@@ -1,0 +1,1486 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Copy,
+  Check,
+  KeyRound,
+  Trash2,
+  Printer,
+  Send,
+  Bell,
+  Plus,
+  ExternalLink,
+  ScanFace,
+  ShieldAlert,
+  Webhook,
+} from 'lucide-react';
+import { doc, updateDoc } from 'firebase/firestore';
+import { auth, db } from '../../lib/firebase';
+import {
+  createApiKeyDoc,
+  createSupportTicketDoc,
+  createWithdrawalDoc,
+  revokeApiKeyDoc,
+  writeAuditLog,
+} from '../../lib/dbService';
+import { PAYMENT_METHODS, formatIdr, formatUsdClean } from '../../lib/defaults';
+import { useAuth } from '../../context/AuthContext';
+import { useCurrency } from '../../context/CurrencyContext';
+import {
+  ResponsiveContainer,
+  ComposedChart,
+  Area,
+  Line,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+} from 'recharts';
+import { TrafficSourcesWidget } from './TrafficSourcesWidget';
+import { PublisherAccountSettingsTab } from './PublisherAccountSettingsTab';
+import { WorldClickHeatmap } from './WorldClickHeatmap';
+import { PayoutHistorySection } from './PayoutHistorySection';
+import { TopReferrersCard } from './TopReferrersCard';
+import { SupportLiveChatPanel } from '../SupportLiveChatPanel';
+import { VerificationBadge } from '../VerificationBadge';
+import {
+  ApiKey,
+  CountryCpmRate,
+  LinkClick,
+  NotificationItem,
+  PlatformSettings,
+  SupportTicket,
+  UserPrivate,
+  UserProfile,
+  WebhookDeliveryLog,
+  Withdrawal,
+} from '../../types';
+
+interface SubViewProps {
+  tab: string;
+  profile: UserProfile;
+  privateInfo: UserPrivate | null;
+  platformSettings: PlatformSettings;
+  cpmRates: CountryCpmRate[];
+  clicks: LinkClick[];
+  withdrawals: Withdrawal[];
+  apiKeys: ApiKey[];
+  notifications: NotificationItem[];
+  tickets: SupportTicket[];
+  onRefresh: (opts?: { keepInDashboard?: boolean }) => Promise<void>;
+  onTicketUpdated?: (ticket: SupportTicket) => void;
+  onOpenIdentityVerification?: () => void;
+  onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
+  onLogoutAll: () => Promise<void>;
+}
+
+export function PublisherAnalyticsAndMonetization({
+  tab,
+  profile,
+  privateInfo,
+  platformSettings,
+  cpmRates,
+  clicks,
+  withdrawals,
+  apiKeys,
+  notifications,
+  tickets,
+  onRefresh,
+  onTicketUpdated,
+  onOpenIdentityVerification,
+  onNotify,
+  onLogoutAll,
+}: SubViewProps) {
+  const { isAdmin } = useAuth();
+  const { formatMoney } = useCurrency();
+  const isPrivilegedAdmin = Boolean(
+    isAdmin || profile.role === 'admin' || profile.role === 'super_admin'
+  );
+  const isKycVerified = Boolean(
+    profile.identityVerified || profile.identityVerificationStatus === 'approved'
+  );
+  const canConfigureAutoPayout = isPrivilegedAdmin || isKycVerified;
+
+  // Withdraw & Auto-Payout & Tax state
+  const [wdMethod, setWdMethod] = useState(PAYMENT_METHODS[0].id);
+  const [wdAccountName, setWdAccountName] = useState(profile.fullName || '');
+  const [wdAccountNumber, setWdAccountNumber] = useState('');
+  const [wdAmountUsd, setWdAmountUsd] = useState('');
+  const [wdIdentityConfirmed, setWdIdentityConfirmed] = useState(false);
+  const [wdBusy, setWdBusy] = useState(false);
+  const [receiptModal, setReceiptModal] = useState<Withdrawal | null>(null);
+
+  const [autoPayoutEnabled, setAutoPayoutEnabled] = useState(
+    Boolean(profile.autoPayoutEnabled && canConfigureAutoPayout)
+  );
+  const [autoPayoutMethod, setAutoPayoutMethod] = useState(profile.autoPayoutMethod || PAYMENT_METHODS[0].id);
+  const [autoPayoutAccountName, setAutoPayoutAccountName] = useState(profile.autoPayoutAccountName || profile.fullName || '');
+  const [autoPayoutAccountNumber, setAutoPayoutAccountNumber] = useState(profile.autoPayoutAccountNumber || '');
+  const [taxId, setTaxId] = useState(profile.taxId || '');
+  const [taxCountry, setTaxCountry] = useState(profile.taxCountry || 'Indonesia');
+  const [savingTaxPayout, setSavingTaxPayout] = useState(false);
+
+  useEffect(() => {
+    if (!canConfigureAutoPayout && autoPayoutEnabled) {
+      setAutoPayoutEnabled(false);
+    }
+  }, [canConfigureAutoPayout, autoPayoutEnabled]);
+
+  // API Key & Webhook state
+  const [keyName, setKeyName] = useState('');
+  const [newKeyReveal, setNewKeyReveal] = useState<{ rawKey: string; rawSecret: string } | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [webhookLogs, setWebhookLogs] = useState<WebhookDeliveryLog[]>([]);
+  const [testWebhookUrl, setTestWebhookUrl] = useState('');
+  const [testingWebhook, setTestingWebhook] = useState(false);
+
+  // Support ticket state
+  const [tktSubject, setTktSubject] = useState('');
+  const [tktCategory, setTktCategory] = useState('Teknis & Redirect');
+  const [tktPriority, setTktPriority] = useState<'low' | 'medium' | 'high' | 'urgent'>('medium');
+  const [tktMessage, setTktMessage] = useState('');
+  const [tktBusy, setTktBusy] = useState(false);
+
+  const loadWebhooks = useCallback(async () => {
+    if (!auth.currentUser) return;
+    try {
+      const idToken = await auth.currentUser.getIdToken();
+      const resp = await fetch('/api/publisher/webhooks', {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        setWebhookLogs(Array.isArray(data?.logs) ? data.logs : []);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab === 'api') {
+      void loadWebhooks();
+    }
+  }, [tab, loadWebhooks]);
+
+  const copyText = async (val: string, label: string) => {
+    await navigator.clipboard.writeText(val);
+    setCopiedId(label);
+    setTimeout(() => setCopiedId(null), 1800);
+  };
+
+  // --- ANALYTICS TAB ---
+  if (tab === 'analytics') {
+    const groupBy = (key: keyof LinkClick) => {
+      const map = new Map<string, { total: number; valid: number; earned: number }>();
+      for (const c of clicks) {
+        const k = String(c[key] || 'Unknown');
+        const prev = map.get(k) || { total: 0, valid: 0, earned: 0 };
+        prev.total += 1;
+        if (c.isValid) prev.valid += 1;
+        prev.earned += c.earnedAmount || 0;
+        map.set(k, prev);
+      }
+      return Array.from(map.entries())
+        .map(([name, v]) => ({ name, ...v }))
+        .sort((a, b) => b.total - a.total);
+    };
+
+    const byCountry = groupBy('country');
+    const byDevice = groupBy('device');
+    const byBrowser = groupBy('browser');
+    const byReferrer = groupBy('referrer');
+    const validCount = clicks.filter((c) => c.isValid).length;
+    const botCount = clicks.filter((c) => c.isBot).length;
+    const duplicateCount = clicks.length - validCount - botCount;
+
+    const dailyPerf = Array.from({ length: 14 }).map((_, i) => {
+      const d = new Date(Date.now() - (13 - i) * 86400000).toISOString().slice(0, 10);
+      const dayClicks = clicks.filter((c) => c.createdAt.startsWith(d));
+      const dayValid = dayClicks.filter((c) => c.isValid).length;
+      const dayEarned = dayClicks.reduce((s, c) => s + Number(c.earnedAmount || 0), 0);
+      const dayCtr = dayClicks.length > 0 ? Number(((dayValid / dayClicks.length) * 100).toFixed(1)) : 0;
+      return {
+        label: d.slice(5),
+        totalClicks: dayClicks.length,
+        validClicks: dayValid,
+        ctrPct: dayCtr,
+        earningsUsd: Number(dayEarned.toFixed(4)),
+      };
+    });
+
+    return (
+      <div className="space-y-6">
+        <div>
+          <h2 className="text-xl font-bold text-slate-900 dark:text-white">Analitik Traffic &amp; Performance Dashboard</h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            Statistik real-time negara, peta klik D3.js, tren CTR, perangkat, browser, referrer, dan deteksi traffic tidak valid.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Total Klik Tercatat</p>
+            <p className="text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">{clicks.length}</p>
+          </div>
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Klik Manusia Valid</p>
+            <p className="text-2xl font-bold text-emerald-700 dark:text-emerald-400 mt-1 tabular-nums">{validCount}</p>
+          </div>
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Bot Terblokir</p>
+            <p className="text-2xl font-bold text-red-700 dark:text-red-400 mt-1 tabular-nums">{botCount}</p>
+          </div>
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Klik Ganda / Cooldown</p>
+            <p className="text-2xl font-bold text-amber-700 dark:text-amber-400 mt-1 tabular-nums">{duplicateCount}</p>
+          </div>
+        </div>
+
+        {/* Performance Dashboard Recharts (Impressions, Valid Clicks, CTR Over Time) */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Performance Dashboard (14 Hari — Tayangan, Klik Valid &amp; Rasio Validitas)
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Pantau fluktuasi kunjungan, konversi klik valid, dan tingkat keabsahan trafik harian
+            </p>
+          </div>
+          <div className="h-64 w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <ComposedChart data={dailyPerf} margin={{ top: 8, right: 12, left: -14, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" opacity={0.45} />
+                <XAxis dataKey="label" tick={{ fontSize: 11 }} />
+                <YAxis yAxisId="left" allowDecimals={false} tick={{ fontSize: 11 }} />
+                <YAxis yAxisId="right" orientation="right" domain={[0, 100]} tick={{ fontSize: 11 }} unit="%" />
+                <Tooltip contentStyle={{ fontSize: '12px', borderRadius: '10px' }} />
+                <Area
+                  yAxisId="left"
+                  type="monotone"
+                  dataKey="totalClicks"
+                  name="Total Trafik"
+                  fill="#93C5FD"
+                  fillOpacity={0.3}
+                  stroke="#2563EB"
+                  strokeWidth={2}
+                />
+                <Line
+                  yAxisId="left"
+                  type="monotone"
+                  dataKey="validClicks"
+                  name="Klik Valid"
+                  stroke="#16A34A"
+                  strokeWidth={2}
+                  dot={false}
+                />
+                <Line
+                  yAxisId="right"
+                  type="monotone"
+                  dataKey="ctrPct"
+                  name="Rasio Valid (%)"
+                  stroke="#F59E0B"
+                  strokeWidth={2}
+                  dot={false}
+                />
+              </ComposedChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        <WorldClickHeatmap clicks={clicks} />
+
+        <TrafficSourcesWidget clicks={clicks} />
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+          {[
+            { title: 'Statistik Negara', rows: byCountry },
+            { title: 'Statistik Perangkat', rows: byDevice },
+            { title: 'Statistik Browser', rows: byBrowser },
+            { title: 'Statistik Referrer', rows: byReferrer },
+          ].map((panel) => (
+            <div key={panel.title} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 font-semibold text-sm text-slate-900 dark:text-white">
+                {panel.title}
+              </div>
+              {panel.rows.length === 0 ? (
+                <p className="p-5 text-xs text-slate-500 dark:text-slate-400">Belum ada data klik tercatat.</p>
+              ) : (
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                      <th className="py-2.5 px-4">Sumber</th>
+                      <th className="py-2.5 px-4 text-right">Total</th>
+                      <th className="py-2.5 px-4 text-right">Valid</th>
+                      <th className="py-2.5 px-4 text-right">Pendapatan</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {panel.rows.slice(0, 8).map((r) => (
+                      <tr key={r.name}>
+                        <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100 truncate max-w-[160px]">{r.name}</td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums dark:text-slate-300">{r.total}</td>
+                        <td className="py-2.5 px-4 text-right font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">{r.valid}</td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums dark:text-slate-200">{formatUsdClean(r.earned)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  // --- EARNINGS TAB ---
+  if (tab === 'earnings') {
+    const todayPrefix = new Date().toISOString().slice(0, 10);
+    const weekCutoff = Date.now() - 7 * 86400000;
+    const monthPrefix = new Date().toISOString().slice(0, 7);
+    const yearPrefix = new Date().toISOString().slice(0, 4);
+
+    const dailyEarned = clicks.filter((c) => c.createdAt.startsWith(todayPrefix)).reduce((s, c) => s + (c.earnedAmount || 0), 0);
+    const weeklyEarned = clicks.filter((c) => new Date(c.createdAt).getTime() >= weekCutoff).reduce((s, c) => s + (c.earnedAmount || 0), 0);
+    const monthlyEarned = clicks.filter((c) => c.createdAt.startsWith(monthPrefix)).reduce((s, c) => s + (c.earnedAmount || 0), 0);
+    const yearlyEarned = clicks.filter((c) => c.createdAt.startsWith(yearPrefix)).reduce((s, c) => s + (c.earnedAmount || 0), 0);
+    const invalidClicksCount = clicks.filter((c) => !c.isValid).length;
+    const avgCpm = cpmRates[0]?.cpmRate || 1.0;
+    const invalidTrafficDeductionEst = Number(((invalidClicksCount / 1000) * avgCpm * (platformSettings.publisherRevenueSharePct / 100)).toFixed(4));
+    const approvedPaid = withdrawals.filter((w) => w.status === 'paid' || w.status === 'approved').reduce((s, w) => s + w.amount, 0);
+
+    const handleSaveAutoPayoutTax = async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!canConfigureAutoPayout) {
+        onNotify(
+          'error',
+          'Verifikasi identitas wajib diselesaikan dan disetujui terlebih dahulu sebelum mengaktifkan Automatic Payout atau mengisi form ini.'
+        );
+        return;
+      }
+      setSavingTaxPayout(true);
+      try {
+        await updateDoc(doc(db, 'users', profile.uid), {
+          autoPayoutEnabled,
+          autoPayoutMethod,
+          autoPayoutAccountName: autoPayoutAccountName.trim(),
+          autoPayoutAccountNumber: autoPayoutAccountNumber.trim(),
+          taxId: taxId.trim(),
+          taxCountry: taxCountry.trim(),
+          updatedAt: new Date().toISOString(),
+        });
+        await onRefresh({ keepInDashboard: true });
+        onNotify('success', 'Pengaturan Automatic Payout & Informasi Pajak berhasil disimpan.');
+      } catch (err: any) {
+        onNotify('error', err?.message || 'Gagal menyimpan pengaturan payout & pajak.');
+      } finally {
+        setSavingTaxPayout(false);
+      }
+    };
+
+    return (
+      <div className="space-y-6">
+        <div>
+          <h2 className="text-xl font-bold text-slate-900 dark:text-white">Pendapatan &amp; Pajak Publisher</h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            Ringkasan penghasilan harian, mingguan, bulanan, tahunan, potongan invalid traffic, serta konfigurasi Automatic Payout &amp; NPWP/Tax ID ({platformSettings.publisherRevenueSharePct}% bagi hasil).
+          </p>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Harian (Hari Ini)</p>
+            <p className="text-xl font-bold text-slate-900 dark:text-white mt-1 font-mono tabular-nums">{formatMoney(dailyEarned)}</p>
+          </div>
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Mingguan (7 Hari)</p>
+            <p className="text-xl font-bold text-slate-900 dark:text-white mt-1 font-mono tabular-nums">{formatMoney(weeklyEarned)}</p>
+          </div>
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Bulanan ({monthPrefix})</p>
+            <p className="text-xl font-bold text-slate-900 dark:text-white mt-1 font-mono tabular-nums">{formatMoney(monthlyEarned)}</p>
+          </div>
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Tahunan ({yearPrefix})</p>
+            <p className="text-xl font-bold text-slate-900 dark:text-white mt-1 font-mono tabular-nums">{formatMoney(yearlyEarned)}</p>
+          </div>
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Finalized / Total Earnings</p>
+            <p className="text-xl font-bold text-emerald-700 dark:text-emerald-400 mt-1 font-mono tabular-nums">{formatMoney(profile.totalEarnings)}</p>
+          </div>
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Available Balance</p>
+            <p className="text-xl font-bold text-blue-700 dark:text-blue-400 mt-1 font-mono tabular-nums">{formatMoney(profile.availableBalance)}</p>
+          </div>
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Pending / Paid Out</p>
+            <p className="text-xl font-bold text-amber-700 dark:text-amber-400 mt-1 font-mono tabular-nums">
+              {formatMoney(profile.pendingBalance)} / {formatMoney(approvedPaid)}
+            </p>
+          </div>
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Potongan Invalid Traffic ({invalidClicksCount} klik)</p>
+            <p className="text-xl font-bold text-red-700 dark:text-red-400 mt-1 font-mono tabular-nums">
+              -{formatMoney(invalidTrafficDeductionEst)}
+            </p>
+          </div>
+        </div>
+
+        {/* Auto Payout & Tax Info Form */}
+        <form onSubmit={handleSaveAutoPayoutTax} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">Automatic Payout &amp; Informasi Pajak</h3>
+                {isPrivilegedAdmin && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 text-[10.5px] font-semibold">
+                    {profile.role === 'super_admin' ? 'Super Admin' : 'Admin'} · Akses Langsung
+                  </span>
+                )}
+                {!isPrivilegedAdmin && isKycVerified && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-[10.5px] font-semibold">
+                    <VerificationBadge user={profile} size="sm" alwaysShow />
+                    <span>Identitas Disetujui</span>
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Jadwal pencairan otomatis ketika saldo melewati ambang minimum ({formatIdr(platformSettings.minWithdrawalIdr)}).
+              </p>
+            </div>
+            <label
+              className={`inline-flex items-center gap-2 text-xs font-semibold ${
+                canConfigureAutoPayout
+                  ? 'text-slate-800 dark:text-slate-200 cursor-pointer'
+                  : 'text-slate-400 dark:text-slate-500 cursor-not-allowed select-none'
+              }`}
+              title={
+                canConfigureAutoPayout
+                  ? 'Aktifkan atau nonaktifkan Automatic Payout'
+                  : 'Harus menyelesaikan dan mendapat persetujuan Verifikasi Identitas terlebih dahulu'
+              }
+            >
+              <input
+                type="checkbox"
+                checked={canConfigureAutoPayout && autoPayoutEnabled}
+                disabled={!canConfigureAutoPayout}
+                onChange={(e) => {
+                  if (!canConfigureAutoPayout) return;
+                  setAutoPayoutEnabled(e.target.checked);
+                }}
+                className="disabled:cursor-not-allowed disabled:opacity-60"
+              />
+              <span>Aktifkan Automatic Payout</span>
+            </label>
+          </div>
+
+          {!canConfigureAutoPayout && (
+            <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 text-xs text-amber-950 dark:text-amber-100">
+                <ShieldAlert className="w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="font-bold">
+                    Verifikasi Identitas Diperlukan untuk Mengaktifkan Automatic Payout &amp; Mengisi Form
+                  </p>
+                  <p>
+                    Status saat ini:{' '}
+                    <strong className="uppercase">
+                      {profile.identityVerificationStatus === 'pending'
+                        ? 'Menunggu Persetujuan Admin'
+                        : profile.identityVerificationStatus === 'rejected'
+                        ? 'Ditolak (Perlu Verifikasi Ulang)'
+                        : 'Belum Verifikasi Identitas'}
+                    </strong>
+                    . Selesaikan verifikasi identitas dan tunggu persetujuan sebelum mencentang{' '}
+                    <strong>Aktifkan Automatic Payout</strong> atau mengisi form ini.
+                  </p>
+                  {profile.identityVerificationStatus === 'rejected' && profile.identityRejectionReason && (
+                    <p className="text-red-700 dark:text-red-300 font-medium">
+                      Alasan penolakan: {profile.identityRejectionReason}
+                    </p>
+                  )}
+                </div>
+              </div>
+              {onOpenIdentityVerification && (
+                <button
+                  type="button"
+                  onClick={onOpenIdentityVerification}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-slate-900 dark:bg-blue-700 hover:bg-slate-800 dark:hover:bg-blue-600 text-white text-xs font-semibold rounded-lg cursor-pointer shrink-0 self-start sm:self-center"
+                >
+                  <ScanFace className="w-4 h-4" />
+                  <span>Verifikasi Identitas</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className={`grid grid-cols-1 sm:grid-cols-3 gap-4 ${!canConfigureAutoPayout ? 'opacity-60' : ''}`}>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Metode Pencairan Bawaan</label>
+              <select
+                value={autoPayoutMethod}
+                disabled={!canConfigureAutoPayout}
+                onChange={(e) => setAutoPayoutMethod(e.target.value)}
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100 disabled:bg-slate-100 dark:disabled:bg-slate-800/60 disabled:text-slate-400 disabled:cursor-not-allowed"
+              >
+                {PAYMENT_METHODS.map((pm) => (
+                  <option key={pm.id} value={pm.id}>{pm.name}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Nama Pemilik Rekening</label>
+              <input
+                type="text"
+                value={autoPayoutAccountName}
+                disabled={!canConfigureAutoPayout}
+                onChange={(e) => setAutoPayoutAccountName(e.target.value)}
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100 disabled:bg-slate-100 dark:disabled:bg-slate-800/60 disabled:text-slate-400 disabled:cursor-not-allowed"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Nomor Rekening / E-Wallet / PayPal</label>
+              <input
+                type="text"
+                value={autoPayoutAccountNumber}
+                disabled={!canConfigureAutoPayout}
+                onChange={(e) => setAutoPayoutAccountNumber(e.target.value)}
+                placeholder="No. rekening atau email PayPal"
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm font-mono bg-white dark:bg-slate-800 dark:text-slate-100 disabled:bg-slate-100 dark:disabled:bg-slate-800/60 disabled:text-slate-400 disabled:cursor-not-allowed"
+              />
+            </div>
+          </div>
+
+          <div className={`grid grid-cols-1 sm:grid-cols-2 gap-4 ${!canConfigureAutoPayout ? 'opacity-60' : ''}`}>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">NPWP / Tax ID (Opsional)</label>
+              <input
+                type="text"
+                value={taxId}
+                disabled={!canConfigureAutoPayout}
+                onChange={(e) => setTaxId(e.target.value)}
+                placeholder="Contoh: 09.254.294.3-407.000"
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm font-mono bg-white dark:bg-slate-800 dark:text-slate-100 disabled:bg-slate-100 dark:disabled:bg-slate-800/60 disabled:text-slate-400 disabled:cursor-not-allowed"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Negara Domisili Pajak</label>
+              <input
+                type="text"
+                value={taxCountry}
+                disabled={!canConfigureAutoPayout}
+                onChange={(e) => setTaxCountry(e.target.value)}
+                placeholder="Indonesia"
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100 disabled:bg-slate-100 dark:disabled:bg-slate-800/60 disabled:text-slate-400 disabled:cursor-not-allowed"
+              />
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={!canConfigureAutoPayout || savingTaxPayout}
+            className="px-5 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-blue-700"
+          >
+            {savingTaxPayout ? 'Menyimpan...' : 'Simpan Pengaturan Payout & Pajak'}
+          </button>
+        </form>
+
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 font-semibold text-sm text-slate-900 dark:text-white">
+            Tarif CPM Negara Aktif (Ditetapkan Admin)
+          </div>
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                <th className="py-2.5 px-4">Negara</th>
+                <th className="py-2.5 px-4 text-right">CPM Rate</th>
+                <th className="py-2.5 px-4 text-right">CPC Rate</th>
+                <th className="py-2.5 px-4 text-right">Mobile Mult.</th>
+                <th className="py-2.5 px-4 text-right">Desktop Mult.</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {cpmRates.map((r) => (
+                <tr key={r.countryCode}>
+                  <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100">{r.countryName} ({r.countryCode})</td>
+                  <td className="py-2.5 px-4 text-right font-mono tabular-nums dark:text-slate-200">{formatMoney(Number(r.cpmRate))}</td>
+                  <td className="py-2.5 px-4 text-right font-mono tabular-nums dark:text-slate-200">{formatMoney(Number(r.cpcRate || 0))}</td>
+                  <td className="py-2.5 px-4 text-right font-mono tabular-nums dark:text-slate-200">{Number(r.mobileMultiplier || 1).toFixed(2)}x</td>
+                  <td className="py-2.5 px-4 text-right font-mono tabular-nums dark:text-slate-200">{Number(r.desktopMultiplier || 1).toFixed(2)}x</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    );
+  }
+
+  // --- WITHDRAW FUNDS TAB ---
+  if (tab === 'withdrawals') {
+    const minUsd = platformSettings.minWithdrawalIdr / platformSettings.usdToIdrRate;
+    const isKycVerified = Boolean(profile.identityVerified || profile.identityVerificationStatus === 'approved');
+    const handleWithdraw = async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!isKycVerified) {
+        onNotify(
+          'error',
+          'Penarikan pembayaran wajib melakukan Verifikasi Identitas (KTP & Scan Wajah) terlebih dahulu.'
+        );
+        return;
+      }
+      if (!wdIdentityConfirmed) {
+        onNotify('error', 'Centang konfirmasi Verifikasi Identitas Penarikan sebelum mengajukan pencairan.');
+        return;
+      }
+      const amount = Number(wdAmountUsd);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        onNotify('error', 'Masukkan nominal penarikan yang valid.');
+        return;
+      }
+      if (amount < minUsd) {
+        onNotify('error', `Minimum penarikan adalah ${formatIdr(platformSettings.minWithdrawalIdr)} (${formatUsdClean(minUsd)}).`);
+        return;
+      }
+      if (amount > (profile.availableBalance || 0)) {
+        onNotify('error', 'Nominal melebihi saldo tersedia Anda.');
+        return;
+      }
+      setWdBusy(true);
+      try {
+        const wd = await createWithdrawalDoc(profile.uid, {
+          amountUsd: amount,
+          amountIdr: Math.round(amount * platformSettings.usdToIdrRate),
+          method: wdMethod,
+          accountName: wdAccountName.trim(),
+          accountNumber: wdAccountNumber.trim(),
+        });
+        await writeAuditLog(profile.uid, profile.role, 'WITHDRAWAL_REQUESTED', 'withdrawal', wd.id, `${wd.method} ${formatUsdClean(wd.amount)}`);
+        setWdAmountUsd('');
+        setWdAccountNumber('');
+        setWdIdentityConfirmed(false);
+        await onRefresh();
+        onNotify('success', 'Permintaan penarikan berhasil diajukan dan sedang menunggu verifikasi Admin.');
+      } catch (err: any) {
+        onNotify('error', err.message || 'Gagal mengajukan penarikan.');
+      } finally {
+        setWdBusy(false);
+      }
+    };
+
+    return (
+      <div className="space-y-6 max-w-2xl">
+        <div>
+          <h2 className="text-xl font-bold text-slate-900 dark:text-white">Tarik Dana (Withdraw Funds)</h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            Minimum: {formatIdr(platformSettings.minWithdrawalIdr)} ({formatUsdClean(minUsd)}) · Jadwal Pembayaran: {platformSettings.payoutScheduleDays}
+          </p>
+        </div>
+
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 grid grid-cols-2 gap-4">
+          <div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">Saldo Tersedia</p>
+            <p className="text-2xl font-bold text-emerald-700 dark:text-emerald-400 mt-1 tabular-nums">{formatUsdClean(profile.availableBalance)}</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+              Saldo Anda : {formatIdr((profile.availableBalance || 0) * platformSettings.usdToIdrRate)}
+            </p>
+          </div>
+          <div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">Saldo Pending</p>
+            <p className="text-2xl font-bold text-amber-700 dark:text-amber-400 mt-1 tabular-nums">{formatUsdClean(profile.pendingBalance)}</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+              Total Dibayar: {formatUsdClean(profile.totalPaid)}
+            </p>
+          </div>
+        </div>
+
+        {!isKycVerified ? (
+          <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 rounded-xl p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <ShieldAlert className="w-6 h-6 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1 text-xs text-amber-950 dark:text-amber-100">
+                <p className="text-sm font-bold">
+                  Verifikasi Identitas Diperlukan untuk Setiap Penarikan Pembayaran
+                </p>
+                <p>
+                  Status saat ini:{' '}
+                  <strong className="uppercase">
+                    {profile.identityVerificationStatus === 'pending'
+                      ? 'Menunggu Persetujuan Admin'
+                      : profile.identityVerificationStatus === 'rejected'
+                      ? 'Ditolak (Perlu Foto KTP & Scan Wajah Ulang)'
+                      : 'Belum Verifikasi Identitas'}
+                  </strong>
+                  .
+                </p>
+                {profile.identityVerificationStatus === 'rejected' && profile.identityRejectionReason && (
+                  <p className="text-red-800 dark:text-red-300 font-medium">Alasan: {profile.identityRejectionReason}</p>
+                )}
+                <p>
+                  Anda wajib menyelesaikan verifikasi foto KTP (deteksi NIK, Nama Lengkap, Tanggal Lahir, Alamat) dan Verifikasi Wajah sebelum dapat menarik saldo.
+                </p>
+              </div>
+            </div>
+            {onOpenIdentityVerification && (
+              <button
+                type="button"
+                onClick={onOpenIdentityVerification}
+                className="inline-flex items-center gap-2 px-4 py-2.5 bg-slate-900 dark:bg-blue-700 hover:bg-slate-800 dark:hover:bg-blue-600 text-white text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                <ScanFace className="w-4 h-4" />
+                <span>Buka Permintaan Verifikasi Identitas</span>
+              </button>
+            )}
+          </div>
+        ) : (
+          <form onSubmit={handleWithdraw} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+            <div className="p-3.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs text-emerald-950 dark:text-emerald-100">
+                <VerificationBadge user={profile} size="md" alwaysShow />
+                <div>
+                  <p className="font-bold">Identitas Publisher Terverifikasi</p>
+                  <p className="text-[11px] font-mono text-emerald-800 dark:text-emerald-300">
+                    ID KYC: {profile.identityVerificationId || 'Verified'} · Disetujui oleh:{' '}
+                    {profile.identityReviewedByType === 'admin' ? 'Admin' : 'Sistem'}
+                  </p>
+                </div>
+              </div>
+              {onOpenIdentityVerification && (
+                <button
+                  type="button"
+                  onClick={onOpenIdentityVerification}
+                  className="text-[11px] font-semibold text-blue-700 dark:text-blue-400 hover:underline cursor-pointer shrink-0"
+                >
+                  Perbarui Verifikasi
+                </button>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Metode Pembayaran</label>
+              <select
+                value={wdMethod}
+                onChange={(e) => setWdMethod(e.target.value)}
+                className="w-full px-3.5 py-2.5 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
+              >
+                {PAYMENT_METHODS.map((pm) => (
+                  <option key={pm.id} value={pm.id}>
+                    {pm.name} ({pm.category})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Nama Pemilik Rekening / Akun</label>
+                <input
+                  type="text"
+                  required
+                  value={wdAccountName}
+                  onChange={(e) => setWdAccountName(e.target.value)}
+                  className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">No. Rekening / E-Wallet / Email PayPal</label>
+                <input
+                  type="text"
+                  required
+                  value={wdAccountNumber}
+                  onChange={(e) => setWdAccountNumber(e.target.value)}
+                  placeholder="Contoh: 1234567890"
+                  className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm font-mono bg-white dark:bg-slate-800 dark:text-slate-100"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Nominal Penarikan (USD) · Min {formatUsdClean(minUsd)}
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                required
+                value={wdAmountUsd}
+                onChange={(e) => setWdAmountUsd(e.target.value)}
+                placeholder={minUsd.toFixed(2)}
+                className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm font-mono bg-white dark:bg-slate-800 dark:text-slate-100"
+              />
+              {wdAmountUsd && Number(wdAmountUsd) > 0 && (
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
+                  Estimasi diterima: {formatIdr(Number(wdAmountUsd) * platformSettings.usdToIdrRate)}
+                </p>
+              )}
+            </div>
+            <label className="flex items-start gap-2.5 p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={wdIdentityConfirmed}
+                onChange={(e) => setWdIdentityConfirmed(e.target.checked)}
+                className="mt-0.5"
+              />
+              <span>
+                Saya menyatakan identitas KTP &amp; wajah terverifikasi milik saya ({profile.fullName}) sah untuk pencairan pembayaran ini.
+              </span>
+            </label>
+            <button
+              type="submit"
+              disabled={wdBusy || !wdIdentityConfirmed}
+              className="px-5 py-2.5 bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+            >
+              {wdBusy ? 'Mengirim Permintaan...' : 'Ajukan Penarikan Dana'}
+            </button>
+          </form>
+        )}
+      </div>
+    );
+  }
+
+  // --- PAYMENT HISTORY TAB ---
+  if (tab === 'payment_history') {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h2 className="text-xl font-bold text-slate-900 dark:text-white">Riwayat Pembayaran &amp; Laporan PDF Bulanan</h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            Visualisasi pertumbuhan pendapatan, ekspor laporan bulanan PDF, serta unduh struk penarikan dana.
+          </p>
+        </div>
+
+        <PayoutHistorySection
+          clicks={clicks}
+          withdrawals={withdrawals}
+          publisherName={profile.fullName || profile.username}
+          publisherEmail={profile.email || ''}
+        />
+
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          {withdrawals.length === 0 ? (
+            <p className="p-6 text-sm text-slate-500 dark:text-slate-400">Belum ada riwayat penarikan dana.</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                    <th className="py-3 px-4">ID Transaksi</th>
+                    <th className="py-3 px-4">Metode</th>
+                    <th className="py-3 px-4">Tujuan</th>
+                    <th className="py-3 px-4 text-right">Nominal</th>
+                    <th className="py-3 px-4">Status</th>
+                    <th className="py-3 px-4 text-right">Struk</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {withdrawals.map((w) => (
+                    <tr key={w.id}>
+                      <td className="py-3 px-4 font-mono text-slate-700 dark:text-slate-300">{w.id}</td>
+                      <td className="py-3 px-4 font-medium text-slate-900 dark:text-slate-100">{w.method}</td>
+                      <td className="py-3 px-4 text-slate-600 dark:text-slate-400">{w.accountName} · {w.accountNumber}</td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums dark:text-slate-200">
+                        {formatUsdClean(w.amount)} ({formatIdr(w.amountIdr)})
+                      </td>
+                      <td className="py-3 px-4">
+                        <span
+                          className={`font-semibold ${
+                            w.status === 'paid'
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : w.status === 'refunded' ||
+                                w.balanceReturned ||
+                                /\[dikembalikan\]|dikembalikan ke saldo/i.test(w.adminNote || '')
+                              ? 'text-amber-700 dark:text-amber-400'
+                              : w.status === 'rejected'
+                              ? 'text-red-700 dark:text-red-400'
+                              : w.status === 'approved'
+                              ? 'text-blue-700 dark:text-blue-400'
+                              : 'text-amber-700 dark:text-amber-400'
+                          }`}
+                        >
+                          {w.status === 'refunded' ||
+                          w.balanceReturned ||
+                          /\[dikembalikan\]|dikembalikan ke saldo/i.test(w.adminNote || '')
+                            ? 'DIKEMBALIKAN'
+                            : w.status === 'paid'
+                            ? 'DIBAYARKAN'
+                            : w.status === 'approved'
+                            ? 'DISETUJUI'
+                            : w.status === 'rejected'
+                            ? 'DITOLAK'
+                            : w.status.toUpperCase()}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        <button
+                          type="button"
+                          onClick={() => setReceiptModal(w)}
+                          className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-400 hover:underline font-medium cursor-pointer"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>Kwitansi</span>
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        {receiptModal && (
+          <div className="fixed inset-0 z-50 bg-slate-900/60 dark:bg-black/70 flex items-center justify-center p-4">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl max-w-md w-full p-6 space-y-4">
+              <h3 className="text-lg font-bold text-slate-900 dark:text-white">Kwitansi Pembayaran Shortlinku</h3>
+              <div className="text-xs space-y-2 border-y border-slate-200 dark:border-slate-700 py-4 font-mono dark:text-slate-300">
+                <p>ID: {receiptModal.id}</p>
+                <p>Tanggal: {new Date(receiptModal.createdAt).toLocaleString('id-ID')}</p>
+                <p>Metode: {receiptModal.method}</p>
+                <p>Penerima: {receiptModal.accountName} ({receiptModal.accountNumber})</p>
+                <p>Nominal: {formatUsdClean(receiptModal.amount)} / {formatIdr(receiptModal.amountIdr)}</p>
+                <p>Status: {receiptModal.status.toUpperCase()}</p>
+                {receiptModal.adminNote && <p>Catatan Admin: {receiptModal.adminNote}</p>}
+              </div>
+              {receiptModal.receiptUrl && (
+                <a
+                  href={receiptModal.receiptUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-xs text-blue-700 dark:text-blue-400 hover:underline"
+                >
+                  <span>Lihat Bukti Transfer</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              )}
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="px-4 py-2 border border-slate-300 dark:border-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold cursor-pointer"
+                >
+                  Cetak
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReceiptModal(null)}
+                  className="px-4 py-2 bg-slate-900 dark:bg-blue-700 text-white rounded-lg text-xs font-semibold cursor-pointer"
+                >
+                  Tutup
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // --- REFERRAL PROGRAM TAB ---
+  if (tab === 'referrals') {
+    const refLink = `${window.location.origin}/?ref=${profile.referralCode}`;
+    return (
+      <div className="space-y-6 max-w-4xl">
+        <div>
+          <h2 className="text-xl font-bold text-slate-900 dark:text-white">Program Referral</h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            Dapatkan komisi {platformSettings.referralCommissionPct}% dari penghasilan valid pengguna yang mendaftar melalui tautan referral Anda.
+          </p>
+        </div>
+
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+          <div>
+            <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Kode Referral Anda</p>
+            <p className="text-xl font-mono font-bold text-slate-900 dark:text-white mt-1">{profile.referralCode}</p>
+          </div>
+          <div>
+            <p className="text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">Tautan Undangan Unik</p>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                readOnly
+                value={refLink}
+                className="flex-1 px-3.5 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono dark:text-slate-200"
+              />
+              <button
+                type="button"
+                onClick={() => copyText(refLink, 'ref')}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-slate-900 dark:bg-blue-700 text-white text-xs font-semibold rounded-lg cursor-pointer shrink-0"
+              >
+                {copiedId === 'ref' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedId === 'ref' ? 'Disalin' : 'Salin Link'}</span>
+              </button>
+            </div>
+          </div>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Perlindungan Anti-Fraud: Pendaftaran massal dari IP yang sama atau self-referral diblokir otomatis oleh sistem.
+          </p>
+        </div>
+
+        <TopReferrersCard />
+      </div>
+    );
+  }
+
+  // --- API MANAGEMENT TAB ---
+  if (tab === 'api') {
+    const handleCreateKey = async (e: React.FormEvent) => {
+      e.preventDefault();
+      try {
+        const res = await createApiKeyDoc(profile.uid, keyName.trim() || 'Production Key');
+        setNewKeyReveal({ rawKey: res.rawKey, rawSecret: res.rawSecret });
+        setKeyName('');
+        await onRefresh();
+        onNotify('success', 'API Key & Secret baru berhasil dibuat.');
+      } catch (err: any) {
+        onNotify('error', err.message || 'Gagal membuat API Key.');
+      }
+    };
+
+    const origin = window.location.origin;
+
+    return (
+      <div className="space-y-6">
+        <div>
+          <h2 className="text-xl font-bold text-slate-900 dark:text-white">API &amp; Developer System</h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            Kelola API Key, API Secret, Rate Limits (120 req/menit), dan integrasi REST API Shortlinku.
+          </p>
+        </div>
+
+        <form onSubmit={handleCreateKey} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col sm:flex-row gap-3">
+          <input
+            type="text"
+            value={keyName}
+            onChange={(e) => setKeyName(e.target.value)}
+            placeholder="Nama aplikasi / website (contoh: WordPress Auto Shortener)"
+            className="flex-1 px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
+          />
+          <button
+            type="submit"
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Generate API Token</span>
+          </button>
+        </form>
+
+        {newKeyReveal && (
+          <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 rounded-xl p-5 space-y-2">
+            <p className="text-xs font-bold text-emerald-900 dark:text-emerald-200">
+              Simpan Kredensial Ini Sekarang (API Secret hanya ditampilkan satu kali):
+            </p>
+            <div className="text-xs font-mono bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800 rounded-lg p-3 space-y-1.5 break-all dark:text-slate-200">
+              <p>x-api-key: {newKeyReveal.rawKey}</p>
+              <p>x-api-secret: {newKeyReveal.rawSecret}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => copyText(`x-api-key: ${newKeyReveal.rawKey}\nx-api-secret: ${newKeyReveal.rawSecret}`, 'newkey')}
+              className="text-xs font-semibold text-emerald-800 dark:text-emerald-300 underline cursor-pointer"
+            >
+              {copiedId === 'newkey' ? 'Tersalin ke clipboard' : 'Salin Kedua Kredensial'}
+            </button>
+          </div>
+        )}
+
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 font-semibold text-sm text-slate-900 dark:text-white">
+            Daftar API Keys
+          </div>
+          {apiKeys.length === 0 ? (
+            <p className="p-5 text-xs text-slate-500 dark:text-slate-400">Belum ada API Key aktif.</p>
+          ) : (
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                  <th className="py-2.5 px-4">Nama</th>
+                  <th className="py-2.5 px-4">Prefix</th>
+                  <th className="py-2.5 px-4">Rate Limit</th>
+                  <th className="py-2.5 px-4">Status</th>
+                  <th className="py-2.5 px-4 text-right">Aksi</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {apiKeys.map((k) => (
+                  <tr key={k.id}>
+                    <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100">{k.name}</td>
+                    <td className="py-2.5 px-4 font-mono text-slate-600 dark:text-slate-400">{k.keyPrefix}</td>
+                    <td className="py-2.5 px-4 font-mono dark:text-slate-300">{k.rateLimitPerMin}/min</td>
+                    <td className="py-2.5 px-4 font-semibold dark:text-slate-200">{k.status.toUpperCase()}</td>
+                    <td className="py-2.5 px-4 text-right">
+                      {k.status === 'active' && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await revokeApiKeyDoc(k.id);
+                            await onRefresh();
+                            onNotify('info', 'API Token dicabut.');
+                          }}
+                          className="inline-flex items-center gap-1 text-red-700 dark:text-red-400 hover:underline cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Revoke</span>
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+          <div className="flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">Dokumentasi REST API v1</h3>
+          </div>
+          <pre className="bg-slate-900 text-slate-100 rounded-lg p-4 text-xs overflow-x-auto font-mono leading-relaxed">{`# 1. Buat Short Link via REST API
+curl -X POST ${origin}/api/v1/shorten \\
+  -H "Content-Type: application/json" \\
+  -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-api-secret: YOUR_API_SECRET" \\
+  -d '{"url": "https://websiteanda.com/artikel-terbaru", "alias": "promo1", "mode": "monetized"}'
+
+# 2. Ringkasan Saldo & Unit Iklan Publisher
+curl ${origin}/api/v1/publisher/summary \\
+  -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-api-secret: YOUR_API_SECRET"
+
+# 3. Laporan Ledger Transaksi & Statistik
+curl ${origin}/api/v1/reports/overview \\
+  -H "x-api-key: YOUR_API_KEY" \\
+  -H "x-api-secret: YOUR_API_SECRET"`}</pre>
+        </div>
+
+        {/* WordPress Shortcode / PHP Plugin Snippet */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-3">
+          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+            Snippet Plugin WordPress (Auto-Embed Ad Unit &amp; Shortcode)
+          </h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Tempelkan ke <code className="font-mono">functions.php</code> tema WordPress Anda untuk memanggil shortcode <code className="font-mono">[shortlinku_ad unit="adu_..." size="300x250"]</code>:
+          </p>
+          <pre className="bg-slate-900 text-slate-100 rounded-lg p-4 text-xs overflow-x-auto font-mono leading-relaxed">{`<?php
+function shortlinku_ad_shortcode($atts) {
+  $a = shortcode_atts(array('unit' => '', 'size' => 'responsive'), $atts);
+  return '<div class="shortlinku-ad" data-unit="' . esc_attr($a['unit']) . '" data-size="' . esc_attr($a['size']) . '"></div>'
+       . '<script async src="${origin}/sdk/adnetwork.js"></script>';
+}
+add_shortcode('shortlinku_ad', 'shortlinku_ad_shortcode');`}</pre>
+        </div>
+
+        {/* Webhook Delivery Monitor & Tester */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+          <div className="flex items-center gap-2">
+            <Webhook className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">Webhook Event Monitor &amp; Test Pengiriman</h3>
+          </div>
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!auth.currentUser || !testWebhookUrl.trim()) return;
+              setTestingWebhook(true);
+              try {
+                const idToken = await auth.currentUser.getIdToken();
+                const resp = await fetch('/api/publisher/webhooks/test', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${idToken}`,
+                  },
+                  body: JSON.stringify({ webhookUrl: testWebhookUrl.trim() }),
+                });
+                const data = await resp.json();
+                if (!resp.ok) throw new Error(data?.error || 'Gagal menguji webhook.');
+                await loadWebhooks();
+                onNotify(
+                  data?.log?.success ? 'success' : 'info',
+                  data?.log?.success
+                    ? `Webhook test terkirim (HTTP ${data.log.statusCode}, ${data.log.responseTimeMs}ms).`
+                    : `Webhook selesai dengan status HTTP ${data?.log?.statusCode || 0}.`
+                );
+              } catch (err: any) {
+                onNotify('error', err?.message || 'Gagal menguji webhook.');
+              } finally {
+                setTestingWebhook(false);
+              }
+            }}
+            className="flex flex-col sm:flex-row gap-2"
+          >
+            <input
+              type="url"
+              required
+              value={testWebhookUrl}
+              onChange={(e) => setTestWebhookUrl(e.target.value)}
+              placeholder="https://websiteanda.com/api/shortlinku-webhook"
+              className="flex-1 px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-mono bg-white dark:bg-slate-800 dark:text-slate-100"
+            />
+            <button
+              type="submit"
+              disabled={testingWebhook}
+              className="px-4 py-2 bg-slate-900 dark:bg-blue-700 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-60"
+            >
+              {testingWebhook ? 'Mengirim...' : 'Test Webhook'}
+            </button>
+          </form>
+
+          {webhookLogs.length === 0 ? (
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Belum ada log pengiriman webhook. Event akan dikirim otomatis setiap kali ada tayangan/klik tervalidasi pada website dengan URL webhook.
+            </p>
+          ) : (
+            <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                    <th className="py-2 px-3">Waktu</th>
+                    <th className="py-2 px-3">Event</th>
+                    <th className="py-2 px-3">Target</th>
+                    <th className="py-2 px-3 text-right">HTTP</th>
+                    <th className="py-2 px-3 text-right">Latensi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {webhookLogs.slice(0, 12).map((l) => (
+                    <tr key={l.id}>
+                      <td className="py-2 px-3 font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                        {new Date(l.createdAt).toLocaleString('id-ID')}
+                      </td>
+                      <td className="py-2 px-3 font-mono font-semibold text-slate-900 dark:text-white">{l.event}</td>
+                      <td className="py-2 px-3 font-mono text-slate-600 dark:text-slate-300 truncate max-w-[200px]">{l.targetUrl}</td>
+                      <td className={`py-2 px-3 text-right font-mono font-bold tabular-nums ${l.success ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-700 dark:text-red-400'}`}>
+                        {l.statusCode || 'ERR'}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums dark:text-slate-300">{l.responseTimeMs}ms</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // --- NOTIFICATIONS TAB ---
+  if (tab === 'notifications') {
+    return (
+      <div className="space-y-6 max-w-3xl">
+        <div>
+          <h2 className="text-xl font-bold text-slate-900 dark:text-white">Notifikasi &amp; Pengumuman</h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">Informasi pembayaran, kebijakan moderasi akun, pemeliharaan, dan pembaruan platform.</p>
+        </div>
+
+        <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-xl p-5 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-bold text-amber-950 dark:text-amber-200 uppercase tracking-wide">
+              Pemberitahuan Kebijakan Suspend &amp; Banned Akun
+            </p>
+            {(profile.violationCount || 0) > 0 && (
+              <span className="px-2 py-0.5 rounded bg-red-100 dark:bg-red-950 text-red-800 dark:text-red-300 text-[11px] font-mono font-bold">
+                Pelanggaran Tercatat: {profile.violationCount}x
+              </span>
+            )}
+          </div>
+          <ul className="text-xs text-amber-900 dark:text-amber-200/90 space-y-1 list-disc list-inside leading-relaxed">
+            <li>
+              <strong>Akun Suspend (7, 14, atau 30 Hari):</strong> Selama masa suspend berlangsung, pengguna <strong>tidak dapat masuk/login ke akun</strong> sebelum masa suspend berakhir. Akun akan otomatis aktif kembali setelah jangka waktu selesai.
+            </li>
+            <li>
+              <strong>Akun Banned Sementara &amp; Banned Permanen:</strong> Akun yang dibanned tidak dapat masuk ke sistem dan <strong>wajib menghubungi Admin</strong> ({platformSettings.contactEmail}) untuk verifikasi serta pengaktifan kembali.
+            </li>
+            <li>
+              <strong>Deteksi Otomatis:</strong> Sistem otomatis mencatat pelanggaran (bot traffic, klik palsu, domain phishing/malware terlarang) dan dapat menerapkan suspend atau banned secara otomatis sesuai batas pelanggaran aktif.
+            </li>
+          </ul>
+        </div>
+
+        <div className="space-y-3">
+          {notifications.length === 0 ? (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 text-sm text-slate-500 dark:text-slate-400">
+              Belum ada notifikasi baru.
+            </div>
+          ) : (
+            notifications.map((n) => (
+              <div key={n.id} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex items-start justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                    <Bell className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
+                    <span className="font-semibold text-slate-700 dark:text-slate-300 uppercase">{n.type}</span>
+                    <span>·</span>
+                    <span>{new Date(n.createdAt).toLocaleString('id-ID')}</span>
+                  </div>
+                  <p className="text-sm font-bold text-slate-900 dark:text-white">{n.title}</p>
+                  <p className="text-xs text-slate-600 dark:text-slate-300">{n.message}</p>
+                </div>
+                {!n.isRead && n.userId === profile.uid && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await updateDoc(doc(db, 'notifications', n.id), { isRead: true });
+                      await onRefresh();
+                    }}
+                    className="text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap cursor-pointer"
+                  >
+                    Tandai Dibaca
+                  </button>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // --- ACCOUNT SETTINGS TAB (3 TABS) ---
+  if (tab === 'settings') {
+    return (
+      <PublisherAccountSettingsTab
+        profile={profile}
+        privateInfo={privateInfo}
+        onRefresh={onRefresh}
+        onNotify={onNotify}
+        onLogoutAll={onLogoutAll}
+      />
+    );
+  }
+
+  // --- SUPPORT CENTER TAB ---
+  const handleCreateTicket = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTktBusy(true);
+    try {
+      await createSupportTicketDoc(profile.uid, {
+        subject: tktSubject.trim(),
+        category: tktCategory,
+        priority: tktPriority,
+        message: tktMessage.trim(),
+      });
+      setTktSubject('');
+      setTktMessage('');
+      await onRefresh();
+      onNotify('success', 'Tiket bantuan berhasil dikirim ke tim Admin.');
+    } catch (err: any) {
+      onNotify('error', err.message || 'Gagal membuat tiket.');
+    } finally {
+      setTktBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6 max-w-3xl">
+      <div>
+        <h2 className="text-xl font-bold text-slate-900 dark:text-white">Support Center &amp; Live Chat</h2>
+        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+          Kirim pertanyaan seputar ad unit, verifikasi website, pembayaran, atau berkomunikasi real-time dengan Admin.
+        </p>
+      </div>
+
+      <form onSubmit={handleCreateTicket} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Subjek</label>
+            <input
+              type="text"
+              required
+              value={tktSubject}
+              onChange={(e) => setTktSubject(e.target.value)}
+              placeholder="Contoh: Verifikasi domain DNS"
+              className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Kategori</label>
+            <select
+              value={tktCategory}
+              onChange={(e) => setTktCategory(e.target.value)}
+              className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
+            >
+              <option value="Teknis & Redirect">Teknis &amp; Redirect</option>
+              <option value="Verifikasi Website & Ad Unit">Verifikasi Website &amp; Ad Unit</option>
+              <option value="Pembayaran & Withdrawal">Pembayaran &amp; Withdrawal</option>
+              <option value="API & Webhook">API &amp; Webhook</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Prioritas</label>
+            <select
+              value={tktPriority}
+              onChange={(e) => setTktPriority(e.target.value as any)}
+              className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
+            >
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+              <option value="urgent">Urgent</option>
+            </select>
+          </div>
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Pesan</label>
+          <textarea
+            rows={3}
+            required
+            value={tktMessage}
+            onChange={(e) => setTktMessage(e.target.value)}
+            placeholder="Jelaskan detail kendala atau pertanyaan Anda..."
+            className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
+          />
+        </div>
+        <button
+          type="submit"
+          disabled={tktBusy}
+          className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-900 dark:bg-blue-700 hover:bg-slate-800 dark:hover:bg-blue-600 text-white text-xs font-semibold rounded-lg cursor-pointer"
+        >
+          <Send className="w-3.5 h-3.5" />
+          <span>{tktBusy ? 'Mengirim...' : 'Kirim Tiket'}</span>
+        </button>
+      </form>
+
+      <div className="space-y-4">
+        {tickets.map((t) => {
+          const hasAdminReply = Boolean(t.adminReply || t.lastChatRole === 'admin');
+          return (
+            <div
+              key={t.id}
+              className={`bg-white dark:bg-slate-900 border rounded-xl p-5 space-y-2.5 ${
+                hasAdminReply
+                  ? 'border-blue-300 dark:border-blue-800'
+                  : 'border-slate-200 dark:border-slate-800'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-sm font-bold text-slate-900 dark:text-white">{t.subject}</p>
+                  {hasAdminReply && (
+                    <span className="px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950/70 text-blue-800 dark:text-blue-300 text-[10px] font-semibold">
+                      Ada Balasan Admin
+                    </span>
+                  )}
+                </div>
+                <span className="text-xs font-mono font-semibold text-blue-700 dark:text-blue-400 uppercase">
+                  {t.status} · {(t.priority || 'medium').toUpperCase()}
+                </span>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-300 whitespace-pre-wrap">{t.message}</p>
+              {t.adminReply && (
+                <div className="mt-2 p-3 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 rounded-lg text-xs text-blue-950 dark:text-blue-100">
+                  <p className="font-bold mb-0.5">Balasan Resmi Admin:</p>
+                  <p className="whitespace-pre-wrap">{t.adminReply}</p>
+                </div>
+              )}
+              <SupportLiveChatPanel
+                ticket={t}
+                targetUserId={profile.uid}
+                onRefresh={onRefresh}
+                onTicketUpdated={onTicketUpdated}
+                onNotify={onNotify}
+              />
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}

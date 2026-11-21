@@ -1,0 +1,5707 @@
+import type { Express, Request, Response, NextFunction } from 'express';
+import type { Server as HttpServer } from 'http';
+import crypto from 'crypto';
+import { WebSocketServer, WebSocket } from 'ws';
+
+export interface ExtensionDeps {
+  app: Express;
+  httpServer: HttpServer;
+  platformStore: Record<string, any>;
+  scheduleSaveStore: () => void;
+  saveStoreNow?: () => void;
+  fsGetDoc: (col: string, id: string, bearer?: string) => Promise<Record<string, any> | null>;
+  fsCreateDoc: (col: string, id: string, data: Record<string, any>, bearer?: string) => Promise<boolean>;
+  fsUpdateDoc: (col: string, id: string, data: Record<string, any>, bearer?: string) => Promise<boolean>;
+  fsDeleteDoc?: (col: string, id: string, bearer?: string) => Promise<boolean>;
+  fsListCollection: (col: string, limit?: number, bearer?: string) => Promise<Record<string, any>[]>;
+  fsRunQuery: (col: string, field: string, op: string, val: any, bearer?: string, limit?: number) => Promise<Record<string, any>[]>;
+  verifyFirebaseTokenDetails: (idToken: string) => Promise<{ uid: string; email: string; emailVerified: boolean } | null>;
+  resolveAdminActor: (req: Request) => Promise<{
+    authorized: boolean;
+    actorRole: 'super_admin' | 'admin';
+    isSuperAdmin: boolean;
+    uid: string;
+    email: string;
+    username: string;
+  } | null>;
+  analyzeVisitor: (req: Request, linkId: string, overrideReferrer?: unknown) => {
+    ipHash: string;
+    country: string;
+    device: string;
+    browser: string;
+    os: string;
+    referrer: string;
+    isValid: boolean;
+    isBot: boolean;
+    fraudReason: string;
+  };
+  detectCountry: (req: Request) => string;
+  getClientIp: (req: Request) => string;
+  getLivePlatformSettings: () => Promise<Record<string, any>>;
+  computeEarnedAmount: (country: string, device: string, isValid: boolean, revSharePct?: number) => Promise<{ cpmRate: number; earnedAmount: number }>;
+  v1Auth: (req: Request, res: Response, next: NextFunction) => void;
+  isUrlSafe: (url: string, blocked?: string) => { safe: boolean; reason?: string };
+  generateSlug: (len?: number) => string;
+  verifyAdminToken?: (token: string | undefined) => { u?: string; username?: string; role: string; exp?: number } | null;
+}
+
+const DEFAULT_ADMIN_ROLES = [
+  {
+    role: 'super_admin',
+    label: 'Super Administrator',
+    description: 'Kendali penuh atas seluruh ekosistem, konfigurasi sistem, ledger keuangan, dan hak akses admin.',
+    permissions: ['*'],
+  },
+  {
+    role: 'finance_admin',
+    label: 'Finance Admin',
+    description: 'Mengelola payout publisher, top-up advertiser, kredit promo, refund saldo, dan rekonsiliasi ledger.',
+    permissions: ['finance.view', 'withdrawals.review', 'topups.review', 'refunds.review', 'promo.grant', 'reports.export'],
+  },
+  {
+    role: 'publisher_manager',
+    label: 'Publisher Manager',
+    description: 'Mengelola akun publisher, persetujuan website, unit iklan, serta peninjauan banding invalid traffic.',
+    permissions: ['publishers.manage', 'websites.review', 'ad_units.manage', 'appeals.review', 'kyc.review'],
+  },
+  {
+    role: 'advertiser_manager',
+    label: 'Advertiser Manager',
+    description: 'Mengelola akun pengiklan, saldo kampanye, batas deposit, dan paket premium advertiser.',
+    permissions: ['advertisers.manage', 'campaigns.view', 'topups.view', 'premium.manage'],
+  },
+  {
+    role: 'campaign_reviewer',
+    label: 'Campaign Reviewer',
+    description: 'Meninjau kepatuhan materi iklan, menyetujui/menolak kampanye, serta mengatur priority & quality score.',
+    permissions: ['campaigns.review', 'campaigns.priority', 'fraud.view'],
+  },
+  {
+    role: 'support_admin',
+    label: 'Support Admin',
+    description: 'Menangani tiket bantuan, live chat pengguna, catatan internal support, dan rating kepuasan (CSAT).',
+    permissions: ['tickets.manage', 'live_chat.reply', 'notifications.send'],
+  },
+  {
+    role: 'technical_admin',
+    label: 'Technical Admin',
+    description: 'Mengelola pengaturan SEO, API & Webhook logs, maintenance mode, dan kesehatan infrastruktur.',
+    permissions: ['settings.seo', 'api_logs.view', 'webhooks.monitor', 'maintenance.toggle'],
+  },
+  {
+    role: 'analyst',
+    label: 'Data Analyst',
+    description: 'Akses baca penuh untuk analitik trafik, kualitas klik, konversi kampanye, dan ekspor laporan.',
+    permissions: ['analytics.view', 'reports.export', 'fraud.view'],
+  },
+];
+
+const DEFAULT_PREMIUM_PLANS = [
+  {
+    id: 'plan_pub_pro',
+    targetRole: 'publisher',
+    name: 'Publisher Pro',
+    description: 'Tingkatkan bagi hasil pendapatan iklan +5% dan prioritas pencairan dana.',
+    priceUsd: 19,
+    durationDays: 30,
+    features: [
+      'Tambahan +5% Publisher Revenue Share',
+      'Prioritas Review Domain & Pencairan Dana',
+      'Statistik Live WebSocket & Ekspor XLSX/PDF',
+      'Webhook Event Delivery Real-Time',
+    ],
+    revenueShareBoostPct: 5,
+    adPriorityBoostPct: 0,
+    enabled: true,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  },
+  {
+    id: 'plan_adv_growth',
+    targetRole: 'advertiser',
+    name: 'Advertiser Growth',
+    description: 'Prioritas lelang Ad Exchange +20% dan akses optimasi konversi lanjutan.',
+    priceUsd: 29,
+    durationDays: 30,
+    features: [
+      'Boost Prioritas Lelang Ad Exchange +20%',
+      'Akses Penuh Multi-Device Creative & Pixel Logs',
+      'Notifikasi Saldo & Anggaran Real-Time',
+      'Dukungan Prioritas Live Support',
+    ],
+    revenueShareBoostPct: 0,
+    adPriorityBoostPct: 20,
+    enabled: true,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  },
+];
+
+function idGen(prefix: string) {
+  return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+}
+
+export function attachAdNetworkExtension(deps: ExtensionDeps) {
+  const {
+    app,
+    httpServer,
+    platformStore,
+    scheduleSaveStore,
+    saveStoreNow,
+    fsGetDoc,
+    fsCreateDoc,
+    fsUpdateDoc,
+    fsDeleteDoc,
+    fsListCollection,
+    fsRunQuery,
+    verifyFirebaseTokenDetails,
+    resolveAdminActor,
+    analyzeVisitor,
+    detectCountry,
+    getClientIp,
+    getLivePlatformSettings,
+    computeEarnedAmount,
+    v1Auth,
+    isUrlSafe,
+    generateSlug,
+    verifyAdminToken,
+  } = deps;
+
+  // Ensure extended persistent collections exist cleanly in mirror store
+  if (!platformStore.publisherAdUnits) platformStore.publisherAdUnits = {};
+  if (!Array.isArray(platformStore.walletTransactions)) platformStore.walletTransactions = [];
+  if (!Array.isArray(platformStore.fraudAlerts)) platformStore.fraudAlerts = [];
+  if (!Array.isArray(platformStore.trafficAppeals)) platformStore.trafficAppeals = [];
+  if (!platformStore.premiumPlans || Object.keys(platformStore.premiumPlans).length === 0) {
+    platformStore.premiumPlans = {};
+    for (const p of DEFAULT_PREMIUM_PLANS) {
+      platformStore.premiumPlans[p.id] = p;
+    }
+  }
+  if (!Array.isArray(platformStore.premiumSubscriptions)) platformStore.premiumSubscriptions = [];
+  if (!platformStore.adminRoles || Object.keys(platformStore.adminRoles).length === 0) {
+    platformStore.adminRoles = {};
+    const now = new Date().toISOString();
+    for (const r of DEFAULT_ADMIN_ROLES) {
+      platformStore.adminRoles[r.role] = { ...r, updatedAt: now };
+    }
+  }
+  if (!Array.isArray(platformStore.webhookLogs)) platformStore.webhookLogs = [];
+  if (!platformStore.liveChatMessages) platformStore.liveChatMessages = {};
+  if (!platformStore.loginHistory) platformStore.loginHistory = {};
+  if (!Array.isArray(platformStore.contactMessages)) platformStore.contactMessages = [];
+  if (!Array.isArray(platformStore.sdkRequestLogs)) platformStore.sdkRequestLogs = [];
+  if (!Array.isArray(platformStore.sdkErrorLogs)) platformStore.sdkErrorLogs = [];
+  if (!Array.isArray(platformStore.sdkDiagnosticPings)) platformStore.sdkDiagnosticPings = [];
+  if (!Array.isArray(platformStore.processedPublicAdEventIds)) platformStore.processedPublicAdEventIds = [];
+  if (!platformStore.blacklistedIps) platformStore.blacklistedIps = {};
+  if (!platformStore.adReports) platformStore.adReports = {};
+  if (!platformStore.blockedAds) platformStore.blockedAds = {};
+  if (!platformStore.publicAdvertisers) platformStore.publicAdvertisers = {};
+  if (!platformStore.advertiserWebhooks) platformStore.advertiserWebhooks = {};
+  if (!Array.isArray(platformStore.monetizedAdEvents)) platformStore.monetizedAdEvents = [];
+
+  async function resolveAdvertiserInfo(advertiserIdRaw?: string) {
+    const advId = String(advertiserIdRaw || '').trim();
+    if (!advId) {
+      return {
+        advertiserId: 'shortlinku',
+        advertiserName: 'Pengiklan Shortlinku',
+        advertiserUsername: 'shortlinku_adv',
+        advertiserCountry: 'Indonesia',
+        advertiserVerified: false,
+      };
+    }
+    platformStore.publicAdvertisers = platformStore.publicAdvertisers || {};
+    const pubMem = platformStore.publicAdvertisers[advId];
+    const memUser = platformStore.users?.[advId];
+    const pubFs = pubMem || (await fsGetDoc('public_advertisers', advId).catch(() => null));
+    if (pubFs?.advertiserId) platformStore.publicAdvertisers[advId] = pubFs;
+
+    let verified = Boolean(
+      memUser?.identityVerified ||
+        memUser?.identityVerificationStatus === 'approved' ||
+        pubFs?.identityVerified
+    );
+    if (!verified && !pubFs) {
+      const kycs = await fsRunQuery('identity_verifications', 'userId', 'EQUAL', advId, undefined, 5).catch(() => []);
+      if (kycs.some((k: any) => k?.status === 'approved')) verified = true;
+    }
+
+    const displayName = String(
+      pubFs?.displayName ||
+        memUser?.fullName ||
+        memUser?.username ||
+        (advId === 'superadmin_uid_001' ? 'Shortlinku Official' : 'Pengiklan Shortlinku')
+    ).trim();
+    const username = String(
+      pubFs?.username ||
+        memUser?.username ||
+        (advId === 'superadmin_uid_001' ? 'shortlinku' : advId.slice(0, 12))
+    ).trim();
+    const country = String(pubFs?.country || memUser?.country || memUser?.taxCountry || 'Indonesia').trim() || 'Indonesia';
+
+    return {
+      advertiserId: advId,
+      advertiserName: displayName,
+      advertiserUsername: username,
+      advertiserCountry: country,
+      advertiserVerified: verified,
+    };
+  }
+
+  async function buildAdDisclosure(ad: Record<string, any>) {
+    const advInfo = await resolveAdvertiserInfo(ad.advertiserId);
+    const countries = Array.isArray(ad.geoTargetCountries) ? ad.geoTargetCountries.map(String) : [];
+    const categories = Array.isArray(ad.targetCategories) ? ad.targetCategories.map(String) : [];
+    const devices = Array.isArray(ad.targetDevices) ? ad.targetDevices.map(String) : [];
+    const osList = Array.isArray(ad.targetOS) ? ad.targetOS.map(String) : [];
+    const browsers = Array.isArray(ad.targetBrowsers) ? ad.targetBrowsers.map(String) : [];
+    const langs = Array.isArray(ad.targetLanguages) ? ad.targetLanguages.map(String) : [];
+    const segments = Array.isArray(ad.audienceSegments) ? ad.audienceSegments.map(String) : [];
+
+    const reasonsSummary: string[] = [];
+    if (categories.length > 0) {
+      reasonsSummary.push(`Kategori situs atau konten yang sedang Anda lihat (${categories.join(', ')}).`);
+    } else {
+      reasonsSummary.push('Informasi dan topik di situs atau tautan yang sedang Anda lihat.');
+    }
+    if (ad.geoTargetingMode === 'include' && countries.length > 0) {
+      reasonsSummary.push(`Penargetan wilayah/negara aktif pada jaringan Shortlinku (${countries.join(', ')}).`);
+    } else if (ad.geoTargetingMode === 'exclude' && countries.length > 0) {
+      reasonsSummary.push(`Penayangan wilayah umum di luar negara yang dikecualikan (${countries.join(', ')}).`);
+    } else {
+      reasonsSummary.push('Informasi wilayah umum berdasarkan Akun Shortlinku Advertiser atau lokasi akses.');
+    }
+    if (segments.length > 0) {
+      reasonsSummary.push(`Perkiraan Shortlinku Advertiser terkait minat Anda (${segments.join(', ')}).`);
+    } else {
+      reasonsSummary.push('Perkiraan Shortlinku Advertiser terkait minat dan kompatibilitas perangkat Anda.');
+    }
+    if (devices.length > 0 || osList.length > 0 || browsers.length > 0) {
+      const parts = [
+        devices.length ? `Perangkat: ${devices.join(', ')}` : '',
+        osList.length ? `OS: ${osList.join(', ')}` : '',
+        browsers.length ? `Browser: ${browsers.join(', ')}` : '',
+      ].filter(Boolean);
+      if (parts.length > 0) reasonsSummary.push(`Kecocokan teknis penayangan (${parts.join(' · ')}).`);
+    }
+
+    return {
+      campaignId: String(ad.id || ''),
+      campaignName: String(ad.name || ad.title || ''),
+      title: String(ad.title || ad.name || 'Iklan Shortlinku'),
+      description: String(ad.description || ''),
+      callToAction: String(ad.callToAction || 'Pelajari Selengkapnya'),
+      imageUrl: String(ad.imageUrl || ''),
+      destinationUrl: String(ad.destinationUrl || ''),
+      adType: String(ad.adType || 'banner'),
+      adStatus: String(ad.status || 'active'),
+      ...advInfo,
+      targeting: {
+        geoTargetingMode: String(ad.geoTargetingMode || 'all'),
+        geoTargetCountries: countries,
+        targetCategories: categories,
+        targetDevices: devices,
+        targetOS: osList,
+        targetBrowsers: browsers,
+        targetLanguages: langs,
+        audienceSegments: segments,
+        pricingModel: String(ad.pricingModel || 'cpm'),
+      },
+      reasonsSummary,
+    };
+  }
+
+  const freqCapTracker = new Map<string, number[]>();
+  const unitRecentImpressions = new Map<string, number[]>();
+  const unitLastError = new Map<string, { code: string; message: string; at: string }>();
+  const wsClients = new Map<WebSocket, { channel: string; uid?: string; isAdmin?: boolean }>();
+
+  function getPublicOrigin(req: Request): string {
+    const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0]?.trim();
+    const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000').split(',')[0].trim();
+    const isLocal = /^(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?$/i.test(host);
+    const proto = fwdProto || (isLocal ? req.protocol || 'http' : 'https');
+    return `${proto}://${host}`;
+  }
+
+  function normalizeHostname(raw?: string): string {
+    if (!raw) return '';
+    const trimmed = String(raw).trim();
+    const low = trimmed.toLowerCase();
+    if (!trimmed || low === 'null' || low === 'undefined' || low === 'about:blank' || low === 'srcdoc') {
+      return '';
+    }
+    try {
+      const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+      const host = new URL(withProto).hostname.toLowerCase().replace(/^www\./, '');
+      if (!host || host === 'null' || host === 'undefined') return '';
+      return host;
+    } catch {
+      const cleaned = low
+        .replace(/^https?:\/\//, '')
+        .split('/')[0]
+        .split('?')[0]
+        .split(':')[0]
+        .replace(/^www\./, '');
+      return cleaned === 'null' || cleaned === 'undefined' ? '' : cleaned;
+    }
+  }
+
+  function domainsMatchForServing(visitorHost: string, registeredDomain: string): boolean {
+    if (!visitorHost || !registeredDomain) return true;
+    if (visitorHost === registeredDomain || visitorHost.endsWith(`.${registeredDomain}`)) {
+      return true;
+    }
+    // Blogger ccTLD auto-redirect & Blogger theme preview support (e.g. *.blogspot.co.id, *.blogger.com)
+    const regBlogger = registeredDomain.match(/^([a-z0-9-]+)\.blogspot\.[a-z.]+$/i);
+    if (regBlogger) {
+      const blogSub = regBlogger[1].toLowerCase();
+      if (
+        visitorHost.startsWith(`${blogSub}.blogspot.`) ||
+        visitorHost === 'blogger.com' ||
+        visitorHost.endsWith('.blogger.com')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function parseBodySafe(req: Request): Record<string, any> {
+    if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+      return req.body;
+    }
+    if (typeof req.body === 'string' && req.body.trim()) {
+      try {
+        const parsed = JSON.parse(req.body);
+        if (parsed && typeof parsed === 'object') return parsed;
+      } catch {
+        return {};
+      }
+    }
+    return {};
+  }
+
+  async function resolveAdUnitForServing(unitId: string): Promise<Record<string, any> | null> {
+    if (!unitId) return null;
+    const mem = platformStore.publisherAdUnits?.[unitId];
+    if (mem) return mem;
+
+    const pubUnit = await fsGetDoc('public_ad_units', unitId).catch(() => null);
+    if (pubUnit) {
+      const hydrated = {
+        ...pubUnit,
+        id: String(pubUnit.unitId || unitId),
+        impressions: Number(pubUnit.impressions || 0),
+        validImpressions: Number(pubUnit.validImpressions || 0),
+        clicks: Number(pubUnit.clicks || 0),
+        earningsUsd: Number(pubUnit.earningsUsd || 0),
+      };
+      platformStore.publisherAdUnits[unitId] = hydrated;
+      return hydrated;
+    }
+
+    const privUnit = await fsGetDoc('publisher_ad_units', unitId).catch(() => null);
+    if (privUnit) {
+      const hydrated = { ...privUnit, id: String(privUnit.id || unitId) };
+      platformStore.publisherAdUnits[unitId] = hydrated;
+      return hydrated;
+    }
+    return null;
+  }
+
+  function applySdkCors(res: Response) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Shortlinku-Debug');
+    res.setHeader('Access-Control-Max-Age', '86400');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  }
+
+  function recordUnitHeartbeat(unitId: string, atMs = Date.now()) {
+    const now = Date.now();
+    const cutoff = now - 60_000;
+    if (atMs < cutoff) return;
+    const prev = (unitRecentImpressions.get(unitId) || []).filter((ts) => ts >= cutoff);
+    if (!prev.includes(atMs)) {
+      prev.push(atMs);
+      prev.sort((a, b) => a - b);
+    }
+    unitRecentImpressions.set(unitId, prev);
+  }
+
+  function getUnitLiveStatus(unitId: string) {
+    const cutoff = Date.now() - 60_000;
+    const hits = (unitRecentImpressions.get(unitId) || []).filter((ts) => ts >= cutoff);
+    unitRecentImpressions.set(unitId, hits);
+    const err = unitLastError.get(unitId) || null;
+    return {
+      unitId,
+      activeLast60s: hits.length > 0,
+      impressionsLast60s: hits.length,
+      lastImpressionAt: hits.length > 0 ? new Date(hits[hits.length - 1]).toISOString() : null,
+      lastError: err,
+    };
+  }
+
+  function recordSdkRequestHealth(entry: {
+    status: 'success' | 'failed';
+    eventType: 'serve' | 'impression' | 'click' | 'ping';
+    unitId: string;
+    campaignId?: string;
+    websiteDomain?: string;
+    origin?: string;
+    reason?: string;
+    message?: string;
+    country?: string;
+    device?: string;
+    userId?: string;
+    advertiserId?: string;
+  }) {
+    const now = new Date().toISOString();
+    const reqLog = {
+      id: idGen('sdkreq'),
+      ...entry,
+      createdAt: now,
+    };
+    platformStore.sdkRequestLogs.unshift(reqLog);
+    if (platformStore.sdkRequestLogs.length > 400) {
+      platformStore.sdkRequestLogs.length = 400;
+    }
+
+    if (entry.status === 'failed') {
+      const errItem = {
+        id: idGen('sdkerr'),
+        code: entry.reason || 'unknown_error',
+        message: entry.message || entry.reason || 'SDK ad delivery failure',
+        unitId: entry.unitId,
+        websiteDomain: entry.websiteDomain || '',
+        origin: entry.origin || '',
+        userId: entry.userId || '',
+        advertiserId: entry.advertiserId || '',
+        createdAt: now,
+      };
+      platformStore.sdkErrorLogs.unshift(errItem);
+      if (platformStore.sdkErrorLogs.length > 200) {
+        platformStore.sdkErrorLogs.length = 200;
+      }
+      if (entry.unitId) {
+        unitLastError.set(entry.unitId, {
+          code: errItem.code,
+          message: errItem.message,
+          at: now,
+        });
+      }
+    }
+
+    scheduleSaveStore();
+    broadcastRealtime('admin', 'ad:request_health', reqLog);
+    if (entry.userId) {
+      broadcastRealtime(`user:${entry.userId}`, 'ad:unit_status', getUnitLiveStatus(entry.unitId));
+    }
+  }
+
+  // --- 1. WebSocket Real-Time Engine (/ws) ---
+  const wss = new WebSocketServer({ noServer: true });
+
+  httpServer.on('upgrade', async (request, socket, head) => {
+    try {
+      const reqUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+      if (reqUrl.pathname !== '/ws') return;
+
+      const channel = reqUrl.searchParams.get('channel') || 'public';
+      const token = reqUrl.searchParams.get('token') || '';
+      const adminToken = reqUrl.searchParams.get('adminToken') || '';
+      let uid: string | undefined;
+      let isAdmin = false;
+
+      if (adminToken && verifyAdminToken) {
+        const parsed = verifyAdminToken(adminToken);
+        if (parsed?.username || parsed?.u) {
+          isAdmin = true;
+          uid = 'admin_panel';
+        }
+      }
+
+      if (token) {
+        const userDetails = await verifyFirebaseTokenDetails(token).catch(() => null);
+        if (userDetails?.uid) {
+          uid = userDetails.uid;
+          let userDoc = platformStore.users?.[uid];
+          if (!userDoc) {
+            userDoc = await fsGetDoc('users', uid, token).catch(() => null);
+            if (userDoc) {
+              platformStore.users = platformStore.users || {};
+              platformStore.users[uid] = { ...userDoc, uid };
+            }
+          }
+          const adminDoc = !userDoc || (userDoc.role !== 'admin' && userDoc.role !== 'super_admin')
+            ? await fsGetDoc('admins', uid, token).catch(() => null)
+            : null;
+          if (
+            String(userDetails.email || '').toLowerCase() === 'nadiafebriana310@gmail.com' ||
+            userDoc?.role === 'admin' ||
+            userDoc?.role === 'super_admin' ||
+            adminDoc?.role === 'admin' ||
+            adminDoc?.role === 'super_admin'
+          ) {
+            isAdmin = true;
+          }
+        }
+      }
+
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wsClients.set(ws, { channel, uid, isAdmin });
+        ws.send(JSON.stringify({ type: 'ws:connected', data: { channel, uid: uid || null, isAdmin }, ts: new Date().toISOString() }));
+        ws.on('close', () => {
+          wsClients.delete(ws);
+        });
+        ws.on('error', () => {
+          wsClients.delete(ws);
+        });
+      });
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  function broadcastRealtime(target: 'all' | 'admin' | `user:${string}`, type: string, data: any) {
+    const payload = JSON.stringify({ type, data, ts: new Date().toISOString() });
+    for (const [ws, meta] of wsClients.entries()) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      if (target === 'all') {
+        ws.send(payload);
+      } else if (target === 'admin' && meta.isAdmin) {
+        ws.send(payload);
+      } else if (target.startsWith('user:') && meta.uid === target.slice(5)) {
+        ws.send(payload);
+      }
+    }
+  }
+
+  // --- Helper: Authenticated User Extractor ---
+  async function requireVerifiedUser(req: Request, res: Response) {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!idToken) {
+      res.status(401).json({ error: 'Token otentikasi diperlukan.' });
+      return null;
+    }
+    const details = await verifyFirebaseTokenDetails(idToken);
+    if (!details?.uid) {
+      res.status(401).json({ error: 'Sesi login tidak valid atau kedaluwarsa.' });
+      return null;
+    }
+    return { ...details, idToken };
+  }
+
+  function appendLedger(entry: Record<string, any>) {
+    const item = {
+      id: idGen('tx'),
+      createdAt: new Date().toISOString(),
+      status: 'completed',
+      platformFeeUsd: 0,
+      ...entry,
+    };
+    platformStore.walletTransactions.unshift(item);
+    if (platformStore.walletTransactions.length > 5000) {
+      platformStore.walletTransactions.length = 5000;
+    }
+    scheduleSaveStore();
+    return item;
+  }
+
+  async function dispatchWebsiteWebhook(
+    userId: string,
+    webhookUrl: string | undefined,
+    event: string,
+    payload: Record<string, any>
+  ) {
+    if (!webhookUrl || !/^https?:\/\//i.test(webhookUrl)) return;
+    const started = Date.now();
+    let statusCode = 0;
+    let success = false;
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 3500);
+      const resp = await fetch(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Shortlinku-Event': event },
+        body: JSON.stringify({ event, timestamp: new Date().toISOString(), data: payload }),
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
+      statusCode = resp.status;
+      success = resp.ok;
+    } catch {
+      statusCode = 0;
+      success = false;
+    }
+    const logItem = {
+      id: idGen('wh'),
+      userId,
+      event,
+      targetUrl: webhookUrl,
+      statusCode,
+      success,
+      responseTimeMs: Date.now() - started,
+      payloadPreview: JSON.stringify(payload).slice(0, 260),
+      createdAt: new Date().toISOString(),
+    };
+    platformStore.webhookLogs.unshift(logItem);
+    if (platformStore.webhookLogs.length > 1000) {
+      platformStore.webhookLogs.length = 1000;
+    }
+    scheduleSaveStore();
+  }
+
+  // --- Helper: Ad Exchange Weighted Campaign Matching ---
+  async function matchAdCampaignForRequest(params: {
+    req: Request;
+    unit?: Record<string, any> | null;
+    website?: Record<string, any> | null;
+    country: string;
+    device: string;
+    os: string;
+    browser: string;
+    ipHash: string;
+    frequencyCapPerHour: number;
+    excludeCampaignIds?: Set<string>;
+  }) {
+    const merged = new Map<string, Record<string, any>>();
+    const [fsQueried, fsAll] = await Promise.all([
+      fsRunQuery('ad_campaigns', 'status', 'EQUAL', 'active', undefined, 100).catch(() => []),
+      fsListCollection('ad_campaigns', 100).catch(() => []),
+    ]);
+    for (const ad of [...fsQueried, ...fsAll]) {
+      if (ad?.id && ad.status === 'active') {
+        merged.set(String(ad.id), ad);
+        platformStore.campaigns[String(ad.id)] = { ...(platformStore.campaigns[String(ad.id)] || {}), ...ad };
+      }
+    }
+    for (const ad of Object.values(platformStore.campaigns || {})) {
+      if (ad && (ad as any).id && (ad as any).status === 'active') {
+        merged.set(String((ad as any).id), ad as Record<string, any>);
+      }
+    }
+
+    const nowMs = Date.now();
+    const hourWindowAgo = nowMs - 3600 * 1000;
+    const acceptLang = String(params.req.headers['accept-language'] || 'en').slice(0, 5).toLowerCase();
+    const siteCategory = String(params.website?.category || params.unit?.category || '').trim().toLowerCase();
+
+    const scored: Array<{ campaign: Record<string, any>; score: number }> = [];
+    const eligibleBeforeFreqCap: Array<{ campaign: Record<string, any>; score: number }> = [];
+
+    for (const ad of merged.values()) {
+      if (params.excludeCampaignIds && params.excludeCampaignIds.has(String(ad.id))) continue;
+      const totalBudget = Number(ad.totalBudget || 0);
+      const spentBudget = Number(ad.spentBudget || 0);
+      if (totalBudget > 0 && spentBudget >= totalBudget) continue;
+
+      // Schedule date check
+      if (ad.startDate) {
+        const startMs = new Date(String(ad.startDate).trim()).getTime();
+        if (Number.isFinite(startMs) && startMs > nowMs) continue;
+      }
+      if (ad.endDate) {
+        const endStr = String(ad.endDate).trim();
+        const endMs = endStr.includes('T')
+          ? new Date(endStr).getTime()
+          : new Date(`${endStr}T23:59:59Z`).getTime();
+        if (Number.isFinite(endMs) && endMs < nowMs) continue;
+      }
+
+      // Geo targeting
+      const geoMode = String(ad.geoTargetingMode || 'all');
+      const geoList: string[] = Array.isArray(ad.geoTargetCountries)
+        ? ad.geoTargetCountries.map((c: string) => String(c).trim().toLowerCase())
+        : [];
+      if (geoMode !== 'all' && geoList.length > 0) {
+        const cLow = params.country.toLowerCase();
+        const inList = geoList.some((g) => g === cLow || g.includes(cLow));
+        if (geoMode === 'include' && !inList) continue;
+        if (geoMode === 'exclude' && inList) continue;
+      }
+
+      // Device targeting
+      if (Array.isArray(ad.targetDevices) && ad.targetDevices.length > 0) {
+        const devs = ad.targetDevices.map((d: string) => String(d).toLowerCase());
+        if (!devs.includes(params.device.toLowerCase())) continue;
+      }
+
+      // OS targeting
+      if (Array.isArray(ad.targetOS) && ad.targetOS.length > 0) {
+        const oss = ad.targetOS.map((o: string) => String(o).toLowerCase());
+        if (!oss.some((o) => params.os.toLowerCase().includes(o))) continue;
+      }
+
+      // Browser targeting
+      if (Array.isArray(ad.targetBrowsers) && ad.targetBrowsers.length > 0) {
+        const brs = ad.targetBrowsers.map((b: string) => String(b).toLowerCase());
+        if (!brs.some((b) => params.browser.toLowerCase().includes(b))) continue;
+      }
+
+      // Language targeting
+      if (Array.isArray(ad.targetLanguages) && ad.targetLanguages.length > 0) {
+        const langs = ad.targetLanguages.map((l: string) => String(l).toLowerCase());
+        if (!langs.some((l) => acceptLang.startsWith(l))) continue;
+      }
+
+      // Website category targeting
+      if (siteCategory && Array.isArray(ad.targetCategories) && ad.targetCategories.length > 0) {
+        const cats = ad.targetCategories.map((c: string) => String(c).toLowerCase());
+        if (!cats.some((c) => siteCategory.includes(c) || c.includes(siteCategory))) continue;
+      }
+
+      // Banner size preference boost & format alignment
+      let sizeWeight = 1;
+      if (params.unit?.size && ad.bannerSize) {
+        if (ad.bannerSize === params.unit.size || ad.bannerSize === 'responsive' || params.unit.size === 'responsive') {
+          sizeWeight = 1.4;
+        }
+      }
+      const unitFmt = String(params.unit?.format || '').toLowerCase();
+      const adFmt = String(ad.adType || '').toLowerCase();
+      let formatWeight = 1;
+      if (unitFmt === 'video') {
+        if (adFmt === 'video' && ad.videoUrl) formatWeight = 4.0;
+        else if (ad.videoUrl) formatWeight = 2.4;
+        else formatWeight = 0.5;
+      } else if (unitFmt === 'interstitial') {
+        if (adFmt === 'interstitial' || adFmt === 'popup') formatWeight = 3.2;
+      } else if (unitFmt === 'native') {
+        if (adFmt === 'native') formatWeight = 3.0;
+      } else if (unitFmt === 'display_banner' || unitFmt === 'responsive_banner') {
+        if (adFmt === 'banner' || adFmt === 'display' || adFmt === 'image') formatWeight = 1.8;
+      }
+
+      // Advertiser premium priority boost
+      const advUser = platformStore.users?.[String(ad.advertiserId)] || {};
+      const advHasPremium = advUser.premiumExpiresAt && new Date(advUser.premiumExpiresAt).getTime() > nowMs;
+      const premiumMultiplier = advHasPremium ? 1.2 : 1.0;
+
+      const bidRate = Math.max(0.01, Number(ad.bidRate || 1));
+      const qualityScore = Math.max(0.3, Math.min(2, Number(ad.qualityScore || 100) / 100));
+      const priorityWeight = Math.max(0.5, Number(ad.priorityWeight || 1));
+      const bidAdj = 1 + Number(ad.bidAdjustmentPct || 0) / 100;
+
+      const score = bidRate * qualityScore * priorityWeight * bidAdj * sizeWeight * formatWeight * premiumMultiplier;
+      eligibleBeforeFreqCap.push({ campaign: ad, score });
+
+      // Frequency capping (backfilled from eligibleBeforeFreqCap if no other campaign matches)
+      const capKey = `${params.ipHash}:${ad.id}`;
+      const hits = (freqCapTracker.get(capKey) || []).filter((ts) => ts > hourWindowAgo);
+      if (params.frequencyCapPerHour > 0 && hits.length >= params.frequencyCapPerHour) {
+        continue;
+      }
+
+      scored.push({ campaign: ad, score });
+    }
+
+    const pool = scored.length > 0 ? scored : eligibleBeforeFreqCap;
+    if (pool.length === 0) return null;
+    pool.sort((a, b) => b.score - a.score);
+    const chosen = pool[0].campaign;
+
+    // Record frequency cap hit
+    const capKey = `${params.ipHash}:${chosen.id}`;
+    const existingHits = (freqCapTracker.get(capKey) || []).filter((ts) => ts > hourWindowAgo);
+    existingHits.push(nowMs);
+    freqCapTracker.set(capKey, existingHits);
+
+    return chosen;
+  }
+
+  // --- 2. Embeddable Ad Network SDK & Serving Endpoints (Full Cross-Origin CORS) ---
+  app.use(['/sdk', '/ads.js', '/api/ad-unit', '/api/public/ad-report'], (req: Request, res: Response, next: NextFunction) => {
+    applySdkCors(res);
+    if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
+    return next();
+  });
+
+  function serveAdSdkScript(req: Request, res: Response) {
+    const host = getPublicOrigin(req);
+    const forceDebug = String(req.query.debug || '') === '1';
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=60');
+    applySdkCors(res);
+    res.send(`(function(){
+  var origin = ${JSON.stringify(host)};
+  try {
+    var cs = document.currentScript;
+    if (!cs) {
+      var scripts = document.getElementsByTagName('script');
+      for (var i = scripts.length - 1; i >= 0; i--) {
+        if (scripts[i].src && (scripts[i].src.indexOf('/sdk/adnetwork.js') !== -1 || scripts[i].src.indexOf('/ads.js') !== -1)) { cs = scripts[i]; break; }
+      }
+    }
+    if (cs && cs.src) {
+      var parsedOrigin = new URL(cs.src).origin;
+      if (parsedOrigin && parsedOrigin !== 'null') origin = parsedOrigin;
+    }
+  } catch(_) {}
+
+  var globalDebug = ${forceDebug ? 'true' : 'false'};
+  var sdkVersion = '3.0.0';
+  var hooks = window.__shortlinkuSdkHooks || {};
+  var logs = [];
+  var BLOCK_STORAGE_KEY = 'shortlinku_blocked_ads_v1';
+  var COOLDOWN_KEY = 'shortlinku_ad_last_fs_ts_v1';
+  var SESSION_CAP_KEY = 'shortlinku_ad_session_caps_v1';
+  var HELP_AD_URL = origin + '/help';
+  var ABOUT_ADS_URL = 'https://optout.aboutads.info/';
+  var STOP_REASONS = [
+    'Iklan tidak pantas',
+    'Saya tidak tertarik dengan aplikasi ini',
+    'Saya sudah terlalu sering melihat iklan ini'
+  ];
+  var REPORT_REASONS = [
+    'Iklan tidak pantas',
+    'Konten menyesatkan',
+    'Penipuan atau scam',
+    'Malware atau situs berbahaya',
+    'Konten dewasa',
+    'Iklan mengganggu',
+    'Alasan lainnya'
+  ];
+
+  function escHtml(str) {
+    return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function formatSec(sec) {
+    var s = Math.max(0, Math.floor(Number(sec) || 0));
+    var m = Math.floor(s / 60);
+    var r = s % 60;
+    return (m < 10 ? '0' : '') + m + ':' + (r < 10 ? '0' : '') + r;
+  }
+
+  function getLocalBlockedIds() {
+    try {
+      var raw = window.localStorage.getItem(BLOCK_STORAGE_KEY);
+      if (!raw) return [];
+      var parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter(Boolean) : [];
+    } catch(_) { return []; }
+  }
+
+  function addLocalBlockedId(cid) {
+    try {
+      if (!cid) return;
+      var cur = getLocalBlockedIds();
+      if (cur.indexOf(cid) === -1) cur.push(cid);
+      window.localStorage.setItem(BLOCK_STORAGE_KEY, JSON.stringify(cur));
+    } catch(_) {}
+  }
+
+  function getSessionCaps() {
+    try {
+      var raw = window.sessionStorage.getItem(SESSION_CAP_KEY);
+      var parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch(_) { return {}; }
+  }
+
+  function bumpSessionCap(fmtKey) {
+    try {
+      var caps = getSessionCaps();
+      caps.totalFullscreen = Number(caps.totalFullscreen || 0) + 1;
+      caps[fmtKey] = Number(caps[fmtKey] || 0) + 1;
+      window.sessionStorage.setItem(SESSION_CAP_KEY, JSON.stringify(caps));
+      window.localStorage.setItem(COOLDOWN_KEY, String(Date.now()));
+    } catch(_) {}
+  }
+
+  function canShowFullscreen(fmtKey, settings, isTest) {
+    if (isTest) return true;
+    try {
+      var cooldownSec = Number(settings && settings.adCooldownSeconds || 0);
+      if (cooldownSec > 0) {
+        var lastTs = Number(window.localStorage.getItem(COOLDOWN_KEY) || 0);
+        if (lastTs && Date.now() - lastTs < cooldownSec * 1000) return false;
+      }
+      var caps = getSessionCaps();
+      var maxFs = Number(settings && settings.maxFullscreenPerSession || 0);
+      if (maxFs > 0 && Number(caps.totalFullscreen || 0) >= maxFs) return false;
+      var fmtCap = 0;
+      if (fmtKey === 'video') fmtCap = Number(settings && settings.videoFreqCapPerSession || 1);
+      else if (fmtKey === 'interstitial') fmtCap = Number(settings && settings.interstitialFreqCapPerSession || 1);
+      else if (fmtKey === 'native') fmtCap = Number(settings && settings.nativeFreqCapPerSession || 2);
+      if (fmtCap > 0 && Number(caps[fmtKey] || 0) >= fmtCap) return false;
+    } catch(_) {}
+    return true;
+  }
+
+  function safePageOrigin() {
+    try {
+      var o = window.location.origin;
+      if (o && o !== 'null' && o !== 'undefined') return o;
+      if (window.location.href && /^https?:/i.test(window.location.href)) {
+        return new URL(window.location.href).origin;
+      }
+    } catch(_) {}
+    return '';
+  }
+
+  function recordStep(debugOn, phase, detail) {
+    var entry = { phase: phase, detail: detail || '', ts: new Date().toISOString() };
+    logs.push(entry);
+    if (logs.length > 100) logs.shift();
+    if (debugOn || globalDebug) {
+      try { console.info('[Shortlinku AdSDK v' + sdkVersion + '] ' + phase, detail || ''); } catch(_) {}
+    }
+    if (typeof hooks.onStep === 'function') {
+      try { hooks.onStep(entry); } catch(_) {}
+    }
+  }
+
+  function sendSdkError(unitId, code, message) {
+    try {
+      fetch(origin + '/api/ad-unit/sdk-log', {
+        method: 'POST',
+        mode: 'cors',
+        keepalive: true,
+        headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+        body: JSON.stringify({
+          unitId: unitId || '',
+          code: code,
+          message: message,
+          origin: safePageOrigin(),
+          pageUrl: window.location.href
+        })
+      }).catch(function(){});
+    } catch(_) {}
+  }
+
+  function sendAdEvent(unitId, campaignId, eventType, durationSec) {
+    try {
+      if (!unitId || !campaignId || !eventType) return;
+      fetch(origin + '/api/ad-unit/event', {
+        method: 'POST',
+        mode: 'cors',
+        keepalive: true,
+        headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+        body: JSON.stringify({
+          unitId: unitId,
+          campaignId: campaignId,
+          eventType: eventType,
+          durationSec: Number(durationSec || 0),
+          pageUrl: window.location.href,
+          siteOrigin: safePageOrigin()
+        })
+      }).catch(function(){});
+    } catch(_) {}
+  }
+
+  function firePixelFallback(unitId, campaignId) {
+    try {
+      var img = new Image();
+      img.referrerPolicy = 'no-referrer-when-downgrade';
+      img.src = origin + '/api/ad-unit/imp.gif?unitId=' + encodeURIComponent(unitId) +
+        '&campaignId=' + encodeURIComponent(campaignId) +
+        '&t=' + Date.now();
+    } catch(_) {}
+  }
+
+  function openReportAdModal(ad, unitInfo, onSubmitted) {
+    var modalRoot = document.createElement('div');
+    modalRoot.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(15,23,42,0.72);backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;padding:16px;font-family:system-ui,-apple-system,sans-serif;';
+
+    var card = document.createElement('div');
+    card.style.cssText = 'width:100%;max-width:420px;background:#ffffff;color:#0f172a;border-radius:16px;border:1px solid #e2e8f0;box-shadow:0 24px 60px rgba(2,6,23,0.45);overflow:hidden;';
+
+    var hdr = document.createElement('div');
+    hdr.style.cssText = 'padding:14px 18px;border-bottom:1px solid #f1f5f9;display:flex;align-items:center;justify-content:space-between;background:#f8fafc;';
+    hdr.innerHTML = '<div style="font-size:14px;font-weight:700;color:#14264B;">Laporkan Iklan</div><div style="font-size:11px;font-weight:600;color:#64748b;">Ads by Shortlinku</div>';
+    card.appendChild(hdr);
+
+    var body = document.createElement('div');
+    body.style.cssText = 'padding:16px 18px;space-y:10px;';
+
+    var sub = document.createElement('div');
+    sub.style.cssText = 'font-size:12px;color:#475569;margin-bottom:10px;';
+    sub.textContent = 'Pilih alasan pelaporan iklan "' + (ad.title || 'Iklan') + '":';
+    body.appendChild(sub);
+
+    var selectedReason = REPORT_REASONS[0];
+    var listWrap = document.createElement('div');
+    listWrap.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin-bottom:10px;';
+
+    var detailsBox = document.createElement('textarea');
+    detailsBox.placeholder = 'Tambahkan detail singkat (opsional)...';
+    detailsBox.rows = 2;
+    detailsBox.style.cssText = 'width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:12px;font-family:inherit;margin-bottom:10px;display:none;color:#0f172a;background:#fff;';
+
+    var radioBtns = [];
+    REPORT_REASONS.forEach(function(r, idx) {
+      var label = document.createElement('label');
+      label.style.cssText = 'display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid ' + (idx === 0 ? '#1769FF' : '#e2e8f0') + ';border-radius:9px;background:' + (idx === 0 ? '#eff6ff' : '#f8fafc') + ';cursor:pointer;font-size:12.5px;font-weight:500;color:#0f172a;';
+      var radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = 'slu_report_reason';
+      radio.value = r;
+      radio.checked = idx === 0;
+      radio.style.cssText = 'accent-color:#1769FF;';
+      radio.addEventListener('change', function() {
+        selectedReason = r;
+        detailsBox.style.display = r === 'Alasan lainnya' ? 'block' : 'none';
+        radioBtns.forEach(function(item) {
+          var active = item.radio.checked;
+          item.label.style.borderColor = active ? '#1769FF' : '#e2e8f0';
+          item.label.style.background = active ? '#eff6ff' : '#f8fafc';
+        });
+      });
+      var span = document.createElement('span');
+      span.textContent = r;
+      label.appendChild(radio);
+      label.appendChild(span);
+      listWrap.appendChild(label);
+      radioBtns.push({ label: label, radio: radio });
+    });
+
+    body.appendChild(listWrap);
+    body.appendChild(detailsBox);
+
+    var footer = document.createElement('div');
+    footer.style.cssText = 'display:flex;align-items:center;justify-content:flex-end;gap:8px;padding-top:6px;';
+
+    var cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.textContent = 'Batal';
+    cancelBtn.style.cssText = 'padding:8px 14px;border:1px solid #cbd5e1;border-radius:9px;background:#fff;color:#334155;font-size:12px;font-weight:600;cursor:pointer;';
+    cancelBtn.onclick = function() {
+      if (modalRoot.parentNode) modalRoot.parentNode.removeChild(modalRoot);
+    };
+
+    var submitBtn = document.createElement('button');
+    submitBtn.type = 'button';
+    submitBtn.textContent = 'Kirim Laporan';
+    submitBtn.style.cssText = 'padding:8px 16px;border:none;border-radius:9px;background:#1769FF;color:#fff;font-size:12px;font-weight:600;cursor:pointer;';
+    submitBtn.onclick = function() {
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Mengirim...';
+      addLocalBlockedId(ad.id);
+      fetch(origin + '/api/public/ad-report', {
+        method: 'POST',
+        mode: 'cors',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          campaignId: ad.id,
+          campaignTitle: ad.title,
+          advertiserId: ad.advertiserId || '',
+          publisherId: (unitInfo && unitInfo.userId) || '',
+          unitId: (unitInfo && unitInfo.id) || '',
+          adType: ad.adType || (unitInfo && unitInfo.format) || 'banner',
+          reason: selectedReason,
+          details: detailsBox.value ? detailsBox.value.slice(0, 400) : '',
+          sourcePath: window.location.pathname
+        })
+      }).catch(function(){}).finally(function() {
+        body.innerHTML =
+          '<div style="padding:10px 2px;text-align:center;">' +
+            '<div style="width:40px;height:40px;margin:0 auto 10px;border-radius:999px;background:#dcfce7;color:#15803d;display:flex;align-items:center;justify-content:center;font-size:18px;font-weight:700;">&#10003;</div>' +
+            '<div style="font-size:14px;font-weight:700;color:#14264B;margin-bottom:4px;">Terima kasih, laporan Anda telah dikirim.</div>' +
+            '<div style="font-size:12px;color:#475569;margin-bottom:14px;">Tim moderasi Shortlinku akan meninjau iklan ini dan iklan disembunyikan untuk Anda.</div>' +
+            '<button type="button" id="slu_rpt_done" style="padding:8px 18px;border:none;border-radius:9px;background:#14264B;color:#fff;font-size:12px;font-weight:600;cursor:pointer;">Tutup</button>' +
+          '</div>';
+        var doneBtn = body.querySelector('#slu_rpt_done');
+        if (doneBtn) {
+          doneBtn.addEventListener('click', function() {
+            if (modalRoot.parentNode) modalRoot.parentNode.removeChild(modalRoot);
+            if (typeof onSubmitted === 'function') onSubmitted();
+          });
+        }
+      });
+    };
+
+    footer.appendChild(cancelBtn);
+    footer.appendChild(submitBtn);
+    body.appendChild(footer);
+    card.appendChild(body);
+    modalRoot.appendChild(card);
+    document.body.appendChild(modalRoot);
+  }
+
+  function dispatchImpression(unitId, ad, res, debugOn) {
+    if (ad && ad.isFallback) return;
+    fetch(origin + '/api/ad-unit/impression', {
+      method: 'POST',
+      mode: 'cors',
+      keepalive: true,
+      headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+      body: JSON.stringify({
+        unitId: unitId,
+        campaignId: ad.id,
+        token: res.impressionToken,
+        pageUrl: window.location.href,
+        siteOrigin: safePageOrigin()
+      })
+    })
+      .then(function(r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      })
+      .then(function(impRes) {
+        recordStep(debugOn, 'impression_recorded', impRes);
+        if (typeof hooks.onImpression === 'function') {
+          try { hooks.onImpression({ unitId: unitId, campaignId: ad.id, result: impRes }); } catch(_) {}
+        }
+      })
+      .catch(function(err) {
+        recordStep(debugOn, 'impression_fallback_pixel', String(err && err.message || err));
+        firePixelFallback(unitId, ad.id);
+        sendSdkError(unitId, 'impression_fetch_fallback', String(err && err.message || 'Impression POST fallback to pixel'));
+      });
+  }
+
+  function renderPortraitVideoOverlay(el, unitId, res, debugOn, isTest) {
+    var ad = res.ad;
+    var unitInfo = res.unit || { id: unitId, format: 'video' };
+    var settings = res.settings || {};
+    var skipSec = Math.max(0, Number(ad.skipAfterSeconds !== undefined ? ad.skipAfterSeconds : (settings.skipAdAfterSeconds !== undefined ? settings.skipAdAfterSeconds : 5)));
+    if (!canShowFullscreen('video', settings, isTest)) {
+      el.innerHTML = '';
+      return;
+    }
+    if (!isTest) bumpSessionCap('video');
+
+    el.innerHTML = '<div style="border:1px solid #cbd5e1;border-radius:10px;padding:10px 12px;font-family:system-ui,sans-serif;font-size:11px;color:#475569;background:#f8fafc;display:flex;align-items:center;justify-content:space-between;gap:8px;"><span>Ads by Shortlinku · Portrait Video (9:16)</span><span style="color:#1769FF;font-weight:600;">Active</span></div>';
+
+    var backdrop = document.createElement('div');
+    backdrop.style.cssText = 'position:fixed;inset:0;z-index:2147483640;background:#050814;display:flex;align-items:center;justify-content:center;overflow:hidden;font-family:system-ui,-apple-system,sans-serif;';
+
+    // Blurred ambient backdrop matching vertical video / poster (fills left & right desktop margins & any smartphone margins cleanly)
+    if (ad.videoUrl) {
+      var bgVid = document.createElement('video');
+      bgVid.src = ad.videoUrl;
+      bgVid.muted = true;
+      bgVid.loop = true;
+      bgVid.autoplay = true;
+      bgVid.playsInline = true;
+      bgVid.setAttribute('playsinline', '');
+      bgVid.setAttribute('aria-hidden', 'true');
+      bgVid.style.cssText = 'position:absolute;inset:-24px;width:calc(100% + 48px);height:calc(100% + 48px);object-fit:cover;filter:blur(28px) brightness(0.42) saturate(1.25);transform:scale(1.12);pointer-events:none;';
+      backdrop.appendChild(bgVid);
+    } else if (ad.imageUrl) {
+      var bgImg = document.createElement('img');
+      bgImg.src = ad.imageUrl;
+      bgImg.alt = '';
+      bgImg.setAttribute('aria-hidden', 'true');
+      bgImg.style.cssText = 'position:absolute;inset:-24px;width:calc(100% + 48px);height:calc(100% + 48px);object-fit:cover;filter:blur(28px) brightness(0.42);transform:scale(1.12);pointer-events:none;';
+      backdrop.appendChild(bgImg);
+    }
+
+    var darkVeil = document.createElement('div');
+    darkVeil.style.cssText = 'position:absolute;inset:0;background:radial-gradient(circle at center, rgba(15,23,42,0.18) 0%, rgba(2,6,23,0.72) 100%);pointer-events:none;';
+    backdrop.appendChild(darkVeil);
+
+    // STRICT 9:16 VERTICAL PORTRAIT CONTAINER ON BOTH MOBILE & DESKTOP
+    var stage = document.createElement('div');
+    var isMobile = window.innerWidth <= 640;
+    stage.style.cssText = isMobile
+      ? 'position:relative;z-index:2;aspect-ratio:9/16;height:100dvh;max-height:100vh;width:min(100vw, 56.25dvh);background:#000;overflow:hidden;display:flex;align-items:center;justify-content:center;box-shadow:0 24px 70px rgba(0,0,0,0.7);'
+      : 'position:relative;z-index:2;aspect-ratio:9/16;height:min(92vh, 840px);width:auto;max-width:calc(100vw - 32px);border-radius:16px;background:#000;overflow:hidden;display:flex;align-items:center;justify-content:center;border:1px solid rgba(255,255,255,0.14);box-shadow:0 28px 80px rgba(0,0,0,0.75);';
+
+    var videoEl = document.createElement('video');
+    videoEl.src = ad.videoUrl;
+    if (ad.imageUrl) videoEl.poster = ad.imageUrl;
+    videoEl.muted = true;
+    videoEl.autoplay = true;
+    videoEl.loop = false;
+    videoEl.playsInline = true;
+    videoEl.preload = 'metadata';
+    videoEl.setAttribute('playsinline', '');
+    videoEl.style.cssText = 'width:100%;height:100%;object-fit:contain;background:#000;display:block;';
+    stage.appendChild(videoEl);
+
+    // Top controls bar
+    var topBar = document.createElement('div');
+    topBar.style.cssText = 'position:absolute;top:0;left:0;right:0;z-index:5;padding:12px 12px 24px;background:linear-gradient(to bottom, rgba(2,6,23,0.82), rgba(2,6,23,0));display:flex;align-items:center;justify-content:space-between;gap:8px;';
+
+    var leftBadgeWrap = document.createElement('div');
+    leftBadgeWrap.style.cssText = 'display:inline-flex;align-items:center;gap:6px;';
+    var brandBadge = document.createElement('span');
+    brandBadge.style.cssText = 'padding:4px 8px;border-radius:999px;background:rgba(15,23,42,0.75);backdrop-filter:blur(8px);border:1px solid rgba(255,255,255,0.16);color:#fff;font-size:10.5px;font-weight:700;letter-spacing:.02em;white-space:nowrap;';
+    brandBadge.textContent = 'Ads by Shortlinku';
+    leftBadgeWrap.appendChild(brandBadge);
+
+    var rptBtn = document.createElement('button');
+    rptBtn.type = 'button';
+    rptBtn.textContent = 'Report Ad';
+    rptBtn.style.cssText = 'padding:4px 8px;border-radius:999px;background:rgba(15,23,42,0.75);border:1px solid rgba(255,255,255,0.2);color:#e2e8f0;font-size:10.5px;font-weight:600;cursor:pointer;white-space:nowrap;';
+    leftBadgeWrap.appendChild(rptBtn);
+    topBar.appendChild(leftBadgeWrap);
+
+    var rightTopWrap = document.createElement('div');
+    rightTopWrap.style.cssText = 'display:inline-flex;align-items:center;gap:6px;';
+
+    var skipBtn = document.createElement('button');
+    skipBtn.type = 'button';
+    var remainingSkip = skipSec;
+    var skipUnlocked = skipSec <= 0;
+    skipBtn.disabled = !skipUnlocked;
+    skipBtn.textContent = skipUnlocked ? 'Lewati Iklan' : 'Lewati dalam ' + remainingSkip + 's';
+    skipBtn.style.cssText = 'padding:5px 10px;border-radius:999px;border:1px solid rgba(255,255,255,0.28);background:rgba(15,23,42,0.85);color:#fff;font-size:11px;font-weight:700;cursor:' + (skipUnlocked ? 'pointer' : 'not-allowed') + ';opacity:' + (skipUnlocked ? '1' : '0.85') + ';white-space:nowrap;';
+
+    var closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.innerHTML = '&#10005;';
+    closeBtn.title = 'Tutup Iklan';
+    closeBtn.disabled = !skipUnlocked;
+    closeBtn.style.cssText = 'width:28px;height:28px;border-radius:999px;border:1px solid rgba(255,255,255,0.28);background:rgba(15,23,42,0.85);color:#fff;font-size:13px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;cursor:' + (skipUnlocked ? 'pointer' : 'not-allowed') + ';opacity:' + (skipUnlocked ? '1' : '0.45') + ';';
+
+    rightTopWrap.appendChild(skipBtn);
+    rightTopWrap.appendChild(closeBtn);
+    topBar.appendChild(rightTopWrap);
+    stage.appendChild(topBar);
+
+    // Bottom info + video controls
+    var botBar = document.createElement('div');
+    botBar.style.cssText = 'position:absolute;bottom:0;left:0;right:0;z-index:5;padding:36px 14px 14px;background:linear-gradient(to top, rgba(2,6,23,0.94) 0%, rgba(2,6,23,0.7) 65%, rgba(2,6,23,0) 100%);color:#fff;';
+
+    var infoRow = document.createElement('div');
+    infoRow.style.cssText = 'margin-bottom:10px;';
+    infoRow.innerHTML =
+      '<div style="font-size:10.5px;color:#93c5fd;font-weight:600;margin-bottom:2px;">' + escHtml(ad.advertiserName || 'Pengiklan Shortlinku') + '</div>' +
+      '<div style="font-size:14px;font-weight:700;line-height:1.3;margin-bottom:4px;">' + escHtml(ad.title || 'Sponsored Video') + '</div>' +
+      (ad.description ? '<div style="font-size:11.5px;color:#cbd5e1;line-height:1.4;margin-bottom:8px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">' + escHtml(ad.description) + '</div>' : '');
+
+    var ctaBtn = document.createElement('a');
+    ctaBtn.href = ad.clickTrackUrl;
+    ctaBtn.target = '_blank';
+    ctaBtn.rel = 'noopener noreferrer sponsored';
+    ctaBtn.textContent = ad.callToAction || 'Kunjungi Sekarang';
+    ctaBtn.style.cssText = 'display:block;width:100%;box-sizing:border-box;text-align:center;padding:10px 14px;background:#1769FF;color:#fff;border-radius:10px;font-size:12.5px;font-weight:700;text-decoration:none;margin-bottom:10px;box-shadow:0 6px 18px rgba(23,105,255,0.4);';
+    ctaBtn.addEventListener('click', function() {
+      recordStep(debugOn, 'click_dispatched', { unitId: unitId, campaignId: ad.id });
+    });
+    infoRow.appendChild(ctaBtn);
+    botBar.appendChild(infoRow);
+
+    // Progress bar + Player controls row
+    var progWrap = document.createElement('div');
+    progWrap.style.cssText = 'width:100%;height:5px;border-radius:999px;background:rgba(255,255,255,0.22);cursor:pointer;overflow:hidden;margin-bottom:8px;';
+    var progFill = document.createElement('div');
+    progFill.style.cssText = 'height:100%;width:0%;background:#1769FF;border-radius:999px;transition:width 0.12s linear;';
+    progWrap.appendChild(progFill);
+    botBar.appendChild(progWrap);
+
+    var ctrlRow = document.createElement('div');
+    ctrlRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;';
+
+    var leftCtrls = document.createElement('div');
+    leftCtrls.style.cssText = 'display:inline-flex;align-items:center;gap:6px;';
+
+    var playBtn = document.createElement('button');
+    playBtn.type = 'button';
+    playBtn.textContent = 'Pause';
+    playBtn.style.cssText = 'padding:4px 9px;border-radius:7px;background:rgba(255,255,255,0.14);border:1px solid rgba(255,255,255,0.2);color:#fff;font-size:11px;font-weight:600;cursor:pointer;';
+
+    var muteBtn = document.createElement('button');
+    muteBtn.type = 'button';
+    muteBtn.textContent = 'Unmute';
+    muteBtn.style.cssText = 'padding:4px 9px;border-radius:7px;background:rgba(255,255,255,0.14);border:1px solid rgba(255,255,255,0.2);color:#fff;font-size:11px;font-weight:600;cursor:pointer;';
+
+    var timeLabel = document.createElement('span');
+    timeLabel.style.cssText = 'font-family:monospace;font-size:11px;color:#e2e8f0;margin-left:2px;';
+    timeLabel.textContent = '00:00 / 00:00';
+
+    leftCtrls.appendChild(playBtn);
+    leftCtrls.appendChild(muteBtn);
+    leftCtrls.appendChild(timeLabel);
+
+    var fsBtn = document.createElement('button');
+    fsBtn.type = 'button';
+    fsBtn.textContent = 'Fullscreen';
+    fsBtn.style.cssText = 'padding:4px 9px;border-radius:7px;background:rgba(255,255,255,0.14);border:1px solid rgba(255,255,255,0.2);color:#fff;font-size:11px;font-weight:600;cursor:pointer;';
+
+    ctrlRow.appendChild(leftCtrls);
+    ctrlRow.appendChild(fsBtn);
+    botBar.appendChild(ctrlRow);
+    stage.appendChild(botBar);
+    backdrop.appendChild(stage);
+    document.body.appendChild(backdrop);
+
+    var startedSent = false;
+    var completedSent = false;
+    var skipTimer = null;
+
+    function destroyOverlay(sendSkipEvent) {
+      if (skipTimer) clearInterval(skipTimer);
+      try { videoEl.pause(); } catch(_) {}
+      if (sendSkipEvent && !completedSent && !ad.isFallback) {
+        sendAdEvent(unitId, ad.id, 'video_skip', videoEl.currentTime || 0);
+      }
+      if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+    }
+
+    if (!skipUnlocked) {
+      skipTimer = setInterval(function() {
+        remainingSkip -= 1;
+        if (remainingSkip <= 0) {
+          clearInterval(skipTimer);
+          skipUnlocked = true;
+          skipBtn.disabled = false;
+          closeBtn.disabled = false;
+          skipBtn.textContent = 'Lewati Iklan';
+          skipBtn.style.cursor = 'pointer';
+          skipBtn.style.background = '#1769FF';
+          skipBtn.style.borderColor = '#1769FF';
+          closeBtn.style.cursor = 'pointer';
+          closeBtn.style.opacity = '1';
+        } else {
+          skipBtn.textContent = 'Lewati dalam ' + remainingSkip + 's';
+        }
+      }, 1000);
+    }
+
+    skipBtn.addEventListener('click', function() {
+      if (!skipUnlocked) return;
+      destroyOverlay(true);
+    });
+    closeBtn.addEventListener('click', function() {
+      if (!skipUnlocked) return;
+      destroyOverlay(true);
+    });
+
+    playBtn.addEventListener('click', function() {
+      if (videoEl.paused) {
+        videoEl.play().catch(function(){});
+        playBtn.textContent = 'Pause';
+      } else {
+        videoEl.pause();
+        playBtn.textContent = 'Play';
+      }
+    });
+
+    muteBtn.addEventListener('click', function() {
+      videoEl.muted = !videoEl.muted;
+      muteBtn.textContent = videoEl.muted ? 'Unmute' : 'Mute';
+    });
+
+    fsBtn.addEventListener('click', function() {
+      try {
+        if (!document.fullscreenElement && stage.requestFullscreen) {
+          stage.requestFullscreen().catch(function(){});
+        } else if (document.exitFullscreen) {
+          document.exitFullscreen().catch(function(){});
+        }
+      } catch(_) {}
+    });
+
+    progWrap.addEventListener('click', function(ev) {
+      if (!videoEl.duration) return;
+      var rect = progWrap.getBoundingClientRect();
+      var pct = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+      videoEl.currentTime = pct * videoEl.duration;
+    });
+
+    videoEl.addEventListener('play', function() {
+      playBtn.textContent = 'Pause';
+      if (!startedSent && !ad.isFallback) {
+        startedSent = true;
+        sendAdEvent(unitId, ad.id, 'video_start', 0);
+      }
+    });
+    videoEl.addEventListener('pause', function() { playBtn.textContent = 'Play'; });
+    videoEl.addEventListener('timeupdate', function() {
+      var cur = videoEl.currentTime || 0;
+      var dur = videoEl.duration || 0;
+      timeLabel.textContent = formatSec(cur) + ' / ' + formatSec(dur);
+      if (dur > 0) progFill.style.width = Math.min(100, (cur / dur) * 100) + '%';
+    });
+    videoEl.addEventListener('ended', function() {
+      completedSent = true;
+      skipUnlocked = true;
+      skipBtn.disabled = false;
+      closeBtn.disabled = false;
+      skipBtn.textContent = 'Selesai · Tutup';
+      closeBtn.style.opacity = '1';
+      closeBtn.style.cursor = 'pointer';
+      if (!ad.isFallback) sendAdEvent(unitId, ad.id, 'video_complete', videoEl.duration || 0);
+    });
+
+    rptBtn.addEventListener('click', function() {
+      try { videoEl.pause(); } catch(_) {}
+      openReportAdModal(ad, unitInfo, function() {
+        destroyOverlay(false);
+      });
+    });
+
+    videoEl.play().catch(function() { playBtn.textContent = 'Play'; });
+    recordStep(debugOn, 'dom_injected', { unitId: unitId, campaignId: ad.id, format: 'video_9_16' });
+    dispatchImpression(unitId, ad, res, debugOn);
+  }
+
+  function renderInterstitialOverlay(el, unitId, res, debugOn, isTest) {
+    var ad = res.ad;
+    var unitInfo = res.unit || { id: unitId, format: 'interstitial' };
+    var settings = res.settings || {};
+    var closeWait = Math.max(0, Number(ad.closeAfterSeconds !== undefined ? ad.closeAfterSeconds : (settings.interstitialCloseAfterSeconds !== undefined ? settings.interstitialCloseAfterSeconds : 3)));
+    if (!canShowFullscreen('interstitial', settings, isTest)) {
+      el.innerHTML = '';
+      return;
+    }
+    if (!isTest) bumpSessionCap('interstitial');
+
+    el.innerHTML = '<div style="border:1px solid #cbd5e1;border-radius:10px;padding:10px 12px;font-family:system-ui,sans-serif;font-size:11px;color:#475569;background:#f8fafc;">Ads by Shortlinku · Interstitial Ready</div>';
+
+    var overlay = document.createElement('div');
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483640;background:rgba(2,6,23,0.82);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:16px;font-family:system-ui,-apple-system,sans-serif;';
+
+    var card = document.createElement('div');
+    card.style.cssText = 'position:relative;width:100%;max-width:520px;max-height:90dvh;overflow:auto;background:#ffffff;color:#0f172a;border-radius:18px;box-shadow:0 28px 80px rgba(0,0,0,0.6);border:1px solid #e2e8f0;';
+
+    var topBar = document.createElement('div');
+    topBar.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:12px 16px;background:#f8fafc;border-bottom:1px solid #f1f5f9;';
+    topBar.innerHTML = '<span style="font-size:11px;font-weight:700;color:#14264B;">Ads by Shortlinku</span>';
+
+    var rightWrap = document.createElement('div');
+    rightWrap.style.cssText = 'display:inline-flex;align-items:center;gap:8px;';
+
+    var rptBtn = document.createElement('button');
+    rptBtn.type = 'button';
+    rptBtn.textContent = 'Report Ad';
+    rptBtn.style.cssText = 'background:transparent;border:1px solid #cbd5e1;border-radius:999px;padding:3px 9px;font-size:11px;font-weight:600;color:#475569;cursor:pointer;';
+
+    var closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    var rem = closeWait;
+    var unlocked = rem <= 0;
+    closeBtn.disabled = !unlocked;
+    closeBtn.innerHTML = unlocked ? '&#10005; Tutup' : 'Tutup (' + rem + 's)';
+    closeBtn.style.cssText = 'padding:4px 10px;border-radius:999px;border:1px solid #cbd5e1;background:#fff;color:#0f172a;font-size:11px;font-weight:700;cursor:' + (unlocked ? 'pointer' : 'not-allowed') + ';';
+
+    rightWrap.appendChild(rptBtn);
+    rightWrap.appendChild(closeBtn);
+    topBar.appendChild(rightWrap);
+    card.appendChild(topBar);
+
+    if (ad.imageUrl) {
+      var img = document.createElement('img');
+      img.src = ad.imageUrl;
+      img.alt = ad.title || 'Interstitial Ad';
+      img.referrerPolicy = 'no-referrer';
+      img.style.cssText = 'width:100%;max-height:280px;object-fit:cover;display:block;background:#eff6ff;';
+      card.appendChild(img);
+    }
+
+    var body = document.createElement('div');
+    body.style.cssText = 'padding:18px;';
+    body.innerHTML =
+      '<div style="font-size:11px;font-weight:600;color:#1769FF;margin-bottom:4px;">Disponsori oleh ' + escHtml(ad.advertiserName || 'Pengiklan Shortlinku') + '</div>' +
+      '<div style="font-size:18px;font-weight:800;color:#14264B;line-height:1.3;margin-bottom:8px;">' + escHtml(ad.title || 'Sponsored Offer') + '</div>' +
+      (ad.description ? '<div style="font-size:13px;color:#475569;line-height:1.55;margin-bottom:16px;">' + escHtml(ad.description) + '</div>' : '');
+
+    var ctaBtn = document.createElement('a');
+    ctaBtn.href = ad.clickTrackUrl;
+    ctaBtn.target = '_blank';
+    ctaBtn.rel = 'noopener noreferrer sponsored';
+    ctaBtn.textContent = ad.callToAction || 'Kunjungi Sekarang';
+    ctaBtn.style.cssText = 'display:block;width:100%;box-sizing:border-box;text-align:center;padding:12px 16px;background:#1769FF;color:#fff;border-radius:11px;font-size:13.5px;font-weight:700;text-decoration:none;box-shadow:0 8px 20px rgba(23,105,255,0.28);';
+    body.appendChild(ctaBtn);
+    card.appendChild(body);
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+
+    var t = null;
+    if (!unlocked) {
+      t = setInterval(function() {
+        rem -= 1;
+        if (rem <= 0) {
+          clearInterval(t);
+          unlocked = true;
+          closeBtn.disabled = false;
+          closeBtn.innerHTML = '&#10005; Tutup';
+          closeBtn.style.cursor = 'pointer';
+        } else {
+          closeBtn.textContent = 'Tutup (' + rem + 's)';
+        }
+      }, 1000);
+    }
+
+    function closeModal() {
+      if (t) clearInterval(t);
+      if (!ad.isFallback) sendAdEvent(unitId, ad.id, 'interstitial_close', 0);
+      if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+    }
+    closeBtn.addEventListener('click', function() {
+      if (!unlocked) return;
+      closeModal();
+    });
+    rptBtn.addEventListener('click', function() {
+      openReportAdModal(ad, unitInfo, closeModal);
+    });
+
+    recordStep(debugOn, 'dom_injected', { unitId: unitId, campaignId: ad.id, format: 'interstitial' });
+    dispatchImpression(unitId, ad, res, debugOn);
+  }
+
+  function renderNativeFullscreenOverlay(el, unitId, res, debugOn, isTest) {
+    var ad = res.ad;
+    var unitInfo = res.unit || { id: unitId, format: 'native' };
+    var settings = res.settings || {};
+    if (!canShowFullscreen('native', settings, isTest)) {
+      el.innerHTML = '';
+      return;
+    }
+    if (!isTest) bumpSessionCap('native');
+
+    el.innerHTML = '<div style="border:1px solid #cbd5e1;border-radius:10px;padding:10px 12px;font-family:system-ui,sans-serif;font-size:11px;color:#475569;background:#f8fafc;">Ads by Shortlinku · Native Editorial</div>';
+
+    var overlay = document.createElement('div');
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483640;background:rgba(15,23,42,0.84);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:16px;font-family:system-ui,-apple-system,sans-serif;';
+
+    var card = document.createElement('div');
+    card.style.cssText = 'width:100%;max-width:640px;max-height:92dvh;overflow:auto;background:#ffffff;color:#0f172a;border-radius:18px;border:1px solid #e2e8f0;box-shadow:0 28px 80px rgba(2,6,23,0.55);';
+
+    var topBar = document.createElement('div');
+    topBar.style.cssText = 'padding:12px 18px;border-bottom:1px solid #f1f5f9;display:flex;align-items:center;justify-content:space-between;background:#f8fafc;';
+    topBar.innerHTML = '<span style="font-size:11px;font-weight:700;color:#14264B;">Ads by Shortlinku · Konten Sponsor</span>';
+
+    var rightWrap = document.createElement('div');
+    rightWrap.style.cssText = 'display:inline-flex;align-items:center;gap:8px;';
+
+    var rptBtn = document.createElement('button');
+    rptBtn.type = 'button';
+    rptBtn.textContent = 'Report Ad';
+    rptBtn.style.cssText = 'padding:4px 10px;border-radius:999px;border:1px solid #cbd5e1;background:#fff;color:#475569;font-size:11px;font-weight:600;cursor:pointer;';
+
+    var closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.innerHTML = '&#10005; Tutup';
+    closeBtn.style.cssText = 'padding:4px 11px;border-radius:999px;border:1px solid #cbd5e1;background:#fff;color:#0f172a;font-size:11px;font-weight:700;cursor:pointer;';
+
+    rightWrap.appendChild(rptBtn);
+    rightWrap.appendChild(closeBtn);
+    topBar.appendChild(rightWrap);
+    card.appendChild(topBar);
+
+    if (ad.imageUrl) {
+      var hero = document.createElement('img');
+      hero.src = ad.imageUrl;
+      hero.alt = ad.title || 'Native Ad';
+      hero.referrerPolicy = 'no-referrer';
+      hero.style.cssText = 'width:100%;max-height:320px;object-fit:cover;display:block;background:#eff6ff;';
+      card.appendChild(hero);
+    }
+
+    var body = document.createElement('div');
+    body.style.cssText = 'padding:20px;';
+    body.innerHTML =
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">' +
+        '<span style="font-size:11px;font-weight:700;color:#1769FF;">Sponsored by ' + escHtml(ad.advertiserName || 'Pengiklan Shortlinku') + '</span>' +
+        '<span style="font-size:10.5px;color:#64748b;">' + escHtml(ad.advertiserCountry || 'Indonesia') + '</span>' +
+      '</div>' +
+      '<h3 style="margin:0 0 8px 0;font-size:20px;font-weight:800;color:#14264B;line-height:1.3;">' + escHtml(ad.title || 'Konten Rekomendasi') + '</h3>' +
+      '<p style="margin:0 0 16px 0;font-size:13.5px;color:#475569;line-height:1.6;">' + escHtml(ad.description || 'Temukan penawaran eksklusif dari partner resmi Shortlinku Advertiser.') + '</p>';
+
+    var ctaBtn = document.createElement('a');
+    ctaBtn.href = ad.clickTrackUrl;
+    ctaBtn.target = '_blank';
+    ctaBtn.rel = 'noopener noreferrer sponsored';
+    ctaBtn.textContent = ad.callToAction || 'Baca Selengkapnya';
+    ctaBtn.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;padding:11px 22px;background:#1769FF;color:#fff;border-radius:10px;font-size:13px;font-weight:700;text-decoration:none;box-shadow:0 6px 18px rgba(23,105,255,0.28);';
+    ctaBtn.addEventListener('click', function() {
+      if (!ad.isFallback) sendAdEvent(unitId, ad.id, 'native_engage', 0);
+    });
+    body.appendChild(ctaBtn);
+    card.appendChild(body);
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+
+    var durSec = Number(ad.displayDurationSeconds || settings.nativeDisplaySeconds || 0);
+    var autoTimer = null;
+    function closeNative() {
+      if (autoTimer) clearTimeout(autoTimer);
+      if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+    }
+    if (durSec > 0) {
+      autoTimer = setTimeout(closeNative, durSec * 1000);
+    }
+    closeBtn.addEventListener('click', closeNative);
+    rptBtn.addEventListener('click', function() {
+      openReportAdModal(ad, unitInfo, closeNative);
+    });
+
+    if (!ad.isFallback) sendAdEvent(unitId, ad.id, 'native_engage', 0);
+    recordStep(debugOn, 'dom_injected', { unitId: unitId, campaignId: ad.id, format: 'native_fullscreen' });
+    dispatchImpression(unitId, ad, res, debugOn);
+  }
+
+  function renderCreative(el, unitId, size, res, debugOn, isTest) {
+    if (!res || !res.filled || !res.ad) {
+      var reason = (res && res.reason) || 'no_matching_campaign';
+      recordStep(debugOn, 'serve_unfilled', { unitId: unitId, reason: reason });
+      if (typeof hooks.onUnfilled === 'function') {
+        try { hooks.onUnfilled({ unitId: unitId, reason: reason, response: res }); } catch(_) {}
+      }
+      el.innerHTML = '';
+      var box = document.createElement('div');
+      box.style.cssText = 'border:1px dashed #cbd5e1;border-radius:10px;padding:12px 14px;font-family:system-ui,-apple-system,sans-serif;font-size:12px;color:#64748b;background:#f8fafc;text-align:center;';
+      box.textContent = debugOn ? 'Shortlinku Ad Slot (' + size + ' · ' + reason + ')' : 'Sponsored Slot (' + size + ')';
+      el.appendChild(box);
+      return;
+    }
+
+    var ad = res.ad;
+    var unitInfo = res.unit || { id: unitId, format: 'display_banner', size: size };
+    var unitFmt = String(unitInfo.format || '').toLowerCase();
+    var adFmt = String(ad.adType || '').toLowerCase();
+
+    if ((unitFmt === 'video' || adFmt === 'video') && ad.videoUrl) {
+      renderPortraitVideoOverlay(el, unitId, res, debugOn, isTest);
+      return;
+    }
+    if (unitFmt === 'interstitial' || adFmt === 'interstitial' || adFmt === 'popup') {
+      renderInterstitialOverlay(el, unitId, res, debugOn, isTest);
+      return;
+    }
+    if (unitFmt === 'native' || (adFmt === 'native' && Number(ad.displayDurationSeconds || 0) > 0)) {
+      renderNativeFullscreenOverlay(el, unitId, res, debugOn, isTest);
+      return;
+    }
+
+    var maxW = '100%';
+    var maxHImg = '220px';
+    var isHorizontalBanner = false;
+    var effSize = String(size && size !== 'auto' ? size : (unitInfo.size || ad.bannerSize || 'responsive'));
+    if (/^(\\d+)x(\\d+)$/.test(effSize)) {
+      var parts = effSize.split('x');
+      var wNum = Number(parts[0]) || 320;
+      var hNum = Number(parts[1]) || 250;
+      maxW = Math.max(240, wNum) + 'px';
+      if (wNum >= 468 && hNum <= 120) {
+        isHorizontalBanner = true;
+        maxHImg = '84px';
+      } else if (hNum >= 500) {
+        maxHImg = '360px';
+      }
+    }
+
+    var wrapper = document.createElement('div');
+    wrapper.style.cssText = 'position:relative;width:100%;max-width:' + maxW + ';margin:0 auto;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;background:#ffffff;color:#0f172a;font-family:system-ui,-apple-system,sans-serif;box-sizing:border-box;box-shadow:0 4px 16px rgba(15,23,42,0.06);';
+
+    var card = document.createElement('a');
+    card.href = ad.clickTrackUrl;
+    card.target = '_blank';
+    card.rel = 'noopener noreferrer sponsored';
+    card.style.cssText = isHorizontalBanner
+      ? 'display:flex;align-items:center;gap:12px;color:inherit;text-decoration:none;padding:8px 10px;'
+      : 'display:block;color:inherit;text-decoration:none;transition:opacity 0.15s ease;';
+
+    if (ad.imageUrl) {
+      var img = document.createElement('img');
+      img.src = ad.imageUrl;
+      img.alt = ad.title || 'Sponsored Ad';
+      img.referrerPolicy = 'no-referrer';
+      img.style.cssText = isHorizontalBanner
+        ? 'width:110px;height:68px;object-fit:cover;border-radius:8px;flex-shrink:0;background:#eff6ff;'
+        : 'width:100%;max-height:' + maxHImg + ';object-fit:cover;display:block;background:#eff6ff;';
+      img.onerror = function() { img.style.display = 'none'; };
+      card.appendChild(img);
+    }
+
+    var body = document.createElement('div');
+    body.style.cssText = isHorizontalBanner ? 'flex:1;min-width:0;text-align:left;' : 'padding:12px 14px 10px 14px;text-align:left;';
+
+    var titleEl = document.createElement('div');
+    titleEl.style.cssText = 'font-size:14px;font-weight:700;color:#0f172a;margin-bottom:4px;line-height:1.35;';
+    titleEl.textContent = ad.title || 'Advertisement';
+    body.appendChild(titleEl);
+
+    if (ad.description && !isHorizontalBanner) {
+      var descEl = document.createElement('div');
+      descEl.style.cssText = 'font-size:12px;color:#475569;margin-bottom:10px;line-height:1.45;';
+      descEl.textContent = ad.description;
+      body.appendChild(descEl);
+    }
+
+    var ctaEl = document.createElement('span');
+    ctaEl.style.cssText = 'display:inline-block;padding:6px 12px;background:#1769FF;color:#fff;border-radius:8px;font-size:11px;font-weight:600;';
+    ctaEl.textContent = ad.callToAction || 'Kunjungi';
+    body.appendChild(ctaEl);
+
+    card.appendChild(body);
+    card.addEventListener('click', function() {
+      recordStep(debugOn, 'click_dispatched', { unitId: unitId, campaignId: ad.id });
+      if (typeof hooks.onClick === 'function') {
+        try { hooks.onClick({ unitId: unitId, campaignId: ad.id, clickTrackUrl: ad.clickTrackUrl }); } catch(_) {}
+      }
+    });
+
+    wrapper.appendChild(card);
+
+    var footer = document.createElement('div');
+    footer.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:7px 12px;border-top:1px solid #f1f5f9;background:#f8fafc;font-size:11px;color:#475569;';
+
+    var brandEl = document.createElement('span');
+    brandEl.style.cssText = 'font-weight:600;color:#14264B;letter-spacing:.01em;';
+    brandEl.textContent = 'Ads by Shortlinku';
+    footer.appendChild(brandEl);
+
+    var actionsEl = document.createElement('div');
+    actionsEl.style.cssText = 'display:inline-flex;align-items:center;gap:10px;flex-wrap:wrap;';
+
+    var reportBtn = document.createElement('button');
+    reportBtn.type = 'button';
+    reportBtn.textContent = 'Report Ad';
+    reportBtn.style.cssText = 'background:transparent;border:none;padding:2px 4px;cursor:pointer;font-size:11px;font-weight:600;color:#dc2626;white-space:nowrap;';
+    reportBtn.addEventListener('click', function(ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openReportAdModal(ad, unitInfo, function() {
+        wrapper.innerHTML = '<div style="padding:14px;text-align:center;font-size:12px;color:#475569;background:#f8fafc;">Iklan disembunyikan atas permintaan Anda.</div>';
+      });
+    });
+
+    var stopBtn = document.createElement('button');
+    stopBtn.type = 'button';
+    stopBtn.textContent = 'Stop seeing this ad';
+    stopBtn.style.cssText = 'background:transparent;border:none;padding:2px 4px;cursor:pointer;font-size:11px;font-weight:600;color:#475569;white-space:nowrap;';
+
+    var whyLink = document.createElement('a');
+    whyLink.href = origin + '/whythisad?campaignId=' + encodeURIComponent(ad.id) + '&returnTo=' + encodeURIComponent(window.location.href);
+    whyLink.style.cssText = 'display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:600;color:#1769FF;text-decoration:none;white-space:nowrap;';
+    whyLink.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg><span>Why this ad?</span>';
+
+    actionsEl.appendChild(reportBtn);
+    actionsEl.appendChild(stopBtn);
+    actionsEl.appendChild(whyLink);
+    footer.appendChild(actionsEl);
+    wrapper.appendChild(footer);
+
+    var overlay = document.createElement('div');
+    overlay.style.cssText = 'display:none;background:#ffffff;border-top:1px solid #e2e8f0;padding:12px 14px;text-align:left;font-size:12px;color:#0f172a;';
+    wrapper.appendChild(overlay);
+
+    function showReasonsPanel() {
+      overlay.style.display = 'block';
+      overlay.innerHTML = '';
+      var h = document.createElement('div');
+      h.style.cssText = 'font-weight:700;font-size:12.5px;color:#14264B;margin-bottom:8px;';
+      h.textContent = 'Mengapa Anda ingin berhenti melihat iklan ini?';
+      overlay.appendChild(h);
+
+      STOP_REASONS.forEach(function(reasonText) {
+        var rBtn = document.createElement('button');
+        rBtn.type = 'button';
+        rBtn.textContent = reasonText;
+        rBtn.style.cssText = 'display:block;width:100%;text-align:left;padding:8px 10px;margin-bottom:6px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc;color:#0f172a;font-size:12px;font-weight:500;cursor:pointer;';
+        rBtn.onclick = function() {
+          addLocalBlockedId(ad.id);
+          fetch(origin + '/api/public/ad-report', {
+            method: 'POST',
+            mode: 'cors',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              campaignId: ad.id,
+              campaignTitle: ad.title,
+              advertiserId: ad.advertiserId || '',
+              publisherId: unitInfo.userId || '',
+              unitId: unitId,
+              adType: ad.adType,
+              reason: reasonText,
+              sourcePath: window.location.pathname
+            })
+          }).catch(function(){});
+          showBlockedConfirmation();
+        };
+        overlay.appendChild(rBtn);
+      });
+
+      var backBtn = document.createElement('button');
+      backBtn.type = 'button';
+      backBtn.textContent = 'Kembali';
+      backBtn.style.cssText = 'margin-top:4px;padding:6px 12px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;color:#334155;font-size:11.5px;font-weight:600;cursor:pointer;';
+      backBtn.onclick = function() { overlay.style.display = 'none'; };
+      overlay.appendChild(backBtn);
+    }
+
+    function showBlockedConfirmation() {
+      overlay.style.display = 'block';
+      var advName = ad.advertiserName || 'Pengiklan Shortlinku';
+      var advCountry = ad.advertiserCountry || 'Indonesia';
+      var verLine = ad.advertiserVerified
+        ? 'Pengiklan telah memverifikasi identitasnya.'
+        : 'Pengiklan belum memverifikasi identitasnya.';
+      overlay.innerHTML =
+        '<div style="font-weight:700;font-size:13.5px;color:#14264B;">Iklan telah diblokir.</div>' +
+        '<div style="color:#475569;margin-top:2px;margin-bottom:10px;font-size:12px;">Anda tidak akan melihatnya setelah login.</div>' +
+        '<div style="border-top:1px solid #e2e8f0;padding-top:8px;margin-top:6px;">' +
+          '<div style="font-weight:700;font-size:12px;color:#14264B;margin-bottom:4px;">Tentang pengiklan ini</div>' +
+          '<div style="font-size:11.5px;color:#475569;margin-bottom:4px;">' + verLine + '</div>' +
+          '<div style="font-size:11.5px;color:#0f172a;"><strong>Pengiklan:</strong> Dibayar oleh ' + escHtml(advName) + '</div>' +
+          '<div style="font-size:11.5px;color:#0f172a;margin-bottom:4px;"><strong>Lokasi:</strong> ' + escHtml(advCountry) + '</div>' +
+          '<a href="' + HELP_AD_URL + '" target="_blank" rel="noopener noreferrer" style="font-size:11.5px;color:#1769FF;font-weight:600;text-decoration:underline;">Lihat iklan lainnya</a>' +
+          '<div style="font-size:11px;color:#64748b;margin-top:3px;">Iklan yang telah ditampilkan pengiklan ini menggunakan jaringan Shortlinku Advertiser.</div>' +
+        '</div>' +
+        '<div style="border-top:1px solid #e2e8f0;padding-top:8px;margin-top:8px;">' +
+          '<div style="font-weight:700;font-size:12px;color:#14264B;margin-bottom:4px;">Mengapa Anda melihat iklan ini</div>' +
+          '<div style="font-size:11.5px;color:#475569;">Iklan didasarkan pada:</div>' +
+          '<ul style="margin:4px 0 0 16px;padding:0;font-size:11.5px;color:#334155;">' +
+            '<li>Informasi di situs yang Anda lihat.</li>' +
+            '<li>Informasi di Akun Shortlinku Advertiser Anda.</li>' +
+            '<li>Perkiraan Shortlinku Advertiser terkait minat Anda.</li>' +
+          '</ul>' +
+        '</div>' +
+        '<div style="border-top:1px solid #e2e8f0;padding-top:8px;margin-top:8px;">' +
+          '<div style="font-weight:700;font-size:12px;color:#14264B;margin-bottom:4px;">Setelan iklan partner</div>' +
+          '<div style="font-size:11px;color:#475569;">Opsi untuk iklan di situs dan aplikasi yang berpartner dengan Shortlinku Advertiser. Kami tidak menjual informasi pribadi Anda.</div>' +
+          '<div style="margin-top:4px;"><a href="' + HELP_AD_URL + '" target="_blank" rel="noopener noreferrer" style="font-size:11.5px;color:#1769FF;font-weight:600;text-decoration:underline;">Pelajari cara kerja personalisasi iklan</a></div>' +
+          '<div style="font-size:11px;color:#475569;margin-top:4px;">Shortlinku Advertiser adalah salah satu dari banyak jaringan iklan yang dapat mempersonalisasi iklan berdasarkan aktivitas online Anda. Untuk mengontrol iklan dari jaringan iklan lain, buka: <a href="' + ABOUT_ADS_URL + '" target="_blank" rel="noopener noreferrer" style="color:#1769FF;text-decoration:underline;">https://optout.aboutads.info/</a></div>' +
+        '</div>' +
+        '<div style="margin-top:10px;"><button type="button" data-sdk-back="1" style="padding:6px 12px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;color:#0f172a;font-size:11.5px;font-weight:600;cursor:pointer;">Kembali</button></div>';
+      var b = overlay.querySelector('[data-sdk-back="1"]');
+      if (b) b.addEventListener('click', function() { overlay.style.display = 'none'; });
+    }
+
+    stopBtn.addEventListener('click', function(ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      showReasonsPanel();
+    });
+
+    el.innerHTML = '';
+    el.appendChild(wrapper);
+    recordStep(debugOn, 'dom_injected', { unitId: unitId, campaignId: ad.id, title: ad.title });
+
+    if (typeof hooks.onRender === 'function') {
+      try { hooks.onRender({ unitId: unitId, ad: ad }); } catch(_) {}
+    }
+
+    dispatchImpression(unitId, ad, res, debugOn);
+  }
+
+  function processSlot(el) {
+    if (!el || el.getAttribute('data-loaded')) return;
+    var unitId = el.getAttribute('data-unit') || el.getAttribute('data-ad-unit') || el.getAttribute('data-shortlinku-unit');
+    if (!unitId) return;
+    el.setAttribute('data-loaded', '1');
+    var size = el.getAttribute('data-size') || el.getAttribute('data-ad-format') || 'responsive';
+    var embedToken = el.getAttribute('data-token') || '';
+    var debugOn = globalDebug || el.getAttribute('data-debug') === '1';
+    var isTest = el.getAttribute('data-test') === '1';
+    var pageOrig = safePageOrigin();
+
+    recordStep(debugOn, 'slot_init', { unitId: unitId, size: size, origin: pageOrig });
+
+    var blockedList = getLocalBlockedIds();
+    var serveUrl = origin + '/api/ad-unit/serve/' + encodeURIComponent(unitId) +
+      '?ref=' + encodeURIComponent(window.location.href) +
+      '&siteOrigin=' + encodeURIComponent(pageOrig) +
+      (embedToken ? '&token=' + encodeURIComponent(embedToken) : '') +
+      (blockedList.length ? '&blockedIds=' + encodeURIComponent(blockedList.join(',')) : '') +
+      (isTest ? '&preview=1' : '');
+
+    recordStep(debugOn, 'fetch_serve_start', serveUrl);
+    fetch(serveUrl, { method: 'GET', mode: 'cors' })
+      .then(function(r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      })
+      .then(function(res) {
+        renderCreative(el, unitId, size, res, debugOn, isTest);
+      })
+      .catch(function(err) {
+        var msg = String(err && err.message || 'CORS or Network fetch error');
+        recordStep(debugOn, 'fetch_serve_error', { unitId: unitId, error: msg });
+        sendSdkError(unitId, 'cors_or_network_error', msg);
+      });
+  }
+
+  function bindScriptAttributes() {
+    var scripts = document.querySelectorAll('script[data-ad-unit], script[data-shortlinku-unit], script[data-unit]');
+    for (var i = 0; i < scripts.length; i++) {
+      var s = scripts[i];
+      if (s.getAttribute('data-slu-bound')) continue;
+      var uId = s.getAttribute('data-ad-unit') || s.getAttribute('data-shortlinku-unit') || s.getAttribute('data-unit');
+      if (!uId) continue;
+      s.setAttribute('data-slu-bound', '1');
+      var fmt = s.getAttribute('data-ad-format') || s.getAttribute('data-size') || 'responsive';
+      var tok = s.getAttribute('data-token') || '';
+      var target = null;
+      var prev = s.previousElementSibling;
+      if (prev && prev.id === 'shortlinku-ad-container' && !prev.getAttribute('data-unit') && !prev.getAttribute('data-loaded')) {
+        target = prev;
+      } else {
+        var containers = document.querySelectorAll('#shortlinku-ad-container:not([data-loaded]):not([data-unit])');
+        if (containers.length > 0) target = containers[0];
+      }
+      if (!target) {
+        target = document.createElement('div');
+        if (s.parentNode) s.parentNode.insertBefore(target, s);
+      }
+      target.className = (target.className ? target.className + ' ' : '') + 'shortlinku-ad';
+      target.setAttribute('data-unit', uId);
+      target.setAttribute('data-size', fmt);
+      if (tok) target.setAttribute('data-token', tok);
+      if (s.getAttribute('data-debug') === '1') target.setAttribute('data-debug', '1');
+      if (s.getAttribute('data-test') === '1') target.setAttribute('data-test', '1');
+    }
+  }
+
+  function scanSlots() {
+    bindScriptAttributes();
+    var slots = document.querySelectorAll('.shortlinku-ad[data-unit], .shortlinku-ad[data-ad-unit], [data-shortlinku-unit]');
+    recordStep(globalDebug, 'dom_scan', { foundSlots: slots.length });
+    for (var i = 0; i < slots.length; i++) {
+      processSlot(slots[i]);
+    }
+  }
+
+  function sendPing(unitId) {
+    return fetch(origin + '/api/ad-unit/diagnostic-ping', {
+      method: 'POST',
+      mode: 'cors',
+      headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+      body: JSON.stringify({
+        unitId: unitId || '',
+        pageUrl: window.location.href,
+        siteOrigin: safePageOrigin(),
+        sdkVersion: sdkVersion
+      })
+    }).then(function(r) { return r.json(); }).catch(function() { return null; });
+  }
+
+  window.ShortlinkuAdNetwork = {
+    version: sdkVersion,
+    origin: origin,
+    scan: scanSlots,
+    logs: logs,
+    ping: sendPing
+  };
+
+  var observerAttached = false;
+  function attachObserver() {
+    if (observerAttached || typeof MutationObserver === 'undefined' || !document.body) return;
+    observerAttached = true;
+    var obs = new MutationObserver(function() { scanSlots(); });
+    obs.observe(document.body, { childList: true, subtree: true });
+    setTimeout(function() { obs.disconnect(); }, 60000);
+  }
+
+  function bootstrap() {
+    scanSlots();
+    attachObserver();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bootstrap);
+  } else {
+    bootstrap();
+  }
+  window.addEventListener('load', bootstrap);
+  setTimeout(bootstrap, 50);
+  setTimeout(bootstrap, 400);
+  setTimeout(bootstrap, 1500);
+})();`);
+  }
+
+  app.get('/sdk/adnetwork.js', serveAdSdkScript);
+  app.get('/ads.js', serveAdSdkScript);
+
+  app.get('/api/ad-unit/serve/:unitId', async (req: Request, res: Response) => {
+    applySdkCors(res);
+    const unitId = String(req.params.unitId || '');
+    const rawOriginCandidates = [
+      String(req.query.siteOrigin || ''),
+      String(req.headers.origin || ''),
+      String(req.query.ref || ''),
+      String(req.headers.referer || ''),
+    ];
+    const validRawSiteOrigin = rawOriginCandidates.find((c) => Boolean(normalizeHostname(c))) || '';
+    const visitorHost = normalizeHostname(validRawSiteOrigin);
+    const serverHost = normalizeHostname(getPublicOrigin(req));
+    const isPreview = String(req.query.preview || req.query.test || '') === '1';
+    const providedToken = String(req.query.token || '').trim();
+
+    try {
+      const unit = await resolveAdUnitForServing(unitId);
+
+      if (!unit || unit.status !== 'active') {
+        recordSdkRequestHealth({
+          status: 'failed',
+          eventType: 'serve',
+          unitId,
+          origin: visitorHost || validRawSiteOrigin,
+          reason: 'unit_not_found_or_paused',
+          message: !unit ? `Ad Unit "${unitId}" tidak ditemukan di database.` : `Ad Unit "${unitId}" dalam status ${unit.status}.`,
+        });
+        return res.json({ filled: false, reason: 'unit_inactive_or_missing' });
+      }
+
+      if (!isPreview && unit.embedToken && providedToken && providedToken !== unit.embedToken) {
+        recordSdkRequestHealth({
+          status: 'failed',
+          eventType: 'serve',
+          unitId,
+          origin: visitorHost || validRawSiteOrigin,
+          userId: unit.userId,
+          reason: 'code_regenerated_invalid',
+          message: `Embed code token tidak cocok (kode iklan telah diregenerasi).`,
+        });
+        return res.json({ filled: false, reason: 'code_regenerated_invalid' });
+      }
+
+      const website =
+        platformStore.websites?.[unit.websiteId] ||
+        (await fsGetDoc('websites', unit.websiteId).catch(() => null));
+      if (website?.id) platformStore.websites[website.id] = website;
+
+      const effectiveWebsiteStatus = website?.verificationStatus || unit.websiteStatus || 'pending';
+      const registeredDomain = normalizeHostname(website?.domain || unit.websiteDomain || website?.url || '');
+      const isLocalOrigin = !visitorHost || visitorHost === 'localhost' || visitorHost === '127.0.0.1' || visitorHost === serverHost;
+
+      if (!isPreview && !isLocalOrigin && effectiveWebsiteStatus !== 'verified') {
+        const denyReason =
+          effectiveWebsiteStatus === 'suspended'
+            ? 'domain_suspended'
+            : effectiveWebsiteStatus === 'rejected'
+            ? 'domain_rejected'
+            : 'domain_pending_approval';
+        recordSdkRequestHealth({
+          status: 'failed',
+          eventType: 'serve',
+          unitId,
+          websiteDomain: registeredDomain,
+          origin: visitorHost,
+          userId: unit.userId,
+          reason: denyReason,
+          message: `Website ${registeredDomain} berstatus ${effectiveWebsiteStatus}. Hanya domain terverifikasi (Approved) yang dapat menayangkan iklan live.`,
+        });
+        return res.json({ filled: false, reason: denyReason });
+      }
+
+      // Validate external site domain against registered website domain (handles www, subdomain, Blogger ccTLD & preview)
+      const domainMatches =
+        isLocalOrigin ||
+        isPreview ||
+        !registeredDomain ||
+        domainsMatchForServing(visitorHost, registeredDomain);
+
+      if (!domainMatches) {
+        recordSdkRequestHealth({
+          status: 'failed',
+          eventType: 'serve',
+          unitId,
+          websiteDomain: registeredDomain,
+          origin: visitorHost,
+          userId: unit.userId,
+          reason: 'domain_mismatch',
+          message: `Origin "${visitorHost}" tidak cocok dengan domain terdaftar "${registeredDomain}".`,
+        });
+        return res.json({ filled: false, reason: 'domain_not_approved' });
+      }
+
+      const visitor = analyzeVisitor(req, unitId, req.query.ref);
+      const settings = await getLivePlatformSettings();
+
+      const excludeCampaignIds = new Set<string>();
+      const rawBlocked = String(req.query.blockedIds || '').trim();
+      if (rawBlocked) {
+        for (const item of rawBlocked.split(',')) {
+          if (item.trim()) excludeCampaignIds.add(item.trim());
+        }
+      }
+      const authHeader = String(req.headers['authorization'] || '');
+      const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (bearer) {
+        const tokUser = await verifyFirebaseTokenDetails(bearer).catch(() => null);
+        if (tokUser?.uid) {
+          for (const b of Object.values(platformStore.blockedAds || {}) as any[]) {
+            if (b?.userId === tokUser.uid && b?.campaignId) excludeCampaignIds.add(String(b.campaignId));
+          }
+          const fsBlocks = await fsRunQuery('blocked_ads', 'userId', 'EQUAL', tokUser.uid, bearer, 200).catch(() => []);
+          for (const b of fsBlocks as any[]) {
+            if (b?.campaignId) excludeCampaignIds.add(String(b.campaignId));
+          }
+        }
+      }
+
+      const matched = await matchAdCampaignForRequest({
+        req,
+        unit,
+        website,
+        country: visitor.country,
+        device: visitor.device,
+        os: visitor.os,
+        browser: visitor.browser,
+        ipHash: visitor.ipHash,
+        frequencyCapPerHour: isPreview ? 0 : Number(settings?.maxAdsPerVisitorHour ?? settings?.frequencyCapPerHour ?? 3),
+        excludeCampaignIds: isPreview ? undefined : excludeCampaignIds,
+      });
+
+      const controlSettings = {
+        skipAdAfterSeconds: Number(settings?.skipAdAfterSeconds ?? 5),
+        interstitialCloseAfterSeconds: Number(settings?.interstitialCloseAfterSeconds ?? 3),
+        nativeDisplaySeconds: Number(settings?.nativeDisplaySeconds ?? 0),
+        maxAdsPerVisitorHour: Number(settings?.maxAdsPerVisitorHour ?? settings?.frequencyCapPerHour ?? 3),
+        adCooldownSeconds: Number(settings?.adCooldownSeconds ?? 30),
+        maxFullscreenPerSession: Number(settings?.maxFullscreenPerSession ?? 2),
+        videoFreqCapPerSession: Number(settings?.videoFreqCapPerSession ?? 1),
+        interstitialFreqCapPerSession: Number(settings?.interstitialFreqCapPerSession ?? 1),
+        nativeFreqCapPerSession: Number(settings?.nativeFreqCapPerSession ?? 2),
+      };
+
+      if (!matched) {
+        if (settings?.fallbackAdEnabled && settings?.fallbackAdUrl) {
+          const origin = getPublicOrigin(req);
+          return res.json({
+            filled: true,
+            domainStatus: effectiveWebsiteStatus,
+            unit: { id: unit.id, userId: unit.userId, name: unit.name, format: unit.format, size: unit.size },
+            settings: controlSettings,
+            impressionToken: 'fallback',
+            ad: {
+              id: 'cmp_fallback_default',
+              isFallback: true,
+              advertiserId: 'shortlinku',
+              advertiserName: settings.siteName || 'Shortlinku Network',
+              advertiserUsername: 'shortlinku',
+              advertiserCountry: 'Indonesia',
+              advertiserVerified: true,
+              title: settings.fallbackAdTitle || 'Monetize Traffic Anda Bersama Shortlinku',
+              description: settings.fallbackAdDescription || 'Platform periklanan dan shortlink monetization terpercaya.',
+              callToAction: 'Pelajari Sekarang',
+              imageUrl: settings.fallbackAdImageUrl || '',
+              videoUrl: '',
+              adType: unit.format === 'interstitial' ? 'interstitial' : unit.format === 'native' ? 'native' : 'banner',
+              bannerSize: unit.size,
+              destinationUrl: settings.fallbackAdUrl,
+              clickTrackUrl: settings.fallbackAdUrl,
+            },
+          });
+        }
+        recordSdkRequestHealth({
+          status: 'failed',
+          eventType: 'serve',
+          unitId,
+          websiteDomain: registeredDomain,
+          origin: visitorHost || serverHost,
+          userId: unit.userId,
+          country: visitor.country,
+          device: visitor.device,
+          reason: 'no_matching_campaign',
+          message: 'Tidak ada kampanye Advertiser aktif yang cocok dengan targeting & budget saat ini.',
+        });
+        return res.json({ filled: false, reason: 'no_matching_campaign' });
+      }
+
+      const advDisclosure = await resolveAdvertiserInfo(matched.advertiserId);
+
+      const tokenPayload = `${unitId}:${matched.id}:${visitor.ipHash}:${Date.now()}`;
+      const sig = crypto.createHmac('sha256', process.env.ADMIN_TOKEN_SECRET || 'adnet_secret_key').update(tokenPayload).digest('hex').slice(0, 16);
+      const impressionToken = Buffer.from(`${tokenPayload}:${sig}`).toString('base64url');
+      const origin = getPublicOrigin(req);
+
+      recordSdkRequestHealth({
+        status: 'success',
+        eventType: 'serve',
+        unitId,
+        campaignId: matched.id,
+        websiteDomain: registeredDomain,
+        origin: visitorHost || serverHost,
+        userId: unit.userId,
+        advertiserId: matched.advertiserId,
+        country: visitor.country,
+        device: visitor.device,
+      });
+
+      return res.json({
+        filled: true,
+        domainStatus: effectiveWebsiteStatus,
+        unit: { id: unit.id, userId: unit.userId, name: unit.name, format: unit.format, size: unit.size },
+        settings: controlSettings,
+        impressionToken,
+        ad: {
+          id: matched.id,
+          advertiserId: advDisclosure.advertiserId,
+          advertiserName: advDisclosure.advertiserName,
+          advertiserUsername: advDisclosure.advertiserUsername,
+          advertiserCountry: advDisclosure.advertiserCountry,
+          advertiserVerified: advDisclosure.advertiserVerified,
+          title: matched.title,
+          description: matched.description || '',
+          callToAction: matched.callToAction || 'Pelajari Selengkapnya',
+          imageUrl: matched.imageUrl || '',
+          videoUrl: matched.videoUrl || '',
+          adType: matched.adType,
+          bannerSize: matched.bannerSize || unit.size,
+          skipAfterSeconds: matched.skipAfterSeconds,
+          closeAfterSeconds: matched.closeAfterSeconds,
+          displayDurationSeconds: matched.displayDurationSeconds,
+          destinationUrl: matched.destinationUrl,
+          clickTrackUrl: `${origin}/api/ad-unit/click-redirect?unitId=${encodeURIComponent(unitId)}&campaignId=${encodeURIComponent(matched.id)}&dest=${encodeURIComponent(matched.destinationUrl)}`,
+        },
+      });
+    } catch (err: any) {
+      recordSdkRequestHealth({
+        status: 'failed',
+        eventType: 'serve',
+        unitId,
+        origin: visitorHost,
+        reason: 'server_error',
+        message: err?.message || 'Internal serve error',
+      });
+      return res.status(500).json({ filled: false, error: err?.message });
+    }
+  });
+
+  async function processAdExchangeEvent(params: {
+    req: Request;
+    unitId: string;
+    campaignId: string;
+    eventType: 'impression' | 'click';
+  }) {
+    const unit = await resolveAdUnitForServing(params.unitId);
+    const campaign = platformStore.campaigns?.[params.campaignId] || (await fsGetDoc('ad_campaigns', params.campaignId));
+    if (!unit || !campaign) return { ok: false, reason: 'missing_unit_or_campaign' };
+
+    const visitor = analyzeVisitor(params.req, `${params.unitId}:${params.campaignId}:${params.eventType}`);
+    const settings = await getLivePlatformSettings();
+    const baseRevShare = Number(settings?.publisherRevenueSharePct || 70);
+    const pubUser = platformStore.users?.[unit.userId] || (await fsGetDoc('users', unit.userId)) || {};
+    const pubPremiumBoost =
+      pubUser.premiumExpiresAt && new Date(pubUser.premiumExpiresAt).getTime() > Date.now() ? 5 : 0;
+    const revSharePct = Math.min(92, baseRevShare + pubPremiumBoost);
+
+    // Anti-fraud scoring
+    let qualityScore = 96;
+    let fraudReason = '';
+    if (visitor.isBot) {
+      qualityScore = 15;
+      fraudReason = visitor.fraudReason || 'bot_traffic';
+    } else if (!visitor.isValid) {
+      qualityScore = 38;
+      fraudReason = visitor.fraudReason || 'duplicate_ip_velocity';
+    } else {
+      const impCount = Number(unit.impressions || 0);
+      const clickCount = Number(unit.clicks || 0);
+      if (params.eventType === 'click' && impCount > 20 && clickCount / Math.max(1, impCount) > 0.45) {
+        qualityScore = 40;
+        fraudReason = 'abnormal_ctr_spike';
+      }
+    }
+
+    const isEventValid = qualityScore >= 50;
+    const bidRate = Number(campaign.bidRate || 1.0);
+    const model = String(campaign.pricingModel || 'cpm').toLowerCase();
+
+    let advertiserCost = 0;
+    if (isEventValid) {
+      if (params.eventType === 'impression' && (model === 'cpm' || model === 'vcpm')) {
+        advertiserCost = Number((bidRate / 1000).toFixed(6));
+      } else if (params.eventType === 'click' && (model === 'cpc' || model === 'cpa' || model === 'fixed')) {
+        advertiserCost = Number((bidRate * 0.1).toFixed(6));
+      } else if (params.eventType === 'impression') {
+        advertiserCost = Number((0.15 / 1000).toFixed(6));
+      } else {
+        const { earnedAmount } = await computeEarnedAmount(visitor.country, visitor.device, true, revSharePct);
+        advertiserCost = Number((earnedAmount / (revSharePct / 100)).toFixed(6));
+      }
+    }
+
+    if (!isEventValid) {
+      const heldPotential = Number(((bidRate / 1000) * (revSharePct / 100)).toFixed(6));
+      const alertItem = {
+        id: idGen('frd'),
+        targetUserId: unit.userId,
+        targetUsername: pubUser.username || unit.userId,
+        websiteId: unit.websiteId,
+        adUnitId: unit.id,
+        campaignId: campaign.id,
+        severity: visitor.isBot ? 'high' : 'medium',
+        reason: fraudReason,
+        qualityScore,
+        heldAmountUsd: heldPotential,
+        ipMasked: visitor.ipHash.slice(0, 12) + '***',
+        country: visitor.country,
+        status: 'open',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      platformStore.fraudAlerts.unshift(alertItem);
+      if (platformStore.fraudAlerts.length > 500) platformStore.fraudAlerts.length = 500;
+
+      if (params.eventType === 'impression') {
+        unit.impressions = Number(unit.impressions || 0) + 1;
+        unit.invalidImpressions = Number(unit.invalidImpressions || 0) + 1;
+        campaign.invalidImpressions = Number(campaign.invalidImpressions || 0) + 1;
+      } else {
+        unit.invalidClicks = Number(unit.invalidClicks || 0) + 1;
+        campaign.invalidClicks = Number(campaign.invalidClicks || 0) + 1;
+      }
+      unit.updatedAt = new Date().toISOString();
+      campaign.updatedAt = unit.updatedAt;
+      platformStore.campaigns[campaign.id] = campaign;
+      scheduleSaveStore();
+
+      broadcastRealtime('admin', 'fraud:alert', alertItem);
+      broadcastRealtime(`user:${unit.userId}`, 'fraud:alert', alertItem);
+      return { ok: true, valid: false, qualityScore, fraudReason };
+    }
+
+    // Valid event: Debit Advertiser -> Revenue Share -> Credit Publisher & Platform Profit
+    const pubShare = Number((advertiserCost * (revSharePct / 100)).toFixed(6));
+    const platformProfit = Number(Math.max(0, advertiserCost - pubShare).toFixed(6));
+
+    // Update Unit stats
+    if (params.eventType === 'impression') {
+      unit.impressions = Number(unit.impressions || 0) + 1;
+      unit.validImpressions = Number(unit.validImpressions || 0) + 1;
+    } else {
+      unit.clicks = Number(unit.clicks || 0) + 1;
+    }
+    unit.earningsUsd = Number((Number(unit.earningsUsd || 0) + pubShare).toFixed(6));
+    unit.updatedAt = new Date().toISOString();
+
+    // Update Campaign stats
+    const advId = String(campaign.advertiserId);
+    const advUser = platformStore.users?.[advId] || (await fsGetDoc('users', advId)) || { uid: advId };
+    if (params.eventType === 'impression') {
+      campaign.impressions = Number(campaign.impressions || 0) + 1;
+    } else {
+      campaign.validClicks = Number(campaign.validClicks || 0) + 1;
+    }
+    campaign.spentBudget = Number((Number(campaign.spentBudget || 0) + advertiserCost).toFixed(6));
+    if (Number(campaign.totalBudget || 0) > 0 && campaign.spentBudget >= Number(campaign.totalBudget)) {
+      campaign.status = 'completed';
+    }
+    campaign.updatedAt = new Date().toISOString();
+    platformStore.campaigns[campaign.id] = campaign;
+    void fsUpdateDoc('ad_campaigns', campaign.id, {
+      impressions: campaign.impressions,
+      validClicks: campaign.validClicks,
+      spentBudget: campaign.spentBudget,
+      status: campaign.status,
+      updatedAt: campaign.updatedAt,
+    }).catch(() => {});
+
+    // Debit Advertiser Balance (promo credit first, then advertiserBalance)
+    if (advertiserCost > 0 && advId) {
+      let rem = advertiserCost;
+      const curPromo = Number(advUser.promoCreditBalance || 0);
+      if (curPromo > 0) {
+        const usedPromo = Math.min(curPromo, rem);
+        advUser.promoCreditBalance = Number((curPromo - usedPromo).toFixed(6));
+        rem = Number((rem - usedPromo).toFixed(6));
+      }
+      const curAdvBal = Number(advUser.advertiserBalance || 0);
+      advUser.advertiserBalance = Number(Math.max(0, curAdvBal - rem).toFixed(6));
+      advUser.updatedAt = new Date().toISOString();
+      platformStore.users[advId] = advUser;
+      void fsUpdateDoc('users', advId, {
+        advertiserBalance: advUser.advertiserBalance,
+        promoCreditBalance: advUser.promoCreditBalance || 0,
+        updatedAt: advUser.updatedAt,
+      }).catch(() => {});
+
+      appendLedger({
+        userId: advId,
+        roleContext: 'advertiser',
+        type: 'ad_spend',
+        amountUsd: -advertiserCost,
+        platformFeeUsd: platformProfit,
+        balanceAfterUsd: advUser.advertiserBalance,
+        referenceId: campaign.id,
+        description: `${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} valid iklan "${campaign.name}"`,
+      });
+    }
+
+    // Credit Publisher Balance
+    if (pubShare > 0) {
+      pubUser.availableBalance = Number((Number(pubUser.availableBalance || 0) + pubShare).toFixed(6));
+      pubUser.totalEarnings = Number((Number(pubUser.totalEarnings || 0) + pubShare).toFixed(6));
+      pubUser.updatedAt = new Date().toISOString();
+      platformStore.users[unit.userId] = pubUser;
+      void fsUpdateDoc('users', unit.userId, {
+        availableBalance: pubUser.availableBalance,
+        totalEarnings: pubUser.totalEarnings,
+        updatedAt: pubUser.updatedAt,
+      }).catch(() => {});
+
+      appendLedger({
+        userId: unit.userId,
+        roleContext: 'publisher',
+        type: 'publisher_earning',
+        amountUsd: pubShare,
+        platformFeeUsd: platformProfit,
+        balanceAfterUsd: pubUser.availableBalance,
+        referenceId: unit.id,
+        description: `${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} valid pada unit "${unit.name}"`,
+      });
+    }
+
+    // Record real-time 60s unit heartbeat for Status Badge & Admin Ad Traffic Health
+    if (params.eventType === 'impression') {
+      recordUnitHeartbeat(unit.id);
+    }
+    recordSdkRequestHealth({
+      status: 'success',
+      eventType: params.eventType,
+      unitId: unit.id,
+      campaignId: campaign.id,
+      websiteDomain: unit.websiteDomain || '',
+      origin: String(params.req.headers.origin || params.req.headers.referer || ''),
+      userId: unit.userId,
+      advertiserId: advId,
+      country: visitor.country,
+      device: visitor.device,
+    });
+
+    (saveStoreNow || scheduleSaveStore)();
+
+    // Real-time WebSocket broadcasts
+    const eventName = params.eventType === 'impression' ? 'ad:impression' : 'ad:click';
+    broadcastRealtime(`user:${unit.userId}`, eventName, { unitId: unit.id, pubShare, impressions: unit.impressions, clicks: unit.clicks });
+    broadcastRealtime(`user:${unit.userId}`, 'ad:unit_status', getUnitLiveStatus(unit.id));
+    broadcastRealtime(`user:${unit.userId}`, 'wallet:updated', { availableBalance: pubUser.availableBalance, totalEarnings: pubUser.totalEarnings });
+    if (advId) {
+      broadcastRealtime(`user:${advId}`, eventName, { campaignId: campaign.id, spentBudget: campaign.spentBudget });
+      broadcastRealtime(`user:${advId}`, 'wallet:updated', { advertiserBalance: advUser.advertiserBalance });
+    }
+    broadcastRealtime('admin', eventName, { unitId: unit.id, campaignId: campaign.id, platformProfit });
+
+    const website = platformStore.websites?.[unit.websiteId];
+    if (website?.webhookUrl) {
+      void dispatchWebsiteWebhook(unit.userId, website.webhookUrl, eventName, {
+        unitId: unit.id,
+        campaignId: campaign.id,
+        country: visitor.country,
+        device: visitor.device,
+        earnedUsd: pubShare,
+      });
+    }
+
+    return { ok: true, valid: true, qualityScore, pubShare, advertiserCost, platformProfit };
+  }
+
+  const TRANSPARENT_GIF_BYTES = Buffer.from(
+    'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
+    'base64'
+  );
+
+  app.get('/api/ad-unit/imp.gif', async (req: Request, res: Response) => {
+    applySdkCors(res);
+    res.setHeader('Content-Type', 'image/gif');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const unitId = String(req.query.unitId || '');
+    const campaignId = String(req.query.campaignId || '');
+    if (unitId && campaignId) {
+      await processAdExchangeEvent({ req, unitId, campaignId, eventType: 'impression' }).catch(() => {});
+    }
+    res.status(200).send(TRANSPARENT_GIF_BYTES);
+  });
+
+  app.post('/api/ad-unit/impression', async (req: Request, res: Response) => {
+    applySdkCors(res);
+    const { unitId, campaignId } = parseBodySafe(req);
+    if (!unitId || !campaignId) return res.status(400).json({ error: 'unitId dan campaignId wajib diisi.' });
+    const result = await processAdExchangeEvent({ req, unitId: String(unitId), campaignId: String(campaignId), eventType: 'impression' });
+    res.json(result);
+  });
+
+  app.post('/api/ad-unit/click', async (req: Request, res: Response) => {
+    applySdkCors(res);
+    const { unitId, campaignId } = parseBodySafe(req);
+    if (!unitId || !campaignId) return res.status(400).json({ error: 'unitId dan campaignId wajib diisi.' });
+    const result = await processAdExchangeEvent({ req, unitId: String(unitId), campaignId: String(campaignId), eventType: 'click' });
+    res.json(result);
+  });
+
+  app.post('/api/ad-unit/event', async (req: Request, res: Response) => {
+    applySdkCors(res);
+    const { unitId, campaignId, eventType, durationSec } = parseBodySafe(req);
+    if (!unitId || !campaignId || !eventType) {
+      return res.status(400).json({ error: 'unitId, campaignId, dan eventType wajib diisi.' });
+    }
+    const cleanEvt = String(eventType);
+    const allowed = ['video_start', 'video_complete', 'video_skip', 'interstitial_close', 'native_engage'];
+    if (!allowed.includes(cleanEvt)) {
+      return res.status(400).json({ error: 'eventType tidak dikenali.' });
+    }
+    const unit = await resolveAdUnitForServing(String(unitId));
+    const cmp = platformStore.campaigns?.[String(campaignId)] || (await fsGetDoc('ad_campaigns', String(campaignId)).catch(() => null));
+    const now = new Date().toISOString();
+    const dur = Math.max(0, Math.min(600, Number(durationSec || 0)));
+
+    if (unit) {
+      if (cleanEvt === 'video_start') unit.videoStarts = Number(unit.videoStarts || 0) + 1;
+      else if (cleanEvt === 'video_complete') unit.videoCompletions = Number(unit.videoCompletions || 0) + 1;
+      else if (cleanEvt === 'video_skip') unit.videoSkips = Number(unit.videoSkips || 0) + 1;
+      else if (cleanEvt === 'interstitial_close') unit.interstitialCloses = Number(unit.interstitialCloses || 0) + 1;
+      else if (cleanEvt === 'native_engage') unit.nativeEngagements = Number(unit.nativeEngagements || 0) + 1;
+      unit.updatedAt = now;
+      platformStore.publisherAdUnits[unit.id] = unit;
+    }
+
+    if (cmp) {
+      if (cleanEvt === 'video_start') cmp.videoStarts = Number(cmp.videoStarts || 0) + 1;
+      else if (cleanEvt === 'video_complete') {
+        cmp.videoCompletions = Number(cmp.videoCompletions || 0) + 1;
+        cmp.videoDurationSumSec = Number(cmp.videoDurationSumSec || 0) + dur;
+      } else if (cleanEvt === 'video_skip') {
+        cmp.videoSkips = Number(cmp.videoSkips || 0) + 1;
+        cmp.videoDurationSumSec = Number(cmp.videoDurationSumSec || 0) + dur;
+      } else if (cleanEvt === 'interstitial_close') cmp.interstitialCloses = Number(cmp.interstitialCloses || 0) + 1;
+      else if (cleanEvt === 'native_engage') cmp.nativeEngagements = Number(cmp.nativeEngagements || 0) + 1;
+      cmp.updatedAt = now;
+      platformStore.campaigns[cmp.id] = cmp;
+      void fsUpdateDoc('ad_campaigns', cmp.id, {
+        videoStarts: cmp.videoStarts || 0,
+        videoCompletions: cmp.videoCompletions || 0,
+        videoSkips: cmp.videoSkips || 0,
+        videoDurationSumSec: cmp.videoDurationSumSec || 0,
+        interstitialCloses: cmp.interstitialCloses || 0,
+        nativeEngagements: cmp.nativeEngagements || 0,
+        updatedAt: now,
+      }).catch(() => {});
+    }
+
+    scheduleSaveStore();
+    return res.json({ ok: true, eventType: cleanEvt });
+  });
+
+  app.get('/api/ad-unit/click-redirect', async (req: Request, res: Response) => {
+    const unitId = String(req.query.unitId || '');
+    const campaignId = String(req.query.campaignId || '');
+    const dest = String(req.query.dest || '');
+    if (unitId && campaignId) {
+      await processAdExchangeEvent({ req, unitId, campaignId, eventType: 'click' }).catch(() => {});
+    }
+    const safety = isUrlSafe(dest);
+    return res.redirect(302, safety.safe ? dest : '/');
+  });
+
+  // --- 2b. SDK Diagnostic Ping, Error Logs, Placement Validation & Traffic Health ---
+  app.post('/api/ad-unit/diagnostic-ping', async (req: Request, res: Response) => {
+    applySdkCors(res);
+    const { unitId, pageUrl, siteOrigin, sdkVersion, details } = parseBodySafe(req);
+    const host = normalizeHostname(String(siteOrigin || req.headers.origin || pageUrl || ''));
+    const pingItem = {
+      id: idGen('ping'),
+      unitId: String(unitId || ''),
+      origin: host,
+      pageUrl: String(pageUrl || '').slice(0, 500),
+      sdkVersion: String(sdkVersion || '2.2.0'),
+      status: 'ok',
+      details: typeof details === 'string' ? details.slice(0, 500) : '',
+      userAgent: String(req.headers['user-agent'] || '').slice(0, 200),
+      createdAt: new Date().toISOString(),
+    };
+    platformStore.sdkDiagnosticPings.unshift(pingItem);
+    if (platformStore.sdkDiagnosticPings.length > 150) {
+      platformStore.sdkDiagnosticPings.length = 150;
+    }
+    const resolvedUnit = pingItem.unitId ? await resolveAdUnitForServing(pingItem.unitId) : null;
+    if (resolvedUnit) {
+      recordSdkRequestHealth({
+        status: 'success',
+        eventType: 'ping',
+        unitId: pingItem.unitId,
+        origin: host,
+        userId: resolvedUnit.userId,
+      });
+    } else {
+      scheduleSaveStore();
+      broadcastRealtime('admin', 'sdk:diagnostic', pingItem);
+    }
+    res.json({ ok: true, ping: pingItem, corsEnabled: true, serverTime: new Date().toISOString() });
+  });
+
+  app.post('/api/ad-unit/sdk-log', async (req: Request, res: Response) => {
+    applySdkCors(res);
+    const { unitId, code, message, origin, pageUrl } = parseBodySafe(req);
+    const unit = unitId ? await resolveAdUnitForServing(String(unitId)) : null;
+    recordSdkRequestHealth({
+      status: 'failed',
+      eventType: 'serve',
+      unitId: String(unitId || 'unknown'),
+      websiteDomain: unit?.websiteDomain || '',
+      origin: normalizeHostname(String(origin || req.headers.origin || pageUrl || '')),
+      reason: String(code || 'sdk_client_error').slice(0, 80),
+      message: String(message || 'Error terjadi di sisi client SDK').slice(0, 400),
+      userId: unit?.userId || '',
+    });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/sdk/validate-placement', async (req: Request, res: Response) => {
+    const u = await requireVerifiedUser(req, res);
+    if (!u) return;
+    const { targetUrl, unitId } = req.body || {};
+    const cleanUrl = String(targetUrl || '').trim();
+    const cleanUnitId = String(unitId || '').trim();
+
+    if (!cleanUrl) {
+      return res.status(400).json({ error: 'URL website target wajib diisi untuk pengujian diagnostik.' });
+    }
+
+    const host = normalizeHostname(cleanUrl);
+    if (!host) {
+      return res.status(400).json({ error: 'Format URL website tidak valid (gunakan contoh: https://bloganda.com).' });
+    }
+
+    const checks: Array<{ key: string; label: string; ok: boolean; status: 'pass' | 'warn' | 'fail'; detail: string }> = [];
+
+    // 1. Validate Ad Unit in DB/Mirror
+    const unit = cleanUnitId ? await resolveAdUnitForServing(cleanUnitId) : null;
+
+    if (!cleanUnitId) {
+      checks.push({
+        key: 'ad_unit',
+        label: 'Keberadaan Ad Unit ID',
+        ok: false,
+        status: 'fail',
+        detail: 'Pilih atau masukkan Ad Unit ID terlebih dahulu.',
+      });
+    } else if (!unit) {
+      checks.push({
+        key: 'ad_unit',
+        label: 'Keberadaan Ad Unit ID',
+        ok: false,
+        status: 'fail',
+        detail: `Ad Unit "${cleanUnitId}" tidak ditemukan di database Shortlinku.`,
+      });
+    } else if (unit.status !== 'active') {
+      checks.push({
+        key: 'ad_unit',
+        label: 'Keberadaan Ad Unit ID',
+        ok: false,
+        status: 'fail',
+        detail: `Ad Unit "${unit.name}" saat ini dalam status PAUSED. Aktifkan kembali agar iklan bisa tayang.`,
+      });
+    } else {
+      checks.push({
+        key: 'ad_unit',
+        label: 'Keberadaan Ad Unit ID',
+        ok: true,
+        status: 'pass',
+        detail: `Ad Unit "${unit.name}" (${unit.format} · ${unit.size}) aktif di database.`,
+      });
+    }
+
+    // 2. Validate Domain Ownership / Approval in DB
+    const [fsUserSites, fsAllSites] = await Promise.all([
+      fsRunQuery('websites', 'userId', 'EQUAL', u.uid, u.idToken, 100).catch(() => []),
+      fsListCollection('websites', 100, u.idToken).catch(() => []),
+    ]);
+    const siteMap = new Map<string, any>();
+    for (const w of [...Object.values(platformStore.websites || {}), ...fsUserSites, ...fsAllSites]) {
+      if (w && (w as any).id) siteMap.set(String((w as any).id), w);
+    }
+    const matchingSite = Array.from(siteMap.values()).find((w) => {
+      const wHost = normalizeHostname(w?.domain || w?.url);
+      return wHost && domainsMatchForServing(host, wHost);
+    });
+
+    if (!matchingSite) {
+      checks.push({
+        key: 'domain_db',
+        label: 'Validasi Domain Website di Database',
+        ok: false,
+        status: 'fail',
+        detail: `Domain "${host}" belum terdaftar di menu Website Eksternal Saya. Daftarkan & verifikasi domain ini terlebih dahulu.`,
+      });
+    } else if (matchingSite.verificationStatus === 'rejected') {
+      checks.push({
+        key: 'domain_db',
+        label: 'Validasi Domain Website di Database',
+        ok: false,
+        status: 'fail',
+        detail: `Domain "${host}" berstatus REJECTED oleh Admin dan tidak diizinkan memuat iklan.`,
+      });
+    } else if (unit && unit.websiteId && unit.websiteId !== matchingSite.id) {
+      checks.push({
+        key: 'domain_db',
+        label: 'Validasi Domain Website di Database',
+        ok: false,
+        status: 'warn',
+        detail: `Ad Unit "${unit.name}" terdaftar untuk domain "${unit.websiteDomain}", bukan "${host}". Pastikan Ad Unit ditempel pada domain yang sesuai.`,
+      });
+    } else if (matchingSite.verificationStatus !== 'verified') {
+      checks.push({
+        key: 'domain_db',
+        label: 'Validasi Domain Website di Database',
+        ok: true,
+        status: 'warn',
+        detail: `Domain "${host}" ditemukan (${matchingSite.verificationStatus}). Disarankan menyelesaikan verifikasi domain untuk jangkauan penuh.`,
+      });
+    } else {
+      checks.push({
+        key: 'domain_db',
+        label: 'Validasi Domain Website di Database',
+        ok: true,
+        status: 'pass',
+        detail: `Domain "${host}" terdaftar dan TERVERIFIKASI di database Shortlinku.`,
+      });
+    }
+
+    // 3. CORS & Header Availability Check
+    checks.push({
+      key: 'cors',
+      label: 'Kesiapan Cross-Origin CORS & Security Headers',
+      ok: true,
+      status: 'pass',
+      detail: 'Header Access-Control-Allow-Origin: *, OPTIONS Preflight 204, & Cross-Origin-Resource-Policy: cross-origin aktif pada /sdk/adnetwork.js dan /api/ad-unit/*.',
+    });
+
+    // 4. Active Campaign Inventory Check
+    const visitor = analyzeVisitor(req, cleanUnitId || 'diagnostic', cleanUrl);
+    const settings = await getLivePlatformSettings();
+    const matched = await matchAdCampaignForRequest({
+      req,
+      unit: unit || undefined,
+      website: matchingSite || undefined,
+      country: visitor.country,
+      device: visitor.device,
+      os: visitor.os,
+      browser: visitor.browser,
+      ipHash: visitor.ipHash,
+      frequencyCapPerHour: 0,
+    });
+
+    checks.push({
+      key: 'campaign_fill',
+      label: 'Ketersediaan Kampanye Advertiser Aktif',
+      ok: Boolean(matched),
+      status: matched ? 'pass' : 'warn',
+      detail: matched
+        ? `Kampanye aktif "${matched.title}" (#${matched.id}) siap mengisi slot iklan ini.`
+        : 'Saat ini belum ada kampanye Advertiser berstatus ACTIVE dengan sisa budget yang cocok. Buat/aktifkan kampanye di Advertiser Dashboard agar iklan tampil.',
+    });
+
+    const recentErrors = (platformStore.sdkErrorLogs || [])
+      .filter((e: any) => (cleanUnitId ? e.unitId === cleanUnitId : true) || normalizeHostname(e.origin) === host)
+      .slice(0, 10);
+
+    const overallHealthy = checks.every((c) => c.status !== 'fail');
+    return res.json({
+      ok: overallHealthy,
+      targetHost: host,
+      unitId: cleanUnitId || null,
+      checks,
+      recentErrors,
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
+  async function syncUnitsForUserFromFirestore(uid: string, idToken: string) {
+    const fsUnits = await fsRunQuery('publisher_ad_units', 'userId', 'EQUAL', uid, idToken, 100).catch(() => []);
+    const mergedMap = new Map<string, Record<string, any>>();
+
+    for (const fsU of fsUnits) {
+      if (!fsU?.id) continue;
+      const memU = platformStore.publisherAdUnits?.[fsU.id];
+      const merged = memU
+        ? {
+            ...(String(fsU.updatedAt || '') >= String(memU.updatedAt || '') ? memU : fsU),
+            ...(String(fsU.updatedAt || '') >= String(memU.updatedAt || '') ? fsU : memU),
+            impressions: Math.max(Number(fsU.impressions || 0), Number(memU.impressions || 0)),
+            validImpressions: Math.max(Number(fsU.validImpressions || 0), Number(memU.validImpressions || 0)),
+            clicks: Math.max(Number(fsU.clicks || 0), Number(memU.clicks || 0)),
+            earningsUsd: Math.max(Number(fsU.earningsUsd || 0), Number(memU.earningsUsd || 0)),
+          }
+        : fsU;
+
+      mergedMap.set(fsU.id, merged);
+      platformStore.publisherAdUnits[fsU.id] = merged;
+
+      // Keep Firestore stats synced if memory captured new impressions/clicks
+      if (
+        memU &&
+        (Number(memU.impressions || 0) > Number(fsU.impressions || 0) ||
+          Number(memU.clicks || 0) > Number(fsU.clicks || 0) ||
+          Number(memU.earningsUsd || 0) > Number(fsU.earningsUsd || 0))
+      ) {
+        void fsUpdateDoc(
+          'publisher_ad_units',
+          fsU.id,
+          {
+            impressions: merged.impressions,
+            validImpressions: merged.validImpressions,
+            clicks: merged.clicks,
+            earningsUsd: merged.earningsUsd,
+            updatedAt: merged.updatedAt || new Date().toISOString(),
+          },
+          idToken
+        ).catch(() => {});
+      }
+
+      // Ensure public_ad_units projection exists for anonymous external serving
+      const existingPub = await fsGetDoc('public_ad_units', fsU.id).catch(() => null);
+      if (!existingPub) {
+        await fsCreateDoc(
+          'public_ad_units',
+          fsU.id,
+          {
+            unitId: fsU.id,
+            userId: merged.userId,
+            websiteId: merged.websiteId,
+            websiteDomain: merged.websiteDomain || 'shortlinku.site',
+            name: merged.name,
+            format: merged.format,
+            size: merged.size,
+            ...(merged.category ? { category: merged.category } : {}),
+            status: merged.status || 'active',
+            updatedAt: merged.updatedAt || new Date().toISOString(),
+          },
+          idToken
+        ).catch(() => {});
+      }
+    }
+
+    for (const memU of Object.values(platformStore.publisherAdUnits || {}) as any[]) {
+      if (memU?.id && memU.userId === uid && !mergedMap.has(memU.id)) {
+        mergedMap.set(memU.id, memU);
+      }
+    }
+
+    scheduleSaveStore();
+    return Array.from(mergedMap.values()).sort((a, b) =>
+      String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+    );
+  }
+
+  async function ingestPublicAdEventsForUser(uid: string, idToken: string) {
+    const events = await fsRunQuery('public_ad_events', 'publisherUid', 'EQUAL', uid, idToken, 100).catch(() => []);
+    if (!Array.isArray(events) || events.length === 0) return;
+
+    const processedSet = new Set<string>(platformStore.processedPublicAdEventIds || []);
+    const sorted = [...events].sort((a, b) => Number(a.createdAtMs || 0) - Number(b.createdAtMs || 0));
+    const settings = await getLivePlatformSettings();
+    const baseRevShare = Number(settings?.publisherRevenueSharePct || 70);
+    let mutated = false;
+
+    for (const ev of sorted) {
+      if (!ev?.id || !ev?.unitId) continue;
+      const evMs = Number(ev.createdAtMs || Date.parse(String(ev.createdAt || '')) || Date.now());
+      if (ev.eventType === 'impression' || ev.eventType === 'ping') {
+        recordUnitHeartbeat(String(ev.unitId), evMs);
+      }
+      if (processedSet.has(ev.id)) continue;
+      processedSet.add(ev.id);
+      platformStore.processedPublicAdEventIds.push(ev.id);
+      if (platformStore.processedPublicAdEventIds.length > 2500) {
+        platformStore.processedPublicAdEventIds.shift();
+      }
+      mutated = true;
+
+      const unit = await resolveAdUnitForServing(String(ev.unitId));
+      const campaign = ev.campaignId
+        ? platformStore.campaigns?.[String(ev.campaignId)] ||
+          (await fsGetDoc('ad_campaigns', String(ev.campaignId)).catch(() => null))
+        : null;
+
+      if (!unit || !campaign || (ev.eventType !== 'impression' && ev.eventType !== 'click')) {
+        recordSdkRequestHealth({
+          status: 'success',
+          eventType: ev.eventType === 'ping' ? 'ping' : 'impression',
+          unitId: String(ev.unitId),
+          campaignId: ev.campaignId ? String(ev.campaignId) : undefined,
+          origin: String(ev.sourceHost || ''),
+          userId: uid,
+        });
+        continue;
+      }
+
+      const pubUser = platformStore.users?.[uid] || (await fsGetDoc('users', uid, idToken).catch(() => null)) || {};
+      const pubPremiumBoost =
+        pubUser.premiumExpiresAt && new Date(pubUser.premiumExpiresAt).getTime() > Date.now() ? 5 : 0;
+      const revSharePct = Math.min(92, baseRevShare + pubPremiumBoost);
+      const bidRate = Number(campaign.bidRate || 1.0);
+      const model = String(campaign.pricingModel || 'cpm').toLowerCase();
+
+      let advertiserCost = 0;
+      if (ev.eventType === 'impression' && (model === 'cpm' || model === 'vcpm')) {
+        advertiserCost = Number((bidRate / 1000).toFixed(6));
+      } else if (ev.eventType === 'click' && (model === 'cpc' || model === 'cpa' || model === 'fixed')) {
+        advertiserCost = Number((bidRate * 0.1).toFixed(6));
+      } else if (ev.eventType === 'impression') {
+        advertiserCost = Number((0.15 / 1000).toFixed(6));
+      } else {
+        advertiserCost = Number((bidRate * 0.05).toFixed(6));
+      }
+
+      const pubShare = Number((advertiserCost * (revSharePct / 100)).toFixed(6));
+      const platformProfit = Number(Math.max(0, advertiserCost - pubShare).toFixed(6));
+
+      if (ev.eventType === 'impression') {
+        unit.impressions = Number(unit.impressions || 0) + 1;
+        unit.validImpressions = Number(unit.validImpressions || 0) + 1;
+        campaign.impressions = Number(campaign.impressions || 0) + 1;
+      } else {
+        unit.clicks = Number(unit.clicks || 0) + 1;
+        campaign.validClicks = Number(campaign.validClicks || 0) + 1;
+      }
+      unit.earningsUsd = Number((Number(unit.earningsUsd || 0) + pubShare).toFixed(6));
+      unit.updatedAt = new Date().toISOString();
+      platformStore.publisherAdUnits[unit.id] = unit;
+
+      void fsUpdateDoc(
+        'publisher_ad_units',
+        unit.id,
+        {
+          impressions: unit.impressions,
+          validImpressions: unit.validImpressions,
+          clicks: unit.clicks,
+          earningsUsd: unit.earningsUsd,
+          updatedAt: unit.updatedAt,
+        },
+        idToken
+      ).catch(() => {});
+
+      const advId = String(campaign.advertiserId || '');
+      campaign.spentBudget = Number((Number(campaign.spentBudget || 0) + advertiserCost).toFixed(6));
+      if (Number(campaign.totalBudget || 0) > 0 && campaign.spentBudget >= Number(campaign.totalBudget)) {
+        campaign.status = 'completed';
+      }
+      campaign.updatedAt = unit.updatedAt;
+      platformStore.campaigns[campaign.id] = campaign;
+
+      if (advertiserCost > 0 && advId) {
+        const advUser = platformStore.users?.[advId] || (await fsGetDoc('users', advId).catch(() => null)) || { uid: advId };
+        let rem = advertiserCost;
+        const curPromo = Number(advUser.promoCreditBalance || 0);
+        if (curPromo > 0) {
+          const usedPromo = Math.min(curPromo, rem);
+          advUser.promoCreditBalance = Number((curPromo - usedPromo).toFixed(6));
+          rem = Number((rem - usedPromo).toFixed(6));
+        }
+        const curAdvBal = Number(advUser.advertiserBalance || 0);
+        advUser.advertiserBalance = Number(Math.max(0, curAdvBal - rem).toFixed(6));
+        advUser.updatedAt = unit.updatedAt;
+        platformStore.users[advId] = advUser;
+        appendLedger({
+          userId: advId,
+          roleContext: 'advertiser',
+          type: 'ad_spend',
+          amountUsd: -advertiserCost,
+          platformFeeUsd: platformProfit,
+          balanceAfterUsd: advUser.advertiserBalance,
+          referenceId: campaign.id,
+          description: `${ev.eventType === 'impression' ? 'Tayangan' : 'Klik'} iklan "${campaign.name}" (${ev.sourceHost || 'external'})`,
+        });
+      }
+
+      if (pubShare > 0) {
+        pubUser.availableBalance = Number((Number(pubUser.availableBalance || 0) + pubShare).toFixed(6));
+        pubUser.totalEarnings = Number((Number(pubUser.totalEarnings || 0) + pubShare).toFixed(6));
+        pubUser.updatedAt = unit.updatedAt;
+        platformStore.users[uid] = pubUser;
+        void fsUpdateDoc(
+          'users',
+          uid,
+          {
+            availableBalance: pubUser.availableBalance,
+            totalEarnings: pubUser.totalEarnings,
+            updatedAt: pubUser.updatedAt,
+          },
+          idToken
+        ).catch(() => {});
+        appendLedger({
+          userId: uid,
+          roleContext: 'publisher',
+          type: 'publisher_earning',
+          amountUsd: pubShare,
+          platformFeeUsd: platformProfit,
+          balanceAfterUsd: pubUser.availableBalance,
+          referenceId: unit.id,
+          description: `${ev.eventType === 'impression' ? 'Tayangan' : 'Klik'} pada "${unit.name}" (${ev.sourceHost || 'external'})`,
+        });
+      }
+
+      recordSdkRequestHealth({
+        status: 'success',
+        eventType: ev.eventType,
+        unitId: unit.id,
+        campaignId: campaign.id,
+        websiteDomain: unit.websiteDomain || '',
+        origin: String(ev.sourceHost || ''),
+        userId: uid,
+        advertiserId: advId,
+      });
+    }
+
+    if (mutated) {
+      scheduleSaveStore();
+    }
+  }
+
+  app.get('/api/sdk/unit-status', async (req: Request, res: Response) => {
+    const u = await requireVerifiedUser(req, res);
+    if (!u) return;
+    let units = Object.values(platformStore.publisherAdUnits || {}).filter((it: any) => it.userId === u.uid);
+    if (units.length === 0) {
+      units = await syncUnitsForUserFromFirestore(u.uid, u.idToken);
+    }
+    await ingestPublicAdEventsForUser(u.uid, u.idToken);
+    const statusMap: Record<string, ReturnType<typeof getUnitLiveStatus>> = {};
+    for (const unit of units as any[]) {
+      statusMap[unit.id] = getUnitLiveStatus(unit.id);
+    }
+    res.json({ units: statusMap, checkedAt: new Date().toISOString() });
+  });
+
+  app.get('/api/sdk/error-logs', async (req: Request, res: Response) => {
+    const adminActor = await resolveAdminActor(req);
+    const u = adminActor ? null : await requireVerifiedUser(req, res);
+    if (!adminActor && !u) return;
+
+    const allErrs: any[] = platformStore.sdkErrorLogs || [];
+    const filtered = adminActor
+      ? allErrs
+      : allErrs.filter(
+          (e) =>
+            !e.userId && !e.advertiserId
+              ? true
+              : e.userId === u!.uid || e.advertiserId === u!.uid
+        );
+    const last50 = (filtered.length > 0 ? filtered : allErrs).slice(0, 50);
+    res.json({
+      exportedAt: new Date().toISOString(),
+      count: last50.length,
+      logs: last50,
+    });
+  });
+
+  app.get('/api/admin/ad-traffic-health', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
+
+    const reqs: any[] = platformStore.sdkRequestLogs || [];
+    const errs: any[] = platformStore.sdkErrorLogs || [];
+    const pings: any[] = platformStore.sdkDiagnosticPings || [];
+
+    const totalRequests = reqs.length;
+    const successfulRequests = reqs.filter((r) => r.status === 'success').length;
+    const failedRequests = reqs.filter((r) => r.status === 'failed').length;
+    const successImpressions = reqs.filter((r) => r.status === 'success' && r.eventType === 'impression').length;
+    const successClicks = reqs.filter((r) => r.status === 'success' && r.eventType === 'click').length;
+    const fillRatePct = totalRequests > 0 ? Number(((successfulRequests / totalRequests) * 100).toFixed(1)) : 100;
+
+    const errorReasonsMap = new Map<string, number>();
+    for (const err of errs) {
+      const code = String(err.code || 'unknown');
+      errorReasonsMap.set(code, (errorReasonsMap.get(code) || 0) + 1);
+    }
+
+    res.json({
+      summary: {
+        totalRequests,
+        successfulRequests,
+        failedRequests,
+        successImpressions,
+        successClicks,
+        fillRatePct,
+        pingsCount: pings.length,
+      },
+      errorBreakdown: Array.from(errorReasonsMap.entries()).map(([code, count]) => ({ code, count })),
+      recentRequests: reqs.slice(0, 60),
+      recentErrors: errs.slice(0, 50),
+      recentPings: pings.slice(0, 20),
+    });
+  });
+
+  // --- 3. Publisher Ad Units CRUD ---
+  app.get('/api/publisher/ad-units', async (req: Request, res: Response) => {
+    const u = await requireVerifiedUser(req, res);
+    if (!u) return;
+    await syncUnitsForUserFromFirestore(u.uid, u.idToken);
+    await ingestPublicAdEventsForUser(u.uid, u.idToken);
+    const items = Object.values(platformStore.publisherAdUnits || {})
+      .filter((it: any) => it.userId === u.uid)
+      .sort((a: any, b: any) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    res.json({ items });
+  });
+
+  app.post('/api/publisher/ad-units', async (req: Request, res: Response) => {
+    const u = await requireVerifiedUser(req, res);
+    if (!u) return;
+    const { websiteId, websiteName, websiteDomain, name, format, size, category } = req.body || {};
+    if (!websiteId || !name || !format || !size) {
+      return res.status(400).json({ error: 'Website, nama unit, format, dan ukuran iklan wajib diisi.' });
+    }
+    const cleanWebsiteId = String(websiteId);
+    const fsSite = await fsGetDoc('websites', cleanWebsiteId, u.idToken).catch(() => null);
+    const memSite = platformStore.websites?.[cleanWebsiteId];
+    const site = fsSite || memSite;
+    const cleanDomain =
+      normalizeHostname(String(websiteDomain || site?.domain || site?.url || '')) ||
+      String(websiteDomain || websiteName || 'website.local').trim().slice(0, 255);
+
+    // Ensure website exists in Firestore so publisher_ad_units rule succeeds
+    if (!fsSite && site) {
+      await fsCreateDoc(
+        'websites',
+        cleanWebsiteId,
+        {
+          id: cleanWebsiteId,
+          userId: u.uid,
+          name: String(site.name || websiteName || cleanDomain).slice(0, 120),
+          domain: cleanDomain,
+          url: String(site.url || `https://${cleanDomain}`),
+          verificationMethod: site.verificationMethod || 'meta',
+          verificationStatus: 'pending',
+          createdAt: site.createdAt || new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+        u.idToken
+      ).catch(() => false);
+    }
+
+    const now = new Date().toISOString();
+    const id = idGen('adu');
+    const embedToken = `slu_${crypto.randomBytes(8).toString('hex')}`;
+    const unit: Record<string, any> = {
+      id,
+      userId: u.uid,
+      websiteId: cleanWebsiteId,
+      websiteName: String(websiteName || cleanDomain || 'Website').trim().slice(0, 120),
+      websiteDomain: cleanDomain.slice(0, 255),
+      name: String(name).trim().slice(0, 120),
+      format: String(format),
+      size: String(size),
+      ...(category ? { category: String(category).slice(0, 80) } : {}),
+      status: 'active',
+      embedToken,
+      codeVersion: 1,
+      impressions: 0,
+      validImpressions: 0,
+      invalidImpressions: 0,
+      clicks: 0,
+      invalidClicks: 0,
+      videoStarts: 0,
+      videoCompletions: 0,
+      videoSkips: 0,
+      interstitialCloses: 0,
+      nativeEngagements: 0,
+      fillRatePct: 98.5,
+      earningsUsd: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const publicUnit: Record<string, any> = {
+      unitId: id,
+      userId: u.uid,
+      websiteId: cleanWebsiteId,
+      websiteDomain: unit.websiteDomain,
+      ...(site?.verificationStatus && ['pending', 'verified', 'rejected', 'suspended'].includes(site.verificationStatus)
+        ? { websiteStatus: site.verificationStatus }
+        : {}),
+      name: unit.name,
+      format: unit.format,
+      size: unit.size,
+      ...(unit.category ? { category: unit.category } : {}),
+      status: unit.status,
+      embedToken,
+      codeVersion: 1,
+      updatedAt: now,
+    };
+
+    platformStore.publisherAdUnits[id] = unit;
+    scheduleSaveStore();
+
+    const [privOk, pubOk] = await Promise.all([
+      fsCreateDoc('publisher_ad_units', id, unit, u.idToken).catch(() => false),
+      fsCreateDoc('public_ad_units', id, publicUnit, u.idToken).catch(() => false),
+    ]);
+    res.json({ unit, persistedToFirestore: privOk && pubOk });
+  });
+
+  app.post('/api/publisher/ad-units/:id/regenerate', async (req: Request, res: Response) => {
+    const u = await requireVerifiedUser(req, res);
+    if (!u) return;
+    const id = String(req.params.id || '');
+    let existing = platformStore.publisherAdUnits?.[id];
+    if (!existing) {
+      existing = await fsGetDoc('publisher_ad_units', id, u.idToken).catch(() => null);
+      if (existing) platformStore.publisherAdUnits[id] = existing;
+    }
+    if (!existing || existing.userId !== u.uid) {
+      return res.status(404).json({ error: 'Unit iklan tidak ditemukan.' });
+    }
+    const now = new Date().toISOString();
+    existing.embedToken = `slu_${crypto.randomBytes(8).toString('hex')}`;
+    existing.codeVersion = Number(existing.codeVersion || 1) + 1;
+    existing.updatedAt = now;
+    platformStore.publisherAdUnits[id] = existing;
+    scheduleSaveStore();
+
+    await Promise.all([
+      fsUpdateDoc('publisher_ad_units', id, { embedToken: existing.embedToken, codeVersion: existing.codeVersion, updatedAt: now }, u.idToken).catch(() => false),
+      fsUpdateDoc('public_ad_units', id, { embedToken: existing.embedToken, codeVersion: existing.codeVersion, updatedAt: now }, u.idToken).catch(() => false),
+    ]);
+    res.json({ unit: existing });
+  });
+
+  app.patch('/api/publisher/ad-units/:id', async (req: Request, res: Response) => {
+    const u = await requireVerifiedUser(req, res);
+    if (!u) return;
+    const id = String(req.params.id || '');
+    let existing = platformStore.publisherAdUnits?.[id];
+    if (!existing) {
+      existing = await fsGetDoc('publisher_ad_units', id, u.idToken).catch(() => null);
+      if (existing) platformStore.publisherAdUnits[id] = existing;
+    }
+    if (!existing || existing.userId !== u.uid) {
+      return res.status(404).json({ error: 'Unit iklan tidak ditemukan.' });
+    }
+    const { name, format, size, status, category } = req.body || {};
+    if (name !== undefined) existing.name = String(name).trim().slice(0, 120);
+    if (format !== undefined) existing.format = String(format);
+    if (size !== undefined) existing.size = String(size);
+    if (category !== undefined) existing.category = String(category).slice(0, 80);
+    if (status === 'active' || status === 'paused') existing.status = status;
+    existing.updatedAt = new Date().toISOString();
+
+    platformStore.publisherAdUnits[id] = existing;
+    scheduleSaveStore();
+
+    const privPatch = {
+      name: existing.name,
+      format: existing.format,
+      size: existing.size,
+      ...(existing.category !== undefined ? { category: existing.category } : {}),
+      status: existing.status,
+      updatedAt: existing.updatedAt,
+    };
+    const pubPatch = {
+      websiteDomain: existing.websiteDomain || 'shortlinku.site',
+      name: existing.name,
+      format: existing.format,
+      size: existing.size,
+      ...(existing.category !== undefined ? { category: existing.category } : {}),
+      status: existing.status,
+      ...(existing.embedToken ? { embedToken: existing.embedToken } : {}),
+      ...(existing.codeVersion ? { codeVersion: existing.codeVersion } : {}),
+      updatedAt: existing.updatedAt,
+    };
+
+    await fsUpdateDoc('publisher_ad_units', id, privPatch, u.idToken).catch(() => false);
+    const pubUpdated = await fsUpdateDoc('public_ad_units', id, pubPatch, u.idToken).catch(() => false);
+    if (!pubUpdated) {
+      await fsCreateDoc(
+        'public_ad_units',
+        id,
+        {
+          unitId: id,
+          userId: existing.userId,
+          websiteId: existing.websiteId,
+          ...pubPatch,
+        },
+        u.idToken
+      ).catch(() => false);
+    }
+    res.json({ unit: existing });
+  });
+
+  app.delete('/api/publisher/ad-units/:id', async (req: Request, res: Response) => {
+    const u = await requireVerifiedUser(req, res);
+    if (!u) return;
+    const id = String(req.params.id || '');
+    let existing = platformStore.publisherAdUnits?.[id];
+    if (!existing) {
+      existing = await fsGetDoc('publisher_ad_units', id, u.idToken).catch(() => null);
+    }
+    if (!existing || existing.userId !== u.uid) {
+      return res.status(404).json({ error: 'Unit iklan tidak ditemukan.' });
+    }
+    delete platformStore.publisherAdUnits[id];
+    scheduleSaveStore();
+    if (fsDeleteDoc) {
+      await Promise.all([
+        fsDeleteDoc('publisher_ad_units', id, u.idToken).catch(() => false),
+        fsDeleteDoc('public_ad_units', id, u.idToken).catch(() => false),
+      ]);
+    }
+    res.json({ ok: true });
+  });
+
+  // --- Admin Ad Units Oversight ---
+  app.get('/api/admin/ad-units', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
+    const authHeader = String(req.headers['authorization'] || '');
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+    const fsUnits = await fsListCollection('publisher_ad_units', 300, bearer).catch(() => []);
+    for (const u of fsUnits as any[]) {
+      if (u?.id) platformStore.publisherAdUnits[u.id] = { ...(platformStore.publisherAdUnits[u.id] || {}), ...u };
+    }
+    const items = Object.values(platformStore.publisherAdUnits || {})
+      .sort((a: any, b: any) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    res.json({ items });
+  });
+
+  app.patch('/api/admin/ad-units/:id', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
+    const authHeader = String(req.headers['authorization'] || '');
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+    const id = String(req.params.id || '');
+    const unit = platformStore.publisherAdUnits?.[id] || (await fsGetDoc('publisher_ad_units', id, bearer).catch(() => null));
+    if (!unit) return res.status(404).json({ error: 'Ad Unit tidak ditemukan.' });
+    const { status } = parseBodySafe(req);
+    if (status === 'active' || status === 'paused') unit.status = status;
+    unit.updatedAt = new Date().toISOString();
+    platformStore.publisherAdUnits[id] = unit;
+    scheduleSaveStore();
+    await Promise.all([
+      fsUpdateDoc('publisher_ad_units', id, { status: unit.status, updatedAt: unit.updatedAt }, bearer).catch(() => false),
+      fsUpdateDoc('public_ad_units', id, { status: unit.status, updatedAt: unit.updatedAt }, bearer).catch(() => false),
+    ]);
+    res.json({ ok: true, unit });
+  });
+
+  app.delete('/api/admin/ad-units/:id', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
+    const authHeader = String(req.headers['authorization'] || '');
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+    const id = String(req.params.id || '');
+    delete platformStore.publisherAdUnits[id];
+    scheduleSaveStore();
+    if (fsDeleteDoc) {
+      await Promise.all([
+        fsDeleteDoc('publisher_ad_units', id, bearer).catch(() => false),
+        fsDeleteDoc('public_ad_units', id, bearer).catch(() => false),
+      ]);
+    }
+    res.json({ ok: true });
+  });
+
+  // --- 4. Publisher Fraud Alerts, Appeals & Webhooks & Ledger ---
+  app.get('/api/publisher/fraud-appeals', async (req: Request, res: Response) => {
+    const u = await requireVerifiedUser(req, res);
+    if (!u) return;
+    const alerts = (platformStore.fraudAlerts || []).filter((a: any) => a.targetUserId === u.uid);
+    const appeals = (platformStore.trafficAppeals || []).filter((a: any) => a.userId === u.uid);
+    const avgQuality =
+      alerts.length === 0
+        ? 98
+        : Math.max(
+            40,
+            Math.round(alerts.slice(0, 20).reduce((s: number, a: any) => s + Number(a.qualityScore || 75), 0) / Math.min(20, alerts.length))
+          );
+    res.json({ qualityScore: avgQuality, alerts, appeals });
+  });
+
+  app.post('/api/publisher/appeals', async (req: Request, res: Response) => {
+    const u = await requireVerifiedUser(req, res);
+    if (!u) return;
+    const { fraudAlertId, websiteDomain, message, evidenceUrl } = req.body || {};
+    if (!message || String(message).trim().length < 10) {
+      return res.status(400).json({ error: 'Penjelasan banding minimal 10 karakter.' });
+    }
+    const now = new Date().toISOString();
+    const userDoc = platformStore.users?.[u.uid] || {};
+    const appeal = {
+      id: idGen('apl'),
+      userId: u.uid,
+      username: userDoc.username || u.email || u.uid,
+      fraudAlertId: fraudAlertId ? String(fraudAlertId) : undefined,
+      websiteDomain: websiteDomain ? String(websiteDomain).trim() : undefined,
+      message: String(message).trim().slice(0, 2000),
+      evidenceUrl: evidenceUrl ? String(evidenceUrl).trim().slice(0, 512) : undefined,
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now,
+    };
+    platformStore.trafficAppeals.unshift(appeal);
+    if (fraudAlertId) {
+      const targetAlert = platformStore.fraudAlerts.find((a: any) => a.id === fraudAlertId && a.targetUserId === u.uid);
+      if (targetAlert) {
+        targetAlert.status = 'appealed';
+        targetAlert.updatedAt = now;
+      }
+    }
+    scheduleSaveStore();
+    broadcastRealtime('admin', 'fraud:alert', { appeal });
+    res.json({ appeal });
+  });
+
+  app.get('/api/publisher/webhooks', async (req: Request, res: Response) => {
+    const u = await requireVerifiedUser(req, res);
+    if (!u) return;
+    const logs = (platformStore.webhookLogs || []).filter((l: any) => l.userId === u.uid).slice(0, 50);
+    res.json({ logs });
+  });
+
+  app.post('/api/publisher/webhooks/test', async (req: Request, res: Response) => {
+    const u = await requireVerifiedUser(req, res);
+    if (!u) return;
+    const { webhookUrl } = req.body || {};
+    if (!webhookUrl || !/^https?:\/\//i.test(String(webhookUrl))) {
+      return res.status(400).json({ error: 'URL webhook tidak valid (wajib HTTP/HTTPS).' });
+    }
+    await dispatchWebsiteWebhook(u.uid, String(webhookUrl), 'webhook.test', {
+      message: 'Shortlinku AdNetwork Webhook Test Event',
+      uid: u.uid,
+    });
+    const latest = (platformStore.webhookLogs || []).find((l: any) => l.userId === u.uid);
+    res.json({ log: latest });
+  });
+
+  app.get('/api/wallet/ledger', async (req: Request, res: Response) => {
+    const u = await requireVerifiedUser(req, res);
+    if (!u) return;
+    const roleFilter = String(req.query.roleContext || '');
+    const items = (platformStore.walletTransactions || [])
+      .filter((t: any) => t.userId === u.uid && (!roleFilter || t.roleContext === roleFilter))
+      .slice(0, 150);
+    res.json({ items });
+  });
+
+  // --- 5. Advertiser Refund / Withdraw Balance ---
+  app.post('/api/advertiser/refund-request', async (req: Request, res: Response) => {
+    const u = await requireVerifiedUser(req, res);
+    if (!u) return;
+    const settings = await getLivePlatformSettings();
+    if (settings?.advertiserBalanceWithdrawEnabled === false) {
+      return res.status(403).json({ error: 'Penarikan / refund saldo Advertiser sedang dinonaktifkan oleh Admin.' });
+    }
+    const { amountUsd, reason, method, accountDetails } = req.body || {};
+    const numAmt = Number(amountUsd);
+    const userDoc = platformStore.users?.[u.uid] || (await fsGetDoc('users', u.uid, u.idToken)) || {};
+    const bal = Number(userDoc.advertiserBalance || 0);
+    if (!Number.isFinite(numAmt) || numAmt <= 0 || numAmt > bal) {
+      return res.status(400).json({ error: 'Nominal refund tidak valid atau melebihi saldo advertiser tersedia.' });
+    }
+
+    // Reserve immediately to prevent double-spend
+    userDoc.advertiserBalance = Number((bal - numAmt).toFixed(6));
+    userDoc.updatedAt = new Date().toISOString();
+    platformStore.users[u.uid] = userDoc;
+    await fsUpdateDoc('users', u.uid, { advertiserBalance: userDoc.advertiserBalance, updatedAt: userDoc.updatedAt }, u.idToken).catch(() => {});
+
+    const tx = appendLedger({
+      userId: u.uid,
+      roleContext: 'advertiser',
+      type: 'refund',
+      amountUsd: -numAmt,
+      balanceAfterUsd: userDoc.advertiserBalance,
+      description: `Permintaan refund ke ${String(method || 'Bank/E-Wallet')} (${String(accountDetails || '-')}) — ${String(reason || 'Unused budget')}`,
+      status: 'pending',
+    });
+    broadcastRealtime(`user:${u.uid}`, 'wallet:updated', { advertiserBalance: userDoc.advertiserBalance });
+    res.json({ transaction: tx, advertiserBalance: userDoc.advertiserBalance });
+  });
+
+  // --- 6. Premium Memberships (Public + Subscribe + Admin CRUD) ---
+  app.get('/api/public/premium-plans', (_req: Request, res: Response) => {
+    const items = Object.values(platformStore.premiumPlans || {}).filter((p: any) => p.enabled !== false);
+    res.json({ items });
+  });
+
+  app.post('/api/premium/subscribe', async (req: Request, res: Response) => {
+    const u = await requireVerifiedUser(req, res);
+    if (!u) return;
+    const { planId, walletSource } = req.body || {};
+    const plan = platformStore.premiumPlans?.[String(planId)];
+    if (!plan || plan.enabled === false) {
+      return res.status(404).json({ error: 'Paket Premium tidak tersedia.' });
+    }
+    const userDoc = platformStore.users?.[u.uid] || (await fsGetDoc('users', u.uid, u.idToken)) || {};
+    const price = Number(plan.priceUsd || 0);
+    const useAdvWallet = walletSource === 'advertiser' || plan.targetRole === 'advertiser';
+    const currentBal = useAdvWallet ? Number(userDoc.advertiserBalance || 0) : Number(userDoc.availableBalance || 0);
+
+    if (currentBal < price) {
+      return res.status(400).json({
+        error: `Saldo ${useAdvWallet ? 'Advertiser' : 'Publisher'} tidak mencukupi ($${currentBal.toFixed(2)} < $${price.toFixed(2)}).`,
+      });
+    }
+
+    const nextBal = Number((currentBal - price).toFixed(6));
+    const startedAt = new Date();
+    const expiresAt = new Date(startedAt.getTime() + Number(plan.durationDays || 30) * 86400000).toISOString();
+
+    if (useAdvWallet) {
+      userDoc.advertiserBalance = nextBal;
+    } else {
+      userDoc.availableBalance = nextBal;
+    }
+    userDoc.premiumPlanId = plan.id;
+    userDoc.premiumPlanName = plan.name;
+    userDoc.premiumExpiresAt = expiresAt;
+    userDoc.updatedAt = startedAt.toISOString();
+    platformStore.users[u.uid] = userDoc;
+
+    await fsUpdateDoc(
+      'users',
+      u.uid,
+      {
+        ...(useAdvWallet ? { advertiserBalance: nextBal } : { availableBalance: nextBal }),
+        premiumPlanId: plan.id,
+        premiumPlanName: plan.name,
+        premiumExpiresAt: expiresAt,
+        updatedAt: userDoc.updatedAt,
+      },
+      u.idToken
+    ).catch(() => {});
+
+    const sub = {
+      id: idGen('sub'),
+      userId: u.uid,
+      planId: plan.id,
+      planName: plan.name,
+      targetRole: plan.targetRole,
+      priceUsd: price,
+      status: 'active',
+      startedAt: startedAt.toISOString(),
+      expiresAt,
+    };
+    platformStore.premiumSubscriptions.unshift(sub);
+
+    appendLedger({
+      userId: u.uid,
+      roleContext: useAdvWallet ? 'advertiser' : 'publisher',
+      type: 'premium_purchase',
+      amountUsd: -price,
+      platformFeeUsd: price,
+      balanceAfterUsd: nextBal,
+      referenceId: sub.id,
+      description: `Langganan paket ${plan.name} (${plan.durationDays} hari)`,
+    });
+
+    broadcastRealtime(`user:${u.uid}`, 'wallet:updated', {
+      availableBalance: userDoc.availableBalance,
+      advertiserBalance: userDoc.advertiserBalance,
+    });
+    res.json({ subscription: sub, expiresAt });
+  });
+
+  // --- 7. Login History & Public Contact & Support Live Chat ---
+  app.get('/api/user/login-history', async (req: Request, res: Response) => {
+    const u = await requireVerifiedUser(req, res);
+    if (!u) return;
+    const items = platformStore.loginHistory?.[u.uid] || [];
+    res.json({ items });
+  });
+
+  app.post('/api/user/login-history', async (req: Request, res: Response) => {
+    const u = await requireVerifiedUser(req, res);
+    if (!u) return;
+    const ua = String(req.headers['user-agent'] || '');
+    const ip = getClientIp(req);
+    const ipMasked = ip.includes('.') ? ip.split('.').slice(0, 3).join('.') + '.xxx' : ip.slice(0, 12) + '***';
+    const entry = {
+      id: idGen('lgn'),
+      uid: u.uid,
+      email: u.email,
+      method: String(req.body?.method || 'session'),
+      device: /mobile/i.test(ua) ? 'Mobile' : /tablet|ipad/i.test(ua) ? 'Tablet' : 'Desktop',
+      browser: /edg/i.test(ua) ? 'Edge' : /chrome/i.test(ua) ? 'Chrome' : /firefox/i.test(ua) ? 'Firefox' : /safari/i.test(ua) ? 'Safari' : 'Browser',
+      os: /windows/i.test(ua) ? 'Windows' : /mac os/i.test(ua) ? 'macOS' : /android/i.test(ua) ? 'Android' : /iphone|ipad/i.test(ua) ? 'iOS' : 'Linux',
+      ipMasked,
+      country: detectCountry(req),
+      status: 'success',
+      createdAt: new Date().toISOString(),
+    };
+    const prev = Array.isArray(platformStore.loginHistory[u.uid]) ? platformStore.loginHistory[u.uid] : [];
+    platformStore.loginHistory[u.uid] = [entry, ...prev].slice(0, 50);
+    scheduleSaveStore();
+    res.json({ entry });
+  });
+
+  app.post('/api/public/contact', (req: Request, res: Response) => {
+    const { name, email, subject, message } = req.body || {};
+    if (!name || !email || !message) {
+      return res.status(400).json({ error: 'Nama, email, dan pesan wajib diisi.' });
+    }
+    const item = {
+      id: idGen('msg'),
+      name: String(name).trim().slice(0, 120),
+      email: String(email).trim().slice(0, 160),
+      subject: String(subject || 'Pertanyaan Umum').trim().slice(0, 200),
+      message: String(message).trim().slice(0, 4000),
+      status: 'unread',
+      createdAt: new Date().toISOString(),
+    };
+    platformStore.contactMessages.unshift(item);
+    if (platformStore.contactMessages.length > 500) platformStore.contactMessages.length = 500;
+    scheduleSaveStore();
+    broadcastRealtime('admin', 'notification:new', { title: `Pesan Kontak: ${item.subject}`, from: item.email });
+    res.json({ ok: true, id: item.id });
+  });
+
+  const enrichSupportTicket = (t: Record<string, any>): Record<string, any> => {
+    const msgs: any[] = Array.isArray(platformStore.liveChatMessages?.[t.id])
+      ? platformStore.liveChatMessages[t.id]
+      : [];
+    const visibleMsgs = msgs.filter((m) => !m?.isInternalNote);
+    const lastMsg = visibleMsgs[visibleMsgs.length - 1];
+    return {
+      ...t,
+      messageCount: visibleMsgs.length,
+      lastChatMessage: lastMsg?.message || t.lastChatMessage || '',
+      lastChatRole: lastMsg?.senderRole || t.lastChatRole,
+      lastChatAt: lastMsg?.createdAt || t.lastChatAt || '',
+      hasUnreadUserReply:
+        typeof t.hasUnreadUserReply === 'boolean'
+          ? t.hasUnreadUserReply
+          : lastMsg?.senderRole === 'user',
+    };
+  };
+
+  app.get('/api/support/tickets', async (req: Request, res: Response) => {
+    const userActor = await requireVerifiedUser(req, res);
+    if (!userActor) return;
+
+    const fsTickets = await fsRunQuery('support_tickets', 'userId', 'EQUAL', userActor.uid, userActor.idToken, 100).catch(
+      () => []
+    );
+    platformStore.tickets = platformStore.tickets || {};
+    const merged = new Map<string, Record<string, any>>();
+
+    for (const t of Object.values(platformStore.tickets) as Record<string, any>[]) {
+      if (t?.id && t.userId === userActor.uid) {
+        merged.set(String(t.id), t);
+      }
+    }
+    for (const ft of fsTickets) {
+      if (!ft?.id || ft.userId !== userActor.uid) continue;
+      const prev = merged.get(String(ft.id));
+      if (!prev) {
+        merged.set(String(ft.id), ft);
+        platformStore.tickets[String(ft.id)] = ft;
+      } else {
+        const keepPrev = String(prev.updatedAt || '') > String(ft.updatedAt || '');
+        const combined = keepPrev ? { ...ft, ...prev } : { ...prev, ...ft };
+        merged.set(String(ft.id), combined);
+        platformStore.tickets[String(ft.id)] = combined;
+      }
+    }
+
+    const list = Array.from(merged.values())
+      .map(enrichSupportTicket)
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    res.json({ tickets: list });
+  });
+
+  app.post('/api/support/tickets', async (req: Request, res: Response) => {
+    const userActor = await requireVerifiedUser(req, res);
+    if (!userActor) return;
+
+    const body = req.body || {};
+    const id = String(body.id || idGen('tkt')).trim();
+    const subject = String(body.subject || '').trim().slice(0, 200);
+    const message = String(body.message || '').trim().slice(0, 4000);
+    if (!subject || !message) {
+      return res.status(400).json({ error: 'Subjek dan pesan tiket wajib diisi.' });
+    }
+    const now = new Date().toISOString();
+    const ticket: Record<string, any> = {
+      id,
+      userId: userActor.uid,
+      subject,
+      category: String(body.category || 'Umum').trim().slice(0, 64),
+      priority: ['low', 'medium', 'high', 'urgent'].includes(String(body.priority || ''))
+        ? String(body.priority)
+        : 'medium',
+      message,
+      status: 'open',
+      hasUnreadUserReply: true,
+      createdAt: String(body.createdAt || now),
+      updatedAt: String(body.updatedAt || now),
+    };
+    platformStore.tickets = platformStore.tickets || {};
+    platformStore.tickets[id] = { ...(platformStore.tickets[id] || {}), ...ticket };
+    if (saveStoreNow) saveStoreNow();
+    else scheduleSaveStore();
+
+    const enriched = enrichSupportTicket(platformStore.tickets[id]);
+    broadcastRealtime('admin', 'support:ticket_created', enriched);
+    broadcastRealtime('admin', 'notification:new', {
+      title: `Tiket Bantuan Baru: ${subject}`,
+      ticketId: id,
+    });
+    res.json({ ticket: enriched });
+  });
+
+  app.post('/api/support/tickets/:ticketId/reply', async (req: Request, res: Response) => {
+    const ticketId = String(req.params.ticketId || '').trim();
+    const adminActor = await resolveAdminActor(req);
+    if (!adminActor?.authorized) {
+      return res.status(403).json({ error: 'Akses Admin diperlukan untuk membalas tiket.' });
+    }
+    if (!ticketId) {
+      return res.status(400).json({ error: 'ID tiket tidak valid.' });
+    }
+
+    const authHeader = String(req.headers['authorization'] || '');
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+    platformStore.tickets = platformStore.tickets || {};
+    let existing = platformStore.tickets[ticketId];
+    if (!existing) {
+      const fsDoc = await fsGetDoc('support_tickets', ticketId, bearer).catch(() => null);
+      if (fsDoc) existing = fsDoc;
+    }
+    if (!existing && req.body?.ticketSnapshot && typeof req.body.ticketSnapshot === 'object') {
+      existing = req.body.ticketSnapshot;
+    }
+    if (!existing) {
+      return res.status(404).json({ error: 'Tiket bantuan tidak ditemukan.' });
+    }
+
+    const now = new Date().toISOString();
+    const nextStatusRaw = String(req.body?.status || (existing.status === 'closed' ? 'closed' : 'answered'));
+    const nextStatus = ['open', 'answered', 'closed'].includes(nextStatusRaw) ? nextStatusRaw : 'answered';
+    const nextReply =
+      req.body?.adminReply !== undefined ? String(req.body.adminReply || '').slice(0, 4000) : existing.adminReply || '';
+    const nextPriority = ['low', 'medium', 'high', 'urgent'].includes(String(req.body?.priority || ''))
+      ? String(req.body.priority)
+      : existing.priority || 'medium';
+    const nextAssignee =
+      req.body?.assignedTo !== undefined
+        ? String(req.body.assignedTo || '').trim().slice(0, 120)
+        : existing.assignedTo || '';
+    const nextInternal =
+      req.body?.internalNotes !== undefined
+        ? String(req.body.internalNotes || '').trim().slice(0, 4000)
+        : existing.internalNotes || '';
+
+    const updatedTicket = {
+      ...existing,
+      id: ticketId,
+      adminReply: nextReply,
+      priority: nextPriority,
+      assignedTo: nextAssignee,
+      internalNotes: nextInternal,
+      status: nextStatus,
+      hasUnreadUserReply: false,
+      updatedAt: now,
+    };
+    platformStore.tickets[ticketId] = updatedTicket;
+
+    if (bearer) {
+      await fsUpdateDoc(
+        'support_tickets',
+        ticketId,
+        {
+          adminReply: nextReply,
+          priority: nextPriority,
+          assignedTo: nextAssignee,
+          internalNotes: nextInternal,
+          status: nextStatus,
+          updatedAt: now,
+        },
+        bearer
+      ).catch(() => false);
+    }
+
+    if (saveStoreNow) saveStoreNow();
+    else scheduleSaveStore();
+
+    const enriched = enrichSupportTicket(updatedTicket);
+    const ownerUid = String(updatedTicket.userId || req.body?.targetUserId || '').trim();
+    if (ownerUid) {
+      broadcastRealtime(`user:${ownerUid}`, 'support:ticket_updated', enriched);
+    }
+    broadcastRealtime('admin', 'support:ticket_updated', enriched);
+    res.json({ ticket: enriched });
+  });
+
+  app.get('/api/support/chat/:ticketId', async (req: Request, res: Response) => {
+    const ticketId = String(req.params.ticketId || '').trim();
+    const adminActor = await resolveAdminActor(req);
+    const userActor = adminActor ? null : await requireVerifiedUser(req, res);
+    if (!adminActor && !userActor) return;
+
+    const authHeader = String(req.headers['authorization'] || '');
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : userActor?.idToken;
+
+    platformStore.tickets = platformStore.tickets || {};
+    let ticket = platformStore.tickets[ticketId];
+    if (!ticket) {
+      const fsDoc = await fsGetDoc('support_tickets', ticketId, bearer).catch(() => null);
+      if (fsDoc) {
+        ticket = { ...fsDoc, id: String(fsDoc.id || ticketId) };
+        platformStore.tickets[ticketId] = ticket;
+      }
+    }
+
+    if (!adminActor && ticket?.userId && ticket.userId !== userActor!.uid) {
+      return res.status(403).json({ error: 'Anda tidak memiliki akses ke percakapan tiket ini.' });
+    }
+
+    const memMsgs: any[] = Array.isArray(platformStore.liveChatMessages?.[ticketId])
+      ? platformStore.liveChatMessages[ticketId]
+      : [];
+    const fsMsgs = bearer
+      ? await fsListCollection(`support_tickets/${ticketId}/messages`, 250, bearer).catch(() => [])
+      : [];
+
+    const mergedMsgs = new Map<string, any>();
+    for (const m of memMsgs) {
+      if (m?.id) mergedMsgs.set(String(m.id), m);
+    }
+    for (const m of fsMsgs as any[]) {
+      if (m?.id && !mergedMsgs.has(String(m.id))) {
+        mergedMsgs.set(String(m.id), m);
+      }
+    }
+
+    const allMsgs = Array.from(mergedMsgs.values()).sort((a, b) =>
+      String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
+    );
+    platformStore.liveChatMessages = platformStore.liveChatMessages || {};
+    platformStore.liveChatMessages[ticketId] = allMsgs;
+
+    const visible = adminActor ? allMsgs : allMsgs.filter((m) => !m.isInternalNote);
+    res.json({
+      messages: visible,
+      ...(ticket ? { ticket: enrichSupportTicket(ticket) } : {}),
+    });
+  });
+
+  app.post('/api/support/chat/:ticketId', async (req: Request, res: Response) => {
+    const ticketId = String(req.params.ticketId || '').trim();
+    const adminActor = await resolveAdminActor(req);
+    const userActor = adminActor ? null : await requireVerifiedUser(req, res);
+    if (!adminActor && !userActor) return;
+
+    const { id: clientMsgId, message, isInternalNote, targetUserId, createdAt: clientCreatedAt, skipFirestoreMirror } =
+      req.body || {};
+    if (!message || !String(message).trim()) {
+      return res.status(400).json({ error: 'Pesan tidak boleh kosong.' });
+    }
+
+    const authHeader = String(req.headers['authorization'] || '');
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : userActor?.idToken;
+    platformStore.tickets = platformStore.tickets || {};
+    let ticket = platformStore.tickets[ticketId];
+    if (!ticket) {
+      const fsDoc = await fsGetDoc('support_tickets', ticketId, bearer).catch(() => null);
+      if (fsDoc) {
+        ticket = { ...fsDoc, id: String(fsDoc.id || ticketId) };
+        platformStore.tickets[ticketId] = ticket;
+      }
+    }
+
+    if (!adminActor && ticket?.userId && ticket.userId !== userActor!.uid) {
+      return res.status(403).json({ error: 'Anda tidak memiliki akses untuk membalas tiket ini.' });
+    }
+
+    const ownerUid = String(ticket?.userId || targetUserId || (!adminActor ? userActor?.uid : '') || '').trim();
+    const userProfile = userActor ? platformStore.users?.[userActor.uid] : null;
+    const senderDisplayName = adminActor
+      ? String(platformStore.adminProfile?.fullName || adminActor.username || 'Admin Support')
+      : String(userProfile?.fullName || userProfile?.username || userActor?.email || 'Publisher');
+
+    const safeClientId =
+      typeof clientMsgId === 'string' && /^[a-zA-Z0-9_-]{3,128}$/.test(clientMsgId.trim())
+        ? clientMsgId.trim()
+        : idGen('cht');
+    const now = typeof clientCreatedAt === 'string' && clientCreatedAt.trim() ? clientCreatedAt.trim() : new Date().toISOString();
+    const msgItem = {
+      id: safeClientId,
+      ticketId,
+      roomId: `ticket:${ticketId}`,
+      senderId: adminActor ? adminActor.uid : userActor!.uid,
+      senderName: senderDisplayName.slice(0, 120),
+      senderRole: adminActor ? 'admin' : 'user',
+      message: String(message).trim().slice(0, 2000),
+      isInternalNote: Boolean(adminActor && isInternalNote),
+      createdAt: now,
+    };
+
+    platformStore.liveChatMessages = platformStore.liveChatMessages || {};
+    if (!Array.isArray(platformStore.liveChatMessages[ticketId])) {
+      platformStore.liveChatMessages[ticketId] = [];
+    }
+    const existingIdx = platformStore.liveChatMessages[ticketId].findIndex((m: any) => m?.id === msgItem.id);
+    if (existingIdx >= 0) {
+      platformStore.liveChatMessages[ticketId][existingIdx] = msgItem;
+    } else {
+      platformStore.liveChatMessages[ticketId].push(msgItem);
+    }
+
+    if (bearer && !skipFirestoreMirror) {
+      void fsCreateDoc(`support_tickets/${ticketId}/messages`, msgItem.id, msgItem, bearer).catch(() => false);
+    }
+
+    let enrichedTicket: Record<string, any> | null = null;
+    if (ticket) {
+      const nextStatus =
+        adminActor && !msgItem.isInternalNote && ticket.status === 'open'
+          ? 'answered'
+          : ticket.status || 'open';
+      const visibleCount = platformStore.liveChatMessages[ticketId].filter((m: any) => !m?.isInternalNote).length;
+      const ticketMetaPatch: Record<string, any> = {
+        status: nextStatus,
+        updatedAt: now,
+        ...(!msgItem.isInternalNote
+          ? {
+              lastChatMessage: msgItem.message.slice(0, 300),
+              lastChatRole: msgItem.senderRole,
+              lastChatAt: now,
+              messageCount: visibleCount,
+              hasUnreadUserReply: msgItem.senderRole === 'user',
+            }
+          : {}),
+      };
+      const updatedTicket = {
+        ...ticket,
+        id: ticketId,
+        ...ticketMetaPatch,
+      };
+      platformStore.tickets[ticketId] = updatedTicket;
+      enrichedTicket = enrichSupportTicket(updatedTicket);
+      if (bearer && !skipFirestoreMirror) {
+        void fsUpdateDoc('support_tickets', ticketId, ticketMetaPatch, bearer).catch(() => false);
+      }
+    }
+
+    if (saveStoreNow) saveStoreNow();
+    else scheduleSaveStore();
+
+    if (!msgItem.isInternalNote && ownerUid) {
+      broadcastRealtime(`user:${ownerUid}`, 'chat:message', msgItem);
+      if (enrichedTicket) {
+        broadcastRealtime(`user:${ownerUid}`, 'support:ticket_updated', enrichedTicket);
+      }
+    }
+    broadcastRealtime('admin', 'chat:message', msgItem);
+    if (enrichedTicket) {
+      broadcastRealtime('admin', 'support:ticket_updated', enrichedTicket);
+    }
+    res.json({ message: msgItem, ...(enrichedTicket ? { ticket: enrichedTicket } : {}) });
+  });
+
+  // --- 8. Admin Control Center Endpoints ---
+  app.get('/api/admin/network-overview', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
+
+    const txs: any[] = platformStore.walletTransactions || [];
+    const totalPlatformProfit = txs.reduce((s, t) => s + Number(t.platformFeeUsd || 0), 0);
+    const totalAdSpend = txs.filter((t) => t.type === 'ad_spend').reduce((s, t) => s + Math.abs(Number(t.amountUsd || 0)), 0);
+    const totalPublisherEarnings = txs.filter((t) => t.type === 'publisher_earning').reduce((s, t) => s + Number(t.amountUsd || 0), 0);
+    const totalPromoGranted = txs.filter((t) => t.type === 'promo_credit').reduce((s, t) => s + Number(t.amountUsd || 0), 0);
+    const pendingRefunds = txs.filter((t) => t.type === 'refund' && t.status === 'pending');
+
+    res.json({
+      financialSummary: {
+        totalPlatformProfit: Number(totalPlatformProfit.toFixed(4)),
+        totalAdSpend: Number(totalAdSpend.toFixed(4)),
+        totalPublisherEarnings: Number(totalPublisherEarnings.toFixed(4)),
+        totalPromoGranted: Number(totalPromoGranted.toFixed(4)),
+        pendingRefundsCount: pendingRefunds.length,
+      },
+      ledger: txs.slice(0, 250),
+      adUnits: Object.values(platformStore.publisherAdUnits || {}),
+      fraudAlerts: (platformStore.fraudAlerts || []).slice(0, 200),
+      appeals: (platformStore.trafficAppeals || []).slice(0, 200),
+      roles: Object.values(platformStore.adminRoles || {}),
+      premiumPlans: Object.values(platformStore.premiumPlans || {}),
+      premiumSubscriptions: (platformStore.premiumSubscriptions || []).slice(0, 100),
+      webhookLogs: (platformStore.webhookLogs || []).slice(0, 100),
+      contactMessages: (platformStore.contactMessages || []).slice(0, 100),
+    });
+  });
+
+  app.post('/api/admin/promo-credit', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
+    const { userId, amountUsd, note } = req.body || {};
+    const numAmt = Number(amountUsd);
+    if (!userId || !Number.isFinite(numAmt) || numAmt <= 0) {
+      return res.status(400).json({ error: 'User ID dan nominal kredit promo valid wajib diisi.' });
+    }
+    const targetUser = platformStore.users?.[String(userId)] || (await fsGetDoc('users', String(userId))) || { uid: String(userId) };
+    targetUser.promoCreditBalance = Number((Number(targetUser.promoCreditBalance || 0) + numAmt).toFixed(4));
+    targetUser.updatedAt = new Date().toISOString();
+    platformStore.users[String(userId)] = targetUser;
+    await fsUpdateDoc('users', String(userId), { promoCreditBalance: targetUser.promoCreditBalance, updatedAt: targetUser.updatedAt }).catch(() => {});
+
+    const tx = appendLedger({
+      userId: String(userId),
+      roleContext: 'advertiser',
+      type: 'promo_credit',
+      amountUsd: numAmt,
+      balanceAfterUsd: Number(targetUser.advertiserBalance || 0),
+      description: `Kredit Promo dari Admin (${actor.username}): ${String(note || 'Bonus saldo iklan')}`,
+    });
+    broadcastRealtime(`user:${userId}`, 'wallet:updated', { promoCreditBalance: targetUser.promoCreditBalance });
+    res.json({ ok: true, transaction: tx, promoCreditBalance: targetUser.promoCreditBalance });
+  });
+
+  app.post('/api/admin/refunds/:txId/review', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
+    const txId = String(req.params.txId || '');
+    const { decision } = req.body || {};
+    const tx = (platformStore.walletTransactions || []).find((t: any) => t.id === txId && t.type === 'refund');
+    if (!tx || tx.status !== 'pending') {
+      return res.status(404).json({ error: 'Permintaan refund pending tidak ditemukan.' });
+    }
+    if (decision === 'approved') {
+      tx.status = 'completed';
+    } else {
+      tx.status = 'reversed';
+      const refundAmt = Math.abs(Number(tx.amountUsd || 0));
+      const targetUser = platformStore.users?.[tx.userId];
+      if (targetUser) {
+        targetUser.advertiserBalance = Number((Number(targetUser.advertiserBalance || 0) + refundAmt).toFixed(6));
+        targetUser.updatedAt = new Date().toISOString();
+        void fsUpdateDoc('users', tx.userId, { advertiserBalance: targetUser.advertiserBalance, updatedAt: targetUser.updatedAt }).catch(() => {});
+        broadcastRealtime(`user:${tx.userId}`, 'wallet:updated', { advertiserBalance: targetUser.advertiserBalance });
+      }
+    }
+    scheduleSaveStore();
+    res.json({ ok: true, transaction: tx });
+  });
+
+  app.post('/api/admin/appeals/:appealId/review', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
+    const appealId = String(req.params.appealId || '');
+    const { decision, adminNote, releaseUsd } = req.body || {};
+    const appeal = (platformStore.trafficAppeals || []).find((a: any) => a.id === appealId);
+    if (!appeal) return res.status(404).json({ error: 'Banding tidak ditemukan.' });
+
+    appeal.status = decision === 'approved' ? 'approved' : 'rejected';
+    appeal.adminNote = String(adminNote || '').slice(0, 600);
+    appeal.reviewedBy = actor.username;
+    appeal.updatedAt = new Date().toISOString();
+
+    if (appeal.fraudAlertId) {
+      const alert = (platformStore.fraudAlerts || []).find((a: any) => a.id === appeal.fraudAlertId);
+      if (alert) {
+        alert.status = 'resolved';
+        alert.updatedAt = appeal.updatedAt;
+      }
+    }
+    const releaseNum = Number(releaseUsd || 0);
+    if (decision === 'approved' && releaseNum > 0) {
+      const pubUser = platformStore.users?.[appeal.userId];
+      if (pubUser) {
+        pubUser.availableBalance = Number((Number(pubUser.availableBalance || 0) + releaseNum).toFixed(6));
+        pubUser.totalEarnings = Number((Number(pubUser.totalEarnings || 0) + releaseNum).toFixed(6));
+        pubUser.updatedAt = appeal.updatedAt;
+        void fsUpdateDoc('users', appeal.userId, {
+          availableBalance: pubUser.availableBalance,
+          totalEarnings: pubUser.totalEarnings,
+          updatedAt: pubUser.updatedAt,
+        }).catch(() => {});
+        appendLedger({
+          userId: appeal.userId,
+          roleContext: 'publisher',
+          type: 'publisher_earning',
+          amountUsd: releaseNum,
+          balanceAfterUsd: pubUser.availableBalance,
+          referenceId: appeal.id,
+          description: `Pelepasan dana banding trafik disetujui (${actor.username})`,
+        });
+        broadcastRealtime(`user:${appeal.userId}`, 'wallet:updated', { availableBalance: pubUser.availableBalance });
+      }
+    }
+    scheduleSaveStore();
+    res.json({ ok: true, appeal });
+  });
+
+  app.get('/api/admin/roles', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
+    res.json({ roles: Object.values(platformStore.adminRoles || {}) });
+  });
+
+  app.post('/api/admin/roles', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
+    const { role, label, description, permissions } = req.body || {};
+    if (!role || !Array.isArray(permissions)) {
+      return res.status(400).json({ error: 'Role dan daftar permissions wajib diisi.' });
+    }
+    const updated = {
+      role: String(role),
+      label: String(label || role),
+      description: String(description || ''),
+      permissions: permissions.map((p: any) => String(p)),
+      updatedAt: new Date().toISOString(),
+    };
+    platformStore.adminRoles[updated.role] = updated;
+    scheduleSaveStore();
+    res.json({ ok: true, role: updated });
+  });
+
+  app.post('/api/admin/premium-plans', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
+    const { id, targetRole, name, description, priceUsd, durationDays, features, revenueShareBoostPct, adPriorityBoostPct, enabled } = req.body || {};
+    if (!name || !targetRole) return res.status(400).json({ error: 'Nama paket dan role wajib diisi.' });
+    const planId = id || idGen('plan');
+    const now = new Date().toISOString();
+    const plan = {
+      id: planId,
+      targetRole: targetRole === 'advertiser' ? 'advertiser' : 'publisher',
+      name: String(name).trim().slice(0, 120),
+      description: String(description || '').trim().slice(0, 400),
+      priceUsd: Math.max(1, Number(priceUsd || 10)),
+      durationDays: Math.max(1, Number(durationDays || 30)),
+      features: Array.isArray(features) ? features.map((f: any) => String(f)).filter(Boolean) : [],
+      revenueShareBoostPct: Number(revenueShareBoostPct || 0),
+      adPriorityBoostPct: Number(adPriorityBoostPct || 0),
+      enabled: enabled !== false,
+      createdAt: platformStore.premiumPlans?.[planId]?.createdAt || now,
+      updatedAt: now,
+    };
+    platformStore.premiumPlans[planId] = plan;
+    scheduleSaveStore();
+    res.json({ ok: true, plan });
+  });
+
+  app.delete('/api/admin/premium-plans/:id', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
+    const id = String(req.params.id || '');
+    delete platformStore.premiumPlans[id];
+    scheduleSaveStore();
+    res.json({ ok: true });
+  });
+
+  // --- 9. Extended Developer REST API v1 ---
+  app.get('/api/v1/publisher/summary', v1Auth, async (req: Request, res: Response) => {
+    const keyDoc = (req as any).apiKeyDoc;
+    const uid = String(keyDoc.userId);
+    const userDoc = platformStore.users?.[uid] || (await fsGetDoc('users', uid)) || {};
+    const units = Object.values(platformStore.publisherAdUnits || {}).filter((u: any) => u.userId === uid);
+    res.json({
+      userId: uid,
+      availableBalanceUsd: Number(userDoc.availableBalance || 0),
+      totalEarningsUsd: Number(userDoc.totalEarnings || 0),
+      adUnitsCount: units.length,
+      totalUnitImpressions: units.reduce((s: number, u: any) => s + Number(u.impressions || 0), 0),
+      totalUnitClicks: units.reduce((s: number, u: any) => s + Number(u.clicks || 0), 0),
+    });
+  });
+
+  app.get('/api/v1/publisher/ad-units', v1Auth, (req: Request, res: Response) => {
+    const keyDoc = (req as any).apiKeyDoc;
+    const items = Object.values(platformStore.publisherAdUnits || {}).filter((u: any) => u.userId === keyDoc.userId);
+    res.json({ items });
+  });
+
+  app.get('/api/v1/advertiser/campaigns', v1Auth, (req: Request, res: Response) => {
+    const keyDoc = (req as any).apiKeyDoc;
+    const items = Object.values(platformStore.campaigns || {}).filter((c: any) => c.advertiserId === keyDoc.userId);
+    res.json({ items });
+  });
+
+  app.post('/api/v1/campaigns', v1Auth, async (req: Request, res: Response) => {
+    const keyDoc = (req as any).apiKeyDoc;
+    const { name, title, destinationUrl, adType, pricingModel, bidRate, totalBudget } = req.body || {};
+    if (!name || !title || !destinationUrl) {
+      return res.status(400).json({ error: 'name, title, dan destinationUrl wajib diisi.' });
+    }
+    const safety = isUrlSafe(String(destinationUrl));
+    if (!safety.safe) return res.status(400).json({ error: safety.reason });
+    const now = new Date().toISOString();
+    const id = idGen('cmp');
+    const campaign = {
+      id,
+      advertiserId: keyDoc.userId,
+      name: String(name).slice(0, 150),
+      title: String(title).slice(0, 160),
+      destinationUrl: String(destinationUrl),
+      adType: String(adType || 'banner'),
+      pricingModel: String(pricingModel || 'cpm'),
+      bidRate: Number(bidRate || 1.5),
+      totalBudget: Number(totalBudget || 50),
+      dailyBudget: Number(totalBudget || 50) / 5,
+      spentBudget: 0,
+      impressions: 0,
+      validClicks: 0,
+      status: 'pending_review',
+      createdAt: now,
+      updatedAt: now,
+    };
+    platformStore.campaigns[id] = campaign;
+    await fsCreateDoc('ad_campaigns', id, campaign).catch(() => {});
+    scheduleSaveStore();
+    res.json({ campaign });
+  });
+
+  app.get('/api/v1/reports/overview', v1Auth, (req: Request, res: Response) => {
+    const keyDoc = (req as any).apiKeyDoc;
+    const uid = String(keyDoc.userId);
+    const txs = (platformStore.walletTransactions || []).filter((t: any) => t.userId === uid).slice(0, 100);
+    res.json({
+      userId: uid,
+      generatedAt: new Date().toISOString(),
+      recentLedgerCount: txs.length,
+      transactions: txs,
+      sampleSlug: generateSlug(6),
+    });
+  });
+
+  // --- 10. Public Geo-Detect, Monetized Gate Tracking, Ad Reports, Top Referrers, SEO Audit, Fraud Detection & Advertiser Webhooks ---
+  const COUNTRY_NAME_FALLBACK: Record<string, string> = {
+    ID: 'Indonesia',
+    US: 'United States',
+    GB: 'United Kingdom',
+    SG: 'Singapore',
+    MY: 'Malaysia',
+    AU: 'Australia',
+    DE: 'Germany',
+    FR: 'France',
+    NL: 'Netherlands',
+    JP: 'Japan',
+    IN: 'India',
+    CA: 'Canada',
+    BR: 'Brazil',
+  };
+
+  function getCountryMeta(code: string): { countryCode: string; countryName: string; suggestedCurrency: 'USD' | 'IDR' | 'EUR' | 'GBP' | 'SGD' } {
+    const cc = String(code || 'ID').toUpperCase().slice(0, 2);
+    let countryName = COUNTRY_NAME_FALLBACK[cc] || '';
+    if (!countryName) {
+      try {
+        const dn = new Intl.DisplayNames(['en'], { type: 'region' });
+        countryName = String(dn.of(cc) || cc);
+      } catch {
+        countryName = cc;
+      }
+    }
+    const eurSet = new Set(['DE', 'FR', 'NL', 'ES', 'IT', 'PT', 'BE', 'AT', 'IE', 'FI', 'GR']);
+    const suggestedCurrency: 'USD' | 'IDR' | 'EUR' | 'GBP' | 'SGD' =
+      cc === 'ID' ? 'IDR' : cc === 'SG' ? 'SGD' : cc === 'GB' ? 'GBP' : eurSet.has(cc) ? 'EUR' : 'USD';
+    return { countryCode: cc, countryName, suggestedCurrency };
+  }
+
+  async function dispatchAdvertiserWebhooks(advertiserId: string, event: string, payload: Record<string, any>) {
+    if (!advertiserId) return;
+    const hooks = Object.values(platformStore.advertiserWebhooks || {}).filter(
+      (h: any) => h.userId === advertiserId && h.active !== false && (!Array.isArray(h.events) || h.events.includes('all') || h.events.includes(event))
+    );
+    for (const hook of hooks as any[]) {
+      const bodyStr = JSON.stringify({
+        event,
+        advertiserId,
+        webhookId: hook.id,
+        timestamp: new Date().toISOString(),
+        data: payload,
+      });
+      const sig = crypto
+        .createHmac('sha256', String(hook.secret || 'shortlinku_webhook'))
+        .update(bodyStr)
+        .digest('hex');
+      let statusCode = 0;
+      let ok = false;
+      const started = Date.now();
+      try {
+        const controller = new AbortController();
+        const tid = setTimeout(() => controller.abort(), 5000);
+        const resp = await fetch(hook.url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Shortlinku-Event': event,
+            'X-Shortlinku-Signature': `sha256=${sig}`,
+          },
+          body: bodyStr,
+          signal: controller.signal,
+        });
+        clearTimeout(tid);
+        statusCode = resp.status;
+        ok = resp.ok;
+      } catch {
+        statusCode = 0;
+        ok = false;
+      }
+      hook.lastTriggeredAt = new Date().toISOString();
+      hook.lastStatusCode = statusCode;
+      hook.lastDeliveryOk = ok;
+      platformStore.webhookLogs.unshift({
+        id: idGen('whlog'),
+        userId: advertiserId,
+        webhookId: hook.id,
+        webhookUrl: hook.url,
+        event,
+        statusCode,
+        ok,
+        latencyMs: Date.now() - started,
+        createdAt: new Date().toISOString(),
+      });
+      if (platformStore.webhookLogs.length > 300) platformStore.webhookLogs.length = 300;
+    }
+    scheduleSaveStore();
+  }
+
+  app.get('/api/public/geo-detect', (req: Request, res: Response) => {
+    const cc = detectCountry(req);
+    const meta = getCountryMeta(cc);
+    res.json({ ...meta, source: 'headers' });
+  });
+
+  function normalizeExternalAdUrl(raw?: string): string {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    if (trimmed.startsWith('//')) return `https:${trimmed}`;
+    return `https://${trimmed}`;
+  }
+
+  async function recordMonetizedGateEvent(params: {
+    req: Request;
+    campaignId: string;
+    eventType: 'impression' | 'click';
+    adType?: string;
+    sourcePath?: string;
+  }) {
+    const cid = String(params.campaignId || '').trim();
+    const type = params.eventType === 'click' ? 'click' : 'impression';
+    const cleanSource = String(params.sourcePath || '').slice(0, 120);
+    // Keep impression and click cooldown keys distinct so viewing an ad never blocks clicking it
+    const cooldownScope =
+      type === 'click' ? `gate_clk:${cid}:${cleanSource}` : `gate_imp:${cid}:${cleanSource}`;
+    const visitor = analyzeVisitor(params.req, cooldownScope);
+    const now = new Date().toISOString();
+    let campaign =
+      platformStore.campaigns?.[cid] || (await fsGetDoc('ad_campaigns', cid).catch(() => null));
+    if (campaign) {
+      campaign = { ...campaign };
+    }
+
+    const evtId = idGen('aevt');
+    const eventRecord = {
+      id: evtId,
+      campaignId: cid,
+      advertiserId: campaign?.advertiserId || '',
+      eventType: type,
+      adType: String(params.adType || campaign?.adType || 'banner'),
+      sourcePath: String(params.sourcePath || '').slice(0, 200),
+      country: visitor.country,
+      device: visitor.device,
+      ipHash: visitor.ipHash,
+      isValid: visitor.isValid,
+      isBot: visitor.isBot,
+      fraudReason: visitor.fraudReason,
+      createdAt: now,
+    };
+
+    platformStore.monetizedAdEvents.unshift(eventRecord);
+    if (platformStore.monetizedAdEvents.length > 1500) platformStore.monetizedAdEvents.length = 1500;
+
+    if (campaign) {
+      let advertiserCost = 0;
+      const pricingModel = String(campaign.pricingModel || 'cpm').toLowerCase();
+      if (type === 'impression') {
+        campaign.impressions = Number(campaign.impressions || 0) + 1;
+        if (visitor.isValid && (pricingModel === 'cpm' || pricingModel === 'vcpm')) {
+          advertiserCost = Number((Number(campaign.bidRate || 1) / 1000).toFixed(6));
+        }
+      } else {
+        if (visitor.isValid) {
+          campaign.validClicks = Number(campaign.validClicks || 0) + 1;
+          if (pricingModel === 'cpc' || pricingModel === 'cpa' || pricingModel === 'fixed') {
+            advertiserCost = Number(Number(campaign.bidRate || 0.05).toFixed(6));
+          }
+        }
+      }
+
+      if (advertiserCost > 0) {
+        campaign.spentBudget = Number((Number(campaign.spentBudget || 0) + advertiserCost).toFixed(6));
+        if (Number(campaign.totalBudget || 0) > 0 && campaign.spentBudget >= Number(campaign.totalBudget)) {
+          campaign.status = 'completed';
+        }
+      }
+
+      campaign.updatedAt = now;
+      platformStore.campaigns[cid] = campaign;
+      void fsUpdateDoc('ad_campaigns', cid, {
+        impressions: campaign.impressions || 0,
+        validClicks: campaign.validClicks || 0,
+        spentBudget: campaign.spentBudget || 0,
+        status: campaign.status,
+        updatedAt: now,
+      }).catch(() => {});
+
+      const advId = String(campaign.advertiserId || '');
+      if (advId) {
+        if (advertiserCost > 0) {
+          const advUser =
+            platformStore.users?.[advId] || (await fsGetDoc('users', advId).catch(() => null));
+          if (advUser) {
+            let rem = advertiserCost;
+            const curPromo = Number(advUser.promoCreditBalance || 0);
+            if (curPromo > 0) {
+              const usedPromo = Math.min(curPromo, rem);
+              advUser.promoCreditBalance = Number((curPromo - usedPromo).toFixed(6));
+              rem = Number((rem - usedPromo).toFixed(6));
+            }
+            const curAdvBal = Number(advUser.advertiserBalance || 0);
+            advUser.advertiserBalance = Number(Math.max(0, curAdvBal - rem).toFixed(6));
+            advUser.updatedAt = now;
+            platformStore.users[advId] = advUser;
+            void fsUpdateDoc('users', advId, {
+              advertiserBalance: advUser.advertiserBalance,
+              promoCreditBalance: advUser.promoCreditBalance || 0,
+              updatedAt: now,
+            }).catch(() => {});
+
+            appendLedger({
+              userId: advId,
+              roleContext: 'advertiser',
+              type: 'ad_spend',
+              amountUsd: -advertiserCost,
+              platformFeeUsd: 0,
+              balanceAfterUsd: advUser.advertiserBalance,
+              referenceId: cid,
+              description: `${type === 'impression' ? 'Tayangan' : 'Klik'} iklan "${campaign.title || campaign.name}" (${cleanSource || 'monetized-gate'})`,
+            });
+          }
+        }
+
+        broadcastRealtime(`user:${advId}`, type === 'impression' ? 'ad:impression' : 'ad:click', {
+          campaignId: cid,
+          impressions: campaign.impressions || 0,
+          validClicks: campaign.validClicks || 0,
+          conversions: campaign.conversions || 0,
+          spentBudget: campaign.spentBudget || 0,
+          status: campaign.status,
+          updatedAt: now,
+        });
+        if (type === 'click' && visitor.isValid) {
+          void dispatchAdvertiserWebhooks(advId, 'ad_click', {
+            campaignId: cid,
+            campaignTitle: campaign.title || campaign.name,
+            country: visitor.country,
+            device: visitor.device,
+            totalClicks: campaign.validClicks || 0,
+          });
+        }
+      }
+    }
+
+    if (!visitor.isValid && visitor.isBot) {
+      const alertItem = {
+        id: idGen('frd'),
+        type: 'bot_or_blacklisted_gate_traffic',
+        severity: 'high',
+        ipHash: visitor.ipHash,
+        campaignId: cid,
+        reason: visitor.fraudReason,
+        createdAt: now,
+      };
+      platformStore.fraudAlerts.unshift(alertItem);
+      if (platformStore.fraudAlerts.length > 300) platformStore.fraudAlerts.length = 300;
+      broadcastRealtime('admin', 'fraud:alert', alertItem);
+    }
+
+    (saveStoreNow || scheduleSaveStore)();
+    void fsCreateDoc('public_ad_events', evtId, eventRecord).catch(() => {});
+    return {
+      ok: true,
+      id: evtId,
+      valid: visitor.isValid,
+      campaign,
+      impressions: campaign?.impressions || 0,
+      validClicks: campaign?.validClicks || 0,
+    };
+  }
+
+  app.post('/api/public/monetized-ad-event', async (req: Request, res: Response) => {
+    const { campaignId, eventType, adType, sourcePath } = parseBodySafe(req);
+    const cid = String(campaignId || '').trim();
+    if (!cid) return res.status(400).json({ error: 'campaignId diperlukan.' });
+    const result = await recordMonetizedGateEvent({
+      req,
+      campaignId: cid,
+      eventType: eventType === 'click' ? 'click' : 'impression',
+      adType,
+      sourcePath,
+    });
+    res.json({
+      ok: true,
+      id: result.id,
+      valid: result.valid,
+      impressions: result.impressions,
+      validClicks: result.validClicks,
+    });
+  });
+
+  // Google AdSense / Adsterra style click-through redirect: logs click & opens advertiser promoted website in new tab
+  app.get('/api/public/ad-click/:campaignId', async (req: Request, res: Response) => {
+    const cid = String(req.params.campaignId || '').trim();
+    if (!cid) return res.redirect('/');
+    const sourcePath = String(req.query.source || '').slice(0, 120);
+    const adType = String(req.query.adType || '').slice(0, 40);
+    const result = await recordMonetizedGateEvent({
+      req,
+      campaignId: cid,
+      eventType: 'click',
+      adType,
+      sourcePath,
+    });
+
+    const rawDest =
+      result.campaign?.destinationUrl ||
+      (typeof req.query.to === 'string' ? req.query.to : '');
+    const normalized = normalizeExternalAdUrl(rawDest);
+    const safety = normalized ? isUrlSafe(normalized) : { safe: false };
+    if (safety.safe && normalized) {
+      return res.redirect(302, normalized);
+    }
+    return res.redirect('/');
+  });
+
+  app.get('/api/public/payment-proofs', async (req: Request, res: Response) => {
+    const maskLabel = (raw?: string, fallback = 'Publisher') => {
+      const clean = String(raw || '').trim();
+      if (!clean) return `${fallback.slice(0, 2)}***`;
+      if (clean.length <= 2) return `${clean[0]}*`;
+      if (clean.length <= 4) return `${clean.slice(0, 1)}***${clean.slice(-1)}`;
+      return `${clean.slice(0, 2)}***${clean.slice(-2)}`;
+    };
+
+    const maskAccount = (raw?: string) => {
+      const clean = String(raw || '').trim();
+      if (!clean) return '****';
+      if (clean.includes('@')) {
+        const [local, domain] = clean.split('@');
+        const maskedLocal = local.length <= 2 ? `${local[0] || '*'}*` : `${local.slice(0, 2)}***`;
+        return `${maskedLocal}@${domain || '***'}`;
+      }
+      if (clean.length <= 4) return `****${clean.slice(-2)}`;
+      return `${'*'.repeat(Math.min(6, clean.length - 4))}${clean.slice(-4)}`;
+    };
+
+    const map = new Map<string, any>();
+    try {
+      const fsWds = await fsListCollection('withdrawals', 300).catch(() => []);
+      for (const w of fsWds as any[]) {
+        if (w?.id) map.set(String(w.id), w);
+      }
+    } catch {
+      // fallback silently to platformStore mirror
+    }
+    for (const w of Object.values(platformStore.withdrawals || {}) as any[]) {
+      if (w?.id) {
+        const prev = map.get(String(w.id));
+        map.set(String(w.id), prev ? { ...prev, ...w } : w);
+      }
+    }
+
+    const usersById = platformStore.users || {};
+    const statusFilter = String(req.query.status || 'all').toLowerCase().trim();
+    const searchQuery = String(req.query.q || '').toLowerCase().trim();
+    const limitParam = Math.min(200, Math.max(10, Number(req.query.limit || 100) || 100));
+
+    const allProcessed = Array.from(map.values())
+      .filter((w) => {
+        const st = String(w?.status || '').toLowerCase();
+        return st === 'paid' || st === 'approved' || st === 'rejected' || st === 'refunded';
+      })
+      .map((w) => {
+        const owner = w.userId ? usersById[String(w.userId)] : null;
+        const rawStatus = String(w.status || '').toLowerCase();
+        const adminNote = String(w.adminNote || '').trim();
+        const isRefunded =
+          rawStatus === 'refunded' ||
+          Boolean(w.balanceReturned) ||
+          (rawStatus === 'rejected' &&
+            /\[dikembalikan\]|dikembalikan ke saldo|kembalikan saldo|saldo dikembalikan|refund/i.test(adminNote));
+        const proofStatus: 'paid' | 'approved' | 'rejected' | 'refunded' =
+          rawStatus === 'paid'
+            ? 'paid'
+            : rawStatus === 'approved'
+            ? 'approved'
+            : isRefunded
+            ? 'refunded'
+            : 'rejected';
+
+        const displayName = owner?.username || owner?.fullName || w.accountName || 'Publisher';
+        const receiptRaw = String(w.receiptUrl || '').trim();
+        const safeReceiptUrl =
+          /^https?:\/\//i.test(receiptRaw) || /^data:image\//i.test(receiptRaw) ? receiptRaw : '';
+
+        return {
+          id: String(w.id || ''),
+          referenceCode: String(w.id || '').slice(0, 14).toUpperCase(),
+          publisherMasked: maskLabel(displayName, 'Pub'),
+          accountHolderMasked: maskLabel(w.accountName || displayName, 'Acc'),
+          accountMasked: maskAccount(w.accountNumber),
+          method: String(w.method || 'Bank Transfer'),
+          amountUsd: Number(w.amount || 0),
+          amountIdr: Number(w.amountIdr || 0),
+          proofStatus,
+          rawStatus,
+          balanceReturned: proofStatus === 'refunded' || isRefunded,
+          adminNote: adminNote.replace(/^\[DIKEMBALIKAN\]\s*/i, '').trim(),
+          receiptUrl: safeReceiptUrl,
+          hasReceipt: Boolean(safeReceiptUrl),
+          kycVerified: Boolean(
+            owner?.identityVerified || owner?.identityVerificationStatus === 'approved' || w.kycVerificationId
+          ),
+          createdAt: String(w.createdAt || ''),
+          updatedAt: String(w.updatedAt || w.createdAt || ''),
+        };
+      })
+      .sort((a, b) => String(b.updatedAt || b.createdAt).localeCompare(String(a.updatedAt || a.createdAt)));
+
+    const summary = allProcessed.reduce(
+      (acc, item) => {
+        acc.counts.all += 1;
+        acc.counts[item.proofStatus] += 1;
+        if (item.proofStatus === 'paid') {
+          acc.totalPaidUsd += item.amountUsd;
+          acc.totalPaidIdr += item.amountIdr;
+        } else if (item.proofStatus === 'approved') {
+          acc.totalApprovedUsd += item.amountUsd;
+          acc.totalApprovedIdr += item.amountIdr;
+        } else if (item.proofStatus === 'rejected') {
+          acc.totalRejectedUsd += item.amountUsd;
+          acc.totalRejectedIdr += item.amountIdr;
+        } else if (item.proofStatus === 'refunded') {
+          acc.totalRefundedUsd += item.amountUsd;
+          acc.totalRefundedIdr += item.amountIdr;
+        }
+        return acc;
+      },
+      {
+        totalPaidUsd: 0,
+        totalPaidIdr: 0,
+        totalApprovedUsd: 0,
+        totalApprovedIdr: 0,
+        totalRejectedUsd: 0,
+        totalRejectedIdr: 0,
+        totalRefundedUsd: 0,
+        totalRefundedIdr: 0,
+        counts: { all: 0, paid: 0, approved: 0, rejected: 0, refunded: 0 },
+        lastUpdatedAt: allProcessed[0]?.updatedAt || null,
+      }
+    );
+
+    const filtered = allProcessed
+      .filter((item) => {
+        if (statusFilter !== 'all' && item.proofStatus !== statusFilter) return false;
+        if (searchQuery) {
+          const hay = `${item.referenceCode} ${item.publisherMasked} ${item.method} ${item.accountMasked} ${item.adminNote}`.toLowerCase();
+          if (!hay.includes(searchQuery)) return false;
+        }
+        return true;
+      })
+      .slice(0, limitParam);
+
+    res.json({
+      items: filtered,
+      summary,
+    });
+  });
+
+  app.get('/api/public/why-this-ad/:campaignId', async (req: Request, res: Response) => {
+    const campaignId = String(req.params.campaignId || '').trim();
+    if (!campaignId) return res.status(400).json({ error: 'campaignId diperlukan.' });
+    const cmp =
+      platformStore.campaigns?.[campaignId] ||
+      (await fsGetDoc('ad_campaigns', campaignId).catch(() => null));
+    if (!cmp) {
+      return res.status(404).json({ error: 'Data kampanye iklan tidak ditemukan.' });
+    }
+    platformStore.campaigns[campaignId] = { ...(platformStore.campaigns?.[campaignId] || {}), ...cmp };
+    const disclosure = await buildAdDisclosure(cmp);
+    res.json({ disclosure });
+  });
+
+  app.get('/api/user/blocked-ads', async (req: Request, res: Response) => {
+    const authUser = await requireVerifiedUser(req, res);
+    if (!authUser) return;
+
+    const merged = new Map<string, any>();
+    for (const b of Object.values(platformStore.blockedAds || {}) as any[]) {
+      if (b?.userId === authUser.uid && b?.campaignId) {
+        merged.set(String(b.campaignId), b);
+      }
+    }
+    const fsBlocks = await fsRunQuery('blocked_ads', 'userId', 'EQUAL', authUser.uid, authUser.idToken, 250).catch(() => []);
+    for (const b of fsBlocks as any[]) {
+      if (b?.campaignId) {
+        merged.set(String(b.campaignId), b);
+        platformStore.blockedAds[b.id || `${authUser.uid}__${b.campaignId}`] = b;
+      }
+    }
+    const items = Array.from(merged.values()).sort((a, b) =>
+      String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+    );
+    res.json({
+      items,
+      campaignIds: items.map((x) => String(x.campaignId)),
+    });
+  });
+
+  app.post('/api/user/blocked-ads/sync', async (req: Request, res: Response) => {
+    const authUser = await requireVerifiedUser(req, res);
+    if (!authUser) return;
+
+    const { items } = parseBodySafe(req);
+    const inputList = Array.isArray(items) ? items.slice(0, 100) : [];
+    const now = new Date().toISOString();
+
+    for (const entry of inputList) {
+      const cid = typeof entry === 'string' ? entry.trim() : String(entry?.campaignId || '').trim();
+      if (!cid || !/^[a-zA-Z0-9_-]{1,128}$/.test(cid)) continue;
+      const blockId = `blk_${authUser.uid}_${cid}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 150);
+      const existing = platformStore.blockedAds?.[blockId];
+      if (!existing) {
+        const cmp = platformStore.campaigns?.[cid] || (await fsGetDoc('ad_campaigns', cid).catch(() => null));
+        const blockDoc = {
+          id: blockId,
+          userId: authUser.uid,
+          campaignId: cid,
+          advertiserId: String(entry?.advertiserId || cmp?.advertiserId || '').slice(0, 128),
+          reason: String(entry?.reason || 'Diblokir oleh pengguna').slice(0, 300),
+          sourcePath: String(entry?.sourcePath || '').slice(0, 300),
+          createdAt: String(entry?.createdAt || now),
+        };
+        platformStore.blockedAds[blockId] = blockDoc;
+        void fsCreateDoc('blocked_ads', blockId, blockDoc, authUser.idToken).catch(() => false);
+      }
+    }
+    scheduleSaveStore();
+
+    const userBlocks = (Object.values(platformStore.blockedAds || {}) as any[])
+      .filter((b) => b?.userId === authUser.uid && b?.campaignId);
+    res.json({
+      ok: true,
+      items: userBlocks,
+      campaignIds: userBlocks.map((b) => String(b.campaignId)),
+    });
+  });
+
+  app.post('/api/public/ad-report', async (req: Request, res: Response) => {
+    applySdkCors(res);
+    const { campaignId, campaignTitle, advertiserId, publisherId, unitId, adType, reason, details, sourcePath } = parseBodySafe(req);
+    if (!campaignId || !reason) {
+      return res.status(400).json({ error: 'campaignId dan alasan laporan wajib diisi.' });
+    }
+
+    const cleanCid = String(campaignId).trim().slice(0, 128);
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = idToken ? await verifyFirebaseTokenDetails(idToken).catch(() => null) : null;
+    const reporterUid = tokenUser?.uid || 'guest';
+
+    const cmp =
+      platformStore.campaigns?.[cleanCid] ||
+      (await fsGetDoc('ad_campaigns', cleanCid).catch(() => null));
+    const disclosure = cmp
+      ? await buildAdDisclosure(cmp)
+      : {
+          campaignId: cleanCid,
+          title: String(campaignTitle || 'Iklan Shortlinku'),
+          adStatus: 'active',
+          advertiserId: String(advertiserId || 'shortlinku'),
+          advertiserName: 'Pengiklan Shortlinku',
+          advertiserUsername: 'shortlinku_adv',
+          advertiserCountry: 'Indonesia',
+          advertiserVerified: false,
+          targeting: {
+            geoTargetingMode: 'all',
+            geoTargetCountries: [],
+            targetCategories: [],
+            targetDevices: [],
+            targetOS: [],
+            targetBrowsers: [],
+            targetLanguages: [],
+            audienceSegments: [],
+          },
+          reasonsSummary: [
+            'Informasi di situs yang Anda lihat.',
+            'Informasi di Akun Shortlinku Advertiser Anda.',
+            'Perkiraan Shortlinku Advertiser terkait minat Anda.',
+          ],
+        };
+
+    const id = idGen('adrpt');
+    const now = new Date().toISOString();
+    const report = {
+      id,
+      campaignId: cleanCid,
+      campaignTitle: String(cmp?.title || campaignTitle || 'Kampanye Iklan').slice(0, 200),
+      advertiserId: String(disclosure.advertiserId || advertiserId || '').slice(0, 128),
+      advertiserName: String(disclosure.advertiserName || 'Pengiklan Shortlinku').slice(0, 120),
+      advertiserCountry: String(disclosure.advertiserCountry || 'Indonesia').slice(0, 80),
+      advertiserVerified: Boolean(disclosure.advertiserVerified),
+      ...(publisherId ? { publisherId: String(publisherId).slice(0, 128) } : {}),
+      ...(unitId ? { unitId: String(unitId).slice(0, 128) } : {}),
+      ...(adType || cmp?.adType ? { adType: String(adType || cmp?.adType).slice(0, 40) } : {}),
+      reporterUserId: reporterUid,
+      reporterType: tokenUser ? 'logged_in' : 'guest',
+      reason: String(reason).trim().slice(0, 300),
+      ...(details ? { details: String(details).trim().slice(0, 500) } : {}),
+      sourcePath: String(sourcePath || '').slice(0, 300),
+      adStatus: String(cmp?.status || disclosure.adStatus || 'active').slice(0, 40),
+      status: 'open',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    platformStore.adReports[id] = report;
+
+    // Per-user blocking only (never pauses campaign globally on a single report)
+    if (tokenUser?.uid) {
+      const blockId = `blk_${tokenUser.uid}_${cleanCid}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 150);
+      const blockDoc = {
+        id: blockId,
+        userId: tokenUser.uid,
+        campaignId: cleanCid,
+        advertiserId: report.advertiserId,
+        reason: report.reason,
+        sourcePath: report.sourcePath,
+        createdAt: now,
+      };
+      platformStore.blockedAds[blockId] = blockDoc;
+      if (cmp) {
+        void fsCreateDoc('blocked_ads', blockId, blockDoc, idToken).catch(() => false);
+      }
+    }
+
+    const alertItem = {
+      id: idGen('frd'),
+      type: 'ad_reported_by_visitor',
+      severity: 'medium',
+      campaignId: report.campaignId,
+      campaignTitle: report.campaignTitle,
+      reason: report.reason,
+      createdAt: now,
+    };
+    platformStore.fraudAlerts.unshift(alertItem);
+    if (platformStore.fraudAlerts.length > 300) platformStore.fraudAlerts.length = 300;
+    scheduleSaveStore();
+    if (cmp) {
+      void fsCreateDoc('ad_reports', id, report, idToken || undefined).catch(() => false);
+    }
+    broadcastRealtime('admin', 'fraud:alert', alertItem);
+    broadcastRealtime('admin', 'ad:report_created', report);
+    res.json({ ok: true, report, disclosure });
+  });
+
+  app.get('/api/admin/ad-reports', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
+    const authHeader = String(req.headers['authorization'] || '');
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+
+    const fsList = await fsListCollection('ad_reports', 300, bearer).catch(() => []);
+    const map = new Map<string, any>();
+    for (const r of fsList as any[]) if (r?.id) map.set(r.id, r);
+    for (const r of Object.values(platformStore.adReports || {}) as any[]) {
+      if (!r?.id) continue;
+      const prev = map.get(r.id);
+      if (!prev || String(r.updatedAt || r.createdAt || '') >= String(prev.updatedAt || prev.createdAt || '')) {
+        map.set(r.id, r);
+      }
+    }
+
+    const items = await Promise.all(
+      Array.from(map.values()).map(async (r) => {
+        const cmp = platformStore.campaigns?.[r.campaignId];
+        const adv = (!r.advertiserName || !r.advertiserCountry) && (r.advertiserId || cmp?.advertiserId)
+          ? await resolveAdvertiserInfo(r.advertiserId || cmp?.advertiserId)
+          : null;
+        return {
+          ...r,
+          campaignTitle: r.campaignTitle || cmp?.title || cmp?.name || r.campaignId,
+          advertiserId: r.advertiserId || cmp?.advertiserId || adv?.advertiserId || '',
+          advertiserName: r.advertiserName || adv?.advertiserName || 'Pengiklan Shortlinku',
+          advertiserCountry: r.advertiserCountry || adv?.advertiserCountry || 'Indonesia',
+          advertiserVerified:
+            typeof r.advertiserVerified === 'boolean' ? r.advertiserVerified : Boolean(adv?.advertiserVerified),
+          adStatus: cmp?.status || r.adStatus || 'active',
+        };
+      })
+    );
+
+    items.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+
+    // Aggregate most reported ads
+    const aggMap = new Map<string, any>();
+    for (const item of items) {
+      const cid = String(item.campaignId || '');
+      if (!cid) continue;
+      const prev = aggMap.get(cid) || {
+        campaignId: cid,
+        campaignTitle: item.campaignTitle || cid,
+        advertiserId: item.advertiserId || '',
+        advertiserName: item.advertiserName || 'Pengiklan Shortlinku',
+        adStatus: item.adStatus || 'active',
+        reportCount: 0,
+        openCount: 0,
+        latestReportAt: item.createdAt || '',
+        reasonCounts: {} as Record<string, number>,
+      };
+      prev.reportCount += 1;
+      if (item.status === 'open') prev.openCount += 1;
+      if (String(item.createdAt || '') > String(prev.latestReportAt || '')) {
+        prev.latestReportAt = item.createdAt;
+      }
+      const rKey = String(item.reason || 'Lainnya');
+      prev.reasonCounts[rKey] = (prev.reasonCounts[rKey] || 0) + 1;
+      aggMap.set(cid, prev);
+    }
+
+    const mostReportedAds = Array.from(aggMap.values())
+      .map((row) => {
+        const topReason = Object.entries(row.reasonCounts as Record<string, number>)
+          .sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+        return {
+          campaignId: row.campaignId,
+          campaignTitle: row.campaignTitle,
+          advertiserId: row.advertiserId,
+          advertiserName: row.advertiserName,
+          adStatus: row.adStatus,
+          reportCount: row.reportCount,
+          openCount: row.openCount,
+          latestReportAt: row.latestReportAt,
+          topReason,
+        };
+      })
+      .sort((a, b) => b.reportCount - a.reportCount || String(b.latestReportAt).localeCompare(String(a.latestReportAt)))
+      .slice(0, 10);
+
+    res.json({ items, mostReportedAds });
+  });
+
+  app.post('/api/admin/ad-reports/:id/resolve', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
+    const authHeader = String(req.headers['authorization'] || '');
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+
+    const id = String(req.params.id || '');
+    const { action, adminNote } = parseBodySafe(req);
+    const report = platformStore.adReports?.[id] || (await fsGetDoc('ad_reports', id, bearer).catch(() => null));
+    if (!report) return res.status(404).json({ error: 'Laporan tidak ditemukan.' });
+
+    const now = new Date().toISOString();
+    const act = String(action || 'review');
+    const noteText = typeof adminNote === 'string' ? adminNote.trim().slice(0, 500) : '';
+
+    let nextStatus = 'reviewed';
+    if (act === 'warn_advertiser') nextStatus = 'warned_advertiser';
+    else if (act === 'disable_ad' || act === 'pause_campaign' || act === 'suspend_advertiser') nextStatus = 'ad_disabled';
+    else if (act === 'dismiss') nextStatus = 'dismissed';
+    else if (act === 'enable_ad') nextStatus = 'reviewed';
+
+    const cmp = report.campaignId
+      ? platformStore.campaigns?.[report.campaignId] || (await fsGetDoc('ad_campaigns', report.campaignId, bearer).catch(() => null))
+      : null;
+
+    let nextAdStatus = cmp?.status || report.adStatus || 'active';
+
+    if ((act === 'disable_ad' || act === 'pause_campaign' || act === 'suspend_advertiser') && cmp) {
+      cmp.status = 'paused';
+      cmp.updatedAt = now;
+      nextAdStatus = 'paused';
+      platformStore.campaigns[report.campaignId] = cmp;
+      await fsUpdateDoc('ad_campaigns', report.campaignId, { status: 'paused', updatedAt: now }, bearer).catch(() => false);
+      for (const r of Object.values(platformStore.adReports || {}) as any[]) {
+        if (r?.campaignId === report.campaignId) {
+          r.adStatus = 'paused';
+        }
+      }
+    } else if (act === 'enable_ad' && cmp) {
+      cmp.status = 'active';
+      cmp.updatedAt = now;
+      nextAdStatus = 'active';
+      platformStore.campaigns[report.campaignId] = cmp;
+      await fsUpdateDoc('ad_campaigns', report.campaignId, { status: 'active', updatedAt: now }, bearer).catch(() => false);
+      for (const r of Object.values(platformStore.adReports || {}) as any[]) {
+        if (r?.campaignId === report.campaignId) {
+          r.adStatus = 'active';
+        }
+      }
+    }
+
+    const advertiserId = String(report.advertiserId || cmp?.advertiserId || '').trim();
+    if (act === 'suspend_advertiser' && advertiserId && advertiserId !== 'shortlinku') {
+      const advUser = platformStore.users?.[advertiserId] || (await fsGetDoc('users', advertiserId, bearer).catch(() => null));
+      if (advUser) {
+        advUser.status = 'suspended';
+        advUser.moderationReason = noteText || `Akun ditangguhkan akibat laporan iklan (${report.reason}).`;
+        advUser.suspendedAt = now;
+        advUser.updatedAt = now;
+        platformStore.users[advertiserId] = advUser;
+        await fsUpdateDoc('users', advertiserId, { status: 'suspended', moderationReason: advUser.moderationReason, suspendedAt: now, updatedAt: now }, bearer).catch(() => false);
+      }
+      for (const cItem of Object.values(platformStore.campaigns || {}) as any[]) {
+        if (cItem?.advertiserId === advertiserId && cItem.status === 'active') {
+          cItem.status = 'paused';
+          cItem.updatedAt = now;
+          void fsUpdateDoc('ad_campaigns', cItem.id, { status: 'paused', updatedAt: now }, bearer).catch(() => false);
+        }
+      }
+    }
+
+    report.status = nextStatus;
+    report.adStatus = nextAdStatus;
+    report.reviewedBy = actor.username || actor.email;
+    if (noteText) report.adminNote = noteText;
+    report.updatedAt = now;
+    platformStore.adReports[id] = report;
+
+    await fsUpdateDoc(
+      'ad_reports',
+      id,
+      {
+        status: report.status,
+        adStatus: report.adStatus,
+        reviewedBy: report.reviewedBy,
+        ...(report.adminNote ? { adminNote: report.adminNote } : {}),
+        updatedAt: now,
+      },
+      bearer
+    ).catch(() => false);
+
+    // Send real notification to Advertiser when warned, disabled, enabled, or suspended
+    if (advertiserId && (act === 'warn_advertiser' || act === 'disable_ad' || act === 'pause_campaign' || act === 'enable_ad' || act === 'suspend_advertiser')) {
+      const notifId = idGen('ntf');
+      const cmpLabel = String(cmp?.title || report.campaignTitle || report.campaignId);
+      let notifTitle = 'Peringatan Kepatuhan Iklan';
+      let notifMsg = `Kampanye "${cmpLabel}" menerima laporan pengguna (${report.reason}). ${noteText || 'Mohon tinjau materi dan penargetan iklan Anda agar sesuai kebijakan Shortlinku.'}`;
+      let notifType = 'warning';
+
+      if (act === 'suspend_advertiser') {
+        notifTitle = 'Akun Advertiser Ditangguhkan oleh Admin';
+        notifMsg = `Akun Advertiser Anda ditangguhkan dan kampanye aktif dijeda akibat pelanggaran kebijakan iklan (${report.reason}).${noteText ? ` Catatan: ${noteText}` : ''}`;
+      } else if (act === 'disable_ad' || act === 'pause_campaign') {
+        notifTitle = 'Kampanye Iklan Dinonaktifkan oleh Admin';
+        notifMsg = `Kampanye "${cmpLabel}" telah dinonaktifkan sementara oleh Admin menindaklanjuti laporan iklan (${report.reason}).${noteText ? ` Catatan: ${noteText}` : ''}`;
+      } else if (act === 'enable_ad') {
+        notifTitle = 'Kampanye Iklan Diaktifkan Kembali';
+        notifMsg = `Kampanye "${cmpLabel}" telah diaktifkan kembali oleh Admin dan siap tayang kembali di jaringan Shortlinku.`;
+        notifType = 'campaign';
+      }
+
+      const notifDoc = {
+        id: notifId,
+        userId: advertiserId,
+        type: notifType,
+        title: notifTitle.slice(0, 160),
+        message: notifMsg.slice(0, 2000),
+        isRead: false,
+        createdAt: now,
+      };
+      void fsCreateDoc('notifications', notifId, notifDoc, bearer).catch(() => false);
+      broadcastRealtime(`user:${advertiserId}`, 'notification:new', notifDoc);
+      broadcastRealtime(`user:${advertiserId}`, 'campaign:updated', cmp || { id: report.campaignId, status: nextAdStatus });
+    }
+
+    const audId = idGen('aud');
+    platformStore.auditLogs[audId] = {
+      id: audId,
+      actorId: actor.uid,
+      actorRole: actor.actorRole,
+      action: `AD_REPORT_${act.toUpperCase()}`,
+      targetType: 'ad_report',
+      targetId: id,
+      details: `campaign=${report.campaignId} status=${nextStatus} adStatus=${nextAdStatus}${noteText ? ` note=${noteText}` : ''}`,
+      createdAt: now,
+    };
+
+    scheduleSaveStore();
+    broadcastRealtime('admin', 'ad:report_updated', report);
+    res.json({ ok: true, report, campaign: cmp || null });
+  });
+
+  app.get('/api/publisher/top-referrers', async (req: Request, res: Response) => {
+    const authUser = await requireVerifiedUser(req, res);
+    if (!authUser) return;
+
+    const fsUsers = await fsListCollection('users', 500).catch(() => []);
+    const userMap = new Map<string, Record<string, any>>();
+    for (const u of fsUsers as any[]) if (u?.uid || u?.id) userMap.set(String(u.uid || u.id), u);
+    for (const u of Object.values(platformStore.users || {}) as any[]) {
+      if (u?.uid || u?.id) {
+        const uid = String(u.uid || u.id);
+        userMap.set(uid, { ...(userMap.get(uid) || {}), ...u });
+      }
+    }
+
+    const codeToUser = new Map<string, Record<string, any>>();
+    for (const u of userMap.values()) {
+      if (u.referralCode) codeToUser.set(String(u.referralCode).toUpperCase(), u);
+      if (u.username) codeToUser.set(String(u.username).toUpperCase(), u);
+    }
+
+    const counts = new Map<string, { count: number; latestAt: string }>();
+    const dailyMap = new Map<string, number>();
+    const now = Date.now();
+    for (let i = 29; i >= 0; i--) {
+      const d = new Date(now - i * 86400000).toISOString().slice(0, 10);
+      dailyMap.set(d, 0);
+    }
+
+    for (const u of userMap.values()) {
+      const refRaw = String(u.referredBy || '').trim().toUpperCase();
+      if (!refRaw) continue;
+      const referrer = codeToUser.get(refRaw);
+      const createdDate = String(u.createdAt || '').slice(0, 10);
+      if (dailyMap.has(createdDate)) {
+        dailyMap.set(createdDate, (dailyMap.get(createdDate) || 0) + 1);
+      }
+      if (!referrer) continue;
+      const refUid = String(referrer.uid || referrer.id);
+      if (refUid === String(u.uid || u.id)) continue;
+      const prev = counts.get(refUid) || { count: 0, latestAt: '' };
+      const cAt = String(u.createdAt || '');
+      counts.set(refUid, {
+        count: prev.count + 1,
+        latestAt: cAt > prev.latestAt ? cAt : prev.latestAt,
+      });
+    }
+
+    const leaderboard = Array.from(counts.entries())
+      .map(([uid, info]) => {
+        const u = userMap.get(uid) || {};
+        const rawName = String(u.username || u.displayName || 'Publisher');
+        const masked =
+          uid === authUser.uid
+            ? rawName
+            : rawName.length <= 3
+            ? `${rawName[0] || 'P'}**`
+            : `${rawName.slice(0, 3)}***${rawName.slice(-2)}`;
+        return {
+          uid,
+          displayName: masked,
+          referralCount: info.count,
+          referralEarningsUsd: Number(u.referralEarnings || 0),
+          country: String(u.country || 'Indonesia'),
+          isCurrentUser: uid === authUser.uid,
+          latestReferralAt: info.latestAt,
+        };
+      })
+      .sort((a, b) => b.referralCount - a.referralCount || b.referralEarningsUsd - a.referralEarningsUsd)
+      .slice(0, 15);
+
+    const trend30Days = Array.from(dailyMap.entries()).map(([date, referrals]) => ({
+      date,
+      label: date.slice(5),
+      referrals,
+    }));
+
+    res.json({ leaderboard, trend30Days, totalReferredUsers: Array.from(counts.values()).reduce((s, x) => s + x.count, 0) });
+  });
+
+  app.post('/api/publisher/seo-audit', async (req: Request, res: Response) => {
+    const authUser = await requireVerifiedUser(req, res);
+    if (!authUser) return;
+    const { url } = parseBodySafe(req);
+    const targetUrl = String(url || '').trim();
+    const safety = isUrlSafe(targetUrl);
+    if (!safety.safe) {
+      return res.status(400).json({ error: safety.reason || 'URL tidak valid untuk audit SEO.' });
+    }
+    let parsedPathname = '';
+    try {
+      const parsed = new URL(targetUrl);
+      parsedPathname = parsed.pathname || '';
+      const host = parsed.hostname.toLowerCase();
+      if (
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host === '0.0.0.0' ||
+        host.startsWith('10.') ||
+        host.startsWith('192.168.') ||
+        host.endsWith('.internal')
+      ) {
+        return res.status(400).json({ error: 'Host internal tidak diizinkan untuk audit SEO.' });
+      }
+    } catch {
+      return res.status(400).json({ error: 'Format URL tidak valid.' });
+    }
+
+    let html = '';
+    let statusCode = 0;
+    let fetchError = '';
+    try {
+      const controller = new AbortController();
+      const tid = setTimeout(() => controller.abort(), 5500);
+      const resp = await fetch(targetUrl, {
+        method: 'GET',
+        headers: { 'User-Agent': 'Shortlinku-SEO-Auditor/1.0 (+https://shortlinku.com)' },
+        signal: controller.signal,
+      });
+      clearTimeout(tid);
+      statusCode = resp.status;
+      html = (await resp.text()).slice(0, 180000);
+    } catch (err: any) {
+      fetchError = err?.message || 'Timeout saat mengambil halaman target';
+    }
+
+    const extractMeta = (regex: RegExp) => {
+      const m = html.match(regex);
+      return m?.[1]?.replace(/\s+/g, ' ').trim() || '';
+    };
+
+    const title = extractMeta(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const description =
+      extractMeta(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']*)["']/i) ||
+      extractMeta(/<meta[^>]+content=["']([^"']*)["'][^>]+name=["']description["']/i);
+    const keywords =
+      extractMeta(/<meta[^>]+name=["']keywords["'][^>]+content=["']([^"']*)["']/i) ||
+      extractMeta(/<meta[^>]+content=["']([^"']*)["'][^>]+name=["']keywords["']/i);
+    const ogTitle =
+      extractMeta(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']*)["']/i) ||
+      extractMeta(/<meta[^>]+content=["']([^"']*)["'][^>]+property=["']og:title["']/i);
+    const ogDescription =
+      extractMeta(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']*)["']/i) ||
+      extractMeta(/<meta[^>]+content=["']([^"']*)["'][^>]+property=["']og:description["']/i);
+    const ogImage =
+      extractMeta(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']*)["']/i) ||
+      extractMeta(/<meta[^>]+content=["']([^"']*)["'][^>]+property=["']og:image["']/i);
+    const canonical =
+      extractMeta(/<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']*)["']/i) ||
+      extractMeta(/<link[^>]+href=["']([^"']*)["'][^>]+rel=["']canonical["']/i);
+    const h1 = extractMeta(/<h1[^>]*>([\s\S]*?)<\/h1>/i).replace(/<[^>]+>/g, '').trim();
+
+    let score = 0;
+    const suggestions: { severity: 'high' | 'medium' | 'good'; text: string }[] = [];
+
+    if (title) {
+      score += title.length >= 25 && title.length <= 65 ? 25 : 15;
+      if (title.length < 25 || title.length > 65) {
+        suggestions.push({
+          severity: 'medium',
+          text: `Panjang tag <title> (${title.length} karakter). Disarankan antara 25–65 karakter agar optimal di SERP Google.`,
+        });
+      } else {
+        suggestions.push({ severity: 'good', text: 'Tag <title> sudah memiliki panjang ideal.' });
+      }
+    } else {
+      suggestions.push({ severity: 'high', text: 'Tambahkan tag <title> yang deskriptif berisi kata kunci utama halaman tujuan.' });
+    }
+
+    if (description) {
+      score += description.length >= 70 && description.length <= 160 ? 25 : 15;
+      if (description.length < 70 || description.length > 160) {
+        suggestions.push({
+          severity: 'medium',
+          text: `Panjang meta description (${description.length} karakter). Idealnya 70–160 karakter untuk CTR maksimal.`,
+        });
+      } else {
+        suggestions.push({ severity: 'good', text: 'Meta description terdeteksi dengan panjang ideal.' });
+      }
+    } else {
+      suggestions.push({ severity: 'high', text: 'Meta description kosong. Tambahkan <meta name="description"> untuk meningkatkan CTR pencarian.' });
+    }
+
+    if (ogTitle && ogImage) {
+      score += 20;
+      suggestions.push({ severity: 'good', text: 'Tag OpenGraph (og:title & og:image) lengkap untuk preview media sosial.' });
+    } else {
+      suggestions.push({ severity: 'medium', text: 'Lengkapi og:title, og:description, dan og:image agar short link tampil menarik saat dibagikan di WhatsApp/FB/X.' });
+    }
+
+    if (h1) {
+      score += 15;
+    } else {
+      suggestions.push({ severity: 'medium', text: 'Tidak ditemukan heading <h1> utama pada dokumen.' });
+    }
+
+    if (canonical) {
+      score += 15;
+    } else {
+      suggestions.push({ severity: 'medium', text: 'Tambahkan <link rel="canonical"> untuk mencegah isu duplikasi URL.' });
+    }
+
+    const tokenSource = `${title} ${description} ${h1} ${parsedPathname.replace(/[-/_]/g, ' ')}`.toLowerCase();
+    const stopWords = new Set(['yang', 'dan', 'untuk', 'dengan', 'dari', 'atau', 'the', 'and', 'for', 'with', 'http', 'https', 'html', 'com']);
+    const wordFreq = new Map<string, number>();
+    for (const w of tokenSource.split(/[^a-z0-9]+/i)) {
+      if (w.length < 4 || stopWords.has(w)) continue;
+      wordFreq.set(w, (wordFreq.get(w) || 0) + 1);
+    }
+    const suggestedKeywords = Array.from(wordFreq.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([word]) => word);
+
+    res.json({
+      url: targetUrl,
+      statusCode,
+      fetchError: fetchError || null,
+      score: Math.min(100, score),
+      meta: { title, description, keywords, ogTitle, ogDescription, ogImage, canonical, h1 },
+      suggestedKeywords,
+      suggestions,
+      auditedAt: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/admin/fraud-insights', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
+
+    const allClicks = Object.values(platformStore.clicks || {}) as any[];
+    const totalClicks = allClicks.length;
+    const botClicks = allClicks.filter((c) => c.isBot).length;
+    const duplicateClicks = allClicks.filter((c) => c.fraudReason === 'duplicate_ip_cooldown').length;
+    const blacklistedHits = allClicks.filter((c) => c.fraudReason === 'ip_blacklisted_admin').length;
+    const invalidClicks = allClicks.filter((c) => !c.isValid).length;
+
+    // Aggregate per linkId + ipHash anomalies for Security Audit Log
+    const linkStats = new Map<string, { linkId: string; total: number; invalid: number; bots: number; lastAt: string; topIpHash: string }>();
+    const ipInvalidMap = new Map<string, { ipHash: string; invalidCount: number; botCount: number; country: string; lastAt: string; reasons: Set<string> }>();
+
+    for (const c of allClicks) {
+      const lid = String(c.linkId || 'unknown');
+      const curLink = linkStats.get(lid) || { linkId: lid, total: 0, invalid: 0, bots: 0, lastAt: '', topIpHash: String(c.ipHash || '') };
+      curLink.total += 1;
+      if (!c.isValid) curLink.invalid += 1;
+      if (c.isBot) curLink.bots += 1;
+      if (String(c.createdAt || '') > curLink.lastAt) {
+        curLink.lastAt = String(c.createdAt || '');
+        if (!c.isValid && c.ipHash) curLink.topIpHash = String(c.ipHash);
+      }
+      linkStats.set(lid, curLink);
+
+      if (!c.isValid && c.ipHash) {
+        const iph = String(c.ipHash);
+        const curIp = ipInvalidMap.get(iph) || {
+          ipHash: iph,
+          invalidCount: 0,
+          botCount: 0,
+          country: String(c.country || 'ID'),
+          lastAt: '',
+          reasons: new Set<string>(),
+        };
+        curIp.invalidCount += 1;
+        if (c.isBot) curIp.botCount += 1;
+        if (c.fraudReason) curIp.reasons.add(String(c.fraudReason));
+        if (String(c.createdAt || '') > curIp.lastAt) curIp.lastAt = String(c.createdAt || '');
+        ipInvalidMap.set(iph, curIp);
+      }
+    }
+
+    const securityAuditLogs = Array.from(linkStats.values())
+      .filter((x) => x.invalid > 0)
+      .map((x) => {
+        const linkDoc = platformStore.shortLinks?.[x.linkId] || platformStore.directLinks?.[x.linkId];
+        const invalidRate = x.total > 0 ? Math.round((x.invalid / x.total) * 100) : 0;
+        return {
+          linkId: x.linkId,
+          slug: linkDoc?.slug || x.linkId,
+          title: linkDoc?.title || linkDoc?.originalUrl || x.linkId,
+          totalClicks: x.total,
+          invalidClicks: x.invalid,
+          botClicks: x.bots,
+          invalidRatePct: invalidRate,
+          topIpHash: x.topIpHash,
+          severity: invalidRate >= 60 || x.bots >= 5 ? 'high' : 'medium',
+          lastAt: x.lastAt,
+        };
+      })
+      .sort((a, b) => b.invalidClicks - a.invalidClicks)
+      .slice(0, 40);
+
+    const suspiciousIps = Array.from(ipInvalidMap.values())
+      .map((x) => ({
+        ipHash: x.ipHash,
+        invalidCount: x.invalidCount,
+        botCount: x.botCount,
+        country: x.country,
+        reasons: Array.from(x.reasons),
+        lastAt: x.lastAt,
+      }))
+      .sort((a, b) => b.invalidCount - a.invalidCount)
+      .slice(0, 30);
+
+    const fsBlacklist = await fsListCollection('fraud_blacklist', 200).catch(() => []);
+    const blMap = new Map<string, any>();
+    for (const b of fsBlacklist as any[]) if (b?.id && b.active !== false) blMap.set(b.id, b);
+    for (const b of Object.values(platformStore.blacklistedIps || {}) as any[]) {
+      if (b?.id && b.active !== false) blMap.set(b.id, b);
+      else if (b?.id && b.active === false) blMap.delete(b.id);
+    }
+
+    res.json({
+      summary: {
+        totalClicks,
+        invalidClicks,
+        botClicks,
+        duplicateClicks,
+        blacklistedHits,
+        activeBlacklistCount: blMap.size,
+      },
+      securityAuditLogs,
+      suspiciousIps,
+      blacklist: Array.from(blMap.values()).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))),
+      recentAlerts: (platformStore.fraudAlerts || []).slice(0, 30),
+    });
+  });
+
+  app.post('/api/admin/fraud-blacklist', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
+    const { ipOrHash, reason } = parseBodySafe(req);
+    const val = String(ipOrHash || '').trim();
+    if (!val || val.length < 4) {
+      return res.status(400).json({ error: 'Masukkan alamat IP atau IP Hash yang valid.' });
+    }
+    const isLikelyRawIp = /^[\d.:a-fA-F]+$/.test(val) && (val.includes('.') || val.includes(':'));
+    const id = idGen('bl');
+    const now = new Date().toISOString();
+    const entry = {
+      id,
+      ipOrHash: val,
+      ip: isLikelyRawIp ? val : '',
+      ipHash: isLikelyRawIp ? crypto.createHash('sha256').update(val).digest('hex').slice(0, 32) : val,
+      reason: String(reason || 'Manual blacklist oleh Admin').slice(0, 240),
+      addedBy: actor.username || actor.email || 'admin',
+      active: true,
+      createdAt: now,
+    };
+    platformStore.blacklistedIps[id] = entry;
+    scheduleSaveStore();
+    await fsCreateDoc('fraud_blacklist', id, entry).catch(() => {});
+    broadcastRealtime('admin', 'fraud:alert', {
+      id: idGen('frd'),
+      type: 'ip_blacklisted',
+      severity: 'high',
+      reason: `IP/Hash ${val} ditambahkan ke blacklist.`,
+      createdAt: now,
+    });
+    res.json({ ok: true, entry });
+  });
+
+  app.delete('/api/admin/fraud-blacklist/:id', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
+    const id = String(req.params.id || '');
+    if (platformStore.blacklistedIps?.[id]) {
+      platformStore.blacklistedIps[id].active = false;
+      delete platformStore.blacklistedIps[id];
+    }
+    scheduleSaveStore();
+    if (fsDeleteDoc) {
+      await fsDeleteDoc('fraud_blacklist', id).catch(() => {});
+    } else {
+      await fsUpdateDoc('fraud_blacklist', id, { active: false }).catch(() => {});
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/advertiser/webhooks', async (req: Request, res: Response) => {
+    const authUser = await requireVerifiedUser(req, res);
+    if (!authUser) return;
+    const hooks = Object.values(platformStore.advertiserWebhooks || {})
+      .filter((h: any) => h.userId === authUser.uid)
+      .sort((a: any, b: any) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    const logs = (platformStore.webhookLogs || [])
+      .filter((l: any) => l.userId === authUser.uid)
+      .slice(0, 40);
+    res.json({ hooks, logs });
+  });
+
+  app.post('/api/advertiser/webhooks', async (req: Request, res: Response) => {
+    const authUser = await requireVerifiedUser(req, res);
+    if (!authUser) return;
+    const { id, name, url, events, active } = parseBodySafe(req);
+    const cleanUrl = String(url || '').trim();
+    const safety = isUrlSafe(cleanUrl);
+    if (!safety.safe) {
+      return res.status(400).json({ error: safety.reason || 'URL webhook tidak valid (harus http/https).' });
+    }
+    const existing = id ? platformStore.advertiserWebhooks?.[String(id)] : null;
+    if (existing && existing.userId !== authUser.uid) {
+      return res.status(403).json({ error: 'Akses ditolak.' });
+    }
+    const now = new Date().toISOString();
+    const hookId = existing?.id || idGen('wh');
+    const hook = {
+      id: hookId,
+      userId: authUser.uid,
+      name: String(name || 'Webhook Konversi Utama').slice(0, 120),
+      url: cleanUrl,
+      events: Array.isArray(events) && events.length > 0 ? events.map((e: any) => String(e)) : ['conversion', 'ad_click', 'campaign_milestone'],
+      secret: existing?.secret || `whsec_${crypto.randomBytes(16).toString('hex')}`,
+      active: active !== false,
+      lastTriggeredAt: existing?.lastTriggeredAt || null,
+      lastStatusCode: existing?.lastStatusCode || null,
+      lastDeliveryOk: existing?.lastDeliveryOk ?? null,
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+    };
+    platformStore.advertiserWebhooks[hookId] = hook;
+    scheduleSaveStore();
+    void fsCreateDoc('advertiser_webhooks', hookId, hook).catch(() => {});
+    res.json({ ok: true, hook });
+  });
+
+  app.delete('/api/advertiser/webhooks/:id', async (req: Request, res: Response) => {
+    const authUser = await requireVerifiedUser(req, res);
+    if (!authUser) return;
+    const id = String(req.params.id || '');
+    const existing = platformStore.advertiserWebhooks?.[id];
+    if (!existing || existing.userId !== authUser.uid) {
+      return res.status(404).json({ error: 'Webhook tidak ditemukan.' });
+    }
+    delete platformStore.advertiserWebhooks[id];
+    scheduleSaveStore();
+    if (fsDeleteDoc) await fsDeleteDoc('advertiser_webhooks', id).catch(() => {});
+    res.json({ ok: true });
+  });
+
+  app.get('/api/advertiser/campaigns', async (req: Request, res: Response) => {
+    const authUser = await requireVerifiedUser(req, res);
+    if (!authUser) return;
+    const fsItems = await fsRunQuery(
+      'ad_campaigns',
+      'advertiserId',
+      'EQUAL',
+      authUser.uid,
+      authUser.idToken,
+      250
+    ).catch(() => []);
+
+    const convCountByCampaign = new Map<string, number>();
+    for (const ev of (platformStore.adConversionEvents || []) as any[]) {
+      if (ev?.uid === authUser.uid && ev?.campaignId) {
+        const cid = String(ev.campaignId);
+        convCountByCampaign.set(cid, (convCountByCampaign.get(cid) || 0) + 1);
+      }
+    }
+
+    const eventImpByCampaign = new Map<string, number>();
+    const eventClickByCampaign = new Map<string, number>();
+    for (const ev of (platformStore.monetizedAdEvents || []) as any[]) {
+      if (ev?.advertiserId === authUser.uid && ev?.campaignId) {
+        const cid = String(ev.campaignId);
+        if (ev.eventType === 'impression') {
+          eventImpByCampaign.set(cid, (eventImpByCampaign.get(cid) || 0) + 1);
+        } else if (ev.eventType === 'click' && ev.isValid !== false) {
+          eventClickByCampaign.set(cid, (eventClickByCampaign.get(cid) || 0) + 1);
+        }
+      }
+    }
+
+    const fsById = new Map<string, Record<string, any>>();
+    const merged = new Map<string, Record<string, any>>();
+    for (const c of fsItems as any[]) {
+      if (c?.id) {
+        const id = String(c.id);
+        fsById.set(id, c);
+        merged.set(id, c);
+      }
+    }
+    for (const c of Object.values(platformStore.campaigns || {}) as any[]) {
+      if (!c?.id || String(c.advertiserId || '') !== authUser.uid) continue;
+      const id = String(c.id);
+      const prev = merged.get(id);
+      const convFloor = convCountByCampaign.get(id) || 0;
+      const impFloor = eventImpByCampaign.get(id) || 0;
+      const clickFloor = eventClickByCampaign.get(id) || 0;
+      if (!prev) {
+        merged.set(id, {
+          ...c,
+          impressions: Math.max(Number(c.impressions || 0), impFloor),
+          validClicks: Math.max(Number(c.validClicks || 0), clickFloor),
+          conversions: Math.max(Number(c.conversions || 0), convFloor),
+          spentBudget: Number(c.spentBudget || 0),
+        });
+      } else {
+        merged.set(id, {
+          ...prev,
+          ...c,
+          impressions: Math.max(Number(prev.impressions || 0), Number(c.impressions || 0), impFloor),
+          validClicks: Math.max(Number(prev.validClicks || 0), Number(c.validClicks || 0), clickFloor),
+          conversions: Math.max(Number(prev.conversions || 0), Number(c.conversions || 0), convFloor),
+          spentBudget: Math.max(Number(prev.spentBudget || 0), Number(c.spentBudget || 0)),
+          updatedAt:
+            String(c.updatedAt || '') > String(prev.updatedAt || '') ? c.updatedAt : prev.updatedAt,
+        });
+      }
+    }
+
+    // Ensure campaigns only in Firestore also reflect conversion/event floors and sync Firestore for admin owners
+    const storeUser = platformStore.users?.[authUser.uid];
+    const canWriteMetricsToFs =
+      authUser.email.toLowerCase() === 'nadiafebriana310@gmail.com' ||
+      storeUser?.role === 'admin' ||
+      storeUser?.role === 'super_admin';
+
+    let storeDirty = false;
+    for (const [id, cmp] of merged.entries()) {
+      const normalized: Record<string, any> = {
+        ...cmp,
+        impressions: Math.max(Number(cmp.impressions || 0), eventImpByCampaign.get(id) || 0),
+        validClicks: Math.max(Number(cmp.validClicks || 0), eventClickByCampaign.get(id) || 0),
+        conversions: Math.max(Number(cmp.conversions || 0), convCountByCampaign.get(id) || 0),
+        spentBudget: Number(cmp.spentBudget || 0),
+      };
+      merged.set(id, normalized);
+
+      const inStore = platformStore.campaigns?.[id];
+      if (
+        !inStore ||
+        normalized.impressions > Number(inStore.impressions || 0) ||
+        normalized.validClicks > Number(inStore.validClicks || 0) ||
+        normalized.conversions > Number(inStore.conversions || 0) ||
+        normalized.spentBudget > Number(inStore.spentBudget || 0)
+      ) {
+        platformStore.campaigns[id] = { ...(inStore || {}), ...normalized };
+        storeDirty = true;
+      }
+
+      if (canWriteMetricsToFs) {
+        const fsPrev = fsById.get(id);
+        if (
+          fsPrev &&
+          (normalized.impressions > Number(fsPrev.impressions || 0) ||
+            normalized.validClicks > Number(fsPrev.validClicks || 0) ||
+            normalized.conversions > Number(fsPrev.conversions || 0) ||
+            normalized.spentBudget > Number(fsPrev.spentBudget || 0))
+        ) {
+          void fsUpdateDoc(
+            'ad_campaigns',
+            id,
+            {
+              impressions: normalized.impressions,
+              validClicks: normalized.validClicks,
+              conversions: normalized.conversions,
+              spentBudget: normalized.spentBudget,
+              status: normalized.status,
+              updatedAt: normalized.updatedAt || new Date().toISOString(),
+            },
+            authUser.idToken
+          ).catch(() => {});
+        }
+      }
+    }
+    if (storeDirty) scheduleSaveStore();
+
+    const items = Array.from(merged.values()).sort((a, b) =>
+      String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+    );
+    res.json({ items });
+  });
+
+  app.post('/api/advertiser/webhooks/test', async (req: Request, res: Response) => {
+    const authUser = await requireVerifiedUser(req, res);
+    if (!authUser) return;
+    const { webhookId } = parseBodySafe(req);
+    const hook = platformStore.advertiserWebhooks?.[String(webhookId || '')];
+    if (!hook || hook.userId !== authUser.uid) {
+      return res.status(404).json({ error: 'Webhook tidak ditemukan.' });
+    }
+    await dispatchAdvertiserWebhooks(authUser.uid, 'test.conversion_milestone', {
+      test: true,
+      campaignId: 'cmp_test_sample',
+      conversionValueUsd: 4.5,
+      message: 'Simulasi event konversi real-time dari Shortlinku Ads.',
+    });
+    res.json({ ok: true, hook: platformStore.advertiserWebhooks[hook.id], latestLog: platformStore.webhookLogs[0] || null });
+  });
+
+  // Expose helper to trigger login history on demand
+  return { broadcastRealtime, fsListCollection };
+}
