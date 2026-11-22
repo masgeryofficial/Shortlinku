@@ -1871,7 +1871,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
   return (
     <div className="sl-app-shell min-h-screen bg-[#F7F9FE] dark:bg-slate-950 dark:text-slate-100 flex transition-colors">
       {/* Desktop Sidebar */}
-      <aside className="sl-sidebar hidden lg:flex lg:flex-col w-64 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 shrink-0">
+      <aside className="sl-sidebar-native hidden lg:flex lg:flex-col w-64 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 shrink-0">
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <BrandMark onClick={() => onNavigate('landing')} />
         </div>
@@ -2001,7 +2001,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div className="fixed inset-0 bg-slate-900/50" onClick={() => setMobileMenuOpen(false)} />
-          <aside className="sl-sidebar relative w-72 max-w-[80vw] bg-white dark:bg-slate-900 h-full flex flex-col border-r border-slate-200 dark:border-slate-800 z-10">
+          <aside className="sl-sidebar-native relative w-72 max-w-[80vw] bg-white dark:bg-slate-900 h-full flex flex-col border-r border-slate-200 dark:border-slate-800 z-10">
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <BrandMark onClick={() => onNavigate('landing')} />
               <button
