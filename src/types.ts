@@ -867,7 +867,16 @@ export interface AdminSmtpIntegrationConfig {
   updatedAt?: string;
 }
 
-export type EmailTemplateType = 'welcome' | 'password_reset' | 'account_suspension';
+export type EmailTemplateType =
+  | 'welcome'
+  | 'password_reset'
+  | 'account_suspension'
+  | 'publisher_payout_proof'
+  | 'password_email_change'
+  | 'advertiser_invoice'
+  | 'advertiser_payment_proof'
+  | 'suspicious_device'
+  | 'suspicious_login';
 
 export interface EmailTemplateConfig {
   subject: string;

@@ -278,6 +278,118 @@ export function AdminExtraTabs({
   </div>
 </div>`,
     },
+    publisher_payout_proof: {
+      subject: 'Bukti Pembayaran Penarikan Dana Publisher #{{payoutId}} — {{siteName}}',
+      html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+  <div style="background: #065f46; color: #ffffff; padding: 22px 24px;">
+    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #a7f3d0;">{{siteName}} Publisher Payout Receipt</p>
+    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Bukti Pembayaran Publisher</h1>
+  </div>
+  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
+    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
+    <p style="margin: 0 0 14px;">Penarikan dana Publisher Anda telah berhasil dibayarkan oleh tim keuangan {{siteName}}.</p>
+    <table style="width: 100%; border-collapse: collapse; font-size: 13px; background: #f8fafc; border: 1px solid #e2e8f0;">
+      <tr><td style="padding: 8px 12px; color: #64748b;">ID Penarikan</td><td style="padding: 8px 12px; font-weight: 700;">#{{payoutId}}</td></tr>
+      <tr><td style="padding: 8px 12px; color: #64748b;">Nominal</td><td style="padding: 8px 12px; font-weight: 700; color: #047857;">{{amountUsd}} ({{amountIdr}})</td></tr>
+      <tr><td style="padding: 8px 12px; color: #64748b;">Metode</td><td style="padding: 8px 12px;">{{method}}</td></tr>
+      <tr><td style="padding: 8px 12px; color: #64748b;">Penerima</td><td style="padding: 8px 12px;">{{accountName}} ({{accountNumber}})</td></tr>
+      <tr><td style="padding: 8px 12px; color: #64748b;">Waktu Bayar</td><td style="padding: 8px 12px;">{{paidAt}}</td></tr>
+    </table>
+    <div style="margin: 20px 0; text-align: center;">
+      <a href="{{receiptUrl}}" style="display: inline-block; background: #047857; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Lihat Bukti Pembayaran</a>
+    </div>
+  </div>
+</div>`,
+    },
+    password_email_change: {
+      subject: 'Pemberitahuan Keamanan: Perubahan {{changeType}} Akun — {{siteName}}',
+      html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+  <div style="background: #1e40af; color: #ffffff; padding: 22px 24px;">
+    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #bfdbfe;">{{siteName}} Account Security</p>
+    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Perubahan Kata Sandi / Email Akun</h1>
+  </div>
+  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
+    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
+    <p style="margin: 0 0 14px;">Sistem mencatat pembaruan <strong>{{changeType}}</strong> pada akun {{siteName}} Anda pada {{changedAt}}.</p>
+    <p style="margin: 0 0 10px;">Email sebelumnya: <strong>{{oldEmail}}</strong> · Email terbaru: <strong>{{newEmail}}</strong></p>
+    <div style="margin: 20px 0; text-align: center;">
+      <a href="{{securityUrl}}" style="display: inline-block; background: #1d4ed8; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Periksa Keamanan Akun</a>
+    </div>
+  </div>
+</div>`,
+    },
+    advertiser_invoice: {
+      subject: 'Tagihan Pembayaran Advertiser #{{invoiceId}} ({{amountIdr}}) — {{siteName}}',
+      html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+  <div style="background: #0f172a; color: #ffffff; padding: 22px 24px;">
+    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #93c5fd;">{{siteName}} Advertiser Billing</p>
+    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Tagihan Pembayaran Advertiser</h1>
+  </div>
+  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
+    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
+    <p style="margin: 0 0 14px;">Tagihan top-up saldo iklan Advertiser Anda telah diterbitkan pada {{createdAt}}.</p>
+    <table style="width: 100%; border-collapse: collapse; font-size: 13px; background: #f8fafc; border: 1px solid #e2e8f0;">
+      <tr><td style="padding: 8px 12px; color: #64748b;">No. Invoice</td><td style="padding: 8px 12px; font-weight: 700;">#{{invoiceId}}</td></tr>
+      <tr><td style="padding: 8px 12px; color: #64748b;">Total Tagihan</td><td style="padding: 8px 12px; font-weight: 700;">{{amountIdr}} ({{amountUsd}})</td></tr>
+      <tr><td style="padding: 8px 12px; color: #64748b;">Metode / Channel</td><td style="padding: 8px 12px;">{{method}} · {{channel}}</td></tr>
+      <tr><td style="padding: 8px 12px; color: #64748b;">Kode Bayar / VA</td><td style="padding: 8px 12px; font-family: monospace;">{{paymentCode}}</td></tr>
+    </table>
+    <div style="margin: 20px 0; text-align: center;">
+      <a href="{{invoiceUrl}}" style="display: inline-block; background: #1d4ed8; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Bayar Tagihan Sekarang</a>
+    </div>
+  </div>
+</div>`,
+    },
+    advertiser_payment_proof: {
+      subject: 'Bukti Tagihan Pembayaran Advertiser #{{invoiceId}} Lunas — {{siteName}}',
+      html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+  <div style="background: #065f46; color: #ffffff; padding: 22px 24px;">
+    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #a7f3d0;">{{siteName}} Payment Receipt</p>
+    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Bukti Pembayaran Tagihan Advertiser</h1>
+  </div>
+  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
+    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
+    <p style="margin: 0 0 14px;">Pembayaran tagihan top-up Advertiser <strong>#{{invoiceId}}</strong> sebesar <strong>{{amountIdr}} ({{amountUsd}})</strong> telah diverifikasi lunas pada {{paidAt}}.</p>
+    <div style="margin: 20px 0; text-align: center;">
+      <a href="{{invoiceUrl}}" style="display: inline-block; background: #047857; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Buka Billing Advertiser</a>
+    </div>
+  </div>
+</div>`,
+    },
+    suspicious_device: {
+      subject: 'Peringatan Aktivitas Perangkat Mencurigakan — {{siteName}}',
+      html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+  <div style="background: #b45309; color: #ffffff; padding: 22px 24px;">
+    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #fde68a;">{{siteName}} Anti-Fraud Guard</p>
+    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Aktivitas Perangkat Mencurigakan Terdeteksi</h1>
+  </div>
+  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
+    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
+    <p style="margin: 0 0 14px;">Sistem mendeteksi aktivitas perangkat tidak wajar pada {{detectedAt}} ({{deviceName}} · {{os}} · {{browser}} · {{ipMasked}}).</p>
+    <p style="margin: 0 0 14px;"><strong>Indikasi:</strong> {{reason}}</p>
+    <div style="margin: 20px 0; text-align: center;">
+      <a href="{{securityUrl}}" style="display: inline-block; background: #b45309; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Tinjau Perangkat Aktif</a>
+    </div>
+  </div>
+</div>`,
+    },
+    suspicious_login: {
+      subject: 'Peringatan Aktivitas Masuk Mencurigakan ({{country}}) — {{siteName}}',
+      html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+  <div style="background: #991b1b; color: #ffffff; padding: 22px 24px;">
+    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #fecaca;">{{siteName}} Login Security Alert</p>
+    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Aktivitas Masuk yang Mencurigakan</h1>
+  </div>
+  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
+    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
+    <p style="margin: 0 0 14px;">Terdeteksi upaya masuk baru pada {{loginAt}} dari perangkat <strong>{{deviceName}} ({{os}} · {{browser}})</strong> di <strong>{{country}}</strong> (IP: {{ipMasked}}).</p>
+    <p style="margin: 0 0 14px;"><strong>Catatan Keamanan:</strong> {{reason}}</p>
+    <div style="margin: 20px 0; text-align: center;">
+      <a href="{{securityUrl}}" style="display: inline-block; background: #991b1b; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Amankan Akun Sekarang</a>
+    </div>
+  </div>
+</div>`,
+    },
   };
   const [emailTemplates, setEmailTemplates] = useState<AdminEmailTemplatesConfig>(FALLBACK_EMAIL_TEMPLATES);
   const [defaultEmailTemplates, setDefaultEmailTemplates] = useState<AdminEmailTemplatesConfig>(FALLBACK_EMAIL_TEMPLATES);
@@ -688,12 +800,13 @@ export function AdminExtraTabs({
       if (!requireFirebaseAdmin()) return;
       try {
         const now = new Date().toISOString();
+        const adminNoteVal =
+          nextStatus === 'paid'
+            ? 'Pembayaran terverifikasi & saldo iklan dikreditkan.'
+            : 'Pembayaran top-up ditolak oleh Admin.';
         await updateDoc(doc(db, 'advertiser_topups', tp.id), {
           status: nextStatus,
-          adminNote:
-            nextStatus === 'paid'
-              ? 'Pembayaran terverifikasi & saldo iklan dikreditkan.'
-              : 'Pembayaran top-up ditolak oleh Admin.',
+          adminNote: adminNoteVal,
           updatedAt: now,
         });
 
@@ -717,6 +830,25 @@ export function AdminExtraTabs({
           tp.id,
           `${tp.method} ${formatIdr(tp.amountIdr)} (${formatUsdClean(tp.amountUsd)})`
         );
+
+        if (onRunServerAction) {
+          const ownerUser = users.find((u) => u.uid === tp.userId);
+          await onRunServerAction('topup_status', {
+            id: tp.id,
+            status: nextStatus,
+            adminNote: adminNoteVal,
+            topup: {
+              ...tp,
+              status: nextStatus,
+              adminNote: adminNoteVal,
+              email: (tp as any).email || ownerUser?.email || '',
+              fullName: (tp as any).fullName || ownerUser?.fullName || '',
+              username: (tp as any).username || ownerUser?.username || '',
+              updatedAt: now,
+            },
+          }).catch(() => false);
+        }
+
         await onRefresh();
         onNotify(
           nextStatus === 'paid' ? 'success' : 'info',
@@ -1877,6 +2009,42 @@ export function AdminExtraTabs({
       description: 'Dikirim otomatis saat akun ditangguhkan (suspend) secara manual oleh Admin maupun oleh Anti-Fraud.',
       placeholders: ['{{siteName}}', '{{fullName}}', '{{username}}', '{{email}}', '{{suspendDays}}', '{{suspendedUntil}}', '{{reason}}', '{{contactEmail}}'],
     },
+    publisher_payout_proof: {
+      label: 'Bukti Pembayaran Publisher',
+      badge: 'Payout Lunas',
+      description: 'Dikirim otomatis ke Publisher ketika penarikan dana (withdrawal) berstatus Paid / Dibayarkan.',
+      placeholders: ['{{siteName}}', '{{fullName}}', '{{username}}', '{{email}}', '{{payoutId}}', '{{amountUsd}}', '{{amountIdr}}', '{{method}}', '{{accountName}}', '{{accountNumber}}', '{{paidAt}}', '{{receiptUrl}}', '{{contactEmail}}'],
+    },
+    password_email_change: {
+      label: 'Ganti Kata Sandi dan Email',
+      badge: 'Perubahan Kredensial',
+      description: 'Dikirim otomatis saat pengguna memperbarui kata sandi atau mengajukan perubahan alamat email akun.',
+      placeholders: ['{{siteName}}', '{{fullName}}', '{{username}}', '{{email}}', '{{changeType}}', '{{oldEmail}}', '{{newEmail}}', '{{changedAt}}', '{{securityUrl}}', '{{contactEmail}}'],
+    },
+    advertiser_invoice: {
+      label: 'Tagihan Pembayaran Advertiser',
+      badge: 'Invoice Top-Up',
+      description: 'Dikirim otomatis saat Advertiser menerbitkan invoice/tagihan top-up saldo iklan baru.',
+      placeholders: ['{{siteName}}', '{{fullName}}', '{{username}}', '{{email}}', '{{invoiceId}}', '{{amountIdr}}', '{{amountUsd}}', '{{method}}', '{{channel}}', '{{paymentCode}}', '{{createdAt}}', '{{invoiceUrl}}', '{{contactEmail}}'],
+    },
+    advertiser_payment_proof: {
+      label: 'Bukti Tagihan Pembayaran Advertiser',
+      badge: 'Invoice Lunas',
+      description: 'Dikirim otomatis ke Advertiser ketika pembayaran tagihan top-up diverifikasi lunas (Paid).',
+      placeholders: ['{{siteName}}', '{{fullName}}', '{{username}}', '{{email}}', '{{invoiceId}}', '{{amountIdr}}', '{{amountUsd}}', '{{method}}', '{{channel}}', '{{paidAt}}', '{{invoiceUrl}}', '{{contactEmail}}'],
+    },
+    suspicious_device: {
+      label: 'Aktivitas Perangkat Mencurigakan',
+      badge: 'Peringatan Perangkat',
+      description: 'Dikirim otomatis saat Anti-Fraud mendeteksi anomali bot, VPN/proxy, atau aktivitas perangkat mencurigakan.',
+      placeholders: ['{{siteName}}', '{{fullName}}', '{{username}}', '{{email}}', '{{deviceName}}', '{{browser}}', '{{os}}', '{{country}}', '{{ipMasked}}', '{{reason}}', '{{detectedAt}}', '{{securityUrl}}', '{{contactEmail}}'],
+    },
+    suspicious_login: {
+      label: 'Aktivitas Masuk yang Mencurigakan',
+      badge: 'Login Baru / Asing',
+      description: 'Dikirim otomatis ketika terjadi login dari perangkat, browser, OS, atau lokasi negara yang belum dikenali.',
+      placeholders: ['{{siteName}}', '{{fullName}}', '{{username}}', '{{email}}', '{{deviceName}}', '{{browser}}', '{{os}}', '{{country}}', '{{ipMasked}}', '{{reason}}', '{{loginAt}}', '{{securityUrl}}', '{{contactEmail}}'],
+    },
   };
 
   const renderEmailTemplatePreviewHtml = (type: EmailTemplateType) => {
@@ -1897,8 +2065,33 @@ export function AdminExtraTabs({
         month: 'long',
         year: 'numeric',
       }),
-      reason: 'Terdeteksi aktivitas klik tidak wajar / pelanggaran kebijakan.',
+      reason: 'Terdeteksi aktivitas perangkat atau klik tidak wajar dari sesi asing.',
       contactEmail: formSettings.contactEmail || 'support@shortlinku.app',
+      payoutId: 'WD-2026-0891',
+      amountUsd: '$25.00',
+      amountIdr: 'Rp 400.000',
+      method: 'BCA Transfer / Midtrans VA',
+      accountName: 'Nadia Febriana',
+      accountNumber: '****8841',
+      paidAt: new Date().toLocaleString('id-ID'),
+      receiptUrl: `${origin}/dashboard/withdraw`,
+      changeType: 'Kata Sandi & Alamat Email',
+      oldEmail: 'lama@example.com',
+      newEmail: 'baru@example.com',
+      changedAt: new Date().toLocaleString('id-ID'),
+      securityUrl: `${origin}/dashboard/settings`,
+      invoiceId: 'INV-2026-4412',
+      channel: 'BCA Virtual Account',
+      paymentCode: '8800123498765432',
+      createdAt: new Date().toLocaleString('id-ID'),
+      invoiceUrl: `${origin}/advertiser/billing`,
+      deviceName: 'Windows Desktop · Chrome 131',
+      browser: 'Chrome 131',
+      os: 'Windows 11',
+      country: 'Singapore (SG)',
+      ipMasked: '103.24.***.19',
+      detectedAt: new Date().toLocaleString('id-ID'),
+      loginAt: new Date().toLocaleString('id-ID'),
     };
     const escapeHtml = (v: string) =>
       String(v || '')
@@ -1926,10 +2119,10 @@ export function AdminExtraTabs({
             </div>
             <div>
               <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                Email Templates (HTML Editor — Welcome, Password Reset &amp; Suspension Alert)
+                Email Templates (9 Template HTML Otomatis SMTP)
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Sesuaikan subjek dan konten HTML email otomatis yang dikirim melalui layanan SMTP Shortlinku.
+                Sesuaikan subjek &amp; konten HTML untuk notifikasi akun, pembayaran Publisher &amp; Advertiser, hingga peringatan keamanan perangkat/login.
               </p>
             </div>
           </div>
@@ -1952,8 +2145,20 @@ export function AdminExtraTabs({
         </div>
 
         {/* Template Tabs */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          {(['welcome', 'password_reset', 'account_suspension'] as EmailTemplateType[]).map((tKey) => {
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+          {(
+            [
+              'welcome',
+              'password_reset',
+              'account_suspension',
+              'publisher_payout_proof',
+              'password_email_change',
+              'advertiser_invoice',
+              'advertiser_payment_proof',
+              'suspicious_device',
+              'suspicious_login',
+            ] as EmailTemplateType[]
+          ).map((tKey) => {
             const meta = EMAIL_TEMPLATE_META[tKey];
             const isSelected = activeTemplateTab === tKey;
             return (
@@ -1972,7 +2177,7 @@ export function AdminExtraTabs({
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-bold text-slate-900 dark:text-white">{meta.label}</span>
-                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 shrink-0">
                     {meta.badge}
                   </span>
                 </div>
@@ -2196,7 +2401,7 @@ export function AdminExtraTabs({
                   throw new Error(data?.error || 'Gagal menyimpan email templates.');
                 }
                 if (data?.emailTemplates) setEmailTemplates(data.emailTemplates);
-                onNotify('success', 'Seluruh Email Templates (Welcome, Password Reset & Account Suspension) berhasil disimpan.');
+                onNotify('success', 'Seluruh 9 Email Templates SMTP berhasil disimpan.');
               } catch (err: any) {
                 onNotify('error', err?.message || 'Gagal menyimpan email templates.');
               } finally {

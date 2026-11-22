@@ -981,6 +981,27 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
         paymentCode,
       });
 
+      if (idToken) {
+        void fetch('/api/advertiser/topup-invoice-notify', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            id: created.id,
+            amountIdr: numericIdr,
+            amountUsd,
+            method: methodToUse,
+            channel: effectiveChannel,
+            paymentCode,
+            createdAt: created.createdAt,
+            email: firebaseUser.email || '',
+            fullName: profile.fullName,
+          }),
+        }).catch(() => {});
+      }
+
       await writeAuditLog(
         profile.uid,
         profile.role,
@@ -3016,7 +3037,9 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                 setSmtpConfigured(smtpReady);
                 if (nextSmtpStatus !== undefined) setSmtpStatus(nextSmtpStatus);
               }}
-              onProfileRefreshed={refreshAccount}
+              onProfileRefreshed={async () => {
+                await refreshAccount();
+              }}
               onNotify={onNotify}
             />
 
@@ -4647,7 +4670,9 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                 setSmtpConfigured(smtpReady);
                 if (nextSmtpStatus !== undefined) setSmtpStatus(nextSmtpStatus);
               }}
-              onProfileSaved={refreshAccount}
+              onProfileSaved={async () => {
+                await refreshAccount();
+              }}
               onNotify={onNotify}
             />
 

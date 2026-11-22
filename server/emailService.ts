@@ -47,7 +47,16 @@ export interface EmailSendResult {
   smtpMode?: SmtpActiveMode;
 }
 
-export type EmailTemplateType = 'welcome' | 'password_reset' | 'account_suspension';
+export type EmailTemplateType =
+  | 'welcome'
+  | 'password_reset'
+  | 'account_suspension'
+  | 'publisher_payout_proof'
+  | 'password_email_change'
+  | 'advertiser_invoice'
+  | 'advertiser_payment_proof'
+  | 'suspicious_device'
+  | 'suspicious_login';
 
 export interface EmailTemplateConfig {
   subject: string;
@@ -146,6 +155,170 @@ export const DEFAULT_EMAIL_TEMPLATES: AdminEmailTemplatesConfig = {
   </div>
   <div style="padding: 14px 24px; background: #f8fafc; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b;">
     Pemberitahuan moderasi resmi dari {{siteName}}.
+  </div>
+</div>`,
+  },
+  publisher_payout_proof: {
+    subject: 'Bukti Pembayaran Publisher (#{{withdrawalId}}) — {{siteName}}',
+    html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+  <div style="background: #065f46; color: #ffffff; padding: 22px 24px;">
+    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #a7f3d0;">{{siteName}} Publisher Payout</p>
+    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Bukti Pembayaran Penarikan Dana</h1>
+  </div>
+  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
+    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
+    <p style="margin: 0 0 16px;">
+      Penarikan dana Publisher Anda telah berhasil <strong>dibayarkan</strong>. Berikut rincian bukti pembayaran resmi Anda:
+    </p>
+    <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13px;">
+      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">ID Penarikan</td><td style="padding: 9px 12px; font-weight: 700; text-align: right; font-family: monospace; border-bottom: 1px solid #e2e8f0;">{{withdrawalId}}</td></tr>
+      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Nominal Pencairan</td><td style="padding: 9px 12px; font-weight: 700; color: #059669; text-align: right; border-bottom: 1px solid #e2e8f0;">{{amountUsd}} ({{amountIdr}})</td></tr>
+      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Metode &amp; Rekening</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{method}} · {{accountName}} ({{accountNumber}})</td></tr>
+      <tr><td style="padding: 9px 12px; color: #475569;">Tanggal Dibayar</td><td style="padding: 9px 12px; font-weight: 600; text-align: right;">{{paidAt}}</td></tr>
+    </table>
+    <p style="margin: 0 0 12px; padding: 10px 12px; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px; font-size: 12px; color: #065f46;">
+      <strong>Catatan Admin:</strong> {{adminNote}}<br/>
+      <strong>Referensi Bukti:</strong> {{receiptUrl}}
+    </p>
+    <p style="margin: 0; font-size: 12px; color: #64748b;">
+      Pertanyaan terkait pencairan dapat dikirim ke <strong>{{contactEmail}}</strong>.
+    </p>
+  </div>
+  <div style="padding: 14px 24px; background: #f8fafc; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b;">
+    Bukti transaksi otomatis dari layanan keuangan {{siteName}}.
+  </div>
+</div>`,
+  },
+  password_email_change: {
+    subject: 'Pemberitahuan Perubahan {{changeType}} Akun — {{siteName}}',
+    html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+  <div style="background: #1e3a8a; color: #ffffff; padding: 22px 24px;">
+    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #bfdbfe;">{{siteName}} Security Notice</p>
+    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Perubahan {{changeType}} Akun Anda</h1>
+  </div>
+  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
+    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
+    <p style="margin: 0 0 14px;">
+      Kami mencatat adanya pembaruan <strong>{{changeType}}</strong> pada akun <strong>{{siteName}}</strong> Anda ({{email}}).
+    </p>
+    <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13px;">
+      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Jenis Perubahan</td><td style="padding: 9px 12px; font-weight: 700; text-align: right; border-bottom: 1px solid #e2e8f0;">{{changeType}}</td></tr>
+      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Email Terkait</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{newEmail}}</td></tr>
+      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Perangkat &amp; IP</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{deviceInfo}} ({{ipMasked}})</td></tr>
+      <tr><td style="padding: 9px 12px; color: #475569;">Waktu Perubahan</td><td style="padding: 9px 12px; font-weight: 600; text-align: right;">{{changedAt}}</td></tr>
+    </table>
+    <div style="margin: 18px 0; text-align: center;">
+      <a href="{{securityUrl}}" style="display: inline-block; background: #1d4ed8; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Periksa Keamanan Akun</a>
+    </div>
+    <p style="margin: 0; padding: 11px 12px; background: #fef3c7; border: 1px solid #fde68a; border-radius: 8px; font-size: 12px; color: #92400e;">
+      Jika Anda tidak melakukan perubahan ini, segera pulihkan akun Anda atau hubungi <strong>{{contactEmail}}</strong>.
+    </p>
+  </div>
+</div>`,
+  },
+  advertiser_invoice: {
+    subject: 'Tagihan Pembayaran Advertiser (#{{invoiceId}}) — {{siteName}}',
+    html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+  <div style="background: #0f172a; color: #ffffff; padding: 22px 24px;">
+    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #93c5fd;">{{siteName}} Advertiser Billing</p>
+    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Tagihan Pembayaran Top-Up Saldo</h1>
+  </div>
+  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
+    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong>,</p>
+    <p style="margin: 0 0 14px;">
+      Invoice top-up saldo Advertiser Anda telah berhasil dibuat. Silakan selesaikan pembayaran sesuai rincian tagihan berikut:
+    </p>
+    <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13px;">
+      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Nomor Invoice</td><td style="padding: 9px 12px; font-weight: 700; text-align: right; font-family: monospace; border-bottom: 1px solid #e2e8f0;">{{invoiceId}}</td></tr>
+      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Jumlah Tagihan</td><td style="padding: 9px 12px; font-weight: 700; color: #1d4ed8; text-align: right; border-bottom: 1px solid #e2e8f0;">{{amountIdr}} ({{amountUsd}})</td></tr>
+      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Metode Pembayaran</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{method}} · {{channel}}</td></tr>
+      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Kode / Tautan Bayar</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; word-break: break-all; border-bottom: 1px solid #e2e8f0;">{{paymentCode}}</td></tr>
+      <tr><td style="padding: 9px 12px; color: #475569;">Tanggal Terbit</td><td style="padding: 9px 12px; font-weight: 600; text-align: right;">{{createdAt}}</td></tr>
+    </table>
+    <div style="margin: 18px 0; text-align: center;">
+      <a href="{{billingUrl}}" style="display: inline-block; background: #1d4ed8; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Buka Saldo &amp; Invoice</a>
+    </div>
+    <p style="margin: 0; font-size: 12px; color: #64748b;">Hubungi {{contactEmail}} jika membutuhkan bantuan pembayaran.</p>
+  </div>
+</div>`,
+  },
+  advertiser_payment_proof: {
+    subject: 'Bukti Pembayaran Tagihan Advertiser (#{{invoiceId}}) — {{siteName}}',
+    html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+  <div style="background: #065f46; color: #ffffff; padding: 22px 24px;">
+    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #a7f3d0;">{{siteName}} Payment Receipt</p>
+    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Bukti Tagihan Pembayaran Lunas</h1>
+  </div>
+  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
+    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong>,</p>
+    <p style="margin: 0 0 14px;">
+      Terima kasih! Pembayaran tagihan Advertiser Anda telah berhasil dikonfirmasi dan saldo iklan telah dikreditkan ke akun Anda.
+    </p>
+    <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13px;">
+      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Nomor Invoice</td><td style="padding: 9px 12px; font-weight: 700; text-align: right; font-family: monospace; border-bottom: 1px solid #e2e8f0;">{{invoiceId}}</td></tr>
+      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Total Dibayar</td><td style="padding: 9px 12px; font-weight: 700; color: #059669; text-align: right; border-bottom: 1px solid #e2e8f0;">{{amountIdr}} (+{{amountUsd}})</td></tr>
+      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Metode &amp; Referensi</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{method}} ({{channel}}) · {{referenceCode}}</td></tr>
+      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Saldo Iklan Saat Ini</td><td style="padding: 9px 12px; font-weight: 700; text-align: right; border-bottom: 1px solid #e2e8f0;">{{newBalanceUsd}}</td></tr>
+      <tr><td style="padding: 9px 12px; color: #475569;">Tanggal Pelunasan</td><td style="padding: 9px 12px; font-weight: 600; text-align: right;">{{paidAt}}</td></tr>
+    </table>
+    <div style="margin: 18px 0; text-align: center;">
+      <a href="{{billingUrl}}" style="display: inline-block; background: #059669; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Lihat Riwayat Invoice</a>
+    </div>
+    <p style="margin: 0; font-size: 12px; color: #64748b;">Bukti pembayaran resmi dari {{siteName}} ({{contactEmail}}).</p>
+  </div>
+</div>`,
+  },
+  suspicious_device: {
+    subject: 'Peringatan Aktivitas Perangkat Mencurigakan — {{siteName}}',
+    html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+  <div style="background: #b45309; color: #ffffff; padding: 22px 24px;">
+    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #fde68a;">{{siteName}} Anti-Fraud Guard</p>
+    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Aktivitas Perangkat Mencurigakan Terdeteksi</h1>
+  </div>
+  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
+    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
+    <p style="margin: 0 0 14px;">
+      Sistem keamanan kami mendeteksi aktivitas perangkat yang tidak wajar atau mencurigakan pada akun/tautan Anda:
+    </p>
+    <div style="margin: 0 0 16px; padding: 12px 14px; background: #fffbeb; border: 1px solid #fcd34d; border-radius: 8px; font-size: 13px; color: #78350f;">
+      <strong>Detail Deteksi:</strong><br/>{{reason}}
+    </div>
+    <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13px;">
+      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Perangkat / Client</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{deviceInfo}}</td></tr>
+      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Alamat IP &amp; Lokasi</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{ipMasked}} · {{country}}</td></tr>
+      <tr><td style="padding: 9px 12px; color: #475569;">Waktu Terdeteksi</td><td style="padding: 9px 12px; font-weight: 600; text-align: right;">{{detectedAt}}</td></tr>
+    </table>
+    <div style="margin: 18px 0; text-align: center;">
+      <a href="{{securityUrl}}" style="display: inline-block; background: #b45309; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Tinjau Sesi Perangkat</a>
+    </div>
+    <p style="margin: 0; font-size: 12px; color: #64748b;">Segera cabut perangkat asing atau hubungi {{contactEmail}}.</p>
+  </div>
+</div>`,
+  },
+  suspicious_login: {
+    subject: 'Peringatan Aktivitas Masuk yang Mencurigakan — {{siteName}}',
+    html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+  <div style="background: #991b1b; color: #ffffff; padding: 22px 24px;">
+    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #fecaca;">{{siteName}} Login Security Alert</p>
+    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Aktivitas Masuk dari Perangkat/Lokasi Baru</h1>
+  </div>
+  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
+    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
+    <p style="margin: 0 0 14px;">
+      Kami mendeteksi aktivitas masuk (<em>login</em>) baru pada akun <strong>{{email}}</strong> dari perangkat, browser, atau lokasi yang belum pernah digunakan sebelumnya:
+    </p>
+    <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13px;">
+      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Perangkat &amp; OS</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{deviceInfo}} · {{os}}</td></tr>
+      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Browser</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{browser}}</td></tr>
+      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Alamat IP &amp; Negara</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{ipMasked}} · {{country}}</td></tr>
+      <tr><td style="padding: 9px 12px; color: #475569;">Waktu Masuk</td><td style="padding: 9px 12px; font-weight: 600; text-align: right;">{{loginAt}}</td></tr>
+    </table>
+    <div style="margin: 18px 0; text-align: center;">
+      <a href="{{securityUrl}}" style="display: inline-block; background: #dc2626; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Amankan Akun &amp; Cabut Sesi</a>
+    </div>
+    <p style="margin: 0; padding: 11px 12px; background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; font-size: 12px; color: #7f1d1d;">
+      Jika bukan Anda yang masuk, segera ubah kata sandi, aktifkan 2FA, dan hubungi <strong>{{contactEmail}}</strong>.
+    </p>
   </div>
 </div>`,
   },
@@ -788,6 +961,278 @@ export function createSystemEmailService(deps: {
     });
   }
 
+  async function sendPublisherPayoutProofEmail(params: {
+    to: string;
+    fullName: string;
+    username: string;
+    withdrawalId: string;
+    amountUsd: string;
+    amountIdr: string;
+    method: string;
+    accountName: string;
+    accountNumber: string;
+    receiptUrl?: string;
+    paidAt?: string;
+    adminNote?: string;
+    contactEmail?: string;
+    draftTemplate?: Partial<EmailTemplateConfig>;
+    draftSmtp?: Partial<AdminSmtpConfig>;
+  }): Promise<EmailSendResult> {
+    const siteName = deps.getSiteName() || 'Shortlinku';
+    const baseTpl = resolveTemplate('publisher_payout_proof');
+    const tpl: EmailTemplateConfig = {
+      subject: String(params.draftTemplate?.subject || '').trim() || baseTpl.subject,
+      html: String(params.draftTemplate?.html || '').trim() || baseTpl.html,
+    };
+    const rendered = renderEmailTemplate(tpl, {
+      siteName,
+      fullName: params.fullName || params.username || 'Publisher',
+      username: params.username || 'publisher',
+      email: params.to,
+      withdrawalId: params.withdrawalId,
+      amountUsd: params.amountUsd,
+      amountIdr: params.amountIdr,
+      method: params.method,
+      accountName: params.accountName,
+      accountNumber: params.accountNumber,
+      receiptUrl: params.receiptUrl || 'Terverifikasi oleh Keuangan Platform',
+      paidAt: params.paidAt || new Date().toLocaleString('id-ID'),
+      adminNote: params.adminNote || 'Pembayaran penarikan dana telah selesai diproses.',
+      contactEmail: params.contactEmail || 'support@shortlinku.app',
+    });
+    return sendEmail({
+      to: params.to,
+      subject: rendered.subject,
+      html: rendered.html,
+      text: rendered.text,
+      draftSmtp: params.draftSmtp,
+      templateType: 'publisher_payout_proof',
+    });
+  }
+
+  async function sendPasswordOrEmailChangeAlertEmail(params: {
+    to: string;
+    fullName: string;
+    username: string;
+    changeType: string;
+    newEmail?: string;
+    changedAt?: string;
+    ipMasked?: string;
+    deviceInfo?: string;
+    securityUrl: string;
+    contactEmail?: string;
+    draftTemplate?: Partial<EmailTemplateConfig>;
+    draftSmtp?: Partial<AdminSmtpConfig>;
+  }): Promise<EmailSendResult> {
+    const siteName = deps.getSiteName() || 'Shortlinku';
+    const baseTpl = resolveTemplate('password_email_change');
+    const tpl: EmailTemplateConfig = {
+      subject: String(params.draftTemplate?.subject || '').trim() || baseTpl.subject,
+      html: String(params.draftTemplate?.html || '').trim() || baseTpl.html,
+    };
+    const rendered = renderEmailTemplate(tpl, {
+      siteName,
+      fullName: params.fullName || params.username || 'Pengguna',
+      username: params.username || 'user',
+      email: params.to,
+      changeType: params.changeType || 'Kata Sandi & Email',
+      newEmail: params.newEmail || params.to,
+      changedAt: params.changedAt || new Date().toLocaleString('id-ID'),
+      ipMasked: params.ipMasked || '-',
+      deviceInfo: params.deviceInfo || 'Perangkat Terverifikasi',
+      securityUrl: params.securityUrl,
+      contactEmail: params.contactEmail || 'support@shortlinku.app',
+    });
+    return sendEmail({
+      to: params.to,
+      subject: rendered.subject,
+      html: rendered.html,
+      text: rendered.text,
+      draftSmtp: params.draftSmtp,
+      templateType: 'password_email_change',
+    });
+  }
+
+  async function sendAdvertiserInvoiceEmail(params: {
+    to: string;
+    fullName: string;
+    invoiceId: string;
+    amountIdr: string;
+    amountUsd: string;
+    method: string;
+    channel: string;
+    paymentCode?: string;
+    createdAt?: string;
+    billingUrl: string;
+    contactEmail?: string;
+    draftTemplate?: Partial<EmailTemplateConfig>;
+    draftSmtp?: Partial<AdminSmtpConfig>;
+  }): Promise<EmailSendResult> {
+    const siteName = deps.getSiteName() || 'Shortlinku';
+    const baseTpl = resolveTemplate('advertiser_invoice');
+    const tpl: EmailTemplateConfig = {
+      subject: String(params.draftTemplate?.subject || '').trim() || baseTpl.subject,
+      html: String(params.draftTemplate?.html || '').trim() || baseTpl.html,
+    };
+    const rendered = renderEmailTemplate(tpl, {
+      siteName,
+      fullName: params.fullName || 'Advertiser',
+      email: params.to,
+      invoiceId: params.invoiceId,
+      amountIdr: params.amountIdr,
+      amountUsd: params.amountUsd,
+      method: params.method.toUpperCase(),
+      channel: params.channel,
+      paymentCode: params.paymentCode || 'Lihat detail pada halaman Saldo & Invoice',
+      createdAt: params.createdAt || new Date().toLocaleString('id-ID'),
+      billingUrl: params.billingUrl,
+      contactEmail: params.contactEmail || 'support@shortlinku.app',
+    });
+    return sendEmail({
+      to: params.to,
+      subject: rendered.subject,
+      html: rendered.html,
+      text: rendered.text,
+      draftSmtp: params.draftSmtp,
+      templateType: 'advertiser_invoice',
+    });
+  }
+
+  async function sendAdvertiserPaymentProofEmail(params: {
+    to: string;
+    fullName: string;
+    invoiceId: string;
+    amountIdr: string;
+    amountUsd: string;
+    method: string;
+    channel: string;
+    referenceCode?: string;
+    paidAt?: string;
+    newBalanceUsd?: string;
+    billingUrl: string;
+    contactEmail?: string;
+    draftTemplate?: Partial<EmailTemplateConfig>;
+    draftSmtp?: Partial<AdminSmtpConfig>;
+  }): Promise<EmailSendResult> {
+    const siteName = deps.getSiteName() || 'Shortlinku';
+    const baseTpl = resolveTemplate('advertiser_payment_proof');
+    const tpl: EmailTemplateConfig = {
+      subject: String(params.draftTemplate?.subject || '').trim() || baseTpl.subject,
+      html: String(params.draftTemplate?.html || '').trim() || baseTpl.html,
+    };
+    const rendered = renderEmailTemplate(tpl, {
+      siteName,
+      fullName: params.fullName || 'Advertiser',
+      email: params.to,
+      invoiceId: params.invoiceId,
+      amountIdr: params.amountIdr,
+      amountUsd: params.amountUsd,
+      method: params.method.toUpperCase(),
+      channel: params.channel,
+      referenceCode: params.referenceCode || params.invoiceId,
+      paidAt: params.paidAt || new Date().toLocaleString('id-ID'),
+      newBalanceUsd: params.newBalanceUsd || params.amountUsd,
+      billingUrl: params.billingUrl,
+      contactEmail: params.contactEmail || 'support@shortlinku.app',
+    });
+    return sendEmail({
+      to: params.to,
+      subject: rendered.subject,
+      html: rendered.html,
+      text: rendered.text,
+      draftSmtp: params.draftSmtp,
+      templateType: 'advertiser_payment_proof',
+    });
+  }
+
+  async function sendSuspiciousDeviceAlertEmail(params: {
+    to: string;
+    fullName: string;
+    username: string;
+    reason: string;
+    deviceInfo: string;
+    ipMasked: string;
+    country: string;
+    detectedAt?: string;
+    securityUrl: string;
+    contactEmail?: string;
+    draftTemplate?: Partial<EmailTemplateConfig>;
+    draftSmtp?: Partial<AdminSmtpConfig>;
+  }): Promise<EmailSendResult> {
+    const siteName = deps.getSiteName() || 'Shortlinku';
+    const baseTpl = resolveTemplate('suspicious_device');
+    const tpl: EmailTemplateConfig = {
+      subject: String(params.draftTemplate?.subject || '').trim() || baseTpl.subject,
+      html: String(params.draftTemplate?.html || '').trim() || baseTpl.html,
+    };
+    const rendered = renderEmailTemplate(tpl, {
+      siteName,
+      fullName: params.fullName || params.username || 'Pengguna',
+      username: params.username || 'user',
+      email: params.to,
+      reason: params.reason || 'Terdeteksi aktivitas perangkat mencurigakan / traffic tidak wajar.',
+      deviceInfo: params.deviceInfo || 'Unknown Device',
+      ipMasked: params.ipMasked || '-',
+      country: params.country || 'ID',
+      detectedAt: params.detectedAt || new Date().toLocaleString('id-ID'),
+      securityUrl: params.securityUrl,
+      contactEmail: params.contactEmail || 'support@shortlinku.app',
+    });
+    return sendEmail({
+      to: params.to,
+      subject: rendered.subject,
+      html: rendered.html,
+      text: rendered.text,
+      draftSmtp: params.draftSmtp,
+      templateType: 'suspicious_device',
+    });
+  }
+
+  async function sendSuspiciousLoginAlertEmail(params: {
+    to: string;
+    fullName: string;
+    username: string;
+    deviceInfo: string;
+    browser: string;
+    os: string;
+    ipMasked: string;
+    country: string;
+    loginAt?: string;
+    securityUrl: string;
+    contactEmail?: string;
+    draftTemplate?: Partial<EmailTemplateConfig>;
+    draftSmtp?: Partial<AdminSmtpConfig>;
+  }): Promise<EmailSendResult> {
+    const siteName = deps.getSiteName() || 'Shortlinku';
+    const baseTpl = resolveTemplate('suspicious_login');
+    const tpl: EmailTemplateConfig = {
+      subject: String(params.draftTemplate?.subject || '').trim() || baseTpl.subject,
+      html: String(params.draftTemplate?.html || '').trim() || baseTpl.html,
+    };
+    const rendered = renderEmailTemplate(tpl, {
+      siteName,
+      fullName: params.fullName || params.username || 'Pengguna',
+      username: params.username || 'user',
+      email: params.to,
+      deviceInfo: params.deviceInfo || 'Desktop',
+      browser: params.browser || 'Browser',
+      os: params.os || 'OS',
+      ipMasked: params.ipMasked || '-',
+      country: params.country || 'ID',
+      loginAt: params.loginAt || new Date().toLocaleString('id-ID'),
+      securityUrl: params.securityUrl,
+      contactEmail: params.contactEmail || 'support@shortlinku.app',
+    });
+    return sendEmail({
+      to: params.to,
+      subject: rendered.subject,
+      html: rendered.html,
+      text: rendered.text,
+      draftSmtp: params.draftSmtp,
+      templateType: 'suspicious_login',
+    });
+  }
+
   return {
     getCustomAdminSmtpConfig,
     getEnvSmtpConfig,
@@ -801,6 +1246,12 @@ export function createSystemEmailService(deps: {
     sendWelcomeEmail,
     sendPasswordResetNotificationEmail,
     sendAccountSuspensionAlertEmail,
+    sendPublisherPayoutProofEmail,
+    sendPasswordOrEmailChangeAlertEmail,
+    sendAdvertiserInvoiceEmail,
+    sendAdvertiserPaymentProofEmail,
+    sendSuspiciousDeviceAlertEmail,
+    sendSuspiciousLoginAlertEmail,
   };
 }
 

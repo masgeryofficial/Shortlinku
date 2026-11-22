@@ -47,7 +47,7 @@ service cloud.firestore {
 
     function isValidUserProfile(data) {
       return data.keys().hasAll(['uid', 'username', 'fullName', 'role', 'status', 'referralCode', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'username', 'fullName', 'avatarUrl', 'role', 'adminSubRole', 'activeWorkspace', 'status', 'suspendDays', 'suspendedAt', 'suspendedUntil', 'suspendedUntilMs', 'banType', 'bannedAt', 'moderationReason', 'moderationSource', 'violationCount', 'deletionStatus', 'deletionRequestedAt', 'scheduledDeletionAt', 'scheduledDeletionMs', 'deletedAt', 'deletionReason', 'referralCode', 'referredBy', 'availableBalance', 'pendingBalance', 'totalPaid', 'totalEarnings', 'advertiserBalance', 'promoCreditBalance', 'lowBalanceThreshold', 'lowBalanceAlertEnabled', 'customCpmOverride', 'sessionEpoch', 'taxId', 'taxCountry', 'autoPayoutEnabled', 'autoPayoutMethod', 'autoPayoutAccountName', 'autoPayoutAccountNumber', 'notificationPrefs', 'preferredCurrency', 'premiumPlanId', 'premiumPlanName', 'premiumExpiresAt', 'identityVerified', 'identityVerificationStatus', 'identityVerifiedAt', 'identityVerificationId', 'identityReviewedByType', 'identityRejectionReason', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'username', 'fullName', 'avatarUrl', 'role', 'adminSubRole', 'activeWorkspace', 'status', 'suspendDays', 'suspendedAt', 'suspendedUntil', 'suspendedUntilMs', 'banType', 'bannedAt', 'moderationReason', 'moderationSource', 'violationCount', 'deletionStatus', 'deletionRequestedAt', 'scheduledDeletionAt', 'scheduledDeletionMs', 'deletedAt', 'deletionReason', 'referralCode', 'referredBy', 'availableBalance', 'pendingBalance', 'totalPaid', 'totalEarnings', 'advertiserBalance', 'promoCreditBalance', 'lowBalanceThreshold', 'lowBalanceAlertEnabled', 'customCpmOverride', 'sessionEpoch', 'taxId', 'taxCountry', 'autoPayoutEnabled', 'autoPayoutMethod', 'autoPayoutAccountName', 'autoPayoutAccountNumber', 'notificationPrefs', 'preferredCurrency', 'premiumPlanId', 'premiumPlanName', 'premiumExpiresAt', 'identityVerified', 'identityVerificationStatus', 'identityVerifiedAt', 'identityVerificationId', 'identityReviewedByType', 'identityRejectionReason', 'emailVerified', 'smtpEmailVerified', 'emailVerifiedAt', 'createdAt', 'updatedAt'])
         && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
         && data.username is string && data.username.size() >= 2 && data.username.size() <= 64
         && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
@@ -100,6 +100,9 @@ service cloud.firestore {
         && (!('identityVerificationId' in data) || (data.identityVerificationId is string && data.identityVerificationId.size() <= 128))
         && (!('identityReviewedByType' in data) || data.identityReviewedByType in ['system', 'admin', ''])
         && (!('identityRejectionReason' in data) || (data.identityRejectionReason is string && data.identityRejectionReason.size() <= 500))
+        && (!('emailVerified' in data) || data.emailVerified is bool)
+        && (!('smtpEmailVerified' in data) || data.smtpEmailVerified is bool)
+        && (!('emailVerifiedAt' in data) || (data.emailVerifiedAt is string && data.emailVerifiedAt.size() <= 64))
         && data.createdAt is string && data.createdAt.size() <= 64
         && data.updatedAt is string && data.updatedAt.size() <= 64;
     }
@@ -661,7 +664,7 @@ service cloud.firestore {
     match /users/{uid} {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
       allow list: if isAdmin();
-      allow create: if isValidId(uid) && isVerified() && isOwner(uid)
+      allow create: if isValidId(uid) && isSignedIn() && isOwner(uid)
         && isValidUserProfile(incoming())
         && !exists(/databases/$(database)/documents/deleted_accounts/$(uid))
         && incoming().uid == request.auth.uid
@@ -676,9 +679,12 @@ service cloud.firestore {
               || !('requireRegistrationApproval' in get(/databases/$(database)/documents/admin_settings/public).data)
               || get(/databases/$(database)/documents/admin_settings/public).data.requireRegistrationApproval != true))
         )
+        && (!('emailVerified' in incoming()) || incoming().emailVerified == request.auth.token.email_verified)
+        && (!('smtpEmailVerified' in incoming()) || incoming().smtpEmailVerified == request.auth.token.email_verified || isAdmin())
         && (!('deletionStatus' in incoming()) || incoming().deletionStatus == 'none')
         && (!('availableBalance' in incoming()) || incoming().availableBalance == 0)
-        && (!('pendingBalance' in incoming()) || incoming().pendingBalance == 0);
+        && (!('pendingBalance' in incoming()) || incoming().pendingBalance == 0)
+        && (!('advertiserBalance' in incoming()) || incoming().advertiserBalance == 0);
       allow update: if isValidId(uid) && isSignedIn() && isValidUserProfile(incoming())
         && !('deletionStatus' in existing() && existing().deletionStatus == 'deleted')
         && (
@@ -691,6 +697,11 @@ service cloud.firestore {
             ) &&
             (incoming().role != 'super_admin' || existing().role == 'super_admin' || isSuperAdmin())
           ) ||
+          (isOwner(uid)
+            && incoming().uid == existing().uid
+            && incoming().createdAt == existing().createdAt
+            && incoming().emailVerified == request.auth.token.email_verified
+            && incoming().diff(existing()).affectedKeys().hasOnly(['emailVerified', 'emailVerifiedAt', 'updatedAt'])) ||
           (isVerified() && isOwner(uid)
             && incoming().uid == existing().uid
             && incoming().createdAt == existing().createdAt
@@ -746,14 +757,19 @@ service cloud.firestore {
 
       match /private/info {
         allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
-        allow create: if isValidId(uid) && isVerified() && isOwner(uid)
+        allow create: if isValidId(uid) && isSignedIn() && isOwner(uid)
           && isValidUserPrivate(incoming())
-          && incoming().uid == request.auth.uid;
-        allow update: if isValidId(uid) && isVerified() && isValidUserPrivate(incoming()) && (
+          && incoming().uid == request.auth.uid
+          && (!('emailVerified' in incoming()) || incoming().emailVerified == request.auth.token.email_verified);
+        allow update: if isValidId(uid) && isSignedIn() && isValidUserPrivate(incoming()) && (
           isAdmin() ||
           (isOwner(uid)
             && incoming().uid == existing().uid
-            && incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'country', 'language', 'timezone', 'twoFactorEnabled', 'emailNotifications', 'privacyPublicProfile', 'updatedAt']))
+            && incoming().emailVerified == request.auth.token.email_verified
+            && incoming().diff(existing()).affectedKeys().hasOnly(['emailVerified', 'updatedAt'])) ||
+          (isVerified() && isOwner(uid)
+            && incoming().uid == existing().uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'country', 'language', 'timezone', 'twoFactorEnabled', 'emailNotifications', 'privacyPublicProfile', 'email', 'emailVerified', 'updatedAt']))
         );
       }
     }

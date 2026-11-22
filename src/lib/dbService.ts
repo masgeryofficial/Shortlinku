@@ -4,6 +4,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   orderBy,
   query,
@@ -663,6 +664,9 @@ export async function ensureUserDocuments(
         deletionStatus: 'none' as DeletionStatus,
         referralCode: refCode,
         referredBy: referredByClean,
+        emailVerified: Boolean(firebaseUser.emailVerified),
+        smtpEmailVerified: Boolean(firebaseUser.emailVerified),
+        emailVerifiedAt: firebaseUser.emailVerified ? now : undefined,
         availableBalance: 0,
         pendingBalance: 0,
         totalPaid: 0,
@@ -677,6 +681,7 @@ export async function ensureUserDocuments(
       try {
         await setDoc(profileRef, profile);
       } catch (error) {
+        console.error(`[Firestore ensureUserDocuments] Gagal membuat users/${firebaseUser.uid}:`, error);
         if (isFirestoreQuotaError(error)) {
           markFirestoreQuotaDegraded();
           const fallback = await fetchServerFallbackProfile(firebaseUser, opts);
@@ -818,6 +823,187 @@ export async function ensureUserDocuments(
     return await run;
   } finally {
     pendingUserEnsure.delete(firebaseUser.uid);
+  }
+}
+
+export interface UserSyncDiagnostics {
+  ok: boolean;
+  uid: string;
+  userDocExists: boolean;
+  privateDocExists: boolean;
+  authEmailVerified: boolean;
+  firestoreEmailVerified: boolean;
+  repaired: boolean;
+  checkedAt: string;
+  error?: string;
+}
+
+export async function diagnoseAndRepairUserFirestoreDoc(
+  firebaseUser: User,
+  opts?: { fullName?: string; username?: string; phone?: string; country?: string; role?: 'publisher' | 'advertiser' | 'both'; referredBy?: string }
+): Promise<UserSyncDiagnostics> {
+  const checkedAt = new Date().toISOString();
+  const authEmailVerified = Boolean(firebaseUser.emailVerified);
+
+  if (firestoreQuotaDegraded) {
+    return {
+      ok: false,
+      uid: firebaseUser.uid,
+      userDocExists: false,
+      privateDocExists: false,
+      authEmailVerified,
+      firestoreEmailVerified: false,
+      repaired: false,
+      checkedAt,
+      error: 'Kuota baca/tulis Firestore sedang terbatas sementara.',
+    };
+  }
+
+  const profileRef = doc(db, 'users', firebaseUser.uid);
+  const privateRef = doc(db, 'users', firebaseUser.uid, 'private', 'info');
+  let userDocExists = false;
+  let privateDocExists = false;
+  let firestoreEmailVerified = false;
+  let repaired = false;
+
+  try {
+    const [profileSnap, privateSnap] = await Promise.all([
+      getDocFromServer(profileRef).catch(() => getDoc(profileRef)),
+      getDocFromServer(privateRef).catch(() => getDoc(privateRef)),
+    ]);
+
+    userDocExists = profileSnap.exists();
+    privateDocExists = privateSnap.exists();
+
+    if (userDocExists) {
+      const existingData = profileSnap.data() as UserProfile;
+      if (existingData.deletionStatus === 'deleted') {
+        return {
+          ok: true,
+          uid: firebaseUser.uid,
+          userDocExists: true,
+          privateDocExists,
+          authEmailVerified,
+          firestoreEmailVerified: Boolean(existingData.emailVerified),
+          repaired: false,
+          checkedAt,
+        };
+      }
+
+      firestoreEmailVerified = Boolean(existingData.emailVerified);
+      if (Boolean(existingData.emailVerified) !== authEmailVerified || (authEmailVerified && !existingData.emailVerifiedAt)) {
+        const patch: Record<string, any> = {
+          emailVerified: authEmailVerified,
+          updatedAt: checkedAt,
+        };
+        if (authEmailVerified) {
+          patch.emailVerifiedAt = existingData.emailVerifiedAt || checkedAt;
+        }
+        await updateDoc(profileRef, patch);
+        firestoreEmailVerified = authEmailVerified;
+        repaired = true;
+      }
+    } else {
+      const tombSnap = await getDoc(doc(db, 'deleted_accounts', firebaseUser.uid)).catch(() => null);
+      if (!tombSnap?.exists()) {
+        const currentSettings = await getPlatformSettings().catch(() => DEFAULT_PLATFORM_SETTINGS);
+        const isBootstrappedAdmin = firebaseUser.email === ADMIN_EMAIL && authEmailVerified;
+        const initialStatus: UserProfile['status'] =
+          !isBootstrappedAdmin && currentSettings.requireRegistrationApproval ? 'pending' : 'active';
+        const rawName = (opts?.fullName || firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'Publisher').trim();
+        const baseName = rawName.length >= 1 ? rawName : 'Publisher';
+        const rawUser = (opts?.username || baseName.toLowerCase().replace(/[^a-z0-9_]/g, '') || 'user').trim();
+        const cleanUsername = `${rawUser || 'user'}_${firebaseUser.uid.slice(0, 4)}`;
+        const refCode = generateShortCode(8).toUpperCase();
+        const referredByClean = opts?.referredBy && opts.referredBy !== refCode ? opts.referredBy.slice(0, 128) : undefined;
+
+        const repairedProfile = stripUndefined({
+          uid: firebaseUser.uid,
+          username: cleanUsername.slice(0, 32),
+          fullName: baseName.slice(0, 100),
+          avatarUrl: (firebaseUser.photoURL || '').slice(0, 2000),
+          role: isBootstrappedAdmin ? 'super_admin' : (opts?.role || 'publisher'),
+          status: initialStatus,
+          deletionStatus: 'none' as DeletionStatus,
+          referralCode: refCode,
+          referredBy: referredByClean,
+          emailVerified: authEmailVerified,
+          smtpEmailVerified: authEmailVerified,
+          emailVerifiedAt: authEmailVerified ? checkedAt : undefined,
+          availableBalance: 0,
+          pendingBalance: 0,
+          totalPaid: 0,
+          totalEarnings: 0,
+          advertiserBalance: 0,
+          sessionEpoch: 1,
+          createdAt: checkedAt,
+          updatedAt: checkedAt,
+        });
+        await setDoc(profileRef, repairedProfile);
+        userDocExists = true;
+        firestoreEmailVerified = authEmailVerified;
+        repaired = true;
+      }
+    }
+
+    if (privateDocExists) {
+      const existingPriv = privateSnap.data() as UserPrivate;
+      if (Boolean(existingPriv.emailVerified) !== authEmailVerified) {
+        await updateDoc(privateRef, {
+          emailVerified: authEmailVerified,
+          updatedAt: checkedAt,
+        });
+        repaired = true;
+      }
+    } else {
+      const safeEmail =
+        firebaseUser.email && firebaseUser.email.trim().length >= 3
+          ? firebaseUser.email.trim().slice(0, 200)
+          : `${firebaseUser.uid.slice(0, 12)}@users.shortlinku`;
+      await setDoc(privateRef, {
+        uid: firebaseUser.uid,
+        email: safeEmail,
+        phone: (opts?.phone || '').slice(0, 40),
+        country: (opts?.country || 'Indonesia').slice(0, 80),
+        language: 'id',
+        timezone: 'Asia/Jakarta',
+        twoFactorEnabled: false,
+        emailNotifications: true,
+        privacyPublicProfile: false,
+        emailVerified: authEmailVerified,
+        updatedAt: checkedAt,
+      });
+      privateDocExists = true;
+      repaired = true;
+    }
+
+    return {
+      ok: userDocExists && privateDocExists,
+      uid: firebaseUser.uid,
+      userDocExists,
+      privateDocExists,
+      authEmailVerified,
+      firestoreEmailVerified,
+      repaired,
+      checkedAt,
+    };
+  } catch (error: any) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaDegraded();
+    }
+    const errMsg = error?.message || error?.code || 'Gagal memverifikasi dokumen Firestore users.';
+    console.warn(`[diagnoseAndRepairUserFirestoreDoc] uid=${firebaseUser.uid}:`, errMsg);
+    return {
+      ok: false,
+      uid: firebaseUser.uid,
+      userDocExists,
+      privateDocExists,
+      authEmailVerified,
+      firestoreEmailVerified,
+      repaired,
+      checkedAt,
+      error: errMsg,
+    };
   }
 }
 

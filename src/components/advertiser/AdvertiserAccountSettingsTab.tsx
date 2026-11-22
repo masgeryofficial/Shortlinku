@@ -11,6 +11,7 @@ import {
   Link2,
   Lock,
   LogOut,
+  Mail,
   RotateCcw,
   Save,
   Shield,
@@ -30,6 +31,7 @@ import {
   unlink,
   updatePassword,
   updateProfile,
+  verifyBeforeUpdateEmail,
 } from 'firebase/auth';
 import { doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
 import { auth, db, googleAuthProvider } from '../../lib/firebase';
@@ -75,7 +77,7 @@ export function AdvertiserAccountSettingsTab({
   const [savingGeneral, setSavingGeneral] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Tab 2: Ubah Kata Sandi (Change Password)
+  // Tab 2: Ubah Kata Sandi & Email
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -83,6 +85,10 @@ export function AdvertiserAccountSettingsTab({
   const [showNewPw, setShowNewPw] = useState(false);
   const [showConfirmPw, setShowConfirmPw] = useState(false);
   const [savingPassword, setSavingPassword] = useState(false);
+  const [newEmailInput, setNewEmailInput] = useState('');
+  const [emailChangePassword, setEmailChangePassword] = useState('');
+  const [showEmailChangePw, setShowEmailChangePw] = useState(false);
+  const [savingEmailChange, setSavingEmailChange] = useState(false);
 
   // Tab 3: Autentikasi & Keamanan (2FA, Google Link, 30-day Deletion)
   const [twoFa, setTwoFa] = useState(Boolean(privateInfo?.twoFactorEnabled));
@@ -366,6 +372,19 @@ export function AdvertiserAccountSettingsTab({
         profile.uid,
         hasPasswordProvider ? 'password_updated' : 'password_linked'
       ).catch(() => {});
+
+      const idToken = await user.getIdToken().catch(() => '');
+      if (idToken) {
+        void fetch('/api/user/security-email-notify', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({ changeType: 'password' }),
+        }).catch(() => {});
+      }
+
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
@@ -373,7 +392,7 @@ export function AdvertiserAccountSettingsTab({
       onNotify(
         'success',
         hasPasswordProvider
-          ? 'Kata sandi akun berhasil diperbarui.'
+          ? 'Kata sandi akun berhasil diperbarui & pemberitahuan email dikirim.'
           : 'Kata sandi baru berhasil dibuat dan ditautkan ke akun Anda.'
       );
     } catch (err: any) {
@@ -389,6 +408,79 @@ export function AdvertiserAccountSettingsTab({
       }
     } finally {
       setSavingPassword(false);
+    }
+  };
+
+  const handleChangeEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const user = auth.currentUser;
+    if (!user || !user.email) {
+      onNotify('error', 'Sesi akun atau email tidak ditemukan. Silakan masuk ulang.');
+      return;
+    }
+    const cleanNewEmail = newEmailInput.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanNewEmail)) {
+      onNotify('error', 'Masukkan alamat email baru yang valid.');
+      return;
+    }
+    if (cleanNewEmail === user.email.trim().toLowerCase()) {
+      onNotify('error', 'Email baru tidak boleh sama dengan email saat ini.');
+      return;
+    }
+    if (hasPasswordProvider && !emailChangePassword) {
+      onNotify('error', 'Masukkan kata sandi saat ini untuk mengonfirmasi perubahan email.');
+      return;
+    }
+
+    setSavingEmailChange(true);
+    try {
+      if (hasPasswordProvider) {
+        const cred = EmailAuthProvider.credential(user.email, emailChangePassword);
+        await reauthenticateWithCredential(user, cred);
+      } else {
+        await reauthenticateWithPopup(user, googleAuthProvider);
+      }
+      await verifyBeforeUpdateEmail(user, cleanNewEmail);
+      await writeAuditLog(
+        profile.uid,
+        profile.role,
+        'ADVERTISER_EMAIL_CHANGE_REQUESTED',
+        'user',
+        profile.uid,
+        `${user.email} -> ${cleanNewEmail}`
+      ).catch(() => {});
+
+      const idToken = await user.getIdToken().catch(() => '');
+      if (idToken) {
+        void fetch('/api/user/security-email-notify', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({ changeType: 'email', newEmail: cleanNewEmail }),
+        }).catch(() => {});
+      }
+
+      setNewEmailInput('');
+      setEmailChangePassword('');
+      onNotify(
+        'success',
+        `Tautan konfirmasi telah dikirim ke ${cleanNewEmail} dan notifikasi keamanan dikirim ke email lama & baru.`
+      );
+    } catch (err: any) {
+      const code = err?.code || '';
+      if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+        onNotify('error', 'Kata sandi konfirmasi tidak sesuai.');
+      } else if (code === 'auth/email-already-in-use') {
+        onNotify('error', 'Alamat email baru tersebut sudah terdaftar pada akun lain.');
+      } else if (code === 'auth/requires-recent-login') {
+        onNotify('error', 'Sesi keamanan sudah lama. Silakan keluar dan masuk ulang sebelum mengganti email.');
+      } else {
+        onNotify('error', err?.message || 'Gagal memproses perubahan email.');
+      }
+    } finally {
+      setSavingEmailChange(false);
     }
   };
 
@@ -490,7 +582,7 @@ export function AdvertiserAccountSettingsTab({
       <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-xl">
         {[
           { id: 'general' as const, label: 'Umum', icon: UserIcon },
-          { id: 'password' as const, label: 'Ubah Kata Sandi', icon: KeyRound },
+          { id: 'password' as const, label: 'Kata Sandi & Email', icon: KeyRound },
           { id: 'security' as const, label: 'Autentikasi & Keamanan', icon: ShieldCheck },
         ].map((item) => {
           const Icon = item.icon;
@@ -715,18 +807,19 @@ export function AdvertiserAccountSettingsTab({
         </form>
       )}
 
-      {/* TAB 2: UBAH KATA SANDI */}
+      {/* TAB 2: UBAH KATA SANDI & EMAIL */}
       {subTab === 'password' && (
-        <form
-          onSubmit={handleChangePassword}
-          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5"
-        >
-          <div className="pb-3 border-b border-slate-100 dark:border-slate-800">
-            <h2 className="text-sm font-bold text-slate-900 dark:text-white">Ubah Kata Sandi Akun</h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Gunakan kombinasi huruf, angka, dan simbol minimal 6 karakter untuk menjaga keamanan akun Advertiser Anda.
-            </p>
-          </div>
+        <div className="space-y-6">
+          <form
+            onSubmit={handleChangePassword}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5"
+          >
+            <div className="pb-3 border-b border-slate-100 dark:border-slate-800">
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white">Ubah Kata Sandi Akun</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Gunakan kombinasi huruf, angka, dan simbol minimal 6 karakter. Email pemberitahuan keamanan dikirim otomatis via SMTP.
+              </p>
+            </div>
 
           {!hasPasswordProvider && (
             <div className="p-3.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 text-xs text-blue-900 dark:text-blue-200">
@@ -821,6 +914,73 @@ export function AdvertiserAccountSettingsTab({
             </button>
           </div>
         </form>
+
+        <form
+          onSubmit={handleChangeEmail}
+          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5"
+        >
+          <div className="pb-3 border-b border-slate-100 dark:border-slate-800">
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white">Ubah Alamat Email Akun</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Email saat ini: <strong className="font-mono text-slate-800 dark:text-slate-200">{displayEmail || '-'}</strong>. Kami akan mengirim verifikasi ke email baru &amp; notifikasi keamanan via SMTP.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Alamat Email Baru *
+              </label>
+              <input
+                type="email"
+                required
+                value={newEmailInput}
+                onChange={(e) => setNewEmailInput(e.target.value)}
+                placeholder="email-baru@domain.com"
+                className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Kata Sandi Konfirmasi {hasPasswordProvider ? '*' : '(Re-auth via Google)'}
+              </label>
+              <div className="relative">
+                <input
+                  type={showEmailChangePw ? 'text' : 'password'}
+                  required={hasPasswordProvider}
+                  disabled={!hasPasswordProvider}
+                  value={emailChangePassword}
+                  onChange={(e) => setEmailChangePassword(e.target.value)}
+                  placeholder={hasPasswordProvider ? 'Masukkan kata sandi Anda' : 'Verifikasi via popup Google'}
+                  className="w-full pl-3.5 pr-10 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600 disabled:opacity-60"
+                />
+                {hasPasswordProvider && (
+                  <button
+                    type="button"
+                    onClick={() => setShowEmailChangePw((v) => !v)}
+                    aria-label="Tampilkan kata sandi konfirmasi"
+                    className="absolute right-2.5 top-2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer p-0.5"
+                  >
+                    {showEmailChangePw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex justify-end pt-2">
+            <button
+              type="submit"
+              disabled={savingEmailChange}
+              className="inline-flex items-center gap-1.5 px-5 py-2.5 bg-slate-900 dark:bg-blue-700 hover:bg-slate-800 dark:hover:bg-blue-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg cursor-pointer"
+            >
+              <Mail className="w-3.5 h-3.5" />
+              <span>{savingEmailChange ? 'Memproses...' : 'Kirim Verifikasi Perubahan Email'}</span>
+            </button>
+          </div>
+        </form>
+        </div>
       )}
 
       {/* TAB 3: AUTENTIKASI & KEAMANAN */}

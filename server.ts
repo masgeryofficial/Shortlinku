@@ -141,6 +141,11 @@ interface EmailActivationRecord {
   createdAt: string;
   expiresAtMs: number;
   usedAt?: string;
+  lastSentAt?: string;
+  lastDeliveryStatus?: string;
+  lastDeliveryDetail?: string;
+  lastDeliverySmtpMode?: string;
+  lastDeliveryPreviewUrl?: string;
 }
 
 interface AdminPaymentGatewaysConfig {
@@ -1073,13 +1078,23 @@ async function recordClickToFirestore(params: {
   await fsCreateDoc('link_clicks', clickId, clickRecord);
 
   if (!params.visitor.isValid && params.ownerId && params.ownerId !== 'guest') {
-    applyAutoModeration(
-      params.ownerId,
-      params.visitor.isBot
-        ? 'Terdeteksi traffic bot / skrip otomatis berulang pada tautan.'
-        : `Traffic tidak valid berulang (${params.visitor.fraudReason || 'anomali klik'}).`,
-      false
-    );
+    const fraudReasonText = params.visitor.isBot
+      ? 'Terdeteksi traffic bot / skrip otomatis berulang pada tautan.'
+      : `Traffic tidak valid berulang (${params.visitor.fraudReason || 'anomali klik'}).`;
+    applyAutoModeration(params.ownerId, fraudReasonText, false);
+    const owner = platformStore.users[params.ownerId];
+    if (owner?.email) {
+      onSuspiciousDeviceAlert?.({
+        uid: params.ownerId,
+        email: String(owner.email),
+        fullName: String(owner.fullName || owner.username || 'Pengguna'),
+        username: String(owner.username || 'user'),
+        reason: fraudReasonText,
+        deviceInfo: `${params.visitor.device || 'Unknown'} · ${params.visitor.browser || 'Unknown'} · ${params.visitor.os || 'Unknown'}`,
+        ipMasked: String(params.visitor.ipHash || '').slice(0, 12) || '-',
+        country: String(params.visitor.country || 'ID'),
+      });
+    }
   }
 }
 
@@ -1461,6 +1476,19 @@ let onAutoSuspendAlert:
       suspendDays: number;
       suspendedUntil: string;
       reason: string;
+    }) => void)
+  | null = null;
+
+let onSuspiciousDeviceAlert:
+  | ((params: {
+      uid: string;
+      email: string;
+      fullName: string;
+      username: string;
+      reason: string;
+      deviceInfo: string;
+      ipMasked: string;
+      country: string;
     }) => void)
   | null = null;
 
@@ -2630,14 +2658,28 @@ async function startServer() {
       const prevHist = Array.isArray((platformStore as any).loginHistory[uid])
         ? (platformStore as any).loginHistory[uid]
         : [];
+      const currentDeviceLabel = `${deviceType}${deviceModel ? ` (${deviceModel})` : ''}`;
+      const currentBrowserLabel = `${browserName}${browserVersion ? ` ${browserVersion}` : ''}`;
+      const currentOsLabel = `${osName}${osVersion ? ` ${osVersion}` : ''}`;
+
+      // Detect unrecognized login context compared to prior login history
+      const hasPriorLogins = prevHist.length > 0;
+      const matchesPrior = prevHist.some(
+        (h: any) =>
+          String(h.country || '') === sessionRecord.country &&
+          String(h.device || '').startsWith(deviceType) &&
+          String(h.os || '').split(' ')[0] === osName &&
+          String(h.browser || '').split(' ')[0] === browserName
+      );
+
       (platformStore as any).loginHistory[uid] = [
         {
           id: `lh_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
           uid,
           email: tokenUser.email,
-          device: `${deviceType}${deviceModel ? ` (${deviceModel})` : ''}`,
-          browser: `${browserName}${browserVersion ? ` ${browserVersion}` : ''}`,
-          os: `${osName}${osVersion ? ` ${osVersion}` : ''}`,
+          device: currentDeviceLabel,
+          browser: currentBrowserLabel,
+          os: currentOsLabel,
           ipMasked,
           country: sessionRecord.country,
           method: 'session',
@@ -2646,10 +2688,182 @@ async function startServer() {
         },
         ...prevHist,
       ].slice(0, 50);
+
+      if (hasPriorLogins && !matchesPrior && tokenUser.email) {
+        const suspLoginKey = `${uid}:${deviceType}:${osName}:${browserName}:${sessionRecord.country}:${ipMasked}`;
+        const lastAlertAt = suspiciousLoginAlertCooldown.get(suspLoginKey) || 0;
+        if (Date.now() - lastAlertAt > 15 * 60 * 1000) {
+          suspiciousLoginAlertCooldown.set(suspLoginKey, Date.now());
+          const usr = platformStore.users[uid];
+          const baseUrl = resolveAppBaseUrl(req);
+          const contactEmail = String(platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
+          const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+          platformStore.auditLogs[audId] = {
+            id: audId,
+            actorId: uid,
+            actorRole: usr?.role || 'publisher',
+            action: 'SUSPICIOUS_LOGIN_ALERT_SENT',
+            targetType: 'user',
+            targetId: uid,
+            details: `${currentDeviceLabel} · ${browserName}/${osName} · ${ipMasked} (${sessionRecord.country})`,
+            createdAt: now,
+          };
+          void emailService
+            .sendSuspiciousLoginAlertEmail({
+              to: tokenUser.email,
+              fullName: String(usr?.fullName || usr?.username || tokenUser.email.split('@')[0]),
+              username: String(usr?.username || 'user'),
+              deviceInfo: currentDeviceLabel,
+              browser: currentBrowserLabel,
+              os: currentOsLabel,
+              ipMasked,
+              country: sessionRecord.country,
+              loginAt: new Date().toLocaleString('id-ID'),
+              securityUrl: `${baseUrl}/${usr?.role === 'advertiser' ? 'advertiser/dashboard/pengaturan-akun' : 'dashboard/pengaturan-akun'}`,
+              contactEmail,
+            })
+            .catch(() => {});
+        }
+      }
     }
 
     scheduleSaveStore();
     return res.json({ ok: true, revoked: false, session: sessionRecord });
+  });
+
+  app.post('/api/user/security-email-notify', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const uid = tokenUser.uid;
+    const body = req.body || {};
+    const changeKindRaw = String(body.changeType || 'password').toLowerCase();
+    const changeTypeLabel =
+      changeKindRaw === 'email'
+        ? 'Alamat Email'
+        : changeKindRaw === 'password_and_email'
+        ? 'Kata Sandi & Email'
+        : 'Kata Sandi';
+
+    const newEmail = String(body.newEmail || tokenUser.email || '').trim();
+    const usr = platformStore.users[uid];
+    const primaryEmail = String(usr?.email || tokenUser.email || '').trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(primaryEmail)) {
+      return res.status(400).json({ error: 'Alamat email akun tidak ditemukan.' });
+    }
+
+    const uaString = String(req.headers['user-agent'] || '');
+    const parsedUa = new UAParser(uaString).getResult();
+    const ip = getClientIp(req);
+    const ipMasked = ip.includes('.')
+      ? ip.split('.').slice(0, 3).join('.') + '.xxx'
+      : ip.slice(0, 12) + '***';
+    const deviceInfo = `${parsedUa.device.type === 'mobile' ? 'Mobile' : parsedUa.device.type === 'tablet' ? 'Tablet' : 'Desktop'} · ${parsedUa.browser.name || 'Browser'} (${parsedUa.os.name || 'OS'})`;
+
+    const baseUrl = resolveAppBaseUrl(req);
+    const contactEmail = String(platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
+    const securityUrl = `${baseUrl}/${usr?.role === 'advertiser' ? 'advertiser/dashboard/pengaturan-akun' : 'dashboard/pengaturan-akun'}`;
+
+    const delivery = await emailService.sendPasswordOrEmailChangeAlertEmail({
+      to: primaryEmail,
+      fullName: String(usr?.fullName || usr?.username || primaryEmail.split('@')[0]),
+      username: String(usr?.username || 'user'),
+      changeType: changeTypeLabel,
+      newEmail: newEmail || primaryEmail,
+      changedAt: new Date().toLocaleString('id-ID'),
+      ipMasked,
+      deviceInfo,
+      securityUrl,
+      contactEmail,
+    });
+
+    if (newEmail && newEmail.toLowerCase() !== primaryEmail.toLowerCase() && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(newEmail)) {
+      void emailService
+        .sendPasswordOrEmailChangeAlertEmail({
+          to: newEmail,
+          fullName: String(usr?.fullName || usr?.username || newEmail.split('@')[0]),
+          username: String(usr?.username || 'user'),
+          changeType: changeTypeLabel,
+          newEmail,
+          changedAt: new Date().toLocaleString('id-ID'),
+          ipMasked,
+          deviceInfo,
+          securityUrl,
+          contactEmail,
+        })
+        .catch(() => {});
+    }
+
+    return res.json({
+      ok: delivery.status === 'sent',
+      status: delivery.status,
+      detail: delivery.detail,
+    });
+  });
+
+  app.post('/api/advertiser/topup-invoice-notify', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const uid = tokenUser.uid;
+    const body = req.body || {};
+    const invoiceId = String(body.id || body.invoiceId || '').trim();
+    const amountIdrNum = Number(body.amountIdr || 0);
+    const amountUsdNum = Number(body.amountUsd || 0);
+    const method = String(body.method || 'bank_transfer').trim();
+    const channel = String(body.channel || 'Transfer').trim();
+    const paymentCode = String(body.paymentCode || '').trim();
+
+    if (!invoiceId || amountIdrNum <= 0) {
+      return res.status(400).json({ error: 'Data invoice top-up tidak lengkap.' });
+    }
+
+    const now = new Date().toISOString();
+    platformStore.topups = platformStore.topups || {};
+    platformStore.topups[invoiceId] = {
+      ...(platformStore.topups[invoiceId] || {}),
+      id: invoiceId,
+      userId: uid,
+      amountIdr: amountIdrNum,
+      amountUsd: amountUsdNum,
+      method,
+      channel,
+      paymentCode,
+      status: 'pending',
+      createdAt: String(body.createdAt || now),
+      updatedAt: now,
+    };
+    scheduleSaveStore();
+
+    const usr = platformStore.users[uid];
+    const targetEmail = String(usr?.email || tokenUser.email || body.email || '').trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+      return res.json({ ok: false, skipped: true, detail: 'Email advertiser tidak tersedia.' });
+    }
+
+    const baseUrl = resolveAppBaseUrl(req);
+    const contactEmail = String(platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
+    const delivery = await emailService.sendAdvertiserInvoiceEmail({
+      to: targetEmail,
+      fullName: String(usr?.fullName || body.fullName || usr?.username || 'Advertiser'),
+      invoiceId,
+      amountIdr: `Rp ${Math.round(amountIdrNum).toLocaleString('id-ID')}`,
+      amountUsd: `$${amountUsdNum.toFixed(2)}`,
+      method,
+      channel,
+      paymentCode: paymentCode || 'Lihat detail pada menu Saldo & Invoice',
+      createdAt: new Date(now).toLocaleString('id-ID'),
+      billingUrl: `${baseUrl}/advertiser/dashboard/saldo-invoice`,
+      contactEmail,
+    });
+
+    return res.json({
+      ok: delivery.status === 'sent',
+      status: delivery.status,
+      detail: delivery.detail,
+    });
   });
 
   app.get('/api/user/sessions', async (req: Request, res: Response) => {
@@ -2856,9 +3070,27 @@ async function startServer() {
         welcome: { ...DEFAULT_EMAIL_TEMPLATES.welcome, updatedAt: now },
         password_reset: { ...DEFAULT_EMAIL_TEMPLATES.password_reset, updatedAt: now },
         account_suspension: { ...DEFAULT_EMAIL_TEMPLATES.account_suspension, updatedAt: now },
+        publisher_payout_proof: { ...DEFAULT_EMAIL_TEMPLATES.publisher_payout_proof, updatedAt: now },
+        password_email_change: { ...DEFAULT_EMAIL_TEMPLATES.password_email_change, updatedAt: now },
+        advertiser_invoice: { ...DEFAULT_EMAIL_TEMPLATES.advertiser_invoice, updatedAt: now },
+        advertiser_payment_proof: { ...DEFAULT_EMAIL_TEMPLATES.advertiser_payment_proof, updatedAt: now },
+        suspicious_device: { ...DEFAULT_EMAIL_TEMPLATES.suspicious_device, updatedAt: now },
+        suspicious_login: { ...DEFAULT_EMAIL_TEMPLATES.suspicious_login, updatedAt: now },
       },
     };
   }
+
+  const ALL_EMAIL_TEMPLATE_KEYS: EmailTemplateType[] = [
+    'welcome',
+    'password_reset',
+    'account_suspension',
+    'publisher_payout_proof',
+    'password_email_change',
+    'advertiser_invoice',
+    'advertiser_payment_proof',
+    'suspicious_device',
+    'suspicious_login',
+  ];
 
   function ensureIntegrationsStore(): PlatformIntegrationsConfig {
     const defaults = getDefaultIntegrationsConfig();
@@ -2875,6 +3107,21 @@ async function startServer() {
       mergedPort
     );
     const curTpls = (current.emailTemplates || {}) as Partial<AdminEmailTemplatesConfig>;
+    const mergedTemplates = {} as AdminEmailTemplatesConfig;
+    for (const tKey of ALL_EMAIL_TEMPLATE_KEYS) {
+      mergedTemplates[tKey] = {
+        subject:
+          String(curTpls[tKey]?.subject || '').trim() ||
+          DEFAULT_EMAIL_TEMPLATES[tKey].subject,
+        html:
+          String(curTpls[tKey]?.html || '').trim() ||
+          DEFAULT_EMAIL_TEMPLATES[tKey].html,
+        updatedAt:
+          curTpls[tKey]?.updatedAt ||
+          defaults.emailTemplates?.[tKey]?.updatedAt,
+      };
+    }
+
     const merged: PlatformIntegrationsConfig = {
       smtp: {
         ...defaults.smtp,
@@ -2899,34 +3146,7 @@ async function startServer() {
         },
         updatedAt: current.paymentGateways?.updatedAt || defaults.paymentGateways.updatedAt,
       },
-      emailTemplates: {
-        welcome: {
-          subject: String(curTpls.welcome?.subject || '').trim() || DEFAULT_EMAIL_TEMPLATES.welcome.subject,
-          html: String(curTpls.welcome?.html || '').trim() || DEFAULT_EMAIL_TEMPLATES.welcome.html,
-          updatedAt: curTpls.welcome?.updatedAt || defaults.emailTemplates?.welcome.updatedAt,
-        },
-        password_reset: {
-          subject:
-            String(curTpls.password_reset?.subject || '').trim() ||
-            DEFAULT_EMAIL_TEMPLATES.password_reset.subject,
-          html:
-            String(curTpls.password_reset?.html || '').trim() ||
-            DEFAULT_EMAIL_TEMPLATES.password_reset.html,
-          updatedAt:
-            curTpls.password_reset?.updatedAt || defaults.emailTemplates?.password_reset.updatedAt,
-        },
-        account_suspension: {
-          subject:
-            String(curTpls.account_suspension?.subject || '').trim() ||
-            DEFAULT_EMAIL_TEMPLATES.account_suspension.subject,
-          html:
-            String(curTpls.account_suspension?.html || '').trim() ||
-            DEFAULT_EMAIL_TEMPLATES.account_suspension.html,
-          updatedAt:
-            curTpls.account_suspension?.updatedAt ||
-            defaults.emailTemplates?.account_suspension.updatedAt,
-        },
-      },
+      emailTemplates: mergedTemplates,
     };
     platformStore.integrations = merged;
     return merged;
@@ -2980,6 +3200,9 @@ async function startServer() {
     },
   });
 
+  const suspiciousDeviceAlertCooldown = new Map<string, number>();
+  const suspiciousLoginAlertCooldown = new Map<string, number>();
+
   onAutoSuspendAlert = (params) => {
     const contactEmail = String(platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
     void emailService
@@ -2990,6 +3213,28 @@ async function startServer() {
         suspendDays: params.suspendDays,
         suspendedUntil: params.suspendedUntil,
         reason: params.reason,
+        contactEmail,
+      })
+      .catch(() => {});
+  };
+
+  onSuspiciousDeviceAlert = (params) => {
+    const lastSent = suspiciousDeviceAlertCooldown.get(params.uid) || 0;
+    if (Date.now() - lastSent < 30 * 60 * 1000) return;
+    suspiciousDeviceAlertCooldown.set(params.uid, Date.now());
+    const contactEmail = String(platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
+    const baseUrl = resolveAppBaseUrl();
+    void emailService
+      .sendSuspiciousDeviceAlertEmail({
+        to: params.email,
+        fullName: params.fullName,
+        username: params.username,
+        reason: params.reason,
+        deviceInfo: params.deviceInfo,
+        ipMasked: params.ipMasked,
+        country: params.country,
+        detectedAt: new Date().toLocaleString('id-ID'),
+        securityUrl: `${baseUrl}/dashboard/pengaturan-akun`,
         contactEmail,
       })
       .catch(() => {});
@@ -3282,14 +3527,12 @@ async function startServer() {
     const integ = ensureIntegrationsStore();
     const incoming = req.body?.emailTemplates || req.body || {};
     const now = new Date().toISOString();
-    const keys: EmailTemplateType[] = ['welcome', 'password_reset', 'account_suspension'];
-    const current = integ.emailTemplates || {
-      welcome: { ...DEFAULT_EMAIL_TEMPLATES.welcome },
-      password_reset: { ...DEFAULT_EMAIL_TEMPLATES.password_reset },
-      account_suspension: { ...DEFAULT_EMAIL_TEMPLATES.account_suspension },
-    };
+    const current = { ...(integ.emailTemplates || {}) } as AdminEmailTemplatesConfig;
 
-    for (const k of keys) {
+    for (const k of ALL_EMAIL_TEMPLATE_KEYS) {
+      if (!current[k]) {
+        current[k] = { ...DEFAULT_EMAIL_TEMPLATES[k] };
+      }
       const patch = incoming[k];
       if (patch && typeof patch === 'object') {
         const nextSubject = String(patch.subject ?? current[k]?.subject ?? '').trim().slice(0, 250);
@@ -3315,7 +3558,7 @@ async function startServer() {
       action: 'EMAIL_TEMPLATES_UPDATED',
       targetType: 'integrations',
       targetId: 'emailTemplates',
-      details: 'Updated customizable SMTP email templates (welcome, password_reset, account_suspension)',
+      details: `Updated customizable SMTP email templates (${ALL_EMAIL_TEMPLATE_KEYS.join(', ')})`,
       createdAt: now,
     };
     saveStoreNow();
@@ -3331,7 +3574,7 @@ async function startServer() {
 
     const { templateType, toEmail, draftTemplate } = req.body || {};
     const tType = String(templateType || '').trim() as EmailTemplateType;
-    if (!['welcome', 'password_reset', 'account_suspension'].includes(tType)) {
+    if (!ALL_EMAIL_TEMPLATE_KEYS.includes(tType)) {
       return res.status(400).json({ error: 'Jenis template email tidak valid.' });
     }
     const targetEmail = String(toEmail || platformStore.settings?.contactEmail || actor.email || '').trim();
@@ -3361,7 +3604,7 @@ async function startServer() {
         contactEmail,
         draftTemplate,
       });
-    } else {
+    } else if (tType === 'account_suspension') {
       result = await emailService.sendAccountSuspensionAlertEmail({
         to: targetEmail,
         fullName: actor.username || 'Admin Preview',
@@ -3369,6 +3612,97 @@ async function startServer() {
         suspendDays: 7,
         suspendedUntil: new Date(Date.now() + 7 * 86400000).toISOString(),
         reason: 'Contoh alasan penangguhan untuk uji coba template HTML.',
+        contactEmail,
+        draftTemplate,
+      });
+    } else if (tType === 'publisher_payout_proof') {
+      result = await emailService.sendPublisherPayoutProofEmail({
+        to: targetEmail,
+        fullName: actor.username || 'Publisher Preview',
+        username: actor.username || 'publisher_demo',
+        withdrawalId: 'WD_DEMO_2026',
+        amountUsd: '$45.00',
+        amountIdr: 'Rp 720.000',
+        method: 'Bank Transfer BCA',
+        accountName: 'Nadia Febriana',
+        accountNumber: '1234567890',
+        receiptUrl: `${baseUrl}/dashboard/withdraw`,
+        paidAt: new Date().toLocaleString('id-ID'),
+        adminNote: 'Contoh catatan bukti transfer berhasil dikirim.',
+        contactEmail,
+        draftTemplate,
+      });
+    } else if (tType === 'password_email_change') {
+      result = await emailService.sendPasswordOrEmailChangeAlertEmail({
+        to: targetEmail,
+        fullName: actor.username || 'User Preview',
+        username: actor.username || 'user_demo',
+        changeType: 'Kata Sandi & Email',
+        newEmail: targetEmail,
+        changedAt: new Date().toLocaleString('id-ID'),
+        ipMasked: '103.10.12.xxx',
+        deviceInfo: 'Desktop · Chrome (Windows)',
+        securityUrl: `${baseUrl}/dashboard/pengaturan-akun`,
+        contactEmail,
+        draftTemplate,
+      });
+    } else if (tType === 'advertiser_invoice') {
+      result = await emailService.sendAdvertiserInvoiceEmail({
+        to: targetEmail,
+        fullName: actor.username || 'Advertiser Preview',
+        invoiceId: 'INV_ADV_DEMO_01',
+        amountIdr: 'Rp 500.000',
+        amountUsd: '$31.25',
+        method: 'MIDTRANS',
+        channel: 'QRIS / Virtual Account',
+        paymentCode: '8008123456789012',
+        createdAt: new Date().toLocaleString('id-ID'),
+        billingUrl: `${baseUrl}/advertiser/dashboard/saldo-invoice`,
+        contactEmail,
+        draftTemplate,
+      });
+    } else if (tType === 'advertiser_payment_proof') {
+      result = await emailService.sendAdvertiserPaymentProofEmail({
+        to: targetEmail,
+        fullName: actor.username || 'Advertiser Preview',
+        invoiceId: 'INV_ADV_DEMO_01',
+        amountIdr: 'Rp 500.000',
+        amountUsd: '$31.25',
+        method: 'MIDTRANS',
+        channel: 'Virtual Account BCA',
+        referenceCode: 'REF-MID-998811',
+        paidAt: new Date().toLocaleString('id-ID'),
+        newBalanceUsd: '$131.25',
+        billingUrl: `${baseUrl}/advertiser/dashboard/saldo-invoice`,
+        contactEmail,
+        draftTemplate,
+      });
+    } else if (tType === 'suspicious_device') {
+      result = await emailService.sendSuspiciousDeviceAlertEmail({
+        to: targetEmail,
+        fullName: actor.username || 'Publisher Preview',
+        username: actor.username || 'publisher_demo',
+        reason: 'Contoh deteksi traffic bot / device fingerprint anomali.',
+        deviceInfo: 'Headless Chrome · Linux',
+        ipMasked: '198.51.100.xxx',
+        country: 'SG',
+        detectedAt: new Date().toLocaleString('id-ID'),
+        securityUrl: `${baseUrl}/dashboard/pengaturan-akun`,
+        contactEmail,
+        draftTemplate,
+      });
+    } else {
+      result = await emailService.sendSuspiciousLoginAlertEmail({
+        to: targetEmail,
+        fullName: actor.username || 'User Preview',
+        username: actor.username || 'user_demo',
+        deviceInfo: 'Mobile (Samsung Galaxy)',
+        browser: 'Firefox Mobile 130',
+        os: 'Android 14',
+        ipMasked: '114.79.22.xxx',
+        country: 'ID',
+        loginAt: new Date().toLocaleString('id-ID'),
+        securityUrl: `${baseUrl}/dashboard/pengaturan-akun`,
         contactEmail,
         draftTemplate,
       });
@@ -3564,6 +3898,15 @@ async function startServer() {
       expiresHours,
     });
 
+    platformStore.emailActivations[uid] = {
+      ...platformStore.emailActivations[uid],
+      lastSentAt: now,
+      lastDeliveryStatus: delivery.status,
+      lastDeliveryDetail: delivery.detail,
+      lastDeliverySmtpMode: delivery.smtpMode || 'none',
+      lastDeliveryPreviewUrl: delivery.smtpMode === 'auto_ethereal' ? delivery.previewUrl : undefined,
+    };
+
     const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     platformStore.auditLogs[auditId] = {
       id: auditId,
@@ -3575,13 +3918,17 @@ async function startServer() {
       details: `${cleanEmail} (${delivery.status}: ${delivery.smtpMode || 'none'})`,
       createdAt: now,
     };
-    scheduleSaveStore();
+    saveStoreNow();
 
+    const smtpPub = getPublicSmtpStatus();
     return res.status(delivery.status === 'sent' ? 200 : 500).json({
       ok: delivery.status === 'sent',
       emailSent: delivery.status === 'sent',
+      recipient: cleanEmail,
       detail: delivery.detail,
-      smtpMode: delivery.smtpMode,
+      smtpMode: delivery.smtpMode || smtpPub.mode,
+      smtpHost: smtpPub.host,
+      smtpFrom: smtpPub.from,
       previewUrl: delivery.smtpMode === 'auto_ethereal' ? delivery.previewUrl : undefined,
       smtpEmailVerified: false,
     });
@@ -3788,6 +4135,8 @@ async function startServer() {
     }
     const liveSettings = await getLivePlatformSettings();
     const u = platformStore.users[tokenUser.uid];
+    const act = platformStore.emailActivations?.[tokenUser.uid];
+    const smtpPub = getPublicSmtpStatus();
     const isSuperAdmin =
       tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() && Boolean(tokenUser.emailVerified);
     const verified = isSuperAdmin || Boolean(tokenUser.emailVerified) || Boolean(u?.smtpEmailVerified);
@@ -3795,9 +4144,16 @@ async function startServer() {
       uid: tokenUser.uid,
       email: u?.email || tokenUser.email,
       smtpEmailVerified: verified,
+      firebaseEmailVerified: Boolean(tokenUser.emailVerified),
       requireEmailSmtpVerification: Boolean(liveSettings?.requireEmailSmtpVerification),
       requireRegistrationApproval: Boolean(liveSettings?.requireRegistrationApproval),
       status: u?.status || 'active',
+      smtpStatus: smtpPub,
+      lastActivationSentAt: act?.lastSentAt,
+      lastDeliveryStatus: act?.lastDeliveryStatus,
+      lastDeliveryDetail: act?.lastDeliveryDetail,
+      lastDeliverySmtpMode: act?.lastDeliverySmtpMode || smtpPub.mode,
+      lastDeliveryPreviewUrl: act?.lastDeliveryPreviewUrl,
     });
   });
 
@@ -5963,6 +6319,36 @@ Tugas evaluasi:
       Boolean(severe)
     );
 
+    const reportReason = String(reason || '').toLowerCase();
+    const isDeviceAnomaly =
+      Boolean(severe) ||
+      reportReason.includes('perangkat') ||
+      reportReason.includes('device') ||
+      reportReason.includes('bot') ||
+      reportReason.includes('fingerprint') ||
+      reportReason.includes('automasi') ||
+      reportReason.includes('mencurigakan');
+    const usr = platformStore.users[uid];
+    const targetEmail = String(usr?.email || tokenUser.email || '').trim();
+    if (isDeviceAnomaly && targetEmail) {
+      const uaString = String(req.headers['user-agent'] || '');
+      const parsedUa = new UAParser(uaString).getResult();
+      const ip = getClientIp(req);
+      const ipMasked = ip.includes('.')
+        ? ip.split('.').slice(0, 3).join('.') + '.xxx'
+        : ip.slice(0, 12) + '***';
+      onSuspiciousDeviceAlert?.({
+        uid,
+        email: targetEmail,
+        fullName: String(usr?.fullName || usr?.username || 'Pengguna'),
+        username: String(usr?.username || 'user'),
+        reason: String(reason || 'Aktivitas perangkat mencurigakan terdeteksi.'),
+        deviceInfo: `${parsedUa.device.type === 'mobile' ? 'Mobile' : parsedUa.device.type === 'tablet' ? 'Tablet' : 'Desktop'} · ${parsedUa.browser.name || 'Browser'} (${parsedUa.os.name || 'OS'})`,
+        ipMasked,
+        country: detectCountry(req),
+      });
+    }
+
     if (!updated) {
       return res.json({ status: 'active', violationCount: 0 });
     }
@@ -6637,6 +7023,94 @@ Tugas evaluasi:
         String(payload.id),
         `status=${nextStatus}${balanceReturned ? ' (saldo_dikembalikan)' : ''} amount=$${Number(updatedWd.amount || 0).toFixed(2)}`
       );
+
+      if (nextStatus === 'paid' && targetUid) {
+        const targetUser = platformStore.users[targetUid];
+        const targetEmail = String(targetUser?.email || updatedWd.email || '').trim();
+        if (targetEmail) {
+          const usdRate = Number(platformStore.settings?.usdToIdrRate || 16000) || 16000;
+          const amtUsd = Number(updatedWd.amount || 0);
+          const amtIdr = Number(updatedWd.amountIdr || Math.round(amtUsd * usdRate));
+          const contactEmail = String(platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
+          void emailService
+            .sendPublisherPayoutProofEmail({
+              to: targetEmail,
+              fullName: String(targetUser?.fullName || updatedWd.accountName || 'Publisher'),
+              username: String(targetUser?.username || 'publisher'),
+              withdrawalId: String(payload.id),
+              amountUsd: `$${amtUsd.toFixed(2)}`,
+              amountIdr: `Rp ${Math.round(amtIdr).toLocaleString('id-ID')}`,
+              method: String(updatedWd.method || '-'),
+              accountName: String(updatedWd.accountName || '-'),
+              accountNumber: String(updatedWd.accountNumber || '-'),
+              receiptUrl: String(updatedWd.receiptUrl || 'Terverifikasi Admin Keuangan'),
+              paidAt: new Date(now).toLocaleString('id-ID'),
+              adminNote: String(updatedWd.adminNote || 'Penarikan dana telah dibayarkan.'),
+              contactEmail,
+            })
+            .catch(() => {});
+        }
+      }
+    } else if (action === 'topup_status' && payload?.id) {
+      platformStore.topups = platformStore.topups || {};
+      const existingTp = platformStore.topups[payload.id] || payload.topup;
+      if (!existingTp) {
+        return res.status(404).json({ error: 'Data top-up advertiser tidak ditemukan.' });
+      }
+      const nextStatus = String(payload.status || existingTp.status || 'pending');
+      if (!['pending', 'awaiting_verification', 'paid', 'rejected'].includes(nextStatus)) {
+        return res.status(400).json({ error: 'Status top-up tidak valid.' });
+      }
+      const prevStatus = String(existingTp.status || 'pending');
+      const updatedTp = {
+        ...existingTp,
+        ...(payload.topup && typeof payload.topup === 'object' ? payload.topup : {}),
+        id: String(payload.id),
+        status: nextStatus,
+        ...(payload.adminNote !== undefined ? { adminNote: String(payload.adminNote || '').trim().slice(0, 500) } : {}),
+        updatedAt: now,
+      };
+      platformStore.topups[payload.id] = updatedTp;
+
+      const targetUid = String(updatedTp.userId || '');
+      const targetUser = targetUid ? platformStore.users[targetUid] : undefined;
+      if (targetUser && prevStatus !== 'paid' && nextStatus === 'paid' && payload.adjustUserBalance !== false) {
+        targetUser.advertiserBalance = Number(
+          (Number(targetUser.advertiserBalance || 0) + Number(updatedTp.amountUsd || 0)).toFixed(4)
+        );
+        targetUser.updatedAt = now;
+      }
+
+      logAudit(
+        'advertiser_topup',
+        String(payload.id),
+        `status=${nextStatus} amountUsd=$${Number(updatedTp.amountUsd || 0).toFixed(2)}`
+      );
+
+      if (nextStatus === 'paid' && targetUid) {
+        const targetEmail = String(targetUser?.email || updatedTp.email || '').trim();
+        if (targetEmail) {
+          const baseUrl = resolveAppBaseUrl(req);
+          const contactEmail = String(platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
+          const newBal = Number(targetUser?.advertiserBalance ?? updatedTp.newBalanceUsd ?? updatedTp.amountUsd ?? 0);
+          void emailService
+            .sendAdvertiserPaymentProofEmail({
+              to: targetEmail,
+              fullName: String(targetUser?.fullName || targetUser?.username || 'Advertiser'),
+              invoiceId: String(payload.id),
+              amountIdr: `Rp ${Math.round(Number(updatedTp.amountIdr || 0)).toLocaleString('id-ID')}`,
+              amountUsd: `$${Number(updatedTp.amountUsd || 0).toFixed(2)}`,
+              method: String(updatedTp.method || 'TRANSFER'),
+              channel: String(updatedTp.channel || '-'),
+              referenceCode: String(updatedTp.referenceCode || payload.id),
+              paidAt: new Date(now).toLocaleString('id-ID'),
+              newBalanceUsd: `$${newBal.toFixed(2)}`,
+              billingUrl: `${baseUrl}/advertiser/dashboard/saldo-invoice`,
+              contactEmail,
+            })
+            .catch(() => {});
+        }
+      }
     } else {
       return res.status(400).json({ error: 'Aksi atau target data tidak ditemukan.' });
     }

@@ -347,7 +347,36 @@ export function AdminPanel({
                 .catch(() => null)
             : Promise.resolve(null),
         ]);
-        setUsers(data.users);
+        const userMap = new Map<string, UserProfile>();
+        for (const fu of data.users || []) {
+          if (fu?.uid) userMap.set(fu.uid, fu);
+        }
+        for (const su of (sum?.users || []) as UserProfile[]) {
+          if (!su?.uid) continue;
+          const prev = userMap.get(su.uid);
+          if (!prev) {
+            userMap.set(su.uid, su);
+          } else {
+            const srvNewer = String(su.updatedAt || '') > String(prev.updatedAt || '');
+            const base = srvNewer ? prev : su;
+            const newer = srvNewer ? su : prev;
+            userMap.set(su.uid, {
+              ...base,
+              ...newer,
+              email: newer.email || prev.email || su.email || '',
+              phone: newer.phone || prev.phone || su.phone || '',
+              country: newer.country || prev.country || su.country || 'Indonesia',
+              emailVerified: Boolean(prev.emailVerified || su.emailVerified),
+              smtpEmailVerified: Boolean(prev.smtpEmailVerified || su.smtpEmailVerified),
+              emailVerifiedAt: prev.emailVerifiedAt || su.emailVerifiedAt,
+            });
+          }
+        }
+        setUsers(
+          Array.from(userMap.values()).sort((a, b) =>
+            String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+          )
+        );
         setShortLinks(data.shortLinks);
         setDirectLinks(data.directLinks);
         setWebsites(data.websites);

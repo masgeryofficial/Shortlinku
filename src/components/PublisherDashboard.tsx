@@ -47,6 +47,9 @@ import {
   TrendingUp,
   TrendingDown,
   ArrowRight,
+  CheckCircle2,
+  Mail,
+  Send,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -165,11 +168,31 @@ interface PublisherDashboardProps {
 }
 
 export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNotify }: PublisherDashboardProps) {
-  const { firebaseUser, profile, privateInfo, platformSettings, isAdmin, logout, resendVerification, refreshAccount } = useAuth();
+  const {
+    firebaseUser,
+    profile,
+    privateInfo,
+    platformSettings,
+    isAdmin,
+    logout,
+    resendVerification,
+    refreshAccount,
+    emailVerificationDelivery,
+    userSyncDiagnostics,
+    verificationSyncError,
+  } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const { formatMoney } = useCurrency();
   const [tab, setTabState] = useState<PubTab>(() => resolvePublisherTabFromSubPath(subPath));
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [resendVerifyBusy, setResendVerifyBusy] = useState(false);
+  const [checkingVerifyBusy, setCheckingVerifyBusy] = useState(false);
+  const [verifyInlineFeedback, setVerifyInlineFeedback] = useState<{
+    ok: boolean;
+    text: string;
+    previewUrl?: string;
+  } | null>(null);
 
   useEffect(() => {
     setTabState(resolvePublisherTabFromSubPath(subPath));
@@ -1291,35 +1314,188 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
               </div>
             </div>
           )}
-          {!firebaseUser.emailVerified && (
-            <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-start gap-2.5 text-xs text-amber-900">
-                <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                <span>
-                  Email Anda belum terverifikasi. Verifikasi email diperlukan sebelum membuat link permanen atau mengajukan penarikan dana.
-                </span>
+          {!(
+            firebaseUser.emailVerified ||
+            profile.smtpEmailVerified ||
+            privateInfo?.emailVerified ||
+            emailVerificationDelivery?.smtpEmailVerified
+          ) && (() => {
+            const deliveryStatus = emailVerificationDelivery?.status || 'idle';
+            const deliveryMode = emailVerificationDelivery?.smtpMode;
+            const activePreviewUrl = verifyInlineFeedback?.previewUrl || emailVerificationDelivery?.previewUrl;
+            const activeSyncError =
+              verificationSyncError ||
+              (userSyncDiagnostics && !userSyncDiagnostics.ok ? userSyncDiagnostics.error : null);
+            const targetRecipient =
+              emailVerificationDelivery?.recipient || firebaseUser.email || privateInfo?.email || '-';
+
+            return (
+              <div className="bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800 rounded-xl p-4 sm:p-5 space-y-3">
+                <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-3">
+                  <div className="flex items-start gap-3 text-xs text-amber-950 dark:text-amber-100">
+                    <div className="w-9 h-9 rounded-lg bg-amber-100 dark:bg-amber-900/60 border border-amber-300 dark:border-amber-700 flex items-center justify-center shrink-0 mt-0.5">
+                      <Mail className="w-4.5 h-4.5 text-amber-800 dark:text-amber-300" />
+                    </div>
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-sm text-amber-950 dark:text-amber-100">
+                          Verifikasi Email Diperlukan
+                        </span>
+                        {deliveryStatus === 'failed' ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-red-100 dark:bg-red-900/60 text-red-800 dark:text-red-200 border border-red-200 dark:border-red-800">
+                            <AlertTriangle className="w-3 h-3" />
+                            <span>Pengiriman Email Gagal</span>
+                          </span>
+                        ) : deliveryStatus === 'sent' && deliveryMode === 'custom_hosting' ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-800">
+                            <CheckCircle2 className="w-3 h-3" />
+                            <span>Terkirim via Custom SMTP</span>
+                          </span>
+                        ) : deliveryStatus === 'sent' && deliveryMode === 'auto_ethereal' ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-blue-100 dark:bg-blue-900/60 text-blue-800 dark:text-blue-200 border border-blue-200 dark:border-blue-800">
+                            <Mail className="w-3 h-3" />
+                            <span>Terkirim (Mode Uji Auto-SMTP Ethereal)</span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-700">
+                            <span>Menunggu Aktivasi Email</span>
+                          </span>
+                        )}
+                      </div>
+
+                      <p className="leading-relaxed">
+                        Email Anda (<strong className="font-mono">{targetRecipient}</strong>) belum terverifikasi.
+                        Verifikasi email diperlukan sebelum membuat link permanen atau mengajukan penarikan dana.
+                      </p>
+
+                      {emailVerificationDelivery?.detail && (
+                        <p className="text-[11px] text-amber-900/90 dark:text-amber-200/90">
+                          Status pengiriman: {emailVerificationDelivery.detail}
+                          {emailVerificationDelivery.lastSentAt
+                            ? ` (${new Date(emailVerificationDelivery.lastSentAt).toLocaleString('id-ID')})`
+                            : ''}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={resendVerifyBusy}
+                      onClick={async () => {
+                        setResendVerifyBusy(true);
+                        setVerifyInlineFeedback(null);
+                        try {
+                          const res = await resendVerification();
+                          const okText =
+                            (res && typeof res === 'object' && res.detail) ||
+                            `Email aktivasi verifikasi berhasil dikirim ulang ke ${targetRecipient}.`;
+                          const pUrl = res && typeof res === 'object' ? res.previewUrl : undefined;
+                          setVerifyInlineFeedback({ ok: true, text: okText, previewUrl: pUrl });
+                          onNotify('success', okText);
+                        } catch (err: any) {
+                          const errText =
+                            err?.message ||
+                            'Gagal mengirim ulang email verifikasi. Periksa konfigurasi SMTP di Admin Settings atau coba lagi sebentar.';
+                          setVerifyInlineFeedback({ ok: false, text: errText });
+                          onNotify('error', errText);
+                        } finally {
+                          setResendVerifyBusy(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-amber-900 hover:bg-amber-950 disabled:opacity-60 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                    >
+                      {resendVerifyBusy ? (
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Send className="w-3.5 h-3.5" />
+                      )}
+                      <span>{resendVerifyBusy ? 'Mengirim...' : 'Kirim Ulang Verifikasi'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={checkingVerifyBusy}
+                      onClick={async () => {
+                        setCheckingVerifyBusy(true);
+                        setVerifyInlineFeedback(null);
+                        try {
+                          const syncRes = await refreshAccount({ keepInDashboard: true });
+                          if (syncRes && syncRes.syncError) {
+                            const msg = `Sinkronisasi Firebase/SMTP bermasalah: ${syncRes.syncError}`;
+                            setVerifyInlineFeedback({ ok: false, text: msg });
+                            onNotify('error', msg);
+                          } else if (syncRes && (syncRes.emailVerified || syncRes.smtpEmailVerified)) {
+                            onNotify('success', 'Email Anda berhasil diverifikasi dan tersinkronisasi!');
+                          } else {
+                            const msg =
+                              'Status email masih belum terverifikasi di Firebase Auth maupun tautan SMTP Shortlinku. Buka email aktivasi di kotak masuk/spam Anda (atau klik pratinjau Ethereal jika Mode Uji aktif), klik tautan aktivasi, lalu tekan Sudah Verifikasi.';
+                            setVerifyInlineFeedback({ ok: false, text: msg });
+                            onNotify('info', 'Email belum terverifikasi. Cek inbox atau klik Kirim Ulang Verifikasi.');
+                          }
+                        } catch (err: any) {
+                          const msg =
+                            err?.message || 'Gagal memeriksa status verifikasi email dengan Firebase/SMTP.';
+                          setVerifyInlineFeedback({ ok: false, text: msg });
+                          onNotify('error', msg);
+                        } finally {
+                          setCheckingVerifyBusy(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-amber-400 dark:border-amber-700 bg-white/80 dark:bg-amber-900/40 hover:bg-white dark:hover:bg-amber-900/60 disabled:opacity-60 text-amber-950 dark:text-amber-100 text-xs font-semibold rounded-lg cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${checkingVerifyBusy ? 'animate-spin' : ''}`} />
+                      <span>{checkingVerifyBusy ? 'Memeriksa...' : 'Sudah Verifikasi'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {activePreviewUrl && (
+                  <div className="p-2.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/80 dark:bg-blue-950/40 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-blue-950 dark:text-blue-200 font-medium">
+                      SMTP hosting kustom belum diisi — tautan aktivasi tersedia di kotak uji Ethereal:
+                    </span>
+                    <a
+                      href={activePreviewUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-mono font-semibold text-blue-700 dark:text-blue-300 underline"
+                    >
+                      <span>Buka Email Aktivasi</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </div>
+                )}
+
+                {activeSyncError && (
+                  <div className="p-2.5 rounded-lg border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/50 text-[11px] text-red-900 dark:text-red-200 flex items-start gap-2">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-red-700 dark:text-red-400" />
+                    <span>
+                      <strong>Kendala Sinkronisasi Firebase/SMTP:</strong> {activeSyncError}
+                    </span>
+                  </div>
+                )}
+
+                {verifyInlineFeedback && (
+                  <div
+                    className={`p-2.5 rounded-lg border text-[11px] flex items-start gap-2 ${
+                      verifyInlineFeedback.ok
+                        ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200'
+                        : 'border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200'
+                    }`}
+                  >
+                    {verifyInlineFeedback.ok ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-emerald-700 dark:text-emerald-400" />
+                    ) : (
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-red-700 dark:text-red-400" />
+                    )}
+                    <span>{verifyInlineFeedback.text}</span>
+                  </div>
+                )}
               </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await resendVerification();
-                    onNotify('info', 'Email verifikasi dikirim ulang.');
-                  }}
-                  className="px-3 py-1.5 bg-amber-900 text-white text-xs font-semibold rounded-md cursor-pointer"
-                >
-                  Kirim Ulang
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void refreshAccount()}
-                  className="px-3 py-1.5 border border-amber-300 text-amber-900 text-xs font-semibold rounded-md cursor-pointer"
-                >
-                  Sudah Verifikasi
-                </button>
-              </div>
-            </div>
-          )}
+            );
+          })()}
 
           {profile.deletionStatus === 'pending_deletion' && (
             <div className="bg-red-50 border border-red-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">

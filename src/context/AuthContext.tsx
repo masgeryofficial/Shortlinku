@@ -15,6 +15,7 @@ import { auth, db, googleAuthProvider } from '../lib/firebase';
 import {
   cancelAccountDeletion,
   checkAndSyncUserModerationStatus,
+  diagnoseAndRepairUserFirestoreDoc,
   ensureUserDocuments,
   getPlatformSettings,
   getUserProfileDoc,
@@ -22,6 +23,7 @@ import {
   onFirestoreQuotaDegraded,
   syncCurrentUserSnapshotToServer,
   syncPublisherClicksAndEarnings,
+  UserSyncDiagnostics,
 } from '../lib/dbService';
 import { ADMIN_EMAIL, DEFAULT_PLATFORM_SETTINGS } from '../lib/defaults';
 import { getCurrentDeviceSessionId, getOrCreateDeviceSessionId, rotateDeviceSessionId } from '../lib/deviceSession';
@@ -65,6 +67,34 @@ export interface DetectedGeoInfo {
   source: string;
 }
 
+export interface EmailVerificationDeliveryInfo {
+  status: 'idle' | 'sent' | 'failed' | 'verified';
+  smtpMode?: string;
+  smtpHost?: string;
+  smtpFrom?: string;
+  recipient?: string;
+  detail?: string;
+  previewUrl?: string;
+  lastSentAt?: string;
+  smtpEmailVerified?: boolean;
+  firebaseEmailVerified?: boolean;
+}
+
+export interface ResendVerificationResult {
+  ok: boolean;
+  previewUrl?: string;
+  detail?: string;
+  smtpMode?: string;
+  recipient?: string;
+  error?: string;
+}
+
+export interface RefreshAccountResult {
+  emailVerified: boolean;
+  smtpEmailVerified: boolean;
+  syncError?: string;
+}
+
 interface AuthContextValue {
   firebaseUser: User | null;
   profile: UserProfile | null;
@@ -79,6 +109,9 @@ interface AuthContextValue {
   maintenanceKickNotice: string | null;
   clearMaintenanceKickNotice: () => void;
   firestoreQuotaExceeded: boolean;
+  emailVerificationDelivery: EmailVerificationDeliveryInfo | null;
+  userSyncDiagnostics: UserSyncDiagnostics | null;
+  verificationSyncError: string | null;
   loading: boolean;
   signInWithGoogle: (referredBy?: string) => Promise<AuthResultInfo>;
   loginWithEmail: (email: string, password: string) => Promise<AuthResultInfo>;
@@ -95,10 +128,10 @@ interface AuthContextValue {
   loginAdminPanel: (username: string, password: string, otpCode?: string) => Promise<{ requires2FA?: boolean; message?: string }>;
   logoutAdminPanel: () => void;
   sendResetEmail: (email: string) => Promise<void>;
-  resendVerification: () => Promise<{ previewUrl?: string; detail?: string } | void>;
+  resendVerification: () => Promise<ResendVerificationResult | void>;
   cancelPendingAccountDeletion: () => Promise<void>;
   logout: () => Promise<void>;
-  refreshAccount: (opts?: { keepInDashboard?: boolean }) => Promise<void>;
+  refreshAccount: (opts?: { keepInDashboard?: boolean }) => Promise<RefreshAccountResult | void>;
 }
 
 const ADMIN_SESSION_STORAGE_KEY = 'shortlinku_admin_session';
@@ -115,6 +148,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [restrictedAccountNotice, setRestrictedAccountNotice] = useState<AccountRestrictionInfo | null>(null);
   const [maintenanceKickNotice, setMaintenanceKickNotice] = useState<string | null>(null);
   const [firestoreQuotaExceeded, setFirestoreQuotaExceeded] = useState<boolean>(() => isFirestoreQuotaDegraded());
+  const [emailVerificationDelivery, setEmailVerificationDelivery] = useState<EmailVerificationDeliveryInfo | null>(null);
+  const [userSyncDiagnostics, setUserSyncDiagnostics] = useState<UserSyncDiagnostics | null>(null);
+  const [verificationSyncError, setVerificationSyncError] = useState<string | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [adminSessionReady, setAdminSessionReady] = useState(false);
   const pendingAuthOptsRef = useRef<any>(null);
@@ -206,7 +242,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       ]);
       setPlatformSettings(settings);
 
-      let finalProfile = await checkAndSyncUserModerationStatus(user, p);
+      // Diagnostic routine: verify Firestore `users` existence & sync `emailVerified` with Firebase Auth
+      const diag = await diagnoseAndRepairUserFirestoreDoc(user, effectiveOpts);
+      setUserSyncDiagnostics(diag);
+      if (!diag.ok && diag.error) {
+        setVerificationSyncError(diag.error);
+      } else {
+        setVerificationSyncError(null);
+      }
+
+      let resolvedProfile = p;
+      if (diag.repaired) {
+        const refreshedDoc = await getUserProfileDoc(user.uid).catch(() => null);
+        if (refreshedDoc) {
+          resolvedProfile = refreshedDoc;
+        }
+      }
+
+      let finalProfile = await checkAndSyncUserModerationStatus(user, resolvedProfile);
 
       const isProtectedSuperAdmin = user.email === ADMIN_EMAIL && user.emailVerified;
       const isPrivilegedAccount =
@@ -279,7 +332,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       let smtpEmailVerified = Boolean(user.emailVerified || finalProfile.smtpEmailVerified);
-      if (settings.requireEmailSmtpVerification && !isProtectedSuperAdmin && !user.emailVerified) {
+      if (!isProtectedSuperAdmin && !user.emailVerified) {
         try {
           const idToken = await user.getIdToken();
           const statusRes = await fetch('/api/registration/activation-status', {
@@ -290,11 +343,46 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             if (typeof statusJson?.smtpEmailVerified === 'boolean') {
               smtpEmailVerified = statusJson.smtpEmailVerified;
             }
+            const nextDeliveryStatus: EmailVerificationDeliveryInfo['status'] = smtpEmailVerified
+              ? 'verified'
+              : statusJson?.lastDeliveryStatus === 'failed'
+              ? 'failed'
+              : statusJson?.lastDeliveryStatus === 'sent'
+              ? 'sent'
+              : 'idle';
+            setEmailVerificationDelivery((prev) => ({
+              status: nextDeliveryStatus,
+              smtpMode: statusJson?.lastDeliverySmtpMode || statusJson?.smtpStatus?.mode || prev?.smtpMode,
+              smtpHost: statusJson?.smtpStatus?.host || prev?.smtpHost,
+              smtpFrom: statusJson?.smtpStatus?.from || prev?.smtpFrom,
+              recipient: statusJson?.email || user.email || prev?.recipient,
+              detail: statusJson?.lastDeliveryDetail || prev?.detail,
+              previewUrl:
+                effectiveOpts?.activationPreviewUrl ||
+                statusJson?.lastDeliveryPreviewUrl ||
+                prev?.previewUrl,
+              lastSentAt: statusJson?.lastActivationSentAt || prev?.lastSentAt,
+              smtpEmailVerified,
+              firebaseEmailVerified: Boolean(user.emailVerified),
+            }));
           }
         } catch {
           // Keep fallback value if network request fails temporarily
         }
+      } else {
+        setEmailVerificationDelivery({
+          status: 'verified',
+          recipient: user.email || priv.email || '',
+          smtpEmailVerified: true,
+          firebaseEmailVerified: Boolean(user.emailVerified),
+        });
+      }
 
+      if (smtpEmailVerified && !finalProfile.smtpEmailVerified) {
+        finalProfile = { ...finalProfile, smtpEmailVerified: true };
+      }
+
+      if (settings.requireEmailSmtpVerification && !isProtectedSuperAdmin && !user.emailVerified) {
         if (!smtpEmailVerified) {
           const notice: AccountRestrictionInfo = {
             uid: user.uid,
@@ -395,9 +483,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         // Non-fatal if offline or temporary network hiccup
       }
 
-      setProfile(finalProfile);
-      setPrivateInfo(priv);
-      void syncCurrentUserSnapshotToServer(user, finalProfile, priv);
+      const syncedProfile: UserProfile = {
+        ...finalProfile,
+        email: finalProfile.email || user.email || priv.email || '',
+        emailVerified: Boolean(user.emailVerified || smtpEmailVerified),
+        smtpEmailVerified: Boolean(user.emailVerified || smtpEmailVerified),
+      };
+      const syncedPrivate: UserPrivate = {
+        ...priv,
+        email: priv.email || user.email || '',
+        emailVerified: Boolean(user.emailVerified),
+      };
+      setProfile(syncedProfile);
+      setPrivateInfo(syncedPrivate);
+      void syncCurrentUserSnapshotToServer(user, syncedProfile, syncedPrivate);
       void syncBlockedAdsForUser(user.uid).catch(() => {});
 
       const userIsAdmin = Boolean(
@@ -491,6 +590,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       } else {
         setProfile(null);
         setPrivateInfo(null);
+        setEmailVerificationDelivery(null);
+        setUserSyncDiagnostics(null);
+        setVerificationSyncError(null);
       }
       setAuthReady(true);
     });
@@ -621,56 +723,73 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const cred = await createUserWithEmailAndPassword(auth, data.email, data.password);
       await updateProfile(cred.user, { displayName: data.fullName });
 
-      if (latestSettings.requireEmailSmtpVerification) {
-        try {
-          const idToken = await cred.user.getIdToken();
-          const actResp = await fetch('/api/registration/send-activation', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
-            body: JSON.stringify({
-              fullName: data.fullName,
-              username: data.username,
-              email: data.email,
-              phone: data.phone,
-              country: data.country,
-              role: data.role,
-            }),
-          });
-          const actJson = await actResp.json().catch(() => null);
+      // Always invoke backend SMTP activation flow so user receives Shortlinku SMTP activation email
+      // and gets recorded in platformStore & Email Logs before account activation.
+      try {
+        const idToken = await cred.user.getIdToken(true);
+        const actResp = await fetch('/api/registration/send-activation', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            fullName: data.fullName,
+            username: data.username,
+            email: data.email,
+            phone: data.phone,
+            country: data.country,
+            role: data.role,
+          }),
+        });
+        const actJson = await actResp.json().catch(() => null);
+        if (actResp.ok && actJson?.ok) {
           if (actJson?.previewUrl) {
             regOpts.activationPreviewUrl = String(actJson.previewUrl);
           }
-        } catch {
-          // Non-fatal; user can still resend from the verification screen
+          setEmailVerificationDelivery({
+            status: 'sent',
+            smtpMode: actJson?.smtpMode,
+            smtpHost: actJson?.smtpHost,
+            smtpFrom: actJson?.smtpFrom,
+            recipient: actJson?.recipient || data.email,
+            detail: actJson?.detail,
+            previewUrl: actJson?.previewUrl ? String(actJson.previewUrl) : undefined,
+            lastSentAt: new Date().toISOString(),
+            smtpEmailVerified: Boolean(actJson?.smtpEmailVerified),
+            firebaseEmailVerified: Boolean(cred.user.emailVerified),
+          });
+          setVerificationSyncError(null);
+        } else {
+          const errDetail = actJson?.detail || actJson?.error || 'Gagal mengirim email aktivasi SMTP.';
+          setEmailVerificationDelivery({
+            status: 'failed',
+            smtpMode: actJson?.smtpMode,
+            smtpHost: actJson?.smtpHost,
+            recipient: data.email,
+            detail: errDetail,
+            smtpEmailVerified: false,
+            firebaseEmailVerified: false,
+          });
+          setVerificationSyncError(errDetail);
         }
-      } else {
+      } catch (smtpErr: any) {
+        const msg = smtpErr?.message || 'Koneksi ke layanan SMTP backend gagal saat mengirim aktivasi.';
+        setEmailVerificationDelivery({
+          status: 'failed',
+          recipient: data.email,
+          detail: msg,
+          smtpEmailVerified: false,
+          firebaseEmailVerified: false,
+        });
+        setVerificationSyncError(msg);
+      }
+
+      if (!latestSettings.requireEmailSmtpVerification) {
         try {
           await sendEmailVerification(cred.user);
         } catch {
-          // Non-fatal if rate limited
-        }
-        if (!latestSettings.requireRegistrationApproval) {
-          try {
-            const idToken = await cred.user.getIdToken();
-            await fetch('/api/registration/send-welcome', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${idToken}`,
-              },
-              body: JSON.stringify({
-                fullName: data.fullName,
-                username: data.username,
-                email: data.email,
-                role: data.role,
-              }),
-            });
-          } catch {
-            // Non-fatal
-          }
+          // Non-fatal if Firebase Auth rate-limits; Shortlinku SMTP activation already triggered above
         }
       }
 
@@ -695,39 +814,92 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const resendVerification = async (): Promise<{ previewUrl?: string; detail?: string } | void> => {
-    if (!auth.currentUser) return;
-    const latestSettings = await getPlatformSettings({ force: true }).catch(() => platformSettings);
-    if (latestSettings.requireEmailSmtpVerification) {
-      const idToken = await auth.currentUser.getIdToken();
-      const resp = await fetch('/api/registration/send-activation', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          email: auth.currentUser.email,
-          fullName: auth.currentUser.displayName || undefined,
-        }),
-      });
-      const data = await resp.json().catch(() => null);
-      if (!resp.ok || !data?.ok) {
-        throw new Error(data?.detail || data?.error || 'Gagal mengirim ulang email aktivasi SMTP.');
-      }
-      if (data?.previewUrl) {
-        setRestrictedAccountNotice((prev) =>
-          prev && prev.status === 'pending_email_verification'
-            ? { ...prev, activationPreviewUrl: String(data.previewUrl) }
-            : prev
-        );
-      }
-      return {
-        previewUrl: data?.previewUrl ? String(data.previewUrl) : undefined,
-        detail: data?.detail ? String(data.detail) : undefined,
-      };
+  const resendVerification = async (): Promise<ResendVerificationResult | void> => {
+    if (!auth.currentUser) {
+      throw new Error('Sesi pengguna tidak ditemukan. Silakan masuk ulang.');
     }
-    await sendEmailVerification(auth.currentUser);
+    await auth.currentUser.reload().catch(() => {});
+    const idToken = await auth.currentUser.getIdToken(true);
+
+    // 1. Always trigger Shortlinku SMTP activation email via backend so configured SMTP sends & logs it
+    const resp = await fetch('/api/registration/send-activation', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        email: auth.currentUser.email,
+        fullName: profile?.fullName || auth.currentUser.displayName || undefined,
+        username: profile?.username || undefined,
+        role: profile?.role || undefined,
+      }),
+    });
+    const data = await resp.json().catch(() => null);
+
+    // 2. Also attempt Firebase native verification email when Firebase user is still unverified
+    let firebaseFallbackError = '';
+    if (!auth.currentUser.emailVerified) {
+      try {
+        await sendEmailVerification(auth.currentUser);
+      } catch (fbErr: any) {
+        firebaseFallbackError = fbErr?.message || fbErr?.code || '';
+      }
+    }
+
+    if (!resp.ok || !data?.ok) {
+      const errDetail =
+        data?.detail ||
+        data?.error ||
+        (firebaseFallbackError
+          ? `SMTP & Firebase verifikasi gagal: ${firebaseFallbackError}`
+          : 'Gagal mengirim ulang email verifikasi melalui SMTP.');
+      setEmailVerificationDelivery((prev) => ({
+        ...(prev || {}),
+        status: 'failed',
+        recipient: auth.currentUser?.email || prev?.recipient,
+        detail: errDetail,
+        smtpMode: data?.smtpMode || prev?.smtpMode,
+        smtpHost: data?.smtpHost || prev?.smtpHost,
+      }));
+      setVerificationSyncError(errDetail);
+      throw new Error(errDetail);
+    }
+
+    const previewUrl = data?.previewUrl ? String(data.previewUrl) : undefined;
+    const detail = data?.detail
+      ? String(data.detail)
+      : `Email aktivasi berhasil dikirim ke ${data?.recipient || auth.currentUser.email}.`;
+
+    setVerificationSyncError(null);
+    setEmailVerificationDelivery({
+      status: data?.alreadyVerified ? 'verified' : 'sent',
+      smtpMode: data?.smtpMode,
+      smtpHost: data?.smtpHost,
+      smtpFrom: data?.smtpFrom,
+      recipient: data?.recipient || auth.currentUser.email || '',
+      detail,
+      previewUrl,
+      lastSentAt: new Date().toISOString(),
+      smtpEmailVerified: Boolean(data?.smtpEmailVerified),
+      firebaseEmailVerified: Boolean(auth.currentUser.emailVerified),
+    });
+
+    if (previewUrl) {
+      setRestrictedAccountNotice((prev) =>
+        prev && prev.status === 'pending_email_verification'
+          ? { ...prev, activationPreviewUrl: previewUrl }
+          : prev
+      );
+    }
+
+    return {
+      ok: true,
+      previewUrl,
+      detail,
+      smtpMode: data?.smtpMode,
+      recipient: data?.recipient || auth.currentUser.email || undefined,
+    };
   };
 
   const clearRestriction = useCallback(() => {
@@ -741,6 +913,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const logout = async () => {
     logoutAdminPanel();
     setRestrictedAccountNotice(null);
+    setEmailVerificationDelivery(null);
+    setUserSyncDiagnostics(null);
+    setVerificationSyncError(null);
     const activeSessionId = getCurrentDeviceSessionId();
     if (auth.currentUser && activeSessionId) {
       try {
@@ -763,13 +938,41 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setPrivateInfo(null);
   };
 
-  const refreshAccount = async (opts?: { keepInDashboard?: boolean }) => {
+  const refreshAccount = async (opts?: { keepInDashboard?: boolean }): Promise<RefreshAccountResult | void> => {
+    let emailVerified = false;
+    let smtpEmailVerified = false;
+    let syncError: string | undefined;
+
     if (auth.currentUser) {
-      await auth.currentUser.reload();
-      await loadAccountData(auth.currentUser, opts);
+      try {
+        await auth.currentUser.reload();
+        // Force refresh ID token so request.auth.token.email_verified in Firestore rules updates immediately
+        await auth.currentUser.getIdToken(true);
+        emailVerified = Boolean(auth.currentUser.emailVerified);
+        await loadAccountData(auth.currentUser, opts);
+        const latestProf = await getUserProfileDoc(auth.currentUser.uid).catch(() => null);
+        smtpEmailVerified = Boolean(emailVerified || latestProf?.smtpEmailVerified);
+        if (!smtpEmailVerified) {
+          const freshToken = await auth.currentUser.getIdToken().catch(() => '');
+          if (freshToken) {
+            const stRes = await fetch('/api/registration/activation-status', {
+              headers: { Authorization: `Bearer ${freshToken}` },
+            }).catch(() => null);
+            if (stRes && stRes.ok) {
+              const stJson = await stRes.json().catch(() => null);
+              smtpEmailVerified = Boolean(stJson?.smtpEmailVerified || stJson?.firebaseEmailVerified);
+            }
+          }
+        }
+      } catch (err: any) {
+        const msg = err?.message || 'Gagal menyinkronkan ulang status verifikasi akun.';
+        syncError = msg;
+        setVerificationSyncError(msg);
+      }
     }
-    const settings = await getPlatformSettings({ force: true });
+    const settings = await getPlatformSettings({ force: true }).catch(() => platformSettings);
     setPlatformSettings(settings);
+    return { emailVerified, smtpEmailVerified, syncError };
   };
 
   const cancelPendingAccountDeletion = async () => {
@@ -815,6 +1018,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         maintenanceKickNotice,
         clearMaintenanceKickNotice,
         firestoreQuotaExceeded,
+        emailVerificationDelivery,
+        userSyncDiagnostics,
+        verificationSyncError,
         loading,
         signInWithGoogle,
         loginWithEmail,

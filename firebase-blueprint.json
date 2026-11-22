@@ -47,6 +47,9 @@
         "identityVerificationId": { "type": "string", "maxLength": 128 },
         "identityReviewedByType": { "type": "string", "enum": ["system", "admin", ""] },
         "identityRejectionReason": { "type": "string", "maxLength": 500 },
+        "emailVerified": { "type": "boolean" },
+        "smtpEmailVerified": { "type": "boolean" },
+        "emailVerifiedAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
