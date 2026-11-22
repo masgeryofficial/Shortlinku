@@ -24,6 +24,7 @@ import {
   CountryCpmRate,
   DeletionStatus,
   DirectLink,
+  GlobalWebsiteThemeState,
   HelpArticle,
   IdentityVerification,
   LinkClick,
@@ -31,10 +32,12 @@ import {
   PlatformSettings,
   ShortLink,
   SupportTicket,
+  ThemeDesignTokens,
   TopupMethod,
   UserPrivate,
   UserProfile,
   Website,
+  WebsiteTheme,
   Withdrawal,
 } from '../types';
 import {
@@ -44,6 +47,11 @@ import {
   generateId,
   generateShortCode,
 } from './defaults';
+import {
+  DEFAULT_THEME_ID,
+  normalizeWebsiteThemesCatalog,
+  resolveWebsiteThemeId,
+} from './themePresets';
 import { SEEDED_ARTICLES } from './articleSeeds';
 import { SEEDED_HELP_ARTICLES } from './helpCenterSeeds';
 import { auth, db, handleFirestoreError, isFirestoreQuotaError, OperationType } from './firebase';
@@ -2621,3 +2629,219 @@ export async function triggerUserSyncFromAuth() {
     // ignore
   }
 }
+
+export async function getAdminAuthHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  try {
+    const token = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '';
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+  } catch {
+    // ignore token error
+  }
+  try {
+    const rawSession =
+      sessionStorage.getItem('shortlinku_admin_session') ||
+      localStorage.getItem('shortlinku_admin_session');
+    if (rawSession) {
+      const parsed = JSON.parse(rawSession);
+      if (parsed?.token) {
+        headers['x-admin-token'] = String(parsed.token);
+      }
+    }
+  } catch {
+    // ignore storage error
+  }
+  return headers;
+}
+
+export function normalizeGlobalWebsiteThemeStatePayload(raw: any): GlobalWebsiteThemeState {
+  const catalog = normalizeWebsiteThemesCatalog(raw?.themes);
+  const defaultId = resolveWebsiteThemeId(raw?.defaultThemeId || DEFAULT_THEME_ID);
+  const resolvedDefaultId = catalog.some((t) => t.id === defaultId) ? defaultId : DEFAULT_THEME_ID;
+  const candidateActive = resolveWebsiteThemeId(raw?.activeThemeId || resolvedDefaultId);
+  const matchedActive = catalog.find((t) => t.id === candidateActive);
+  const activeThemeId = matchedActive && matchedActive.enabled !== false ? matchedActive.id : resolvedDefaultId;
+  return {
+    activeThemeId,
+    defaultThemeId: resolvedDefaultId,
+    customOverrides: raw?.customOverrides && typeof raw.customOverrides === 'object' ? raw.customOverrides : {},
+    themes: catalog.map((t) => ({ ...t, isDefault: t.id === resolvedDefaultId })),
+    updatedBy: String(raw?.updatedBy || ''),
+    updatedAt: String(raw?.updatedAt || new Date().toISOString()),
+  };
+}
+
+export async function fetchGlobalWebsiteThemeState(opts?: {
+  adminView?: boolean;
+}): Promise<GlobalWebsiteThemeState> {
+  try {
+    if (opts?.adminView) {
+      const headers = await getAdminAuthHeaders();
+      const resp = await fetch('/api/admin/themes', { headers });
+      if (resp.ok) {
+        const json = await resp.json();
+        return normalizeGlobalWebsiteThemeStatePayload(json);
+      }
+    }
+    const resp = await fetch('/api/public/theme');
+    if (resp.ok) {
+      const json = await resp.json();
+      return normalizeGlobalWebsiteThemeStatePayload(json);
+    }
+  } catch {
+    // fallback to Firestore directly if server fetch temporarily fails
+  }
+  try {
+    if (!firestoreQuotaDegraded) {
+      const [cfgSnap, themesSnap] = await Promise.all([
+        getDoc(doc(db, 'website_theme_config', 'global')),
+        getDocs(collection(db, 'website_themes')),
+      ]);
+      const cfg = cfgSnap.exists() ? (cfgSnap.data() as any) : null;
+      const themes = themesSnap.docs.map((d) => d.data() as WebsiteTheme);
+      return normalizeGlobalWebsiteThemeStatePayload({
+        ...(cfg || {}),
+        themes,
+      });
+    }
+  } catch {
+    // ignore
+  }
+  return normalizeGlobalWebsiteThemeStatePayload({});
+}
+
+export async function uploadWebsiteThemeThumbnailApi(
+  imageData: string
+): Promise<{ thumbnailUrl: string; thumbnailDataUrl?: string }> {
+  const headers = await getAdminAuthHeaders();
+  const resp = await fetch('/api/admin/themes/thumbnail', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ imageData }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.error || 'Gagal mengunggah thumbnail tema.');
+  }
+  return {
+    thumbnailUrl: String(data.thumbnailUrl || ''),
+    thumbnailDataUrl: data.thumbnailDataUrl ? String(data.thumbnailDataUrl) : undefined,
+  };
+}
+
+export async function applyGlobalWebsiteThemeApi(
+  themeId: string,
+  opts?: { preserveOverrides?: boolean }
+): Promise<GlobalWebsiteThemeState> {
+  const headers = await getAdminAuthHeaders();
+  const resp = await fetch(`/api/admin/themes/${encodeURIComponent(themeId)}/apply`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ preserveOverrides: Boolean(opts?.preserveOverrides) }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.error || 'Gagal menerapkan model tema.');
+  }
+  return normalizeGlobalWebsiteThemeStatePayload(data.state);
+}
+
+export async function saveCustomThemeOverridesApi(
+  action: 'save' | 'reset_overrides' | 'restore_default',
+  overrides?: Partial<ThemeDesignTokens>
+): Promise<GlobalWebsiteThemeState> {
+  const headers = await getAdminAuthHeaders();
+  const resp = await fetch('/api/admin/themes/active/customize', {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({ action, overrides }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.error || 'Gagal menyimpan pengaturan tema.');
+  }
+  return normalizeGlobalWebsiteThemeStatePayload(data.state);
+}
+
+export async function createWebsiteThemeApi(payload: {
+  name: string;
+  description?: string;
+  category?: WebsiteTheme['category'];
+  thumbnailUrl?: string;
+  thumbnailDataUrl?: string;
+  tokens?: Partial<ThemeDesignTokens>;
+  duplicateFromId?: string;
+  enabled?: boolean;
+}): Promise<{ theme: WebsiteTheme; state: GlobalWebsiteThemeState }> {
+  const headers = await getAdminAuthHeaders();
+  const resp = await fetch('/api/admin/themes', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.error || 'Gagal membuat tema baru.');
+  }
+  const state = normalizeGlobalWebsiteThemeStatePayload(data.state);
+  const found = state.themes.find((t) => t.id === data.theme?.id) || (data.theme as WebsiteTheme);
+  return { theme: found, state };
+}
+
+export async function updateWebsiteThemeApi(
+  themeId: string,
+  patch: Partial<{
+    name: string;
+    description: string;
+    category: WebsiteTheme['category'];
+    thumbnailUrl: string;
+    thumbnailDataUrl: string;
+    enabled: boolean;
+    tokens: ThemeDesignTokens;
+  }>
+): Promise<{ theme: WebsiteTheme; state: GlobalWebsiteThemeState }> {
+  const headers = await getAdminAuthHeaders();
+  const resp = await fetch(`/api/admin/themes/${encodeURIComponent(themeId)}`, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify(patch),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.error || 'Gagal memperbarui tema.');
+  }
+  const state = normalizeGlobalWebsiteThemeStatePayload(data.state);
+  const found = state.themes.find((t) => t.id === data.theme?.id) || (data.theme as WebsiteTheme);
+  return { theme: found, state };
+}
+
+export async function setDefaultWebsiteThemeApi(
+  themeId: string
+): Promise<GlobalWebsiteThemeState> {
+  const headers = await getAdminAuthHeaders();
+  const resp = await fetch(`/api/admin/themes/${encodeURIComponent(themeId)}/set-default`, {
+    method: 'POST',
+    headers,
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.error || 'Gagal mengatur tema default.');
+  }
+  return normalizeGlobalWebsiteThemeStatePayload(data.state);
+}
+
+export async function deleteWebsiteThemeApi(
+  themeId: string
+): Promise<GlobalWebsiteThemeState> {
+  const headers = await getAdminAuthHeaders();
+  const resp = await fetch(`/api/admin/themes/${encodeURIComponent(themeId)}`, {
+    method: 'DELETE',
+    headers,
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.error || 'Gagal menghapus tema.');
+  }
+  return normalizeGlobalWebsiteThemeStatePayload(data.state);
+}
+

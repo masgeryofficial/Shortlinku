@@ -558,7 +558,7 @@
         "maintenanceDurationMinutes": { "type": "number" },
         "maintenanceStartedAt": { "type": "string", "maxLength": 64 },
         "maintenanceEndsAt": { "type": "string", "maxLength": 64 },
-        "themePreset": { "type": "string", "enum": ["classic_cobalt", "midnight_obsidian", "emerald_fintech", "editorial_warm"] },
+        "themePreset": { "type": "string", "maxLength": 128 },
         "themeFrontHtml": { "type": "string", "maxLength": 20000 },
         "themeFooterHtml": { "type": "string", "maxLength": 20000 },
         "faviconUrl": { "type": "string", "maxLength": 200000 },
@@ -768,6 +768,39 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["advertiserId", "displayName", "username", "country", "identityVerified", "updatedAt"]
+    },
+    "WebsiteTheme": {
+      "title": "WebsiteTheme",
+      "description": "Website theme model definition stored globally for Theme Editor",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 500 },
+        "category": { "type": "string", "enum": ["Minimalist", "Dark Mode", "Corporate", "Futuristic", "Creative", "Luxury", "Custom"] },
+        "thumbnailUrl": { "type": "string", "maxLength": 350000 },
+        "enabled": { "type": "boolean" },
+        "isBuiltIn": { "type": "boolean" },
+        "isDefault": { "type": "boolean" },
+        "tokens": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "description", "category", "enabled", "isBuiltIn", "isDefault", "tokens", "createdAt", "updatedAt"]
+    },
+    "WebsiteThemeConfig": {
+      "title": "WebsiteThemeConfig",
+      "description": "Global active website theme ID, default theme ID, and admin custom token overrides",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 64 },
+        "activeThemeId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "defaultThemeId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "customOverrides": { "type": "object" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "activeThemeId", "defaultThemeId", "updatedAt"]
     }
   },
   "firestore": {
@@ -894,6 +927,14 @@
     "/public_advertisers/{advertiserId}": {
       "schema": { "$ref": "#/entities/PublicAdvertiser" },
       "description": "Non-PII advertiser transparency disclosure projection for Why This Ad and Ad Blocked views"
+    },
+    "/website_themes/{themeId}": {
+      "schema": { "$ref": "#/entities/WebsiteTheme" },
+      "description": "Global website theme definitions managed by Admins in Theme Editor"
+    },
+    "/website_theme_config/{configId}": {
+      "schema": { "$ref": "#/entities/WebsiteThemeConfig" },
+      "description": "Global active website theme pointer and custom design token overrides"
     }
   }
 }

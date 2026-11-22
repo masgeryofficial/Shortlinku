@@ -20,11 +20,23 @@
     <meta name="twitter:description" content="Shorten Links, Monetize Traffic, Earn Money. Platform monetisasi tautan dan jaringan periklanan profesional." />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Manrope:wght@500;600;700;800&family=Outfit:wght@500;600;700;800&family=Playfair+Display:ital,wght@0,600;0,700;0,800;1,600&family=Plus+Jakarta+Sans:wght@500;600;700;800&family=Public+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
     <script>
       (function () {
         try {
-          if (localStorage.getItem('shortlinku_theme') === 'dark') {
+          var savedMode = localStorage.getItem('shortlinku_theme');
+          var activeSnapshot = localStorage.getItem('shortlinku_active_theme_v1');
+          var mode = savedMode;
+          if (activeSnapshot) {
+            var parsed = JSON.parse(activeSnapshot);
+            if (parsed && parsed.tokens && parsed.tokens.colorMode) {
+              mode = savedMode || parsed.tokens.colorMode;
+            }
+            if (parsed && parsed.id) {
+              document.documentElement.setAttribute('data-website-theme', String(parsed.id));
+            }
+          }
+          if (mode === 'dark') {
             document.documentElement.classList.add('dark');
             document.documentElement.style.colorScheme = 'dark';
           }

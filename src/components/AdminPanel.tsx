@@ -770,8 +770,8 @@ export function AdminPanel({
 
   if (forceLoginView || !isAdmin) {
     return (
-      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col">
-        <header className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-6 py-4">
+      <div className="sl-app-shell min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col">
+        <header className="sl-navbar bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-6 py-4">
           <div className="max-w-5xl mx-auto flex items-center justify-between">
             <BrandMark onClick={() => onNavigate('landing')} />
             <div className="flex items-center gap-3">
@@ -1240,9 +1240,9 @@ export function AdminPanel({
   const totalAlertCount = pendingWithdrawals + pendingKycCount + pendingCampaignsCount;
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] dark:bg-slate-950 text-[#0F172A] dark:text-slate-100 flex transition-colors">
-      {/* Admin Dark Navy Sidebar (#0F172A) */}
-      <aside className="hidden lg:flex lg:flex-col w-64 bg-[#0F172A] text-slate-300 border-r border-slate-800/80 shrink-0">
+    <div className="sl-app-shell min-h-screen bg-[#F8FAFC] dark:bg-slate-950 text-[#0F172A] dark:text-slate-100 flex transition-colors">
+      {/* Admin Theme-Aware Sidebar */}
+      <aside className="sl-sidebar hidden lg:flex lg:flex-col w-64 bg-[#0F172A] text-slate-300 border-r border-slate-800/80 shrink-0">
         <div className="px-5 py-4 border-b border-slate-800/90 flex items-center justify-between">
           <BrandMark inverted onClick={() => onNavigate('landing')} />
           <span className="text-[10px] font-mono font-bold uppercase tracking-wider px-2 py-0.5 rounded-md bg-blue-600/20 text-blue-300 border border-blue-500/30">
@@ -1378,7 +1378,7 @@ export function AdminPanel({
       {mobileMenu && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div className="fixed inset-0 bg-[#0F172A]/70 backdrop-blur-xs" onClick={() => setMobileMenu(false)} />
-          <aside className="relative w-72 max-w-[82vw] bg-[#0F172A] text-slate-200 h-full flex flex-col border-r border-slate-800 z-10">
+          <aside className="sl-sidebar relative w-72 max-w-[82vw] bg-[#0F172A] text-slate-200 h-full flex flex-col border-r border-slate-800 z-10">
             <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
               <BrandMark inverted />
               <button type="button" onClick={() => setMobileMenu(false)} className="text-slate-400 hover:text-white p-1">
@@ -1508,7 +1508,7 @@ export function AdminPanel({
 
       <div className="flex-1 flex flex-col min-w-0">
         {/* Modern Admin Topbar with Search, Notifications Bell & Profile Dropdown */}
-        <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-[#E2E8F0] dark:border-slate-800 px-4 sm:px-8 py-3 flex items-center justify-between gap-3">
+        <header className="sl-navbar sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-[#E2E8F0] dark:border-slate-800 px-4 sm:px-8 py-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -1520,10 +1520,16 @@ export function AdminPanel({
             </button>
             <div className="min-w-0">
               <p className="text-xs font-medium text-[#64748B] dark:text-slate-400 truncate">
-                Master Admin /{' '}
-                <span className="text-[#0F172A] dark:text-white font-bold">
-                  {ADMIN_MENU.find((m) => m.id === tab)?.label}
-                </span>
+                Admin Panel /{' '}
+                {tab === 'theme_editor' ? (
+                  <>
+                    Theme Editor / <span className="text-[#0F172A] dark:text-white font-bold">Model Theme Website</span>
+                  </>
+                ) : (
+                  <span className="text-[#0F172A] dark:text-white font-bold">
+                    {ADMIN_MENU.find((m) => m.id === tab)?.label}
+                  </span>
+                )}
               </p>
             </div>
           </div>

@@ -45,8 +45,8 @@ export function MaintenanceScreen({
   const timeLeft = formatDurationLeft(msLeft);
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
-      <header className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-6 py-4">
+    <div className="sl-app-shell min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
+      <header className="sl-navbar bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-6 py-4">
         <div className="max-w-4xl mx-auto flex items-center justify-between gap-4">
           <BrandMark />
           <div className="flex items-center gap-2.5">

@@ -261,9 +261,9 @@ export function LandingPage({ onNavigate, onNotify }: LandingPageProps) {
   ];
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] dark:bg-slate-950 text-[#0F172A] dark:text-slate-100 pb-[calc(5.25rem+env(safe-area-inset-bottom,0px))] md:pb-0">
-      {/* Sticky Modern White SaaS Header */}
-      <header className="sticky top-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-[#E2E8F0] dark:border-slate-800 shadow-[0_2px_16px_rgba(15,23,42,0.03)]">
+    <div className="sl-app-shell min-h-screen bg-[#F8FAFC] dark:bg-slate-950 text-[#0F172A] dark:text-slate-100 pb-[calc(5.25rem+env(safe-area-inset-bottom,0px))] md:pb-0">
+      {/* Sticky Modern SaaS Header */}
+      <header className="sl-navbar sticky top-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-[#E2E8F0] dark:border-slate-800 shadow-[0_2px_16px_rgba(15,23,42,0.03)]">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
           <BrandMark
             onClick={() => {
@@ -452,7 +452,7 @@ export function LandingPage({ onNavigate, onNotify }: LandingPageProps) {
       {/* Hero Section (Soft SaaS Gradient Ambient Background) */}
       <section
         id="shortener"
-        className="relative overflow-hidden bg-gradient-to-br from-white via-[#F8FAFC] to-blue-50/70 dark:from-slate-950 dark:via-slate-900 dark:to-blue-950/25 border-b border-[#E2E8F0] dark:border-slate-800"
+        className="sl-hero relative overflow-hidden bg-gradient-to-br from-white via-[#F8FAFC] to-blue-50/70 dark:from-slate-950 dark:via-slate-900 dark:to-blue-950/25 border-b border-[#E2E8F0] dark:border-slate-800"
       >
         <div
           aria-hidden="true"

@@ -645,6 +645,63 @@ service cloud.firestore {
         && data.updatedAt is string && data.updatedAt.size() <= 64;
     }
 
+    function isValidWebsiteThemeTokens(tokens) {
+      return tokens is map
+        && tokens.keys().hasAll(['primaryColor', 'secondaryColor', 'accentColor', 'backgroundColor', 'surfaceColor', 'surfaceMutedColor', 'textColor', 'textMutedColor', 'borderColor', 'sidebarBg', 'sidebarText', 'navbarBg', 'navbarText', 'heroBg', 'footerBg', 'footerText', 'fontFamily', 'displayFontFamily', 'radiusScale', 'shadowScale', 'sidebarStyle', 'navbarStyle', 'layoutStyle', 'colorMode'])
+        && tokens.keys().hasOnly(['primaryColor', 'secondaryColor', 'accentColor', 'backgroundColor', 'surfaceColor', 'surfaceMutedColor', 'textColor', 'textMutedColor', 'borderColor', 'sidebarBg', 'sidebarText', 'navbarBg', 'navbarText', 'heroBg', 'footerBg', 'footerText', 'fontFamily', 'displayFontFamily', 'radiusScale', 'shadowScale', 'sidebarStyle', 'navbarStyle', 'layoutStyle', 'colorMode'])
+        && tokens.primaryColor is string && tokens.primaryColor.size() >= 3 && tokens.primaryColor.size() <= 32
+        && tokens.secondaryColor is string && tokens.secondaryColor.size() >= 3 && tokens.secondaryColor.size() <= 32
+        && tokens.accentColor is string && tokens.accentColor.size() >= 3 && tokens.accentColor.size() <= 32
+        && tokens.backgroundColor is string && tokens.backgroundColor.size() >= 3 && tokens.backgroundColor.size() <= 64
+        && tokens.surfaceColor is string && tokens.surfaceColor.size() >= 3 && tokens.surfaceColor.size() <= 64
+        && tokens.surfaceMutedColor is string && tokens.surfaceMutedColor.size() >= 3 && tokens.surfaceMutedColor.size() <= 64
+        && tokens.textColor is string && tokens.textColor.size() >= 3 && tokens.textColor.size() <= 32
+        && tokens.textMutedColor is string && tokens.textMutedColor.size() >= 3 && tokens.textMutedColor.size() <= 32
+        && tokens.borderColor is string && tokens.borderColor.size() >= 3 && tokens.borderColor.size() <= 64
+        && tokens.sidebarBg is string && tokens.sidebarBg.size() >= 3 && tokens.sidebarBg.size() <= 160
+        && tokens.sidebarText is string && tokens.sidebarText.size() >= 3 && tokens.sidebarText.size() <= 32
+        && tokens.navbarBg is string && tokens.navbarBg.size() >= 3 && tokens.navbarBg.size() <= 200
+        && tokens.navbarText is string && tokens.navbarText.size() >= 3 && tokens.navbarText.size() <= 32
+        && tokens.heroBg is string && tokens.heroBg.size() >= 3 && tokens.heroBg.size() <= 200
+        && tokens.footerBg is string && tokens.footerBg.size() >= 3 && tokens.footerBg.size() <= 160
+        && tokens.footerText is string && tokens.footerText.size() >= 3 && tokens.footerText.size() <= 32
+        && tokens.fontFamily is string && tokens.fontFamily.size() >= 2 && tokens.fontFamily.size() <= 64
+        && tokens.displayFontFamily is string && tokens.displayFontFamily.size() >= 2 && tokens.displayFontFamily.size() <= 64
+        && tokens.radiusScale in ['sharp', 'rounded', 'soft', 'pill']
+        && tokens.shadowScale in ['none', 'subtle', 'elevated', 'glow']
+        && tokens.sidebarStyle in ['solid', 'translucent', 'bordered', 'dark-accent']
+        && tokens.navbarStyle in ['solid', 'glass', 'minimal', 'gradient']
+        && tokens.layoutStyle in ['minimal', 'dark-pro', 'corporate', 'galaxy-glass', 'creative-bold', 'luxury-exec']
+        && tokens.colorMode in ['light', 'dark'];
+    }
+
+    function isValidWebsiteTheme(data) {
+      return data.keys().hasAll(['id', 'name', 'description', 'category', 'enabled', 'isBuiltIn', 'isDefault', 'tokens', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'description', 'category', 'thumbnailUrl', 'enabled', 'isBuiltIn', 'isDefault', 'tokens', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 80
+        && data.description is string && data.description.size() <= 500
+        && data.category in ['Minimalist', 'Dark Mode', 'Corporate', 'Futuristic', 'Creative', 'Luxury', 'Custom']
+        && (!('thumbnailUrl' in data) || (data.thumbnailUrl is string && data.thumbnailUrl.size() <= 350000))
+        && data.enabled is bool
+        && data.isBuiltIn is bool
+        && data.isDefault is bool
+        && isValidWebsiteThemeTokens(data.tokens)
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidWebsiteThemeConfig(data) {
+      return data.keys().hasAll(['id', 'activeThemeId', 'defaultThemeId', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'activeThemeId', 'defaultThemeId', 'customOverrides', 'updatedBy', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.activeThemeId)
+        && isValidId(data.defaultThemeId)
+        && (!('customOverrides' in data) || (data.customOverrides is map && data.customOverrides.size() <= 24))
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128))
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
     match /admins/{uid} {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
       allow list: if isAdmin();
@@ -1180,6 +1237,27 @@ service cloud.firestore {
         && incoming().advertiserId == advertiserId
         && (isAdmin() || isOwner(advertiserId));
       allow delete: if isAdmin();
+    }
+
+    match /website_themes/{themeId} {
+      allow get, list: if true;
+      allow create: if isValidId(themeId) && isAdmin() && isValidWebsiteTheme(incoming())
+        && incoming().id == themeId;
+      allow update: if isValidId(themeId) && isAdmin() && isValidWebsiteTheme(incoming())
+        && incoming().id == themeId
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(themeId) && isAdmin()
+        && themeId != 'shortlinku-default'
+        && existing().isBuiltIn != true;
+    }
+
+    match /website_theme_config/{configId} {
+      allow get: if isValidId(configId);
+      allow list: if isAdmin();
+      allow create, update: if isValidId(configId) && configId == 'global' && isAdmin()
+        && isValidWebsiteThemeConfig(incoming())
+        && incoming().id == 'global';
+      allow delete: if false;
     }
   }
 }

@@ -697,7 +697,84 @@ export type ThemePresetId =
   | 'classic_cobalt'
   | 'midnight_obsidian'
   | 'emerald_fintech'
-  | 'editorial_warm';
+  | 'editorial_warm'
+  | 'shortlinku-default'
+  | 'midnight-pro'
+  | 'emerald-business'
+  | 'purple-galaxy'
+  | 'sunset-creative'
+  | 'black-gold-premium';
+
+export type ThemeRadiusScale = 'sharp' | 'rounded' | 'soft' | 'pill';
+export type ThemeShadowScale = 'none' | 'subtle' | 'elevated' | 'glow';
+export type ThemeSidebarStyle = 'solid' | 'translucent' | 'bordered' | 'dark-accent';
+export type ThemeNavbarStyle = 'solid' | 'glass' | 'minimal' | 'gradient';
+export type ThemeLayoutStyle =
+  | 'minimal'
+  | 'dark-pro'
+  | 'corporate'
+  | 'galaxy-glass'
+  | 'creative-bold'
+  | 'luxury-exec';
+
+export type WebsiteThemeCategory =
+  | 'Minimalist'
+  | 'Dark Mode'
+  | 'Corporate'
+  | 'Futuristic'
+  | 'Creative'
+  | 'Luxury'
+  | 'Custom';
+
+export interface ThemeDesignTokens {
+  primaryColor: string;
+  secondaryColor: string;
+  accentColor: string;
+  backgroundColor: string;
+  surfaceColor: string;
+  surfaceMutedColor: string;
+  textColor: string;
+  textMutedColor: string;
+  borderColor: string;
+  sidebarBg: string;
+  sidebarText: string;
+  navbarBg: string;
+  navbarText: string;
+  heroBg: string;
+  footerBg: string;
+  footerText: string;
+  fontFamily: string;
+  displayFontFamily: string;
+  radiusScale: ThemeRadiusScale;
+  shadowScale: ThemeShadowScale;
+  sidebarStyle: ThemeSidebarStyle;
+  navbarStyle: ThemeNavbarStyle;
+  layoutStyle: ThemeLayoutStyle;
+  colorMode: 'light' | 'dark';
+}
+
+export interface WebsiteTheme {
+  id: string;
+  name: string;
+  description: string;
+  category: WebsiteThemeCategory;
+  thumbnailUrl: string;
+  enabled: boolean;
+  isBuiltIn: boolean;
+  isDefault: boolean;
+  tokens: ThemeDesignTokens;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GlobalWebsiteThemeState {
+  activeThemeId: string;
+  defaultThemeId: string;
+  customOverrides?: Partial<ThemeDesignTokens> | null;
+  themes: WebsiteTheme[];
+  updatedBy?: string;
+  updatedAt: string;
+}
 
 export type ArticleCategory = 'Berita' | 'Sport' | 'Aneka Masak' | 'Aneka Belanja';
 

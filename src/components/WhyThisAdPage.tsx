@@ -148,7 +148,7 @@ export const WhyThisAdPage: React.FC<WhyThisAdPageProps> = ({ onNavigateBack }) 
     : [];
 
   return (
-    <div className="min-h-screen bg-[#F7F9FE] dark:bg-slate-950 text-slate-900 dark:text-slate-100 py-8 px-4 sm:px-6">
+    <div className="sl-app-shell min-h-screen bg-[#F7F9FE] dark:bg-slate-950 text-slate-900 dark:text-slate-100 py-8 px-4 sm:px-6">
       <div className="max-w-3xl mx-auto space-y-6">
         {/* Top Navigation Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3">

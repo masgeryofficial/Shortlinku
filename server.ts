@@ -26,6 +26,17 @@ import {
   buildSuperAdmin20Campaigns,
   SUPER_ADMIN_DEFAULT_UID,
 } from './src/lib/superAdminCampaignSeeds.ts';
+import {
+  BUILT_IN_THEME_DEFINITIONS,
+  createDefaultThemeState,
+  DEFAULT_THEME_ID,
+  resolveServerThemeId,
+  sanitizePartialThemeOverrides,
+  sanitizeThemeCategory,
+  sanitizeThemeTokens,
+  type ServerThemeState,
+  type ServerWebsiteTheme,
+} from './server/themeDefaults.ts';
 
 dotenv.config();
 
@@ -41,6 +52,8 @@ const CREATIVE_UPLOAD_DIR = path.resolve(__dirname, 'uploads', 'creatives');
 fs.mkdirSync(CREATIVE_UPLOAD_DIR, { recursive: true });
 const KYC_UPLOAD_DIR = path.resolve(__dirname, 'uploads', 'kyc');
 fs.mkdirSync(KYC_UPLOAD_DIR, { recursive: true });
+const THEME_UPLOAD_DIR = path.resolve(__dirname, 'uploads', 'themes');
+fs.mkdirSync(THEME_UPLOAD_DIR, { recursive: true });
 const MAX_AVATAR_BYTES = 130 * 1024 * 1024; // Mendukung upload foto profil hingga 100 MB+ (batas aman 130 MB)
 const MAX_CREATIVE_BYTES = 80 * 1024 * 1024; // Mendukung upload kreatif video & gambar iklan hingga 80 MB
 
@@ -283,6 +296,7 @@ interface PlatformMirrorStore {
   publicAdvertisers?: Record<string, Record<string, any>>;
   advertiserWebhooks?: Record<string, Record<string, any>>;
   monetizedAdEvents?: any[];
+  themeState?: ServerThemeState;
 }
 
 interface AdConversionPixelConfig {
@@ -378,6 +392,7 @@ const emptyStore = (): PlatformMirrorStore => ({
   publicAdvertisers: {},
   advertiserWebhooks: {},
   monetizedAdEvents: [],
+  themeState: createDefaultThemeState(),
 });
 
 function loadPlatformStore(): PlatformMirrorStore {
@@ -417,6 +432,7 @@ function loadPlatformStore(): PlatformMirrorStore {
         publicAdvertisers: parsed?.publicAdvertisers || {},
         advertiserWebhooks: parsed?.advertiserWebhooks || {},
         monetizedAdEvents: Array.isArray(parsed?.monetizedAdEvents) ? parsed.monetizedAdEvents : [],
+        themeState: createDefaultThemeState(parsed?.themeState),
       };
     }
   } catch {
@@ -1669,6 +1685,7 @@ const RESERVED_PREFIXES = new Set([
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
+  let realtimeBroadcaster: ((target: 'all' | 'admin' | `user:${string}`, type: string, data: any) => void) | null = null;
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
   app.use(['/api/ad-unit', '/api/sdk'], express.text({ type: 'text/plain', limit: '256kb' }));
@@ -1719,6 +1736,39 @@ async function startServer() {
     }
     res.setHeader('Content-Type', AVATAR_MIME_MAP[ext] || 'image/jpeg');
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    return res.sendFile(filePath);
+  });
+
+  app.get('/api/themes/thumbnails/:filename', (req: Request, res: Response) => {
+    const filename = String(req.params.filename || '');
+    if (!/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp)$/i.test(filename)) {
+      return res.status(400).json({ error: 'Nama file thumbnail tema tidak valid.' });
+    }
+    const filePath = path.join(THEME_UPLOAD_DIR, filename);
+    const ext = path.extname(filename).slice(1).toLowerCase();
+    if (!fs.existsSync(filePath)) {
+      const themes = Object.values(platformStore.themeState?.themes || {});
+      const matched = themes.find(
+        (t) => t?.thumbnailUrl?.endsWith(`/${filename}`) && typeof t?.thumbnailDataUrl === 'string' && t.thumbnailDataUrl.startsWith('data:image/')
+      );
+      if (matched?.thumbnailDataUrl) {
+        const m = matched.thumbnailDataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/i);
+        if (m) {
+          const buf = Buffer.from(m[2], 'base64');
+          try {
+            fs.writeFileSync(filePath, buf);
+          } catch {
+            // ignore restore write failure
+          }
+          res.setHeader('Content-Type', m[1]);
+          res.setHeader('Cache-Control', 'public, max-age=86400');
+          return res.send(buf);
+        }
+      }
+      return res.status(404).json({ error: 'Thumbnail tema tidak ditemukan.' });
+    }
+    res.setHeader('Content-Type', ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
     return res.sendFile(filePath);
   });
 
@@ -7999,8 +8049,500 @@ Tugas evaluasi:
     );
   });
 
+  // 7e. Global Website Theme Editor (Model Theme Website, Live Customizations, Firestore & Realtime Sync)
+  const sanitizePublicTheme = (theme: ServerWebsiteTheme): ServerWebsiteTheme => {
+    let resolvedThumb = theme.thumbnailUrl || '';
+    if (resolvedThumb.startsWith('/api/themes/thumbnails/')) {
+      const fn = resolvedThumb.slice('/api/themes/thumbnails/'.length).split('?')[0];
+      if (fn && !fs.existsSync(path.join(THEME_UPLOAD_DIR, fn)) && theme.thumbnailDataUrl) {
+        resolvedThumb = theme.thumbnailDataUrl;
+      }
+    } else if (!resolvedThumb && theme.thumbnailDataUrl) {
+      resolvedThumb = theme.thumbnailDataUrl;
+    }
+    const { thumbnailDataUrl: _omit, ...rest } = theme;
+    return {
+      ...rest,
+      thumbnailUrl: resolvedThumb,
+    };
+  };
+
+  const ensureThemeState = (): ServerThemeState => {
+    if (!platformStore.themeState) {
+      platformStore.themeState = createDefaultThemeState();
+    }
+    return platformStore.themeState;
+  };
+
+  const buildThemeResponsePayload = (state: ServerThemeState, includeDisabled = false) => {
+    const allThemes = Object.values(state.themes || {}).map(sanitizePublicTheme);
+    const ordered = allThemes.sort((a, b) => {
+      if (a.id === DEFAULT_THEME_ID) return -1;
+      if (b.id === DEFAULT_THEME_ID) return 1;
+      if (a.isBuiltIn !== b.isBuiltIn) return a.isBuiltIn ? -1 : 1;
+      return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
+    });
+    return {
+      activeThemeId: state.activeThemeId,
+      defaultThemeId: state.defaultThemeId,
+      customOverrides: state.customOverrides || {},
+      themes: includeDisabled ? ordered : ordered.filter((t) => t.enabled !== false || t.id === state.activeThemeId),
+      updatedBy: state.updatedBy || '',
+      updatedAt: state.updatedAt,
+    };
+  };
+
+  const syncThemeStateToFirestore = async (
+    state: ServerThemeState,
+    bearerToken?: string,
+    changedThemes?: ServerWebsiteTheme[]
+  ) => {
+    if (!bearerToken) return;
+    try {
+      const listToWrite =
+        changedThemes && changedThemes.length > 0
+          ? changedThemes
+          : Object.values(state.themes || {});
+      for (const themeItem of listToWrite) {
+        const cleanDoc = {
+          id: themeItem.id,
+          name: themeItem.name,
+          description: themeItem.description,
+          category: themeItem.category,
+          thumbnailUrl: String(themeItem.thumbnailUrl || '').slice(0, 350000),
+          enabled: Boolean(themeItem.enabled),
+          isBuiltIn: Boolean(themeItem.isBuiltIn),
+          isDefault: Boolean(themeItem.isDefault),
+          tokens: themeItem.tokens,
+          createdAt: themeItem.createdAt,
+          updatedAt: themeItem.updatedAt,
+        };
+        await fsUpdateDoc('website_themes', themeItem.id, cleanDoc, bearerToken).catch(() => false);
+      }
+      await fsUpdateDoc(
+        'website_theme_config',
+        'global',
+        {
+          id: 'global',
+          activeThemeId: state.activeThemeId,
+          defaultThemeId: state.defaultThemeId,
+          customOverrides: state.customOverrides || {},
+          updatedBy: state.updatedBy || 'admin',
+          updatedAt: state.updatedAt,
+        },
+        bearerToken
+      ).catch(() => false);
+    } catch {
+      // ignore non-fatal mirror write failures
+    }
+  };
+
+  const broadcastThemeUpdate = (state: ServerThemeState) => {
+    try {
+      realtimeBroadcaster?.('all', 'theme:updated', buildThemeResponsePayload(state, false));
+    } catch {
+      // ignore ws broadcast failures
+    }
+  };
+
+  app.get('/api/public/theme', async (_req: Request, res: Response) => {
+    const state = ensureThemeState();
+    try {
+      const [fsConfig, fsThemes] = await Promise.all([
+        fsGetDoc('website_theme_config', 'global').catch(() => null),
+        fsListCollection('website_themes', 50).catch(() => []),
+      ]);
+      const fsTime = String(fsConfig?.updatedAt || '');
+      const localTime = String(state.updatedAt || '');
+      if (fsConfig && fsTime > localTime) {
+        const mergedMap: Record<string, ServerWebsiteTheme> = { ...state.themes };
+        for (const t of fsThemes) {
+          if (t?.id && /^[a-zA-Z0-9_-]{1,128}$/.test(String(t.id))) {
+            mergedMap[String(t.id)] = {
+              ...(mergedMap[String(t.id)] || {}),
+              ...(t as any),
+            };
+          }
+        }
+        platformStore.themeState = createDefaultThemeState({
+          ...state,
+          activeThemeId: resolveServerThemeId(fsConfig.activeThemeId || state.activeThemeId),
+          defaultThemeId: resolveServerThemeId(fsConfig.defaultThemeId || state.defaultThemeId),
+          customOverrides: sanitizePartialThemeOverrides(fsConfig.customOverrides),
+          themes: mergedMap,
+          updatedBy: fsConfig.updatedBy || state.updatedBy,
+          updatedAt: fsTime,
+        });
+        scheduleSaveStore();
+      }
+    } catch {
+      // fallback seamlessly to persistent platformStore.themeState
+    }
+    return res.json(buildThemeResponsePayload(ensureThemeState(), false));
+  });
+
+  app.get('/api/admin/themes', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      return res.status(403).json({ error: 'Akses ditolak. Hanya Admin yang dapat mengelola Model Theme Website.' });
+    }
+    const state = ensureThemeState();
+    return res.json(buildThemeResponsePayload(state, true));
+  });
+
+  app.post('/api/admin/themes/thumbnail', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      return res.status(403).json({ error: 'Akses ditolak.' });
+    }
+    const rawData = String((req.body || {}).imageData || '').trim();
+    const parsed = parseBase64Image(rawData);
+    if (!parsed) {
+      return res.status(400).json({ error: 'Format gambar tidak valid. Gunakan JPEG, PNG, atau WebP.' });
+    }
+    const buf = Buffer.from(parsed.data, 'base64');
+    if (buf.length > 1.5 * 1024 * 1024) {
+      return res.status(413).json({ error: 'Ukuran thumbnail terlalu besar. Maksimal 1.5 MB.' });
+    }
+    const filename = `theme_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${parsed.ext}`;
+    const filePath = path.join(THEME_UPLOAD_DIR, filename);
+    fs.writeFileSync(filePath, buf);
+    const thumbnailUrl = `/api/themes/thumbnails/${filename}`;
+    return res.json({
+      ok: true,
+      thumbnailUrl,
+      thumbnailDataUrl: rawData.length <= 320000 ? rawData : '',
+    });
+  });
+
+  app.post('/api/admin/themes', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      return res.status(403).json({ error: 'Akses ditolak.' });
+    }
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const state = ensureThemeState();
+    const body = req.body || {};
+    const now = new Date().toISOString();
+
+    const duplicateFromId = body.duplicateFromId ? resolveServerThemeId(body.duplicateFromId) : '';
+    const sourceTheme = duplicateFromId ? state.themes[duplicateFromId] : null;
+    if (duplicateFromId && !sourceTheme) {
+      return res.status(404).json({ error: 'Tema sumber untuk digandakan tidak ditemukan.' });
+    }
+
+    const baseName = String(
+      body.name || (sourceTheme ? `${sourceTheme.name} (Salinan)` : 'Tema Kustom Baru')
+    )
+      .trim()
+      .slice(0, 80);
+    if (baseName.length < 2) {
+      return res.status(400).json({ error: 'Nama tema minimal 2 karakter.' });
+    }
+
+    const rawSlug = String(body.id || baseName)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    let nextId = rawSlug || `theme-${Date.now().toString(36)}`;
+    if (state.themes[nextId]) {
+      nextId = `${nextId}-${crypto.randomBytes(2).toString('hex')}`;
+    }
+
+    const fallbackTokens = sourceTheme?.tokens || BUILT_IN_THEME_DEFINITIONS[0].tokens;
+    const newTheme: ServerWebsiteTheme = {
+      id: nextId,
+      name: baseName,
+      description: String(
+        body.description !== undefined
+          ? body.description
+          : sourceTheme?.description || 'Model tema kustom Shortlinku.'
+      ).slice(0, 500),
+      category: sanitizeThemeCategory(body.category || sourceTheme?.category || 'Custom'),
+      thumbnailUrl: String(
+        body.thumbnailUrl !== undefined ? body.thumbnailUrl : sourceTheme?.thumbnailUrl || ''
+      ).slice(0, 350000),
+      ...(body.thumbnailDataUrl
+        ? { thumbnailDataUrl: String(body.thumbnailDataUrl).slice(0, 320000) }
+        : sourceTheme?.thumbnailDataUrl
+        ? { thumbnailDataUrl: sourceTheme.thumbnailDataUrl }
+        : {}),
+      enabled: body.enabled !== false,
+      isBuiltIn: false,
+      isDefault: false,
+      tokens: sanitizeThemeTokens(body.tokens, fallbackTokens),
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    state.themes[nextId] = newTheme;
+    state.updatedBy = actor.username || actor.uid;
+    state.updatedAt = now;
+    saveStoreNow();
+    await syncThemeStateToFirestore(state, idToken, [newTheme]);
+    broadcastThemeUpdate(state);
+
+    return res.json({
+      ok: true,
+      theme: sanitizePublicTheme(newTheme),
+      state: buildThemeResponsePayload(state, true),
+    });
+  });
+
+  app.put('/api/admin/themes/active/customize', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      return res.status(403).json({ error: 'Akses ditolak.' });
+    }
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const state = ensureThemeState();
+    const body = req.body || {};
+    const action = String(body.action || 'save');
+    const now = new Date().toISOString();
+
+    if (action === 'restore_default') {
+      const defTheme = state.themes[DEFAULT_THEME_ID] || BUILT_IN_THEME_DEFINITIONS[0];
+      state.themes[DEFAULT_THEME_ID] = {
+        ...BUILT_IN_THEME_DEFINITIONS[0],
+        tokens: { ...BUILT_IN_THEME_DEFINITIONS[0].tokens },
+        enabled: true,
+        isDefault: true,
+        updatedAt: now,
+      };
+      for (const t of Object.values(state.themes)) {
+        t.isDefault = t.id === DEFAULT_THEME_ID;
+      }
+      state.defaultThemeId = DEFAULT_THEME_ID;
+      state.activeThemeId = DEFAULT_THEME_ID;
+      state.customOverrides = {};
+      if (platformStore.settings) {
+        platformStore.settings = {
+          ...platformStore.settings,
+          themePreset: DEFAULT_THEME_ID,
+          updatedAt: now,
+        };
+        cachedLiveSettingsEntry = null;
+      }
+      state.updatedBy = actor.username || actor.uid;
+      state.updatedAt = now;
+      saveStoreNow();
+      await syncThemeStateToFirestore(state, idToken, [defTheme]);
+      broadcastThemeUpdate(state);
+      return res.json({ ok: true, state: buildThemeResponsePayload(state, true) });
+    }
+
+    if (action === 'reset_overrides') {
+      state.customOverrides = {};
+      state.updatedBy = actor.username || actor.uid;
+      state.updatedAt = now;
+      saveStoreNow();
+      await syncThemeStateToFirestore(state, idToken, []);
+      broadcastThemeUpdate(state);
+      return res.json({ ok: true, state: buildThemeResponsePayload(state, true) });
+    }
+
+    const overrides = sanitizePartialThemeOverrides(body.overrides || body.tokens || body);
+    state.customOverrides = overrides;
+    state.updatedBy = actor.username || actor.uid;
+    state.updatedAt = now;
+    saveStoreNow();
+    await syncThemeStateToFirestore(state, idToken, []);
+    broadcastThemeUpdate(state);
+
+    return res.json({
+      ok: true,
+      state: buildThemeResponsePayload(state, true),
+    });
+  });
+
+  app.put('/api/admin/themes/:id', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      return res.status(403).json({ error: 'Akses ditolak.' });
+    }
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const state = ensureThemeState();
+    const id = resolveServerThemeId(String(req.params.id || ''));
+    const existing = state.themes[id];
+    if (!existing) {
+      return res.status(404).json({ error: 'Model tema tidak ditemukan.' });
+    }
+    const body = req.body || {};
+    const now = new Date().toISOString();
+
+    if (id === DEFAULT_THEME_ID && body.enabled === false) {
+      return res.status(400).json({ error: 'Tema bawaan Shortlinku Default tidak boleh dinonaktifkan.' });
+    }
+    if (id === state.activeThemeId && body.enabled === false) {
+      return res.status(400).json({ error: 'Tema yang sedang aktif tidak boleh dinonaktifkan. Terapkan tema lain terlebih dahulu.' });
+    }
+
+    const updatedTheme: ServerWebsiteTheme = {
+      ...existing,
+      name: body.name !== undefined ? String(body.name).trim().slice(0, 80) || existing.name : existing.name,
+      description: body.description !== undefined ? String(body.description).slice(0, 500) : existing.description,
+      category: body.category !== undefined ? sanitizeThemeCategory(body.category) : existing.category,
+      thumbnailUrl: body.thumbnailUrl !== undefined ? String(body.thumbnailUrl).slice(0, 350000) : existing.thumbnailUrl,
+      ...(body.thumbnailDataUrl !== undefined
+        ? { thumbnailDataUrl: String(body.thumbnailDataUrl).slice(0, 320000) }
+        : {}),
+      enabled: body.enabled !== undefined ? (id === DEFAULT_THEME_ID ? true : Boolean(body.enabled)) : existing.enabled,
+      tokens: body.tokens ? sanitizeThemeTokens(body.tokens, existing.tokens) : existing.tokens,
+      updatedAt: now,
+    };
+
+    state.themes[id] = updatedTheme;
+    state.updatedBy = actor.username || actor.uid;
+    state.updatedAt = now;
+    saveStoreNow();
+    await syncThemeStateToFirestore(state, idToken, [updatedTheme]);
+    broadcastThemeUpdate(state);
+
+    return res.json({
+      ok: true,
+      theme: sanitizePublicTheme(updatedTheme),
+      state: buildThemeResponsePayload(state, true),
+    });
+  });
+
+  app.post('/api/admin/themes/:id/apply', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      return res.status(403).json({ error: 'Akses ditolak.' });
+    }
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const state = ensureThemeState();
+    const id = resolveServerThemeId(String(req.params.id || ''));
+    const target = state.themes[id];
+    if (!target) {
+      return res.status(404).json({ error: 'Model tema tidak ditemukan.' });
+    }
+    if (!target.enabled) {
+      return res.status(400).json({ error: 'Tema ini sedang tidak aktif. Aktifkan tema terlebih dahulu sebelum menerapkannya.' });
+    }
+
+    const now = new Date().toISOString();
+    const body = req.body || {};
+    state.activeThemeId = id;
+    if (body.preserveOverrides !== true) {
+      state.customOverrides = {};
+    }
+    state.updatedBy = actor.username || actor.uid;
+    state.updatedAt = now;
+    if (platformStore.settings) {
+      platformStore.settings = {
+        ...platformStore.settings,
+        themePreset: id,
+        updatedAt: now,
+      };
+      cachedLiveSettingsEntry = null;
+    }
+
+    const logId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+    platformStore.auditLogs[logId] = {
+      id: logId,
+      actorId: actor.uid,
+      actorRole: actor.actorRole,
+      action: 'WEBSITE_THEME_APPLIED',
+      targetType: 'website_theme_config',
+      targetId: id,
+      details: `Applied global theme: ${target.name} (${id})`,
+      createdAt: now,
+    };
+
+    saveStoreNow();
+    await syncThemeStateToFirestore(state, idToken, [target]);
+    broadcastThemeUpdate(state);
+
+    return res.json({
+      ok: true,
+      state: buildThemeResponsePayload(state, true),
+    });
+  });
+
+  app.post('/api/admin/themes/:id/set-default', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      return res.status(403).json({ error: 'Akses ditolak.' });
+    }
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const state = ensureThemeState();
+    const id = resolveServerThemeId(String(req.params.id || ''));
+    const target = state.themes[id];
+    if (!target) {
+      return res.status(404).json({ error: 'Model tema tidak ditemukan.' });
+    }
+    const now = new Date().toISOString();
+    target.enabled = true;
+    const touched: ServerWebsiteTheme[] = [];
+    for (const item of Object.values(state.themes)) {
+      const nextDef = item.id === id;
+      if (item.isDefault !== nextDef) {
+        item.isDefault = nextDef;
+        item.updatedAt = now;
+        touched.push(item);
+      }
+    }
+    state.defaultThemeId = id;
+    state.updatedBy = actor.username || actor.uid;
+    state.updatedAt = now;
+    saveStoreNow();
+    await syncThemeStateToFirestore(state, idToken, touched.length > 0 ? touched : [target]);
+    broadcastThemeUpdate(state);
+
+    return res.json({
+      ok: true,
+      state: buildThemeResponsePayload(state, true),
+    });
+  });
+
+  app.delete('/api/admin/themes/:id', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      return res.status(403).json({ error: 'Akses ditolak.' });
+    }
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const state = ensureThemeState();
+    const id = resolveServerThemeId(String(req.params.id || ''));
+    const target = state.themes[id];
+    if (!target) {
+      return res.status(404).json({ error: 'Tema tidak ditemukan.' });
+    }
+    if (id === DEFAULT_THEME_ID || target.isBuiltIn) {
+      return res.status(403).json({ error: 'Tema bawaan sistem (termasuk Shortlinku Default) tidak boleh dihapus permanen.' });
+    }
+    if (state.activeThemeId === id) {
+      return res.status(400).json({ error: 'Tema ini sedang aktif digunakan. Terapkan tema lain sebelum menghapusnya.' });
+    }
+    delete state.themes[id];
+    if (state.defaultThemeId === id) {
+      state.defaultThemeId = DEFAULT_THEME_ID;
+      if (state.themes[DEFAULT_THEME_ID]) state.themes[DEFAULT_THEME_ID].isDefault = true;
+    }
+    state.updatedBy = actor.username || actor.uid;
+    state.updatedAt = new Date().toISOString();
+    saveStoreNow();
+    if (idToken) {
+      await fsDeleteDoc('website_themes', id, idToken).catch(() => false);
+      await syncThemeStateToFirestore(state, idToken, []);
+    }
+    broadcastThemeUpdate(state);
+
+    return res.json({
+      ok: true,
+      state: buildThemeResponsePayload(state, true),
+    });
+  });
+
   // 8a. Integrated Ad Exchange, Publisher Ad Units, Real-Time WebSockets, RBAC, Fraud Appeals & Extended API v1
-  attachAdNetworkExtension({
+  const adNetExt = attachAdNetworkExtension({
     app,
     httpServer,
     platformStore,
@@ -8024,6 +8566,7 @@ Tugas evaluasi:
     isUrlSafe,
     generateSlug,
   });
+  realtimeBroadcaster = adNetExt.broadcastRealtime;
 
   app.get('/sitemap.xml', async (req: Request, res: Response) => {
     const settings = await getLivePlatformSettings();

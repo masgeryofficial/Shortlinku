@@ -1869,9 +1869,9 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
   })();
 
   return (
-    <div className="min-h-screen bg-[#F7F9FE] dark:bg-slate-950 dark:text-slate-100 flex transition-colors">
+    <div className="sl-app-shell min-h-screen bg-[#F7F9FE] dark:bg-slate-950 dark:text-slate-100 flex transition-colors">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col w-64 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 shrink-0">
+      <aside className="sl-sidebar hidden lg:flex lg:flex-col w-64 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 shrink-0">
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <BrandMark onClick={() => onNavigate('landing')} />
         </div>
@@ -2001,7 +2001,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div className="fixed inset-0 bg-slate-900/50" onClick={() => setMobileMenuOpen(false)} />
-          <aside className="relative w-72 max-w-[80vw] bg-white dark:bg-slate-900 h-full flex flex-col border-r border-slate-200 dark:border-slate-800 z-10">
+          <aside className="sl-sidebar relative w-72 max-w-[80vw] bg-white dark:bg-slate-900 h-full flex flex-col border-r border-slate-200 dark:border-slate-800 z-10">
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <BrandMark onClick={() => onNavigate('landing')} />
               <button
@@ -2149,7 +2149,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       {/* Main Content */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Bar */}
-        <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800 px-3 sm:px-6 lg:px-8 py-2.5 sm:py-3 flex items-center justify-between gap-2 sm:gap-3">
+        <header className="sl-navbar sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800 px-3 sm:px-6 lg:px-8 py-2.5 sm:py-3 flex items-center justify-between gap-2 sm:gap-3">
           <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1 lg:flex-initial">
             <button
               type="button"

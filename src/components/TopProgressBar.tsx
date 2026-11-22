@@ -92,7 +92,7 @@ export function TopProgressBar({ routeKey, isLoading = false }: TopProgressBarPr
       className="fixed top-0 left-0 right-0 z-[9999] h-[3px] pointer-events-none bg-transparent"
     >
       <div
-        className="h-full bg-gradient-to-r from-blue-600 via-blue-500 to-violet-600 shadow-[0_0_10px_rgba(37,99,235,0.65)] transition-[width,opacity] duration-200 ease-out"
+        className="h-full sl-progress-bar bg-gradient-to-r from-blue-600 via-blue-500 to-violet-600 shadow-[0_0_10px_rgba(37,99,235,0.65)] transition-[width,opacity] duration-200 ease-out"
         style={{
           width: `${progress}%`,
           opacity: progress >= 100 ? 0 : 1,

@@ -37,7 +37,7 @@ export function PublicFooter({
   ];
 
   return (
-    <footer className="bg-[#0F172A] text-slate-300 border-t border-slate-800 mt-auto">
+    <footer className="sl-footer bg-[#0F172A] text-slate-300 border-t border-slate-800 mt-auto">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-7 sm:py-9">
         <div className="flex flex-col md:flex-row md:items-start justify-between gap-6 md:gap-10">
           {/* Brand Summary */}
