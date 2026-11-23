@@ -121,6 +121,7 @@ import { LanguageMenu } from './LanguageMenu';
 import { CurrencyMenu } from './CurrencyMenu';
 import { PublisherAnalyticsAndMonetization } from './publisher/PublisherAnalyticsAndMonetization';
 import { PublisherAdUnitsTab } from './publisher/PublisherAdUnitsTab';
+import { PublisherWebsiteIntegrationTab } from './publisher/PublisherWebsiteIntegrationTab';
 import { PublisherReportsTab } from './publisher/PublisherReportsTab';
 import { PublisherFraudAppealsTab } from './publisher/PublisherFraudAppealsTab';
 import { PublisherPremiumTab } from './publisher/PublisherPremiumTab';
@@ -163,6 +164,7 @@ const PUBLISHER_SIDEBAR_NAV: SidebarNavGroup[] = [
     icon: Link2,
     matchTabs: ['create_link', 'direct_links', 'my_links'],
     children: [
+      { id: 'create_link', label: 'Buat Short Link & Smart Redirect' },
       { id: 'direct_links', label: 'Direct Link' },
       { id: 'my_links', label: 'My Links' },
     ],
@@ -173,6 +175,7 @@ const PUBLISHER_SIDEBAR_NAV: SidebarNavGroup[] = [
     icon: Globe,
     matchTabs: ['my_websites', 'ad_units', 'website_integration', 'adsense'],
     children: [
+      { id: 'my_websites', label: 'Website Saya' },
       { id: 'ad_units', label: 'Ad Units' },
       { id: 'website_integration', label: 'Website Integration' },
       { id: 'adsense', label: 'Ad Slots (BYO)' },
@@ -3341,68 +3344,19 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
 
           {/* TAB 6: WEBSITE INTEGRATION GUIDE */}
           {tab === 'website_integration' && (
-            <div className="space-y-6">
-              <div>
-                <h1 className="text-xl font-bold text-slate-900 dark:text-white">Petunjuk Instalasi Kode Integrasi Website</h1>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  Salin kode verifikasi domain (Meta Tag / DNS / File HTML) dan script iklan jaringan Shortlinku ke website eksternal Anda.
-                </p>
-              </div>
-
-              {websites.length === 0 ? (
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 text-sm text-slate-600 dark:text-slate-300">
-                  Tambahkan website Anda terlebih dahulu di menu <strong>My Websites</strong>.
-                </div>
-              ) : (
-                <>
-                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex items-center gap-3">
-                    <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">Pilih Website:</label>
-                    <select
-                      value={selectedGuideSiteId || websites[0]?.id || ''}
-                      onChange={(e) => setSelectedGuideSiteId(e.target.value)}
-                      className="px-3 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg text-xs bg-white dark:bg-slate-800 dark:text-slate-100"
-                    >
-                      {websites.map((w) => (
-                        <option key={w.id} value={w.id}>
-                          {w.name} ({w.domain})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  {(() => {
-                    const site = websites.find((w) => w.id === selectedGuideSiteId) || websites[0];
-                    const metaTag = `<meta name="shortlinku-verification" content="${site.verificationToken}" />`;
-                    const jsCode = `<script src="${window.location.origin}/sdk/shortlinku.js" data-site="${site.id}" data-mode="monetized" async></script>`;
-                    const adExchangeJs = `<script async src="${window.location.origin}/sdk/adnetwork.js"></script>`;
-                    return (
-                      <div className="space-y-4">
-                        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-2">
-                          <h3 className="text-sm font-bold text-slate-900 dark:text-white">1. Website Verification Meta Tag (&lt;head&gt;)</h3>
-                          <pre className="bg-slate-900 dark:bg-slate-950 text-slate-100 p-3.5 rounded-lg text-xs font-mono overflow-x-auto">{metaTag}</pre>
-                        </div>
-                        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-2">
-                          <h3 className="text-sm font-bold text-slate-900 dark:text-white">2. DNS TXT Verification Record</h3>
-                          <pre className="bg-slate-900 dark:bg-slate-950 text-slate-100 p-3.5 rounded-lg text-xs font-mono overflow-x-auto">{`Host: @ (${site.domain})\nType: TXT\nValue: ${site.verificationToken}`}</pre>
-                        </div>
-                        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-2">
-                          <h3 className="text-sm font-bold text-slate-900 dark:text-white">3. HTML File Verification (Root Public Directory)</h3>
-                          <pre className="bg-slate-900 dark:bg-slate-950 text-slate-100 p-3.5 rounded-lg text-xs font-mono overflow-x-auto">{`Nama File: shortlinku-verify-${site.verificationToken}.html\nLokasi: https://${site.domain}/shortlinku-verify-${site.verificationToken}.html\nIsi: shortlinku-site-verification: ${site.verificationToken}`}</pre>
-                        </div>
-                        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-2">
-                          <h3 className="text-sm font-bold text-slate-900 dark:text-white">4. Ad Exchange SDK &amp; Link Wrapper Script</h3>
-                          <pre className="bg-slate-900 dark:bg-slate-950 text-slate-100 p-3.5 rounded-lg text-xs font-mono overflow-x-auto">{`${adExchangeJs}\n${jsCode}`}</pre>
-                        </div>
-                        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-2">
-                          <h3 className="text-sm font-bold text-slate-900 dark:text-white">5. Webhook Payload Event</h3>
-                          <pre className="bg-slate-900 dark:bg-slate-950 text-slate-100 p-3.5 rounded-lg text-xs font-mono overflow-x-auto">{`POST ${site.webhookUrl || 'https://domainanda.com/webhook'}\n{\n  "event": "ad:impression",\n  "siteId": "${site.id}",\n  "domain": "${site.domain}"\n}`}</pre>
-                        </div>
-                      </div>
-                    );
-                  })()}
-                </>
-              )}
-            </div>
+            <PublisherWebsiteIntegrationTab
+              websites={websites}
+              adUnits={adUnits}
+              publisherUid={profile.uid}
+              selectedSiteId={selectedGuideSiteId}
+              onSelectSiteId={setSelectedGuideSiteId}
+              verifyingSiteId={verifyingSiteId}
+              onVerifyWebsite={handleVerifyWebsite}
+              onGoToWebsites={() => setTab('my_websites')}
+              onGoToAdUnits={() => setTab('ad_units')}
+              onGoToHelpCenter={() => setTab('help_center')}
+              onNotify={onNotify}
+            />
           )}
 
           {/* TAB: AD UNITS (ADSENSE-STYLE PUBLISHER MONETIZATION) */}
