@@ -93,7 +93,7 @@ export const DEFAULT_PLATFORM_SETTINGS: PlatformSettings = {
   themePreset: 'classic_cobalt',
   themeFrontHtml: '',
   themeFooterHtml: '',
-  faviconUrl: '',
+  faviconUrl: '/favicon.svg',
   blockedDomains: 'malware-test.example,phishing-demo.example,scam-site.invalid',
   contactEmail: 'support@shortlinku.app',
   autoModerationEnabled: true,
@@ -248,10 +248,12 @@ export function hasVerifiedBadge(
     role?: string;
     identityVerified?: boolean;
     identityVerificationStatus?: string;
+    badgeType?: string;
   } | null
 ): boolean {
   if (!user) return false;
   if (user.role === 'admin' || user.role === 'super_admin') return true;
+  if (user.badgeType === 'verified_publisher' || user.badgeType === 'official_admin') return true;
   if (user.role === 'publisher' || user.role === 'both') {
     return Boolean(user.identityVerified || user.identityVerificationStatus === 'approved');
   }

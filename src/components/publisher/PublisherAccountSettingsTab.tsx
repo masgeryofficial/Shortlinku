@@ -5,6 +5,7 @@ import {
   Check,
   Clock,
   Copy,
+  Download,
   Eye,
   EyeOff,
   Globe,
@@ -19,6 +20,7 @@ import {
   Save,
   Shield,
   ShieldCheck,
+  Sliders,
   Smartphone,
   Tablet,
   Trash2,
@@ -51,8 +53,15 @@ import { ALL_LANGUAGES } from '../../lib/i18n';
 import { getAllTimezoneOptions } from '../../lib/timezones';
 import { getOrCreateDeviceSessionId } from '../../lib/deviceSession';
 import { useLanguage } from '../../context/LanguageContext';
+import { SUPPORTED_CURRENCIES, useCurrency } from '../../context/CurrencyContext';
 import { formatUsdClean } from '../../lib/defaults';
-import { LoginHistoryEntry, NotificationPreferences, UserPrivate, UserProfile } from '../../types';
+import {
+  formatUserDateTime,
+  PreferredDateFormat,
+  PreferredTimeFormat,
+  saveLocalDateTimePrefs,
+} from '../../lib/dateFormat';
+import { CurrencyCode, LoginHistoryEntry, NotificationPreferences, UserPrivate, UserProfile } from '../../types';
 import { VerificationBadge } from '../VerificationBadge';
 
 interface PublisherAccountSettingsTabProps {
@@ -63,7 +72,7 @@ interface PublisherAccountSettingsTabProps {
   onLogoutAll: () => Promise<void>;
 }
 
-type SettingsSubTab = 'general' | 'password' | 'security';
+type SettingsSubTab = 'general' | 'preferences' | 'security' | 'connections' | 'devices' | 'privacy';
 
 interface DeviceSessionItem {
   sessionId: string;
@@ -87,9 +96,10 @@ export function PublisherAccountSettingsTab({
   onLogoutAll,
 }: PublisherAccountSettingsTabProps) {
   const { language: appLanguage, setLanguage: setAppLanguage } = useLanguage();
+  const { currency: appCurrency, setCurrency: setAppCurrency } = useCurrency();
   const [subTab, setSubTab] = useState<SettingsSubTab>('general');
 
-  // Tab 1: Umum (General)
+  // Tab 1: Profil Umum
   const [fullName, setFullName] = useState(profile.fullName || '');
   const [username, setUsername] = useState(profile.username || '');
   const [avatarUrl, setAvatarUrl] = useState(profile.avatarUrl || '');
@@ -97,12 +107,24 @@ export function PublisherAccountSettingsTab({
   const [avatarPreviewOpen, setAvatarPreviewOpen] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
-  const [phone, setPhone] = useState(privateInfo?.phone || '');
-  const [country, setCountry] = useState(privateInfo?.country || 'Indonesia');
-  const [language, setLanguage] = useState(privateInfo?.language || appLanguage || 'id');
-  const [timezone, setTimezone] = useState(privateInfo?.timezone || 'Asia/Jakarta');
+  const [phone, setPhone] = useState(privateInfo?.phone || profile.phone || '');
+  const [country, setCountry] = useState(privateInfo?.country || profile.country || 'Indonesia');
   const [savingProfile, setSavingProfile] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Tab 2: Preferensi Akun
+  const [language, setLanguage] = useState(privateInfo?.language || profile.language || appLanguage || 'id');
+  const [timezone, setTimezone] = useState(privateInfo?.timezone || profile.timezone || 'Asia/Jakarta');
+  const [preferredCurrency, setPreferredCurrency] = useState<CurrencyCode>(
+    profile.preferredCurrency || appCurrency || 'IDR'
+  );
+  const [dateFormat, setDateFormat] = useState<PreferredDateFormat>(
+    profile.preferredDateFormat || 'DD/MM/YYYY'
+  );
+  const [timeFormat, setTimeFormat] = useState<PreferredTimeFormat>(
+    profile.preferredTimeFormat || '24h'
+  );
+  const [savingPrefs, setSavingPrefs] = useState(false);
 
   // Tab 2: Ubah Kata Sandi & Email
   const [currentPassword, setCurrentPassword] = useState('');
@@ -154,19 +176,42 @@ export function PublisherAccountSettingsTab({
   });
   const [savingNotifPrefs, setSavingNotifPrefs] = useState(false);
 
-  // Account deletion states
+  // Account deletion + Export data states
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [deleteStep, setDeleteStep] = useState<1 | 2>(1);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [deleteReason, setDeleteReason] = useState('');
+  const [deleteReauthPassword, setDeleteReauthPassword] = useState('');
+  const [showDeleteReauthPw, setShowDeleteReauthPw] = useState(false);
   const [deletingBusy, setDeletingBusy] = useState(false);
   const [cancelingDeletion, setCancelingDeletion] = useState(false);
+  const [exportingData, setExportingData] = useState(false);
 
   useEffect(() => {
     setFullName(profile.fullName || '');
     setUsername(profile.username || '');
     setAvatarUrl(profile.avatarUrl || '');
     setAvatarImgError(false);
-  }, [profile.fullName, profile.username, profile.avatarUrl]);
+    if (profile.preferredCurrency) setPreferredCurrency(profile.preferredCurrency);
+    if (profile.preferredDateFormat) setDateFormat(profile.preferredDateFormat);
+    if (profile.preferredTimeFormat) setTimeFormat(profile.preferredTimeFormat);
+    if (profile.timezone || privateInfo?.timezone) {
+      saveLocalDateTimePrefs({
+        timezone: privateInfo?.timezone || profile.timezone || 'Asia/Jakarta',
+        preferredDateFormat: profile.preferredDateFormat || 'DD/MM/YYYY',
+        preferredTimeFormat: profile.preferredTimeFormat || '24h',
+      });
+    }
+  }, [
+    profile.fullName,
+    profile.username,
+    profile.avatarUrl,
+    profile.preferredCurrency,
+    profile.preferredDateFormat,
+    profile.preferredTimeFormat,
+    profile.timezone,
+    privateInfo?.timezone,
+  ]);
 
   useEffect(() => {
     if (privateInfo) {
@@ -277,7 +322,7 @@ export function PublisherAccountSettingsTab({
   }, [currentSessionId]);
 
   useEffect(() => {
-    if (subTab === 'security') {
+    if (subTab === 'security' || subTab === 'devices') {
       void fetchSecurityData();
     }
   }, [subTab, fetchSecurityData]);
@@ -377,7 +422,7 @@ export function PublisherAccountSettingsTab({
     }
   };
 
-  // --- Tab 1: Save Umum ---
+  // --- Tab 1: Save Profil Umum ---
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!fullName.trim() || !username.trim()) {
@@ -391,32 +436,110 @@ export function PublisherAccountSettingsTab({
         fullName: fullName.trim(),
         username: username.trim(),
         avatarUrl: avatarUrl.trim(),
+        phone: phone.trim(),
+        country,
         updatedAt: now,
       });
       await upsertPrivateFields({
         phone: phone.trim(),
         country,
-        language,
-        timezone,
       });
       if (auth.currentUser) {
         await updateProfile(auth.currentUser, { displayName: fullName.trim() }).catch(() => {});
       }
-      setAppLanguage(language);
       await writeAuditLog(
         profile.uid,
         profile.role,
         'PUBLISHER_PROFILE_UPDATED',
         'user',
         profile.uid,
-        `country=${country}, language=${language}, timezone=${timezone}`
+        `country=${country}`
       ).catch(() => {});
-      await onRefresh();
-      onNotify('success', 'Pengaturan umum akun berhasil diperbarui.');
+      await onRefresh({ keepInDashboard: true });
+      onNotify('success', 'Profil umum berhasil diperbarui.');
     } catch (err: any) {
       onNotify('error', err?.message || 'Gagal memperbarui profil.');
     } finally {
       setSavingProfile(false);
+    }
+  };
+
+  // --- Tab 2: Save Preferensi Akun ---
+  const handleSavePreferences = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingPrefs(true);
+    try {
+      const now = new Date().toISOString();
+      await updateDoc(doc(db, 'users', profile.uid), {
+        language,
+        timezone,
+        preferredCurrency,
+        preferredDateFormat: dateFormat,
+        preferredTimeFormat: timeFormat,
+        updatedAt: now,
+      });
+      await upsertPrivateFields({
+        language,
+        timezone,
+        preferredDateFormat: dateFormat,
+        preferredTimeFormat: timeFormat,
+      });
+      saveLocalDateTimePrefs({
+        timezone,
+        preferredDateFormat: dateFormat,
+        preferredTimeFormat: timeFormat,
+        language,
+      });
+      setAppLanguage(language);
+      setAppCurrency(preferredCurrency);
+      await writeAuditLog(
+        profile.uid,
+        profile.role,
+        'PUBLISHER_PREFERENCES_UPDATED',
+        'user',
+        profile.uid,
+        `language=${language}, timezone=${timezone}, currency=${preferredCurrency}, date=${dateFormat}, time=${timeFormat}`
+      ).catch(() => {});
+      await onRefresh({ keepInDashboard: true });
+      onNotify('success', 'Preferensi akun, zona waktu, dan format tanggal berhasil disimpan.');
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal menyimpan preferensi akun.');
+    } finally {
+      setSavingPrefs(false);
+    }
+  };
+
+  // --- Tab 6: Export Account Data JSON ---
+  const handleExportAccountData = async () => {
+    if (!auth.currentUser) {
+      onNotify('error', 'Sesi login tidak ditemukan.');
+      return;
+    }
+    setExportingData(true);
+    try {
+      const idToken = await auth.currentUser.getIdToken();
+      const resp = await fetch('/api/user/export-data', {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (!resp.ok) {
+        const d = await resp.json().catch(() => ({}));
+        throw new Error(d?.error || 'Gagal mengunduh data akun.');
+      }
+      const payload = await resp.json();
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `shortlinku-account-data-${profile.username || profile.uid.slice(0, 8)}-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      onNotify('success', 'Arsip data akun (JSON) berhasil diunduh.');
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal mengunduh data akun.');
+    } finally {
+      setExportingData(false);
     }
   };
 
@@ -821,20 +944,23 @@ export function PublisherAccountSettingsTab({
   const avatarInitial = (fullName || profile.fullName || profile.username || 'U').charAt(0).toUpperCase();
 
   return (
-    <div className="space-y-6 max-w-3xl" data-provider-tick={providerTick}>
+    <div className="space-y-6 max-w-4xl" data-provider-tick={providerTick}>
       <div>
-        <h2 className="text-xl font-bold text-slate-900 dark:text-white">Pengaturan Akun</h2>
+        <h1 className="text-xl font-bold text-slate-900 dark:text-white">Pengaturan Akun</h1>
         <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-          Kelola profil umum, negara, bahasa, zona waktu, ubah kata sandi, autentikasi dua faktor, tautan Google, dan perangkat login.
+          Kelola profil umum, preferensi bahasa &amp; zona waktu, keamanan 2FA, akun terhubung, perangkat login, dan privasi akun.
         </p>
       </div>
 
-      {/* 3 Tabs */}
-      <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-xl">
+      {/* 6 Organized Tabs */}
+      <div className="flex flex-wrap items-center gap-1 p-1.5 bg-slate-200/70 dark:bg-slate-800 rounded-xl overflow-x-auto">
         {[
-          { id: 'general' as const, label: 'Umum', icon: UserIcon },
-          { id: 'password' as const, label: 'Kata Sandi & Email', icon: KeyRound },
-          { id: 'security' as const, label: 'Autentikasi & Keamanan', icon: ShieldCheck },
+          { id: 'general' as const, label: 'Profil Umum', icon: UserIcon },
+          { id: 'preferences' as const, label: 'Preferensi Akun', icon: Sliders },
+          { id: 'security' as const, label: 'Keamanan Akun', icon: ShieldCheck },
+          { id: 'connections' as const, label: 'Akun Terhubung', icon: Link2 },
+          { id: 'devices' as const, label: 'Perangkat Login', icon: Laptop },
+          { id: 'privacy' as const, label: 'Privasi & Pengelolaan Akun', icon: Shield },
         ].map((item) => {
           const Icon = item.icon;
           const active = subTab === item.id;
@@ -843,7 +969,7 @@ export function PublisherAccountSettingsTab({
               key={item.id}
               type="button"
               onClick={() => setSubTab(item.id)}
-              className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 active
                   ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
                   : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
@@ -856,7 +982,7 @@ export function PublisherAccountSettingsTab({
         })}
       </div>
 
-      {/* TAB 1: UMUM */}
+      {/* TAB 1: PROFIL UMUM */}
       {subTab === 'general' && (
         <form
           onSubmit={handleSaveProfile}
@@ -904,14 +1030,15 @@ export function PublisherAccountSettingsTab({
                     user={profile}
                     className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-[11px] font-semibold"
                     label={
-                      profile.role === 'admin' || profile.role === 'super_admin'
+                      profile.badgeLabel ||
+                      (profile.role === 'admin' || profile.role === 'super_admin'
                         ? 'Badge Admin'
-                        : 'Terverifikasi'
+                        : 'Terverifikasi')
                     }
                   />
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Klik foto di samping untuk melihat/mengubah, atau upload foto baru (maks. 100 MB+, format JPG, PNG, WebP, GIF).
+                  Klik foto di samping untuk melihat/mengubah, atau upload foto baru (format JPG, PNG, WebP, GIF).
                 </p>
               </div>
 
@@ -994,10 +1121,10 @@ export function PublisherAccountSettingsTab({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Email (Terverifikasi)
+                Email Akun
               </label>
               <input
                 type="email"
@@ -1018,10 +1145,6 @@ export function PublisherAccountSettingsTab({
                 className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
               />
             </div>
-          </div>
-
-          {/* Negara, Bahasa, Zona Waktu (Seluruh Dunia) */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 Negara
@@ -1040,14 +1163,39 @@ export function PublisherAccountSettingsTab({
                   ))}
                 </select>
               </div>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                {countryOptions.length} negara di seluruh dunia
-              </p>
             </div>
+          </div>
 
+          <div className="flex justify-end pt-2">
+            <button
+              type="submit"
+              disabled={savingProfile}
+              className="inline-flex items-center gap-1.5 px-5 py-2.5 bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>{savingProfile ? 'Menyimpan...' : 'Simpan Profil Umum'}</span>
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* TAB 2: PREFERENSI AKUN */}
+      {subTab === 'preferences' && (
+        <form
+          onSubmit={handleSavePreferences}
+          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5"
+        >
+          <div className="pb-3 border-b border-slate-100 dark:border-slate-800">
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">Preferensi Tampilan &amp; Regional</h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Pengaturan bahasa, zona waktu, mata uang, dan format tanggal/waktu akan langsung diterapkan ke seluruh dashboard Publisher Anda.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Bahasa
+                Bahasa Antarmuka
               </label>
               <div className="relative">
                 <Languages className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5 pointer-events-none" />
@@ -1063,14 +1211,30 @@ export function PublisherAccountSettingsTab({
                   ))}
                 </select>
               </div>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                {ALL_LANGUAGES.length} bahasa global tersedia
-              </p>
             </div>
 
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Zona Waktu
+                Mata Uang Utama (Dashboard &amp; Saldo)
+              </label>
+              <select
+                value={preferredCurrency}
+                onChange={(e) => setPreferredCurrency(e.target.value as CurrencyCode)}
+                className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+              >
+                {SUPPORTED_CURRENCIES.map((cur) => (
+                  <option key={cur.code} value={cur.code}>
+                    {cur.code} — {cur.label} ({cur.symbol})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Zona Waktu (IANA)
               </label>
               <div className="relative">
                 <Clock className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5 pointer-events-none" />
@@ -1086,27 +1250,81 @@ export function PublisherAccountSettingsTab({
                   ))}
                 </select>
               </div>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                {timezoneOptions.length} zona waktu IANA
-              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Format Tanggal
+              </label>
+              <select
+                value={dateFormat}
+                onChange={(e) => setDateFormat(e.target.value as PreferredDateFormat)}
+                className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+              >
+                <option value="DD/MM/YYYY">DD/MM/YYYY (23/11/2026)</option>
+                <option value="MM/DD/YYYY">MM/DD/YYYY (11/23/2026)</option>
+                <option value="YYYY-MM-DD">YYYY-MM-DD (2026-11-23)</option>
+                <option value="DD MMM YYYY">DD MMM YYYY (23 Nov 2026)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Format Jam
+              </label>
+              <select
+                value={timeFormat}
+                onChange={(e) => setTimeFormat(e.target.value as PreferredTimeFormat)}
+                className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+              >
+                <option value="24h">24 Jam (14:30)</option>
+                <option value="12h">12 Jam (02:30 PM)</option>
+              </select>
             </div>
           </div>
 
-          <div className="flex justify-end pt-2">
+          <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+            <span className="text-slate-600 dark:text-slate-300 font-medium">
+              Pratinjau Waktu Dashboard Saat Ini:
+            </span>
+            <span className="font-mono font-bold text-blue-700 dark:text-blue-400 tabular-nums">
+              {formatUserDateTime(new Date(), {
+                timezone,
+                preferredDateFormat: dateFormat,
+                preferredTimeFormat: timeFormat,
+              })} ({timezone})
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => {
+                setLanguage('id');
+                setTimezone('Asia/Jakarta');
+                setPreferredCurrency('IDR');
+                setDateFormat('DD/MM/YYYY');
+                setTimeFormat('24h');
+              }}
+              className="inline-flex items-center gap-1.5 px-4 py-2 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-lg cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Reset ke Default</span>
+            </button>
             <button
               type="submit"
-              disabled={savingProfile}
+              disabled={savingPrefs}
               className="inline-flex items-center gap-1.5 px-5 py-2.5 bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg cursor-pointer"
             >
               <Save className="w-3.5 h-3.5" />
-              <span>{savingProfile ? 'Menyimpan...' : 'Simpan Perubahan'}</span>
+              <span>{savingPrefs ? 'Menyimpan...' : 'Simpan Preferensi Akun'}</span>
             </button>
           </div>
         </form>
       )}
 
-      {/* TAB 2: UBAH KATA SANDI & EMAIL */}
-      {subTab === 'password' && (
+      {/* TAB 3: KEAMANAN AKUN (KATA SANDI, EMAIL & 2FA) */}
+      {subTab === 'security' && (
         <div className="space-y-6">
           <form
             onSubmit={handleChangePassword}
@@ -1121,7 +1339,7 @@ export function PublisherAccountSettingsTab({
 
             {!hasPasswordProvider && (
               <div className="p-3.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 text-xs text-blue-900 dark:text-blue-200">
-                Akun Anda saat ini masuk melalui <strong>Google Login</strong> dan belum memiliki kata sandi email. Isi kata sandi baru di bawah untuk menambahkan akses login dengan kata sandi (kolom kata sandi saat ini boleh dikosongkan).
+                Akun Anda saat ini masuk melalui <strong>Google Login</strong> dan belum memiliki kata sandi email. Isi kata sandi baru di bawah untuk menambahkan akses login dengan kata sandi.
               </div>
             )}
 
@@ -1278,13 +1496,8 @@ export function PublisherAccountSettingsTab({
               </button>
             </div>
           </form>
-        </div>
-      )}
 
-      {/* TAB 3: AUTENTIKASI & KEAMANAN */}
-      {subTab === 'security' && (
-        <div className="space-y-6">
-          {/* 1. Halaman Autentikasi Dua Faktor (2FA) + Notifikasi Email */}
+          {/* Autentikasi Dua Faktor (2FA) */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
             <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
               <div className="flex items-start gap-3">
@@ -1333,7 +1546,6 @@ export function PublisherAccountSettingsTab({
               )}
             </div>
 
-            {/* Checkboxes yang dipindahkan dari Tab Umum */}
             <div className="space-y-3 pt-4 border-t border-slate-100 dark:border-slate-800">
               <label className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
                 <input
@@ -1363,7 +1575,6 @@ export function PublisherAccountSettingsTab({
               </label>
             </div>
 
-            {/* Setup TOTP Panel */}
             {totpSetupData && (
               <form
                 onSubmit={handleVerifyTotp}
@@ -1437,7 +1648,6 @@ export function PublisherAccountSettingsTab({
               </form>
             )}
 
-            {/* Recovery Backup Codes */}
             {totpBackupCodes.length > 0 && (
               <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 space-y-2">
                 <p className="text-xs font-bold text-emerald-900 dark:text-emerald-200">
@@ -1456,8 +1666,12 @@ export function PublisherAccountSettingsTab({
               </div>
             )}
           </div>
+        </div>
+      )}
 
-          {/* 2. Terhubung dengan Google */}
+      {/* TAB 4: AKUN TERHUBUNG */}
+      {subTab === 'connections' && (
+        <div className="space-y-6">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="flex items-start gap-3">
@@ -1472,7 +1686,7 @@ export function PublisherAccountSettingsTab({
                 <div>
                   <div className="flex items-center gap-2 flex-wrap">
                     <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                      Terhubung dengan Google
+                      Akun Google (OAuth)
                     </h3>
                     <span
                       className={`text-[11px] font-bold uppercase ${
@@ -1486,8 +1700,8 @@ export function PublisherAccountSettingsTab({
                   </div>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                     {isGoogleLinked
-                      ? `Akun Google (${googleProviderInfo?.email || displayEmail}) telah terhubung untuk masuk sekali klik dengan aman.`
-                      : 'Tautkan akun Google Anda agar dapat masuk ke dasbor Publisher dengan sekali klik.'}
+                      ? `Akun Google (${googleProviderInfo?.email || displayEmail}) telah tertaut untuk masuk sekali klik dengan aman.`
+                      : 'Tautkan akun Google Anda agar dapat masuk ke dasbor Publisher & Advertiser dengan sekali klik.'}
                   </p>
                 </div>
               </div>
@@ -1516,7 +1730,35 @@ export function PublisherAccountSettingsTab({
             </div>
           </div>
 
-          {/* 3. Perangkat & Browser (Pantau Login & Keluarkan Perangkat) */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-3">
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">Metode Login &amp; Akses API</h3>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 flex items-center justify-between gap-2">
+                <div>
+                  <p className="font-semibold text-slate-900 dark:text-white">Email &amp; Kata Sandi</p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">{displayEmail || '-'}</p>
+                </div>
+                <span className={`font-bold ${hasPasswordProvider ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'}`}>
+                  {hasPasswordProvider ? 'Aktif' : 'Belum Disetel'}
+                </span>
+              </div>
+              <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 flex items-center justify-between gap-2">
+                <div>
+                  <p className="font-semibold text-slate-900 dark:text-white">Hak Akses Workspace</p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 uppercase">{profile.role}</p>
+                </div>
+                <span className="font-bold text-blue-700 dark:text-blue-400">
+                  {profile.role === 'both' ? 'Publisher + Advertiser' : profile.role}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 5: PERANGKAT LOGIN */}
+      {subTab === 'devices' && (
+        <div className="space-y-6">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
               <div>
@@ -1600,9 +1842,10 @@ export function PublisherAccountSettingsTab({
                           <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                             Aktif terakhir:{' '}
                             <span className="font-mono">
-                              {new Date(s.lastActiveAt).toLocaleString('id-ID', {
-                                dateStyle: 'medium',
-                                timeStyle: 'short',
+                              {formatUserDateTime(s.lastActiveAt, {
+                                timezone,
+                                preferredDateFormat: dateFormat,
+                                preferredTimeFormat: timeFormat,
                               })}
                             </span>
                           </p>
@@ -1645,13 +1888,67 @@ export function PublisherAccountSettingsTab({
             </div>
           </div>
 
-          {/* 3b. Preferensi Notifikasi Terperinci */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">Riwayat Login Akun</h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Catatan historis akses autentikasi beserta perangkat, IP tersamar, dan lokasi negara.
+              </p>
+            </div>
+            {loginHistory.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Belum ada log riwayat login tercatat pada sesi terbaru.
+              </p>
+            ) : (
+              <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                      <th className="py-2.5 px-3">Waktu</th>
+                      <th className="py-2.5 px-3">Perangkat / Browser</th>
+                      <th className="py-2.5 px-3">IP / Negara</th>
+                      <th className="py-2.5 px-3">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {loginHistory.slice(0, 15).map((lh) => (
+                      <tr key={lh.id}>
+                        <td className="py-2 px-3 font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                          {formatUserDateTime(lh.createdAt, {
+                            timezone,
+                            preferredDateFormat: dateFormat,
+                            preferredTimeFormat: timeFormat,
+                          })}
+                        </td>
+                        <td className="py-2 px-3 text-slate-800 dark:text-slate-200">
+                          {lh.device} · {lh.browser} ({lh.os})
+                        </td>
+                        <td className="py-2 px-3 font-mono text-slate-600 dark:text-slate-300">
+                          {lh.ipMasked} · {lh.country}
+                        </td>
+                        <td className="py-2 px-3 font-semibold uppercase text-emerald-700 dark:text-emerald-400">
+                          {lh.status}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 6: PRIVASI DAN PENGELOLAAN AKUN */}
+      {subTab === 'privacy' && (
+        <div className="space-y-6">
+          {/* Preferensi Notifikasi & Privasi */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
             <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
               <div>
-                <h3 className="text-sm font-bold text-slate-900 dark:text-white">Preferensi Notifikasi Akun</h3>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">Preferensi Privasi &amp; Notifikasi</h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Atur saluran pemberitahuan pencairan dana, keamanan login, dan pengumuman platform.
+                  Atur saluran pemberitahuan pencairan dana, keamanan login, dan komunikasi platform.
                 </p>
               </div>
               <button
@@ -1665,7 +1962,7 @@ export function PublisherAccountSettingsTab({
                       updatedAt: new Date().toISOString(),
                     });
                     await onRefresh({ keepInDashboard: true });
-                    onNotify('success', 'Preferensi notifikasi berhasil diperbarui.');
+                    onNotify('success', 'Preferensi privasi & notifikasi berhasil diperbarui.');
                   } catch (err: any) {
                     onNotify('error', err?.message || 'Gagal menyimpan preferensi notifikasi.');
                   } finally {
@@ -1702,53 +1999,26 @@ export function PublisherAccountSettingsTab({
             </div>
           </div>
 
-          {/* 3c. Riwayat Login (Login History) */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-            <div>
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white">Riwayat Login Akun</h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Catatan historis akses autentikasi beserta perangkat, IP tersamar, dan lokasi negara.
+          {/* Unduh Data Akun */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">Unduh Arsip Data Akun (JSON)</h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Ekspor salinan data profil, tautan Short Link &amp; Direct Link, website terdaftar, dan riwayat pencairan Anda dalam format JSON.
               </p>
             </div>
-            {loginHistory.length === 0 ? (
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Belum ada log riwayat login tercatat pada sesi terbaru.
-              </p>
-            ) : (
-              <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
-                      <th className="py-2.5 px-3">Waktu</th>
-                      <th className="py-2.5 px-3">Perangkat / Browser</th>
-                      <th className="py-2.5 px-3">IP / Negara</th>
-                      <th className="py-2.5 px-3">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {loginHistory.slice(0, 15).map((lh) => (
-                      <tr key={lh.id}>
-                        <td className="py-2 px-3 font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                          {new Date(lh.createdAt).toLocaleString('id-ID')}
-                        </td>
-                        <td className="py-2 px-3 text-slate-800 dark:text-slate-200">
-                          {lh.device} · {lh.browser} ({lh.os})
-                        </td>
-                        <td className="py-2 px-3 font-mono text-slate-600 dark:text-slate-300">
-                          {lh.ipMasked} · {lh.country}
-                        </td>
-                        <td className="py-2 px-3 font-semibold uppercase text-emerald-700 dark:text-emerald-400">
-                          {lh.status}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+            <button
+              type="button"
+              disabled={exportingData}
+              onClick={handleExportAccountData}
+              className="shrink-0 inline-flex items-center gap-2 px-4 py-2.5 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-60"
+            >
+              <Download className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+              <span>{exportingData ? 'Menyiapkan Arsip...' : 'Unduh Data Saya'}</span>
+            </button>
           </div>
 
-          {/* 4. Penghapusan Akun (30 Hari Grace Period -> Permanen) */}
+          {/* Penghapusan Akun (30 Hari Grace Period -> Permanen) */}
           {profile.role !== 'super_admin' && (
             <div className="bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900 rounded-xl p-6 space-y-4">
               <div className="flex items-start gap-3">
@@ -1766,7 +2036,7 @@ export function PublisherAccountSettingsTab({
                       : 'Zona Berbahaya · Penghapusan Akun'}
                   </p>
                   <h3 className="text-base font-bold text-slate-900 dark:text-white mt-0.5">
-                    Penghapusan Akun Publisher
+                    Penghapusan &amp; Penonaktifan Akun
                   </h3>
                 </div>
               </div>
@@ -1789,9 +2059,10 @@ export function PublisherAccountSettingsTab({
                           Jika tidak dibatalkan sebelum{' '}
                           <strong>
                             {targetMs > 0
-                              ? new Date(targetMs).toLocaleString('id-ID', {
-                                  dateStyle: 'full',
-                                  timeStyle: 'short',
+                              ? formatUserDateTime(targetMs, {
+                                  timezone,
+                                  preferredDateFormat: dateFormat,
+                                  preferredTimeFormat: timeFormat,
                                 })
                               : 'batas waktu berakhir'}
                           </strong>
@@ -1806,7 +2077,11 @@ export function PublisherAccountSettingsTab({
                             Diajukan pada:{' '}
                             <span className="font-mono font-semibold text-slate-900 dark:text-white">
                               {profile.deletionRequestedAt
-                                ? new Date(profile.deletionRequestedAt).toLocaleString('id-ID')
+                                ? formatUserDateTime(profile.deletionRequestedAt, {
+                                    timezone,
+                                    preferredDateFormat: dateFormat,
+                                    preferredTimeFormat: timeFormat,
+                                  })
                                 : '-'}
                             </span>
                           </p>
@@ -1869,8 +2144,10 @@ export function PublisherAccountSettingsTab({
                     <button
                       type="button"
                       onClick={() => {
+                        setDeleteStep(1);
                         setDeleteConfirmText('');
                         setDeleteReason('');
+                        setDeleteReauthPassword('');
                         setDeleteModalOpen(true);
                       }}
                       className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-red-700 hover:bg-red-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
@@ -1951,23 +2228,37 @@ export function PublisherAccountSettingsTab({
         </div>
       )}
 
-      {/* Modal Konfirmasi Penghapusan Akun (30 Hari) */}
+      {/* Modal Multi-Step Konfirmasi & Re-Auth Penghapusan Akun (30 Hari) */}
       {deleteModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
           <form
             onSubmit={async (e) => {
               e.preventDefault();
-              if (deleteConfirmText.trim().toUpperCase() !== 'HAPUS AKUN') {
-                onNotify('error', 'Ketik "HAPUS AKUN" untuk mengonfirmasi penghapusan akun.');
+              if (deleteStep === 1) {
+                if (deleteConfirmText.trim().toUpperCase() !== 'HAPUS AKUN') {
+                  onNotify('error', 'Ketik "HAPUS AKUN" untuk melanjutkan ke verifikasi keamanan.');
+                  return;
+                }
+                setDeleteStep(2);
                 return;
               }
-              if (!auth.currentUser) {
+              const user = auth.currentUser;
+              if (!user) {
                 onNotify('error', 'Sesi login tidak ditemukan.');
                 return;
               }
               setDeletingBusy(true);
               try {
-                const res = await requestAccountDeletion(auth.currentUser, deleteReason);
+                if (hasPasswordProvider && user.email) {
+                  if (!deleteReauthPassword) {
+                    throw new Error('Masukkan kata sandi akun Anda untuk verifikasi keamanan.');
+                  }
+                  const cred = EmailAuthProvider.credential(user.email, deleteReauthPassword);
+                  await reauthenticateWithCredential(user, cred);
+                } else {
+                  await reauthenticateWithPopup(user, googleAuthProvider);
+                }
+                const res = await requestAccountDeletion(user, deleteReason);
                 setDeleteModalOpen(false);
                 await onRefresh({ keepInDashboard: true });
                 onNotify(
@@ -1977,7 +2268,12 @@ export function PublisherAccountSettingsTab({
                   ).toLocaleDateString('id-ID')}. Anda masih dapat membatalkannya sebelum tanggal tersebut.`
                 );
               } catch (err: any) {
-                onNotify('error', err?.message || 'Gagal mengajukan penghapusan akun.');
+                const code = err?.code || '';
+                if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+                  onNotify('error', 'Kata sandi verifikasi tidak sesuai.');
+                } else if (code !== 'auth/popup-closed-by-user') {
+                  onNotify('error', err?.message || 'Gagal mengajukan penghapusan akun.');
+                }
               } finally {
                 setDeletingBusy(false);
               }
@@ -1986,7 +2282,7 @@ export function PublisherAccountSettingsTab({
           >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-red-800 dark:text-red-400">
-                Konfirmasi Penghapusan Akun
+                Konfirmasi Penghapusan Akun (Langkah {deleteStep}/2)
               </h3>
               <button
                 type="button"
@@ -1997,62 +2293,123 @@ export function PublisherAccountSettingsTab({
               </button>
             </div>
 
-            <div className="p-3.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 text-xs text-red-950 dark:text-red-200 space-y-1.5">
-              <p>
-                Akun akan masuk ke <strong>masa proses penghapusan 30 hari</strong>. Setelah 30 hari:
-              </p>
-              <p>
-                • Semua penghasilan &amp; saldo (<strong>{formatUsdClean(profile.availableBalance)}</strong>), tautan, website, dan data akun terhapus permanen.
-              </p>
-              <p>
-                • Akun yang telah dihapus permanen <strong>tidak bisa kembali aktif maupun digunakan lagi</strong>.
-              </p>
-            </div>
+            {deleteStep === 1 ? (
+              <>
+                <div className="p-3.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 text-xs text-red-950 dark:text-red-200 space-y-1.5">
+                  <p>
+                    Akun akan masuk ke <strong>masa proses penghapusan 30 hari</strong>. Setelah 30 hari:
+                  </p>
+                  <p>
+                    • Semua penghasilan &amp; saldo (<strong>{formatUsdClean(profile.availableBalance)}</strong>), tautan, website, dan data akun terhapus permanen.
+                  </p>
+                  <p>
+                    • Akun yang telah dihapus permanen <strong>tidak bisa kembali aktif maupun digunakan lagi</strong>.
+                  </p>
+                </div>
 
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Alasan Penghapusan (Opsional)
-              </label>
-              <input
-                type="text"
-                maxLength={300}
-                value={deleteReason}
-                onChange={(e) => setDeleteReason(e.target.value)}
-                placeholder="Contoh: Sudah tidak menggunakan akun ini lagi"
-                className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs bg-white dark:bg-slate-800 dark:text-slate-100"
-              />
-            </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Alasan Penghapusan (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={300}
+                    value={deleteReason}
+                    onChange={(e) => setDeleteReason(e.target.value)}
+                    placeholder="Contoh: Sudah tidak menggunakan akun ini lagi"
+                    className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs bg-white dark:bg-slate-800 dark:text-slate-100"
+                  />
+                </div>
 
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Ketik <span className="font-mono font-bold text-red-700 dark:text-red-400">HAPUS AKUN</span> untuk melanjutkan *
-              </label>
-              <input
-                type="text"
-                required
-                value={deleteConfirmText}
-                onChange={(e) => setDeleteConfirmText(e.target.value)}
-                placeholder="HAPUS AKUN"
-                className="w-full px-3.5 py-2 border border-red-300 dark:border-red-800 rounded-lg text-sm font-mono uppercase bg-white dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-red-600"
-              />
-            </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Ketik <span className="font-mono font-bold text-red-700 dark:text-red-400">HAPUS AKUN</span> untuk melanjutkan *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={deleteConfirmText}
+                    onChange={(e) => setDeleteConfirmText(e.target.value)}
+                    placeholder="HAPUS AKUN"
+                    className="w-full px-3.5 py-2 border border-red-300 dark:border-red-800 rounded-lg text-sm font-mono uppercase bg-white dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-red-600"
+                  />
+                </div>
 
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setDeleteModalOpen(false)}
-                className="px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
-              >
-                Batal
-              </button>
-              <button
-                type="submit"
-                disabled={deletingBusy || deleteConfirmText.trim().toUpperCase() !== 'HAPUS AKUN'}
-                className="px-4 py-2 bg-red-700 hover:bg-red-800 text-white rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50"
-              >
-                {deletingBusy ? 'Memproses...' : 'Mulai Proses Hapus 30 Hari'}
-              </button>
-            </div>
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setDeleteModalOpen(false)}
+                    className="px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={deleteConfirmText.trim().toUpperCase() !== 'HAPUS AKUN'}
+                    className="px-4 py-2 bg-red-700 hover:bg-red-800 text-white rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    Lanjut Verifikasi Keamanan
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="p-3.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-950 dark:text-amber-100 space-y-1">
+                  <p className="font-bold">Re-Autentikasi Diperlukan</p>
+                  <p>
+                    {hasPasswordProvider
+                      ? 'Masukkan kata sandi akun Anda untuk mengonfirmasi pengajuan penghapusan akun.'
+                      : 'Klik tombol konfirmasi untuk memverifikasi identitas Anda melalui popup Google.'}
+                  </p>
+                </div>
+
+                {hasPasswordProvider && (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Kata Sandi Akun *
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showDeleteReauthPw ? 'text' : 'password'}
+                        required
+                        value={deleteReauthPassword}
+                        onChange={(e) => setDeleteReauthPassword(e.target.value)}
+                        placeholder="Masukkan kata sandi Anda"
+                        className="w-full pl-3.5 pr-10 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-red-600"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowDeleteReauthPw((v) => !v)}
+                        className="absolute right-2.5 top-2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer p-0.5"
+                      >
+                        {showDeleteReauthPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setDeleteStep(1)}
+                    className="px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                  >
+                    Kembali
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={deletingBusy || (hasPasswordProvider && !deleteReauthPassword)}
+                    className="px-4 py-2 bg-red-700 hover:bg-red-800 text-white rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    {deletingBusy
+                      ? 'Memverifikasi...'
+                      : hasPasswordProvider
+                      ? 'Verifikasi & Mulai Hapus 30 Hari'
+                      : 'Verifikasi Google & Hapus 30 Hari'}
+                  </button>
+                </div>
+              </>
+            )}
           </form>
         </div>
       )}

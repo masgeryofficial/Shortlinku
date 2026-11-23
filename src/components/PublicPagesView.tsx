@@ -365,7 +365,9 @@ export function PublicPagesView({ page, onNavigate, onNotify }: PublicPagesViewP
                   key={card.title}
                   className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-3"
                 >
-                  <card.icon className="w-6 h-6 text-blue-700 dark:text-blue-400" />
+                  <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#2563EB] to-[#4F46E5] text-white shadow-sm flex items-center justify-center shrink-0">
+                    <card.icon className="w-5 h-5 text-white opacity-100" strokeWidth={2.25} />
+                  </div>
                   <h2 className="text-lg font-bold">{card.title}</h2>
                   <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">{card.desc}</p>
                 </div>
@@ -456,7 +458,9 @@ export function PublicPagesView({ page, onNavigate, onNotify }: PublicPagesViewP
                   key={f.title}
                   className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 space-y-2"
                 >
-                  <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+                  <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#2563EB] to-[#4F46E5] text-white shadow-sm flex items-center justify-center shrink-0">
+                    <CheckCircle2 className="w-5 h-5 text-white opacity-100" strokeWidth={2.25} />
+                  </div>
                   <h3 className="text-sm sm:text-base font-bold">{f.title}</h3>
                   <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">{f.desc}</p>
                 </div>
@@ -535,7 +539,9 @@ export function PublicPagesView({ page, onNavigate, onNotify }: PublicPagesViewP
                   key={item.title}
                   className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 space-y-2"
                 >
-                  <Zap className="w-5 h-5 text-blue-700 dark:text-blue-400" />
+                  <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#2563EB] to-[#4F46E5] text-white shadow-sm flex items-center justify-center shrink-0">
+                    <Zap className="w-5 h-5 text-white opacity-100" strokeWidth={2.25} />
+                  </div>
                   <h3 className="text-sm sm:text-base font-bold">{item.title}</h3>
                   <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">{item.desc}</p>
                 </div>
@@ -881,7 +887,9 @@ export function PublicPagesView({ page, onNavigate, onNotify }: PublicPagesViewP
                   key={item.title}
                   className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-2.5"
                 >
-                  <item.icon className="w-5 h-5 text-blue-700 dark:text-blue-400" />
+                  <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-[#2563EB] to-[#4F46E5] text-white shadow-md flex items-center justify-center shrink-0">
+                    <item.icon className="w-6 h-6 text-white opacity-100" strokeWidth={2.25} />
+                  </div>
                   <h3 className="text-sm sm:text-base font-bold">{item.title}</h3>
                   <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">{item.desc}</p>
                 </div>

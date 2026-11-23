@@ -698,8 +698,8 @@ export function LandingPage({ onNavigate, onNotify }: LandingPageProps) {
               className="bg-white dark:bg-slate-900 border border-[#E2E8F0] dark:border-slate-800 rounded-2xl p-5 shadow-[0_10px_30px_rgba(15,23,42,0.05)] flex flex-col justify-between gap-3"
             >
               <div className="flex items-center justify-between gap-2">
-                <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-[#2563EB] dark:text-blue-400 flex items-center justify-center shrink-0">
-                  <stat.icon className="w-5 h-5" />
+                <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-[#2563EB] to-[#4F46E5] text-white shadow-sm flex items-center justify-center shrink-0">
+                  <stat.icon className="w-5 h-5 text-white opacity-100" strokeWidth={2.25} />
                 </div>
                 <span className="text-xs font-semibold text-[#64748B] dark:text-slate-400">{stat.label}</span>
               </div>
@@ -767,8 +767,8 @@ export function LandingPage({ onNavigate, onNotify }: LandingPageProps) {
                 key={feat.title}
                 className="bg-white dark:bg-slate-900 border border-[#E2E8F0] dark:border-slate-800 rounded-2xl p-6 shadow-[0_12px_32px_rgba(15,23,42,0.05)] hover:border-[#3B82F6] transition-all space-y-4"
               >
-                <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-blue-600/10 to-violet-600/10 text-[#2563EB] dark:text-blue-400 flex items-center justify-center">
-                  <feat.icon className="w-6 h-6" />
+                <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-[#2563EB] to-[#4F46E5] text-white shadow-md flex items-center justify-center shrink-0">
+                  <feat.icon className="w-6 h-6 text-white opacity-100" strokeWidth={2.25} />
                 </div>
                 <h3 className="text-lg font-bold text-[#0F172A] dark:text-white">{feat.title}</h3>
                 <p className="text-xs sm:text-sm text-[#64748B] dark:text-slate-300 leading-relaxed">

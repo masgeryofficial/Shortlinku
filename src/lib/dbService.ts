@@ -1339,17 +1339,31 @@ export async function checkAndSyncUserModerationStatus(
     return await finalizeExpiredAccountDeletion(firebaseUser, current);
   }
 
-  // 2. Auto-reactivate suspended user when 7-30 day period has expired
+  // 2. Auto-reactivate suspended or temporary-banned user when expiry period has elapsed
   const untilMs =
     Number(current.suspendedUntilMs || 0) ||
     (current.suspendedUntil ? new Date(current.suspendedUntil).getTime() : 0);
+  const banUntilMs =
+    Number(current.bannedUntilMs || 0) ||
+    (current.bannedUntil ? new Date(current.bannedUntil).getTime() : 0);
 
-  if (current.status === 'suspended' && untilMs > 0 && nowMs >= untilMs) {
+  const suspendExpired = current.status === 'suspended' && untilMs > 0 && nowMs >= untilMs;
+  const tempBanExpired =
+    current.status === 'banned' &&
+    current.banType === 'temporary' &&
+    banUntilMs > 0 &&
+    nowMs >= banUntilMs;
+
+  if (suspendExpired || tempBanExpired) {
     const reactivatePatch: Partial<UserProfile> = {
       status: 'active',
       suspendDays: 0,
       suspendedUntil: '',
       suspendedUntilMs: 0,
+      bannedUntil: '',
+      bannedUntilMs: 0,
+      banType: '',
+      sanctionType: '',
       moderationReason: '',
       updatedAt: nowIso,
     };
@@ -1361,8 +1375,8 @@ export async function checkAndSyncUserModerationStatus(
         id: notifId,
         userId: firebaseUser.uid,
         type: 'system',
-        title: 'Masa Suspend Berakhir — Akun Aktif Kembali',
-        message: 'Masa suspend akun Anda telah selesai. Akun kini aktif kembali dan dapat digunakan seperti biasa.',
+        title: tempBanExpired ? 'Masa Banned Sementara Berakhir — Akun Aktif Kembali' : 'Masa Suspend Berakhir — Akun Aktif Kembali',
+        message: 'Masa pembatasan akun Anda telah selesai. Akun kini aktif kembali dan dapat digunakan seperti biasa.',
         isRead: false,
         createdAt: nowIso,
       }).catch(() => {});

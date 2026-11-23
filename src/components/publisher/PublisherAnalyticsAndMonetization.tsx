@@ -23,6 +23,7 @@ import {
   writeAuditLog,
 } from '../../lib/dbService';
 import { PAYMENT_METHODS, formatIdr, formatUsdClean } from '../../lib/defaults';
+import { formatUserDateTime } from '../../lib/dateFormat';
 import { useAuth } from '../../context/AuthContext';
 import { useCurrency } from '../../context/CurrencyContext';
 import {
@@ -932,7 +933,7 @@ export function PublisherAnalyticsAndMonetization({
               <h3 className="text-lg font-bold text-slate-900 dark:text-white">Kwitansi Pembayaran Shortlinku</h3>
               <div className="text-xs space-y-2 border-y border-slate-200 dark:border-slate-700 py-4 font-mono dark:text-slate-300">
                 <p>ID: {receiptModal.id}</p>
-                <p>Tanggal: {new Date(receiptModal.createdAt).toLocaleString('id-ID')}</p>
+                <p>Tanggal: {formatUserDateTime(receiptModal.createdAt, { timezone: privateInfo?.timezone || profile.timezone, preferredDateFormat: profile.preferredDateFormat || privateInfo?.preferredDateFormat, preferredTimeFormat: profile.preferredTimeFormat || privateInfo?.preferredTimeFormat })}</p>
                 <p>Metode: {receiptModal.method}</p>
                 <p>Penerima: {receiptModal.accountName} ({receiptModal.accountNumber})</p>
                 <p>Nominal: {formatUsdClean(receiptModal.amount)} / {formatIdr(receiptModal.amountIdr)}</p>
@@ -1243,7 +1244,11 @@ add_shortcode('shortlinku_ad', 'shortlinku_ad_shortcode');`}</pre>
                   {webhookLogs.slice(0, 12).map((l) => (
                     <tr key={l.id}>
                       <td className="py-2 px-3 font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                        {new Date(l.createdAt).toLocaleString('id-ID')}
+                        {formatUserDateTime(l.createdAt, {
+                          timezone: privateInfo?.timezone || profile.timezone,
+                          preferredDateFormat: profile.preferredDateFormat || privateInfo?.preferredDateFormat,
+                          preferredTimeFormat: profile.preferredTimeFormat || privateInfo?.preferredTimeFormat,
+                        })}
                       </td>
                       <td className="py-2 px-3 font-mono font-semibold text-slate-900 dark:text-white">{l.event}</td>
                       <td className="py-2 px-3 font-mono text-slate-600 dark:text-slate-300 truncate max-w-[200px]">{l.targetUrl}</td>
@@ -1308,7 +1313,13 @@ add_shortcode('shortlinku_ad', 'shortlinku_ad_shortcode');`}</pre>
                     <Bell className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
                     <span className="font-semibold text-slate-700 dark:text-slate-300 uppercase">{n.type}</span>
                     <span>·</span>
-                    <span>{new Date(n.createdAt).toLocaleString('id-ID')}</span>
+                    <span>
+                      {formatUserDateTime(n.createdAt, {
+                        timezone: privateInfo?.timezone || profile.timezone,
+                        preferredDateFormat: profile.preferredDateFormat || privateInfo?.preferredDateFormat,
+                        preferredTimeFormat: profile.preferredTimeFormat || privateInfo?.preferredTimeFormat,
+                      })}
+                    </span>
                   </div>
                   <p className="text-sm font-bold text-slate-900 dark:text-white">{n.title}</p>
                   <p className="text-xs text-slate-600 dark:text-slate-300">{n.message}</p>

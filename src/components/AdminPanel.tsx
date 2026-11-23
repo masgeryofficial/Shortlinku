@@ -86,7 +86,6 @@ import {
 import {
   AdCampaign,
   AdSenseIntegration,
-  AdminSubRole,
   AdvertiserTopup,
   Article,
   AuditLog,
@@ -114,6 +113,11 @@ import { HelpCenterTab } from './admin/HelpCenterTab';
 import { AdTrafficHealthTab } from './admin/AdTrafficHealthTab';
 import { FraudDetectionTab } from './admin/FraudDetectionTab';
 import { AdReportsManagementPanel } from './admin/AdReportsManagementPanel';
+import { AdminUserActionMenu, AdminUserRowAction } from './admin/AdminUserActionMenu';
+import { AdminUserTrafficPage } from './admin/AdminUserTrafficPage';
+import { AdminUserEditPage } from './admin/AdminUserEditPage';
+import { AdminUserBadgePage } from './admin/AdminUserBadgePage';
+import { AdminUserSanctionPage } from './admin/AdminUserSanctionPage';
 import { QuickHelpWidget } from './QuickHelpWidget';
 import {
   AdminLoginLogItem,
@@ -191,6 +195,7 @@ export function AdminPanel({
   const setTab = useCallback(
     (nextTab: AdminTab) => {
       setTabState(nextTab);
+      setUserActionPage(null);
       const nextSub = ADMIN_TAB_SUBPATHS[nextTab] || '';
       onSubPathChange?.(nextSub);
     },
@@ -254,9 +259,13 @@ export function AdminPanel({
   } | null>(null);
   const [liveFraudAlerts, setLiveFraudAlerts] = useState<{ id: string; reason: string; severity?: string; createdAt: string }[]>([]);
   const [userStatusFilter, setUserStatusFilter] = useState<'all' | UserProfile['status']>('all');
-  const [editUser, setEditUser] = useState<UserProfile | null>(null);
-  const [resetViolations, setResetViolations] = useState(false);
-  const [inspectUser, setInspectUser] = useState<UserProfile | null>(null);
+  const [userActionPage, setUserActionPage] = useState<{
+    mode: 'traffic' | 'edit' | 'badge' | 'sanction';
+    user: UserProfile;
+    returnTab: 'users' | 'publishers' | 'advertisers';
+  } | null>(null);
+  const [deleteUserConfirmTarget, setDeleteUserConfirmTarget] = useState<UserProfile | null>(null);
+  const [deleteUserBusy, setDeleteUserBusy] = useState(false);
   const [regActionBusyUid, setRegActionBusyUid] = useState<string | null>(null);
   const [pendingRejectTarget, setPendingRejectTarget] = useState<UserProfile | null>(null);
   const [pendingRejectReason, setPendingRejectReason] = useState('');
@@ -1054,72 +1063,33 @@ export function AdminPanel({
     }
   };
 
-  const handleTogglePublisherBadge = async (targetUser: UserProfile) => {
-    if (targetUser.role === 'admin' || targetUser.role === 'super_admin') {
-      onNotify('info', 'Akun Admin dan Super Admin otomatis memiliki Badge Terverifikasi.');
-      return;
+  const getAdminAuthHeaders = async (): Promise<Record<string, string>> => {
+    const headers: Record<string, string> = {};
+    if (adminPanelSession?.token) headers['x-admin-token'] = adminPanelSession.token;
+    if (firebaseUser) {
+      const idToken = await firebaseUser.getIdToken().catch(() => '');
+      if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
     }
-    if (targetUser.role !== 'publisher' && targetUser.role !== 'both') {
-      onNotify('error', 'Hanya akun Publisher (selain Admin/Super Admin) yang dapat diberikan Badge Verifikasi.');
-      return;
-    }
-    if (targetUser.deletionStatus === 'deleted') {
-      onNotify('error', 'Akun yang sudah dihapus permanen tidak dapat diubah.');
-      return;
-    }
-    const currentlyVerified = hasVerifiedBadge(targetUser);
-    const nextVerified = !currentlyVerified;
-    const nowIso = new Date().toISOString();
-    const badgePatch = {
-      identityVerified: nextVerified,
-      identityVerificationStatus: (nextVerified ? 'approved' : 'unverified') as 'approved' | 'unverified',
-      identityVerifiedAt: nextVerified ? targetUser.identityVerifiedAt || nowIso : '',
-      identityReviewedByType: 'admin' as const,
-      identityRejectionReason: nextVerified ? '' : 'Badge verifikasi dicabut oleh Admin.',
-    };
+    return headers;
+  };
 
+  const handleDeleteUserRow = async (targetUser: UserProfile) => {
+    setDeleteUserBusy(true);
     try {
       if (isFirebaseAdmin) {
-        await updateDoc(doc(db, 'users', targetUser.uid), {
-          ...badgePatch,
-          updatedAt: nowIso,
-        });
-        const notifId = generateId('ntf');
-        await setDoc(doc(db, 'notifications', notifId), {
-          id: notifId,
-          userId: targetUser.uid,
-          type: nextVerified ? 'system' : 'warning',
-          title: nextVerified ? 'Badge Terverifikasi Diaktifkan' : 'Badge Terverifikasi Dicabut',
-          message: nextVerified
-            ? 'Admin telah mengaktifkan Badge Terverifikasi pada akun Publisher Anda.'
-            : 'Badge Terverifikasi pada akun Anda telah dinonaktifkan oleh Admin.',
-          isRead: false,
-          createdAt: nowIso,
-        }).catch(() => {});
-        await writeAuditLog(
-          actorUid,
-          'admin',
-          nextVerified ? 'PUBLISHER_BADGE_GRANTED' : 'PUBLISHER_BADGE_REVOKED',
-          'user',
-          targetUser.uid,
-          `badge=${nextVerified}`
-        );
+        await deleteDoc(doc(db, 'users', targetUser.uid));
+        await writeAuditLog(actorUid, 'admin', 'USER_DELETED', 'user', targetUser.uid);
+        await runServerAdminAction('delete_user', { uid: targetUser.uid }).catch(() => {});
+      } else {
+        await runServerAdminAction('delete_user', { uid: targetUser.uid });
       }
-      await runServerAdminAction('toggle_user_badge', {
-        uid: targetUser.uid,
-        verified: nextVerified,
-        identityVerified: nextVerified,
-        note: nextVerified ? '' : 'Badge verifikasi dicabut oleh Admin.',
-      }).catch(() => {});
+      setDeleteUserConfirmTarget(null);
       await loadAdminData();
-      onNotify(
-        'success',
-        nextVerified
-          ? `Badge Terverifikasi untuk ${targetUser.fullName} berhasil diaktifkan.`
-          : `Badge Terverifikasi untuk ${targetUser.fullName} berhasil dicabut.`
-      );
+      onNotify('info', `Pengguna ${targetUser.username} berhasil dihapus.`);
     } catch (err: any) {
-      onNotify('error', err?.message || 'Gagal memperbarui status badge pengguna.');
+      onNotify('error', err?.message || 'Gagal menghapus pengguna.');
+    } finally {
+      setDeleteUserBusy(false);
     }
   };
 
@@ -2015,7 +1985,14 @@ export function AdminPanel({
                               </div>
                               <button
                                 type="button"
-                                onClick={() => setInspectUser(u)}
+                                onClick={() => {
+                                  setTab('users');
+                                  setUserActionPage({
+                                    mode: 'traffic',
+                                    user: u,
+                                    returnTab: 'users',
+                                  });
+                                }}
                                 className="px-2.5 py-1 border border-[#E2E8F0] dark:border-slate-700 rounded-lg text-[11px] font-semibold text-[#2563EB] dark:text-blue-400 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
                               >
                                 Detail
@@ -2078,10 +2055,89 @@ export function AdminPanel({
 
           {/* USERS / PUBLISHERS / ADVERTISERS */}
           {(tab === 'users' || tab === 'publishers' || tab === 'advertisers') && (() => {
+            const sectionLabel =
+              tab === 'users'
+                ? 'Manajemen User'
+                : tab === 'publishers'
+                ? 'Manajemen Publisher'
+                : 'Manajemen Advertiser';
+
+            if (userActionPage && userActionPage.returnTab === tab) {
+              const targetUser = userActionPage.user;
+              const backToList = () => setUserActionPage(null);
+
+              if (userActionPage.mode === 'traffic') {
+                return (
+                  <AdminUserTrafficPage
+                    user={targetUser}
+                    sectionLabel={sectionLabel}
+                    getAuthHeaders={getAdminAuthHeaders}
+                    onBack={backToList}
+                    onNotify={onNotify}
+                  />
+                );
+              }
+
+              if (userActionPage.mode === 'edit') {
+                return (
+                  <AdminUserEditPage
+                    user={targetUser}
+                    sectionLabel={sectionLabel}
+                    isSuperAdminActor={effectiveIsSuperAdmin}
+                    actorUid={actorUid}
+                    getAuthHeaders={getAdminAuthHeaders}
+                    onBack={backToList}
+                    onSaved={async () => {
+                      setUserActionPage(null);
+                      await loadAdminData();
+                    }}
+                    onNotify={onNotify}
+                  />
+                );
+              }
+
+              if (userActionPage.mode === 'badge') {
+                return (
+                  <AdminUserBadgePage
+                    user={targetUser}
+                    sectionLabel={sectionLabel}
+                    getAuthHeaders={getAdminAuthHeaders}
+                    onBack={backToList}
+                    onUpdated={async (updatedUser) => {
+                      setUserActionPage((prev) =>
+                        prev ? { ...prev, user: updatedUser } : null
+                      );
+                      await loadAdminData();
+                    }}
+                    onNotify={onNotify}
+                  />
+                );
+              }
+
+              if (userActionPage.mode === 'sanction') {
+                return (
+                  <AdminUserSanctionPage
+                    user={targetUser}
+                    sectionLabel={sectionLabel}
+                    getAuthHeaders={getAdminAuthHeaders}
+                    onBack={backToList}
+                    onUpdated={async (updatedUser) => {
+                      setUserActionPage((prev) =>
+                        prev ? { ...prev, user: updatedUser } : null
+                      );
+                      await loadAdminData();
+                    }}
+                    onNotify={onNotify}
+                  />
+                );
+              }
+            }
+
             const segmentedUsers = filteredUsers.filter((u) => {
               if (tab === 'publishers') {
                 return (
                   u.role === 'publisher' ||
+                  u.role === 'both' ||
                   u.role === 'super_admin' ||
                   u.role === 'admin' ||
                   shortLinks.some((l) => l.userId === u.uid) ||
@@ -2091,6 +2147,7 @@ export function AdminPanel({
               if (tab === 'advertisers') {
                 return (
                   u.role === 'advertiser' ||
+                  u.role === 'both' ||
                   campaigns.some((c) => c.advertiserId === u.uid) ||
                   topups.some((t) => t.userId === u.uid) ||
                   (u.advertiserBalance || 0) > 0
@@ -2108,6 +2165,29 @@ export function AdminPanel({
               (s, u) => s + (tab === 'advertisers' ? (u.advertiserBalance || 0) : (u.availableBalance || 0)),
               0
             );
+
+            const handleRowMenuAction = (action: AdminUserRowAction, targetUser: UserProfile) => {
+              if (action === 'traffic' || action === 'edit' || action === 'badge' || action === 'sanction') {
+                setUserActionPage({
+                  mode: action,
+                  user: targetUser,
+                  returnTab: tab,
+                });
+                return;
+              }
+              if (action === 'approve_pending') {
+                void handleRegistrationDecision(targetUser, 'approve');
+                return;
+              }
+              if (action === 'reject_pending') {
+                setPendingRejectTarget(targetUser);
+                setPendingRejectReason('');
+                return;
+              }
+              if (action === 'delete') {
+                setDeleteUserConfirmTarget(targetUser);
+              }
+            };
 
             return (
               <div className="space-y-6">
@@ -2250,11 +2330,11 @@ export function AdminPanel({
                                   <p className="font-mono font-semibold uppercase text-slate-800 dark:text-slate-200">{u.role}</p>
                                   {u.role === 'admin' || u.role === 'super_admin' ? (
                                     <div className="mt-0.5">
-                                      <VerificationBadge user={u} size="xs" label="Badge Otomatis Admin" />
+                                      <VerificationBadge user={u} size="xs" label={u.badgeLabel || 'Badge Otomatis Admin'} />
                                     </div>
-                                  ) : hasVerifiedBadge(u) ? (
+                                  ) : hasVerifiedBadge(u) || (u.badgeType && u.badgeLabel) ? (
                                     <div className="mt-0.5">
-                                      <VerificationBadge user={u} size="xs" label="Badge Terverifikasi" />
+                                      <VerificationBadge user={u} size="xs" label={u.badgeLabel || 'Badge Terverifikasi'} />
                                     </div>
                                   ) : u.role === 'publisher' ? (
                                     <p className="text-[10px] text-slate-400 mt-0.5">Belum Verifikasi Badge</p>
@@ -2281,11 +2361,13 @@ export function AdminPanel({
                                         {u.status === 'pending'
                                           ? 'MENUNGGU PERSETUJUAN'
                                           : u.status === 'suspended'
-                                          ? `SUSPENDED · ${u.suspendDays || 7} HARI`
+                                          ? `SUSPEND · ${u.suspendDays || 7} HARI`
                                           : u.status === 'banned'
                                           ? u.banType === 'permanent'
                                             ? 'BANNED PERMANEN'
                                             : 'BANNED SEMENTARA'
+                                          : u.status === 'active'
+                                          ? 'AKTIF'
                                           : u.status}
                                       </span>
                                       {u.deletionStatus === 'pending_deletion' && (
@@ -2298,6 +2380,11 @@ export function AdminPanel({
                                   {u.status === 'suspended' && u.suspendedUntil && (
                                     <p className="text-[10px] font-mono text-amber-700 dark:text-amber-400 mt-0.5">
                                       s/d {new Date(u.suspendedUntil).toLocaleDateString('id-ID')}
+                                    </p>
+                                  )}
+                                  {u.status === 'banned' && u.banType === 'temporary' && u.bannedUntil && (
+                                    <p className="text-[10px] font-mono text-red-700 dark:text-red-400 mt-0.5">
+                                      s/d {new Date(u.bannedUntil).toLocaleDateString('id-ID')}
                                     </p>
                                   )}
                                   {(u.violationCount || 0) > 0 && (
@@ -2324,173 +2411,24 @@ export function AdminPanel({
                                   <p className="text-[11px] text-blue-700 dark:text-blue-400">Adv: {formatUsdClean(u.advertiserBalance)}</p>
                                   <p className="text-[10px] text-slate-400">Earn: {formatUsdClean(u.totalEarnings)}</p>
                                 </td>
-                                <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
-                                  <button
-                                    type="button"
-                                    onClick={() => setInspectUser(u)}
-                                    className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-200 hover:text-slate-900 dark:hover:text-white font-semibold cursor-pointer"
-                                  >
-                                    <Eye className="w-3.5 h-3.5" />
-                                    <span>Detail &amp; Traffic</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setResetViolations(false);
-                                      setEditUser({
-                                        ...u,
-                                        role: u.role || 'publisher',
-                                        status: u.status || 'active',
-                                        availableBalance: Number.isFinite(Number(u.availableBalance)) ? Number(u.availableBalance) : 0,
-                                        advertiserBalance: Number.isFinite(Number(u.advertiserBalance)) ? Number(u.advertiserBalance) : 0,
-                                        customCpmOverride: Number.isFinite(Number(u.customCpmOverride)) ? Number(u.customCpmOverride) : 0,
-                                        suspendDays: u.suspendDays || 7,
-                                        banType: u.banType || 'temporary',
-                                        moderationReason: u.moderationReason || '',
-                                      });
-                                    }}
-                                    className="text-blue-700 dark:text-blue-400 hover:underline font-semibold cursor-pointer"
-                                  >
-                                    Edit / Saldo
-                                  </button>
-                                  {u.role === 'publisher' && u.deletionStatus !== 'deleted' && (
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleTogglePublisherBadge(u)}
-                                      className={`font-semibold hover:underline cursor-pointer ${
-                                        hasVerifiedBadge(u) ? 'text-slate-600 dark:text-slate-300' : 'text-emerald-700 dark:text-emerald-400'
-                                      }`}
-                                      title="Ubah status Badge Terverifikasi Publisher"
-                                    >
-                                      {hasVerifiedBadge(u) ? 'Cabut Badge' : 'Beri Badge'}
-                                    </button>
-                                  )}
+                                <td className="py-3 px-4 text-right whitespace-nowrap">
                                   {(() => {
                                     const rowIsSuperAdmin = u.role === 'super_admin' || u.email === 'nadiafebriana310@gmail.com';
                                     const rowOwnedByCurrentSuperAdmin = Boolean(effectiveIsSuperAdmin && firebaseUser?.uid === u.uid);
-                                    if (rowIsSuperAdmin && !rowOwnedByCurrentSuperAdmin) {
-                                      return (
-                                        <span className="inline-block px-2 py-0.5 bg-blue-50 text-blue-800 rounded text-[10px] font-bold uppercase">
-                                          Dilindungi
-                                        </span>
-                                      );
-                                    }
+                                    const rowProtected = rowIsSuperAdmin && !rowOwnedByCurrentSuperAdmin;
                                     return (
-                                      <>
-                                        {u.status === 'pending' ? (
-                                          <>
-                                            <button
-                                              type="button"
-                                              disabled={regActionBusyUid === u.uid}
-                                              onClick={() => void handleRegistrationDecision(u, 'approve')}
-                                              className="px-2 py-1 rounded bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-60"
-                                            >
-                                              {regActionBusyUid === u.uid ? 'Memproses...' : 'Setujui Daftar'}
-                                            </button>
-                                            <button
-                                              type="button"
-                                              disabled={regActionBusyUid === u.uid}
-                                              onClick={() => {
-                                                setPendingRejectTarget(u);
-                                                setPendingRejectReason('');
-                                              }}
-                                              className="px-2 py-1 rounded border border-red-300 dark:border-red-800 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 text-[11px] font-semibold cursor-pointer disabled:opacity-60"
-                                            >
-                                              Tolak
-                                            </button>
-                                          </>
-                                        ) : (
-                                          <button
-                                            type="button"
-                                            onClick={async () => {
-                                              const next = u.status === 'active' ? 'suspended' : 'active';
-                                              const nowIso = new Date().toISOString();
-                                              const days = settings.autoSuspendDays || 7;
-                                              const untilMs = next === 'suspended' ? Date.now() + days * 86400000 : 0;
-                                              const modPayload =
-                                                next === 'suspended'
-                                                  ? {
-                                                      status: 'suspended' as const,
-                                                      suspendDays: days,
-                                                      suspendedAt: nowIso,
-                                                      suspendedUntil: new Date(untilMs).toISOString(),
-                                                      suspendedUntilMs: untilMs,
-                                                      banType: '' as const,
-                                                      bannedAt: '',
-                                                      moderationSource: 'admin' as const,
-                                                      moderationReason: u.moderationReason || 'Ditangguhkan sementara oleh Admin.',
-                                                    }
-                                                  : {
-                                                      status: 'active' as const,
-                                                      suspendDays: 0,
-                                                      suspendedAt: '',
-                                                      suspendedUntil: '',
-                                                      suspendedUntilMs: 0,
-                                                      banType: '' as const,
-                                                      bannedAt: '',
-                                                      moderationReason: '',
-                                                      moderationSource: '' as const,
-                                                    };
-                                              try {
-                                                if (isFirebaseAdmin) {
-                                                  await updateDoc(doc(db, 'users', u.uid), {
-                                                    ...modPayload,
-                                                    updatedAt: nowIso,
-                                                  });
-                                                  await writeAuditLog(
-                                                    actorUid,
-                                                    'admin',
-                                                    `USER_${next.toUpperCase()}`,
-                                                    'user',
-                                                    u.uid,
-                                                    next === 'suspended' ? `${days} hari` : 'Reactivated'
-                                                  );
-                                                  await runServerAdminAction('update_user', {
-                                                    uid: u.uid,
-                                                    ...modPayload,
-                                                  }).catch(() => {});
-                                                } else {
-                                                  await runServerAdminAction('update_user', { uid: u.uid, ...modPayload });
-                                                }
-                                                await loadAdminData();
-                                                onNotify(
-                                                  'info',
-                                                  next === 'suspended'
-                                                    ? `Akun ${u.username} disuspend selama ${days} hari.`
-                                                    : `Akun ${u.username} diaktifkan kembali.`
-                                                );
-                                              } catch (err: any) {
-                                                onNotify('error', err?.message || 'Gagal memperbarui status pengguna.');
-                                              }
-                                            }}
-                                            className="text-amber-700 hover:underline cursor-pointer"
-                                          >
-                                            {u.status === 'active' ? 'Suspend' : 'Activate'}
-                                          </button>
+                                      <div className="inline-flex items-center justify-end gap-2">
+                                        {rowProtected && (
+                                          <span className="inline-block px-2 py-0.5 bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 rounded text-[10px] font-bold uppercase">
+                                            Dilindungi
+                                          </span>
                                         )}
-                                        {!rowIsSuperAdmin && (
-                                          <button
-                                            type="button"
-                                            onClick={async () => {
-                                              try {
-                                                if (isFirebaseAdmin) {
-                                                  await deleteDoc(doc(db, 'users', u.uid));
-                                                  await writeAuditLog(actorUid, 'admin', 'USER_DELETED', 'user', u.uid);
-                                                } else {
-                                                  await runServerAdminAction('delete_user', { uid: u.uid });
-                                                }
-                                                await loadAdminData();
-                                                onNotify('info', `Pengguna ${u.username} dihapus.`);
-                                              } catch (err: any) {
-                                                onNotify('error', err?.message || 'Gagal menghapus pengguna.');
-                                              }
-                                            }}
-                                            className="text-red-700 hover:underline cursor-pointer"
-                                          >
-                                            Hapus
-                                          </button>
-                                        )}
-                                      </>
+                                        <AdminUserActionMenu
+                                          user={u}
+                                          rowProtected={rowProtected}
+                                          onAction={handleRowMenuAction}
+                                        />
+                                      </div>
                                     );
                                   })()}
                                 </td>
@@ -3518,694 +3456,51 @@ export function AdminPanel({
         onClose={() => setPreviewAdminCampaign(null)}
       />
 
-      {/* Inspect User Data & Traffic Modal */}
-      {inspectUser && (() => {
-        const m = getUserMetrics(inspectUser.uid);
-        const countries = Array.from(m.countryCounts.entries()).sort((a, b) => b[1] - a[1]);
-        const devices = Array.from(m.deviceCounts.entries()).sort((a, b) => b[1] - a[1]);
-        return (
-          <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto">
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl max-w-3xl w-full p-6 space-y-5 my-auto max-h-[90vh] overflow-y-auto">
-              <div className="flex items-start justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
-                <div className="flex items-center gap-3">
-                  <div className="w-11 h-11 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden shrink-0 flex items-center justify-center text-sm font-bold text-slate-700 dark:text-slate-200">
-                    {inspectUser.avatarUrl ? (
-                      <img src={inspectUser.avatarUrl} alt={inspectUser.fullName} className="w-full h-full object-cover" />
-                    ) : (
-                      inspectUser.fullName.charAt(0).toUpperCase()
-                    )}
-                  </div>
-                  <div>
-                    <h3 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-1.5 flex-wrap">
-                      <span>{inspectUser.fullName}</span>
-                      <VerificationBadge
-                        user={inspectUser}
-                        size="sm"
-                        label={
-                          inspectUser.role === 'admin' || inspectUser.role === 'super_admin'
-                            ? 'Admin Terverifikasi'
-                            : 'Verified Publisher'
-                        }
-                        className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-[11px] font-bold text-blue-800 dark:text-blue-300"
-                      />
-                    </h3>
-                    <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                      @{inspectUser.username} · {inspectUser.email || '-'} · UID: {inspectUser.uid}
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setInspectUser(null)}
-                  className="p-1.5 text-slate-500 hover:text-slate-900 rounded-lg cursor-pointer"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-
-              {/* Account & Financial Summary */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                <div className="bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg p-3">
-                  <p className="text-slate-500 dark:text-slate-400">Role / Status</p>
-                  <p className="font-bold uppercase text-slate-900 dark:text-white mt-0.5">
-                    {inspectUser.role} ·{' '}
-                    {inspectUser.status === 'suspended'
-                      ? `SUSPENDED (${inspectUser.suspendDays || 7} HARI)`
-                      : inspectUser.status === 'banned'
-                      ? inspectUser.banType === 'permanent'
-                        ? 'BANNED PERMANEN'
-                        : 'BANNED SEMENTARA'
-                      : inspectUser.status}
-                  </p>
-                  {(inspectUser.violationCount || 0) > 0 && (
-                    <p className="text-[10px] text-red-700 dark:text-red-400 font-mono mt-0.5">
-                      Pelanggaran: {inspectUser.violationCount}x
-                    </p>
-                  )}
-                </div>
-                <div className="bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg p-3">
-                  <p className="text-slate-500 dark:text-slate-400">Saldo Publisher</p>
-                  <p className="font-bold font-mono text-emerald-700 dark:text-emerald-400 mt-0.5">{formatUsdClean(inspectUser.availableBalance)}</p>
-                </div>
-                <div className="bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg p-3">
-                  <p className="text-slate-500 dark:text-slate-400">Total Earnings</p>
-                  <p className="font-bold font-mono text-slate-900 dark:text-white mt-0.5">{formatUsdClean(inspectUser.totalEarnings)}</p>
-                </div>
-                <div className="bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg p-3">
-                  <p className="text-slate-500 dark:text-slate-400">Saldo Advertiser</p>
-                  <p className="font-bold font-mono text-blue-700 dark:text-blue-400 mt-0.5">{formatUsdClean(inspectUser.advertiserBalance)}</p>
-                </div>
-              </div>
-              {inspectUser.status !== 'active' && inspectUser.moderationReason && (
-                <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
-                  <strong>Catatan Moderasi:</strong> {inspectUser.moderationReason}
-                  {inspectUser.status === 'suspended' && inspectUser.suspendedUntil && (
-                    <span className="ml-2 font-mono">
-                      (Aktif kembali: {new Date(inspectUser.suspendedUntil).toLocaleString('id-ID')})
-                    </span>
-                  )}
-                </div>
-              )}
-
-              {/* Traffic Summary */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs text-slate-700 dark:text-slate-300">
-                <div className="border border-slate-200 dark:border-slate-700 rounded-lg p-3.5 space-y-1">
-                  <p className="font-bold text-slate-900 dark:text-white">Ringkasan Traffic</p>
-                  <p>Total Klik: <span className="font-mono font-bold text-slate-900 dark:text-white">{m.totalTraffic}</span></p>
-                  <p>Klik Valid: <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">{m.validTraffic}</span></p>
-                  <p>Bot / Invalid: <span className="font-mono font-bold text-red-700 dark:text-red-400">{m.invalidTraffic}</span></p>
-                </div>
-                <div className="border border-slate-200 dark:border-slate-700 rounded-lg p-3.5 space-y-1">
-                  <p className="font-bold text-slate-900 dark:text-white">Traffic Negara</p>
-                  {countries.length === 0 ? (
-                    <p className="text-slate-400 dark:text-slate-500">Belum ada klik tercatat</p>
-                  ) : (
-                    countries.slice(0, 4).map(([code, cnt]) => (
-                      <p key={code} className="font-mono">{code}: <span className="font-bold text-slate-900 dark:text-white">{cnt}</span></p>
-                    ))
-                  )}
-                </div>
-                <div className="border border-slate-200 dark:border-slate-700 rounded-lg p-3.5 space-y-1">
-                  <p className="font-bold text-slate-900 dark:text-white">Perangkat &amp; Aset</p>
-                  {devices.map(([dev, cnt]) => (
-                    <p key={dev} className="font-mono uppercase">{dev}: <span className="font-bold text-slate-900 dark:text-white">{cnt}</span></p>
-                  ))}
-                  <p className="text-slate-500 dark:text-slate-400 pt-1">
-                    {m.uShorts.length} Short · {m.uDirects.length} Direct · {m.uWebs.length} Site · {m.uCmps.length} Iklan
-                  </p>
-                </div>
-              </div>
-
-              {/* User Short Links */}
-              <div className="space-y-2">
-                <h4 className="text-xs font-bold text-slate-900 dark:text-white">Tautan Milik Pengguna ({m.uShorts.length} Short Links · {m.uDirects.length} Direct Links)</h4>
-                {m.uShorts.length === 0 && m.uDirects.length === 0 ? (
-                  <p className="text-xs text-slate-500 dark:text-slate-400">Pengguna ini belum membuat tautan.</p>
-                ) : (
-                  <div className="border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden max-h-44 overflow-y-auto">
-                    <table className="w-full text-left text-[11px]">
-                      <thead className="bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
-                        <tr>
-                          <th className="py-2 px-3">Slug / Code</th>
-                          <th className="py-2 px-3">Tujuan</th>
-                          <th className="py-2 px-3 text-right">Klik</th>
-                          <th className="py-2 px-3 text-right">Earnings</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-slate-700 dark:text-slate-300">
-                        {m.uShorts.map((l) => (
-                          <tr key={l.id}>
-                            <td className="py-2 px-3 font-mono font-semibold text-blue-700 dark:text-blue-400">/{l.slug}</td>
-                            <td className="py-2 px-3 max-w-[260px] truncate">{l.originalUrl}</td>
-                            <td className="py-2 px-3 text-right font-mono">{l.totalClicks} ({l.validClicks} valid)</td>
-                            <td className="py-2 px-3 text-right font-mono">{formatUsdClean(l.earnings)}</td>
-                          </tr>
-                        ))}
-                        {m.uDirects.map((d) => (
-                          <tr key={d.id}>
-                            <td className="py-2 px-3 font-mono font-semibold text-emerald-700 dark:text-emerald-400">/direct/{d.code}</td>
-                            <td className="py-2 px-3 max-w-[260px] truncate">{d.destinationUrl}</td>
-                            <td className="py-2 px-3 text-right font-mono">{d.totalClicks} ({d.validClicks} valid)</td>
-                            <td className="py-2 px-3 text-right font-mono">{formatUsdClean(d.earnings)}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-
-              {/* Latest Clicks */}
-              <div className="space-y-2">
-                <h4 className="text-xs font-bold text-slate-900 dark:text-white">Log Traffic Klik Terakhir ({m.uClicks.length})</h4>
-                {m.uClicks.length === 0 ? (
-                  <p className="text-xs text-slate-500 dark:text-slate-400">Belum ada klik tercatat pada log traffic.</p>
-                ) : (
-                  <div className="border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden max-h-44 overflow-y-auto">
-                    <table className="w-full text-left text-[11px]">
-                      <thead className="bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
-                        <tr>
-                          <th className="py-2 px-3">Waktu</th>
-                          <th className="py-2 px-3">Negara / Device</th>
-                          <th className="py-2 px-3">Referrer</th>
-                          <th className="py-2 px-3">Status</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-slate-700 dark:text-slate-300">
-                        {m.uClicks.slice(0, 15).map((c) => (
-                          <tr key={c.id}>
-                            <td className="py-2 px-3 font-mono">{new Date(c.createdAt).toLocaleString('id-ID')}</td>
-                            <td className="py-2 px-3">{c.country} · {c.device} ({c.browser || '-'})</td>
-                            <td className="py-2 px-3 max-w-[160px] truncate">{c.referrer || 'Direct'}</td>
-                            <td className="py-2 px-3 font-bold uppercase">{c.isValid ? 'VALID' : 'INVALID'}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
+      {/* Confirm Delete User Modal */}
+      {deleteUserConfirmTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl max-w-md w-full p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Konfirmasi Hapus Pengguna
+              </h3>
+              <button
+                type="button"
+                onClick={() => setDeleteUserConfirmTarget(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              Anda yakin ingin menghapus akun{' '}
+              <span className="font-bold text-slate-900 dark:text-white">
+                {deleteUserConfirmTarget.fullName}
+              </span>{' '}
+              (<span className="font-mono">@{deleteUserConfirmTarget.username}</span>)? Tindakan ini
+              tidak dapat dibatalkan.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={deleteUserBusy}
+                onClick={() => setDeleteUserConfirmTarget(null)}
+                className="px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-60"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={deleteUserBusy}
+                onClick={() => void handleDeleteUserRow(deleteUserConfirmTarget)}
+                className="px-4 py-2 bg-red-700 hover:bg-red-800 text-white rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {deleteUserBusy ? 'Menghapus...' : 'Ya, Hapus Akun'}
+              </button>
             </div>
           </div>
-        );
-      })()}
-
-      {/* Edit User Modal */}
-      {editUser && (() => {
-        const originalTarget = users.find((x) => x.uid === editUser.uid) || editUser;
-        const targetIsSuperAdmin =
-          originalTarget.role === 'super_admin' || originalTarget.email === 'nadiafebriana310@gmail.com';
-        const isSuperAdminAccountOwner = Boolean(effectiveIsSuperAdmin && firebaseUser?.uid === editUser.uid);
-        const canChangeTargetRole = targetIsSuperAdmin ? isSuperAdminAccountOwner : true;
-        const targetPermanentlyDeleted = originalTarget.deletionStatus === 'deleted';
-        const statusLocked = targetPermanentlyDeleted || (targetIsSuperAdmin && !isSuperAdminAccountOwner);
-        const effectiveStatus = statusLocked ? originalTarget.status : editUser.status;
-        const activeSuspendDays = ([7, 14, 30].includes(Number(editUser.suspendDays))
-          ? Number(editUser.suspendDays)
-          : 7) as 7 | 14 | 30;
-        const activeBanType = editUser.banType === 'permanent' ? 'permanent' : 'temporary';
-
-        return (
-          <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto">
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                if (targetPermanentlyDeleted) {
-                  onNotify('error', 'Akun yang telah dihapus permanen tidak dapat diubah atau diaktifkan kembali.');
-                  return;
-                }
-                if (!canChangeTargetRole && editUser.role !== originalTarget.role) {
-                  onNotify('error', 'Role akun super_admin hanya dapat diubah oleh pemilik akun super_admin itu sendiri.');
-                  return;
-                }
-                try {
-                  const nowIso = new Date().toISOString();
-                  const finalRole = canChangeTargetRole ? editUser.role : originalTarget.role;
-                  const finalStatus = effectiveStatus;
-                  const moderationFields: Record<string, any> = {};
-
-                  if (finalStatus === 'suspended') {
-                    const days = activeSuspendDays;
-                    const untilMs = Date.now() + days * 86400000;
-                    moderationFields.suspendDays = days;
-                    moderationFields.suspendedAt = nowIso;
-                    moderationFields.suspendedUntil = new Date(untilMs).toISOString();
-                    moderationFields.suspendedUntilMs = untilMs;
-                    moderationFields.banType = '';
-                    moderationFields.bannedAt = '';
-                    moderationFields.moderationSource = 'admin';
-                    moderationFields.moderationReason =
-                      (editUser.moderationReason || '').trim() ||
-                      `Akun ditangguhkan (Suspend) selama ${days} hari oleh Admin.`;
-                  } else if (finalStatus === 'banned') {
-                    moderationFields.suspendDays = 0;
-                    moderationFields.suspendedAt = '';
-                    moderationFields.suspendedUntil = '';
-                    moderationFields.suspendedUntilMs = 0;
-                    moderationFields.banType = activeBanType;
-                    moderationFields.bannedAt = nowIso;
-                    moderationFields.moderationSource = 'admin';
-                    moderationFields.moderationReason =
-                      (editUser.moderationReason || '').trim() ||
-                      (activeBanType === 'permanent'
-                        ? 'Akun dibanned permanen oleh Admin karena pelanggaran berat. Hubungi Admin untuk pengajuan banding/aktivasi.'
-                        : 'Akun dibanned sementara oleh Admin. Hubungi Admin untuk verifikasi dan aktivasi kembali.');
-                  } else {
-                    moderationFields.suspendDays = 0;
-                    moderationFields.suspendedAt = '';
-                    moderationFields.suspendedUntil = '';
-                    moderationFields.suspendedUntilMs = 0;
-                    moderationFields.banType = '';
-                    moderationFields.bannedAt = '';
-                    moderationFields.moderationReason = '';
-                    moderationFields.moderationSource = '';
-                    if (resetViolations) {
-                      moderationFields.violationCount = 0;
-                    }
-                  }
-
-                  const badgeUpdates: Record<string, any> =
-                    finalRole === 'admin' || finalRole === 'super_admin'
-                      ? {}
-                      : {
-                          identityVerified: Boolean(editUser.identityVerified),
-                          identityVerificationStatus: editUser.identityVerified ? 'approved' : 'unverified',
-                          identityVerifiedAt: editUser.identityVerified
-                            ? originalTarget.identityVerifiedAt || nowIso
-                            : '',
-                          identityReviewedByType:
-                            Boolean(editUser.identityVerified) !== Boolean(originalTarget.identityVerified)
-                              ? 'admin'
-                              : originalTarget.identityReviewedByType || '',
-                          identityRejectionReason: editUser.identityVerified
-                            ? ''
-                            : Boolean(originalTarget.identityVerified)
-                            ? 'Badge verifikasi dinonaktifkan oleh Admin.'
-                            : originalTarget.identityRejectionReason || '',
-                        };
-
-                  const updates: Record<string, any> = {
-                    role: finalRole,
-                    adminSubRole:
-                      finalRole === 'admin' || finalRole === 'super_admin'
-                        ? editUser.adminSubRole || (finalRole === 'super_admin' ? 'super_admin' : 'support_admin')
-                        : '',
-                    status: finalStatus,
-                    availableBalance: Number(editUser.availableBalance) || 0,
-                    advertiserBalance: Number(editUser.advertiserBalance) || 0,
-                    customCpmOverride: Number(editUser.customCpmOverride) || 0,
-                    ...moderationFields,
-                    ...badgeUpdates,
-                  };
-
-                  if (isFirebaseAdmin) {
-                    await updateDoc(doc(db, 'users', editUser.uid), {
-                      ...updates,
-                      updatedAt: nowIso,
-                    });
-
-                    // Sinkronkan koleksi /admins/{uid} agar akses Admin/Super Admin langsung berlaku di Firestore Rules
-                    if (finalRole === 'admin' || finalRole === 'super_admin') {
-                      await setDoc(doc(db, 'admins', editUser.uid), {
-                        uid: editUser.uid,
-                        email: originalTarget.email || '',
-                        role: finalRole,
-                        updatedAt: nowIso,
-                      });
-                    } else if (!targetIsSuperAdmin && (originalTarget.role === 'admin' || originalTarget.role === 'super_admin')) {
-                      await deleteDoc(doc(db, 'admins', editUser.uid)).catch(() => {});
-                    }
-
-                    // Kirim notifikasi akun ke pengguna bila status moderasi berubah
-                    if (finalStatus !== originalTarget.status || finalStatus === 'suspended' || finalStatus === 'banned') {
-                      const notifId = generateId('ntf');
-                      await setDoc(doc(db, 'notifications', notifId), {
-                        id: notifId,
-                        userId: editUser.uid,
-                        type: finalStatus === 'active' ? 'system' : 'warning',
-                        title:
-                          finalStatus === 'suspended'
-                            ? `Akun Disuspend ${activeSuspendDays} Hari`
-                            : finalStatus === 'banned'
-                            ? activeBanType === 'permanent'
-                              ? 'Akun Dibanned Permanen'
-                              : 'Akun Dibanned Sementara'
-                            : 'Akun Diaktifkan Kembali',
-                        message:
-                          finalStatus === 'active'
-                            ? 'Status akun Anda telah diaktifkan kembali oleh Admin dan dapat login seperti biasa.'
-                            : moderationFields.moderationReason,
-                        isRead: false,
-                        createdAt: nowIso,
-                      }).catch(() => {});
-                    }
-
-                    await writeAuditLog(
-                      actorUid,
-                      'admin',
-                      'USER_EDITED_BY_ADMIN',
-                      'user',
-                      editUser.uid,
-                      `role=${updates.role} status=${updates.status} suspendDays=${updates.suspendDays || 0} banType=${updates.banType || '-'} bal=${updates.availableBalance}`
-                    );
-                    await runServerAdminAction('update_user', { uid: editUser.uid, ...updates }).catch(() => {});
-                  } else {
-                    await runServerAdminAction('update_user', { uid: editUser.uid, ...updates });
-                  }
-                  if (originalTarget.status === 'pending' && (finalStatus === 'active' || finalStatus === 'banned')) {
-                    await dispatchRegistrationDecisionEmail(
-                      originalTarget,
-                      finalStatus === 'active' ? 'approve' : 'reject',
-                      moderationFields.moderationReason
-                    ).catch(() => null);
-                  }
-                  setEditUser(null);
-                  await loadAdminData();
-                  onNotify('success', 'Data, status moderasi & saldo pengguna diperbarui.');
-                } catch (err: any) {
-                  onNotify('error', err?.message || 'Gagal memperbarui data pengguna.');
-                }
-              }}
-              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl max-w-lg w-full p-6 space-y-4 my-auto max-h-[92vh] overflow-y-auto"
-            >
-              <div className="flex items-center justify-between">
-                <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                  <span>Edit Pengguna: {editUser.fullName}</span>
-                  <VerificationBadge user={editUser} />
-                </h3>
-                <button
-                  type="button"
-                  onClick={() => setEditUser(null)}
-                  className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-              {targetPermanentlyDeleted && (
-                <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 text-xs text-red-900 dark:text-red-200">
-                  <strong>Akun Dihapus Permanen:</strong> Akun ini telah dihapus secara permanen setelah melewati masa 30 hari dan tidak dapat diaktifkan kembali maupun digunakan lagi.
-                </div>
-              )}
-              {targetIsSuperAdmin && !isSuperAdminAccountOwner && (
-                <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
-                  <strong>Akun super_admin Dilindungi:</strong> Role dan status akun super_admin tidak dapat diubah menjadi admin, advertiser, atau publisher oleh akun lain. Hanya pemilik akun super_admin itu sendiri yang dapat mengubah role ini.
-                </div>
-              )}
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Role</label>
-                  <select
-                    disabled={!canChangeTargetRole}
-                    value={(canChangeTargetRole ? editUser.role : originalTarget.role) || 'publisher'}
-                    onChange={(e) => setEditUser({ ...editUser, role: e.target.value as any })}
-                    className={`w-full px-3 py-2 border rounded-lg text-sm ${
-                      canChangeTargetRole
-                        ? 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-slate-100'
-                        : 'border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/60 text-slate-500 cursor-not-allowed'
-                    }`}
-                  >
-                    <option value="publisher">publisher</option>
-                    <option value="advertiser">advertiser</option>
-                    <option value="both">both (Publisher + Advertiser)</option>
-                    <option value="admin">admin</option>
-                    {(effectiveIsSuperAdmin || originalTarget.role === 'super_admin') && (
-                      <option value="super_admin">super_admin</option>
-                    )}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Status</label>
-                  <select
-                    disabled={statusLocked}
-                    value={effectiveStatus || 'active'}
-                    onChange={(e) => {
-                      const nextStatus = e.target.value as UserProfile['status'];
-                      setEditUser({
-                        ...editUser,
-                        status: nextStatus,
-                        suspendDays: nextStatus === 'suspended' ? activeSuspendDays : editUser.suspendDays,
-                        banType: nextStatus === 'banned' ? activeBanType : editUser.banType,
-                      });
-                    }}
-                    className={`w-full px-3 py-2 border rounded-lg text-sm ${
-                      statusLocked
-                        ? 'border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/60 text-slate-500 cursor-not-allowed'
-                        : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-slate-100'
-                    }`}
-                  >
-                    <option value="active">active</option>
-                    <option value="pending">pending</option>
-                    <option value="suspended">suspended</option>
-                    <option value="banned">banned</option>
-                  </select>
-                </div>
-              </div>
-
-              {(editUser.role === 'admin' || editUser.role === 'super_admin') && (
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Sub-Role Administrator (RBAC Matrix)
-                  </label>
-                  <select
-                    value={editUser.adminSubRole || (editUser.role === 'super_admin' ? 'super_admin' : 'support_admin')}
-                    onChange={(e) =>
-                      setEditUser({ ...editUser, adminSubRole: e.target.value as AdminSubRole })
-                    }
-                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm"
-                  >
-                    <option value="super_admin">super_admin — Kendali Penuh Sistem</option>
-                    <option value="finance_admin">finance_admin — Keuangan &amp; Ledger</option>
-                    <option value="publisher_manager">publisher_manager — Publisher &amp; Domain</option>
-                    <option value="advertiser_manager">advertiser_manager — Pengiklan &amp; Paket</option>
-                    <option value="campaign_reviewer">campaign_reviewer — Moderasi Iklan</option>
-                    <option value="support_admin">support_admin — Tiket &amp; Live Chat</option>
-                    <option value="technical_admin">technical_admin — SEO, API &amp; Webhook</option>
-                    <option value="analyst">analyst — Data &amp; Laporan</option>
-                  </select>
-                </div>
-              )}
-
-              {/* Di bawah Status: Mode Suspend (7/14/30 Hari) & Mode Banned (Sementara/Permanen) */}
-              <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 p-3.5 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <p className="text-xs font-bold text-slate-900 dark:text-white">Mode Suspend &amp; Banned Akun</p>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Pelanggaran tercatat: <span className="font-mono font-bold text-slate-800 dark:text-slate-200">{originalTarget.violationCount || 0}x</span>
-                    </p>
-                  </div>
-                  {effectiveStatus !== 'active' && !statusLocked && (
-                    <button
-                      type="button"
-                      onClick={() => setEditUser({ ...editUser, status: 'active' })}
-                      className="px-2.5 py-1 bg-emerald-700 text-white rounded-md text-[11px] font-semibold cursor-pointer"
-                    >
-                      Nonaktifkan Pembatasan (Aktifkan)
-                    </button>
-                  )}
-                </div>
-
-                {/* Mode Suspend & Hari (7, 14, 30 hari) */}
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <label className="text-[11px] font-semibold text-amber-900 dark:text-amber-300">
-                      Mode Suspend (7 – 30 Hari · Tidak bisa masuk sebelum berakhir)
-                    </label>
-                    <span className="text-[10px] font-mono font-bold uppercase text-amber-800 dark:text-amber-400">
-                      {effectiveStatus === 'suspended' ? 'AKTIF' : 'NONAKTIF'}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-3 gap-2">
-                    {([7, 14, 30] as const).map((days) => {
-                      const selected = effectiveStatus === 'suspended' && activeSuspendDays === days;
-                      return (
-                        <button
-                          key={days}
-                          type="button"
-                          disabled={statusLocked}
-                          onClick={() =>
-                            setEditUser({
-                              ...editUser,
-                              status: 'suspended',
-                              suspendDays: days,
-                            })
-                          }
-                          className={`py-1.5 px-2 rounded-lg text-xs font-semibold border transition-colors cursor-pointer disabled:opacity-50 ${
-                            selected
-                              ? 'bg-amber-600 border-amber-700 text-white'
-                              : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-amber-50 dark:hover:bg-amber-950/50'
-                          }`}
-                        >
-                          {days} Hari
-                        </button>
-                      );
-                    })}
-                  </div>
-                  {effectiveStatus === 'suspended' && (
-                    <p className="text-[11px] text-amber-800 dark:text-amber-300">
-                      Akun akan otomatis aktif kembali pada:{' '}
-                      <span className="font-mono font-semibold">
-                        {new Date(Date.now() + activeSuspendDays * 86400000).toLocaleString('id-ID')}
-                      </span>
-                    </p>
-                  )}
-                </div>
-
-                {/* Mode Banned (Sementara / Permanen) */}
-                <div className="space-y-1.5 pt-2 border-t border-slate-200 dark:border-slate-700">
-                  <div className="flex items-center justify-between">
-                    <label className="text-[11px] font-semibold text-red-900 dark:text-red-300">
-                      Mode Banned (Wajib hubungi Admin untuk aktivasi ulang)
-                    </label>
-                    <span className="text-[10px] font-mono font-bold uppercase text-red-800 dark:text-red-400">
-                      {effectiveStatus === 'banned' ? 'AKTIF' : 'NONAKTIF'}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      disabled={statusLocked}
-                      onClick={() =>
-                        setEditUser({
-                          ...editUser,
-                          status: 'banned',
-                          banType: 'temporary',
-                        })
-                      }
-                      className={`py-1.5 px-2.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer disabled:opacity-50 ${
-                        effectiveStatus === 'banned' && activeBanType === 'temporary'
-                          ? 'bg-red-600 border-red-700 text-white'
-                          : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-red-50 dark:hover:bg-red-950/50'
-                      }`}
-                    >
-                      Banned Sementara
-                    </button>
-                    <button
-                      type="button"
-                      disabled={statusLocked}
-                      onClick={() =>
-                        setEditUser({
-                          ...editUser,
-                          status: 'banned',
-                          banType: 'permanent',
-                        })
-                      }
-                      className={`py-1.5 px-2.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer disabled:opacity-50 ${
-                        effectiveStatus === 'banned' && activeBanType === 'permanent'
-                          ? 'bg-red-800 border-red-900 text-white'
-                          : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-red-50 dark:hover:bg-red-950/50'
-                      }`}
-                    >
-                      Banned Permanen
-                    </button>
-                  </div>
-                </div>
-
-                {/* Alasan & Reset Pelanggaran */}
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Alasan Suspend / Banned (ditampilkan ke pengguna)
-                  </label>
-                  <input
-                    type="text"
-                    disabled={statusLocked}
-                    value={editUser.moderationReason || ''}
-                    onChange={(e) => setEditUser({ ...editUser, moderationReason: e.target.value })}
-                    placeholder="Contoh: Aktivitas bot traffic atau URL phishing terdeteksi"
-                    className="w-full px-3 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg text-xs bg-white dark:bg-slate-800 dark:text-slate-100"
-                  />
-                </div>
-                {effectiveStatus === 'active' && (originalTarget.violationCount || 0) > 0 && (
-                  <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={resetViolations}
-                      onChange={(e) => setResetViolations(e.target.checked)}
-                    />
-                    <span>Reset hitungan pelanggaran menjadi 0 saat mengaktifkan akun</span>
-                  </label>
-                )}
-              </div>
-
-              {/* Badge Verifikasi Publisher (Admin/Super Admin otomatis; Publisher melalui KYC/Admin) */}
-              <div className="rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50/40 dark:bg-blue-950/40 p-3.5 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <p className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                      <BadgeCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                      <span>Badge Verifikasi Pengguna</span>
-                    </p>
-                    <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
-                      {(editUser.role === 'admin' || editUser.role === 'super_admin')
-                        ? 'Akun Admin dan Super Admin otomatis memiliki Badge Terverifikasi tanpa perlu verifikasi identitas.'
-                        : (editUser.role === 'publisher' || editUser.role === 'both')
-                        ? 'Publisher wajib melakukan verifikasi identitas untuk mendapatkan badge, atau Admin & Super Admin dapat mengubah status badge di sini.'
-                        : 'Akun Advertiser tidak menggunakan Badge Verifikasi Publisher.'}
-                    </p>
-                  </div>
-                </div>
-                {(editUser.role === 'publisher' || editUser.role === 'both') && !targetPermanentlyDeleted && (
-                  <div className="grid grid-cols-2 gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setEditUser({
-                          ...editUser,
-                          identityVerified: true,
-                          identityVerificationStatus: 'approved',
-                        })
-                      }
-                      className={`py-1.5 px-2.5 rounded-lg text-xs font-semibold border cursor-pointer ${
-                        editUser.identityVerified || editUser.identityVerificationStatus === 'approved'
-                          ? 'bg-blue-700 border-blue-800 text-white'
-                          : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/50'
-                      }`}
-                    >
-                      Aktifkan Badge Verifikasi
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setEditUser({
-                          ...editUser,
-                          identityVerified: false,
-                          identityVerificationStatus: 'unverified',
-                        })
-                      }
-                      className={`py-1.5 px-2.5 rounded-lg text-xs font-semibold border cursor-pointer ${
-                        !editUser.identityVerified && editUser.identityVerificationStatus !== 'approved'
-                          ? 'bg-slate-800 dark:bg-slate-700 border-slate-900 dark:border-slate-600 text-white'
-                          : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
-                      }`}
-                    >
-                      Nonaktifkan / Cabut Badge
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Saldo Publisher (USD)</label>
-                  <input type="number" step="0.01" value={Number.isFinite(Number(editUser.availableBalance)) ? Number(editUser.availableBalance) : 0} onChange={(e) => setEditUser({ ...editUser, availableBalance: Number(e.target.value) })} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono" />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Saldo Advertiser (USD)</label>
-                  <input type="number" step="0.01" value={Number.isFinite(Number(editUser.advertiserBalance)) ? Number(editUser.advertiserBalance) : 0} onChange={(e) => setEditUser({ ...editUser, advertiserBalance: Number(e.target.value) })} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono" />
-                </div>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Custom CPM Override (USD, 0 = default)</label>
-                <input type="number" step="0.1" value={Number.isFinite(Number(editUser.customCpmOverride)) ? Number(editUser.customCpmOverride) : 0} onChange={(e) => setEditUser({ ...editUser, customCpmOverride: Number(e.target.value) })} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono" />
-              </div>
-              <div className="flex justify-end gap-2">
-                <button type="button" onClick={() => setEditUser(null)} className="px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">Batal</button>
-                <button type="submit" className="px-4 py-2 bg-blue-700 text-white rounded-lg text-xs font-semibold cursor-pointer">Simpan</button>
-              </div>
-            </form>
-          </div>
-        );
-      })()}
+        </div>
+      )}
 
       {/* Reject Pending Registration Modal */}
       {pendingRejectTarget && (

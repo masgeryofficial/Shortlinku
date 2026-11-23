@@ -1,7 +1,7 @@
 export type UserRole = 'publisher' | 'advertiser' | 'both' | 'admin' | 'super_admin';
 export type UserStatus = 'active' | 'pending' | 'suspended' | 'banned';
 export type SuspendDays = 7 | 14 | 30;
-export type BanType = 'temporary' | 'permanent';
+export type BanType = 'temporary' | 'permanent' | '';
 export type DeletionStatus = 'none' | 'pending_deletion' | 'deleted';
 export type IdentityVerificationStatus = 'unverified' | 'pending' | 'approved' | 'rejected';
 export type CurrencyCode = 'USD' | 'IDR' | 'EUR' | 'GBP' | 'SGD';
@@ -56,6 +56,32 @@ export interface IdentityVerification {
   updatedAt: string;
 }
 
+export interface UserBadgeRecord {
+  id: string;
+  action: 'assigned' | 'updated' | 'revoked';
+  badgeType: string;
+  badgeLabel: string;
+  badgeColor?: string;
+  note?: string;
+  actorId: string;
+  createdAt: string;
+}
+
+export interface UserSanctionRecord {
+  id: string;
+  action: 'suspend_7' | 'suspend_14' | 'suspend_30' | 'ban_temporary' | 'ban_permanent' | 'reactivate';
+  label: string;
+  violationCategory?: string;
+  reason: string;
+  adminNotes?: string;
+  evidence?: string;
+  suspendDays?: number;
+  startAt?: string;
+  endAt?: string;
+  actorId: string;
+  createdAt: string;
+}
+
 export interface UserProfile {
   uid: string;
   username: string;
@@ -71,9 +97,16 @@ export interface UserProfile {
   suspendedUntilMs?: number;
   banType?: BanType;
   bannedAt?: string;
+  bannedUntil?: string;
+  bannedUntilMs?: number;
+  sanctionType?: string;
+  violationCategory?: string;
   moderationReason?: string;
+  adminNotes?: string;
+  sanctionEvidence?: string;
   moderationSource?: 'admin' | 'auto_system';
   violationCount?: number;
+  sanctionsHistory?: UserSanctionRecord[];
   deletionStatus?: DeletionStatus;
   deletionRequestedAt?: string;
   scheduledDeletionAt?: string;
@@ -95,6 +128,10 @@ export interface UserProfile {
   email?: string;
   phone?: string;
   country?: string;
+  language?: string;
+  timezone?: string;
+  preferredDateFormat?: 'DD/MM/YYYY' | 'MM/DD/YYYY' | 'YYYY-MM-DD' | 'DD MMM YYYY';
+  preferredTimeFormat?: '24h' | '12h';
   taxId?: string;
   taxCountry?: string;
   autoPayoutEnabled?: boolean;
@@ -113,6 +150,11 @@ export interface UserProfile {
   identityVerificationId?: string;
   identityReviewedByType?: 'system' | 'admin' | '';
   identityRejectionReason?: string;
+  badgeType?: 'verified_publisher' | 'trusted_partner' | 'top_publisher' | 'official_admin' | 'custom' | '';
+  badgeLabel?: string;
+  badgeColor?: 'blue' | 'emerald' | 'amber' | 'violet' | 'slate';
+  badgeAssignedAt?: string;
+  badgeHistory?: UserBadgeRecord[];
   smtpEmailVerified?: boolean;
   emailVerifiedAt?: string;
   createdAt: string;
@@ -126,6 +168,8 @@ export interface UserPrivate {
   country?: string;
   language?: string;
   timezone?: string;
+  preferredDateFormat?: 'DD/MM/YYYY' | 'MM/DD/YYYY' | 'YYYY-MM-DD' | 'DD MMM YYYY';
+  preferredTimeFormat?: '24h' | '12h';
   twoFactorEnabled?: boolean;
   emailNotifications?: boolean;
   privacyPublicProfile?: boolean;

@@ -1678,6 +1678,15 @@ const RESERVED_PREFIXES = new Set([
   '@react-refresh',
   'node_modules',
   'favicon.ico',
+  'favicon.svg',
+  'favicon.jpg',
+  'favicon-16x16.png',
+  'favicon-32x32.png',
+  'favicon-48x48.png',
+  'apple-touch-icon.png',
+  'icon-192x192.png',
+  'icon-512x512.png',
+  'site.webmanifest',
   'robots.txt',
   'sitemap.xml',
 ]);
@@ -1696,6 +1705,45 @@ async function startServer() {
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     next();
+  });
+
+  const servePublicAsset = (res: Response, filename: string, contentType: string, maxAge = 86400) => {
+    const publicPath = path.resolve(__dirname, 'public', filename);
+    const distPath = path.resolve(__dirname, 'dist', filename);
+    const targetPath = fs.existsSync(publicPath) ? publicPath : distPath;
+    if (fs.existsSync(targetPath)) {
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', `public, max-age=${maxAge}`);
+      return res.sendFile(targetPath);
+    }
+    return res.status(404).end();
+  };
+
+  app.get('/favicon.svg', (_req: Request, res: Response) => servePublicAsset(res, 'favicon.svg', 'image/svg+xml; charset=utf-8'));
+  app.get('/favicon.ico', (_req: Request, res: Response) => servePublicAsset(res, 'favicon.ico', 'image/x-icon'));
+  app.get('/favicon-16x16.png', (_req: Request, res: Response) => servePublicAsset(res, 'favicon-16x16.png', 'image/png'));
+  app.get('/favicon-32x32.png', (_req: Request, res: Response) => servePublicAsset(res, 'favicon-32x32.png', 'image/png'));
+  app.get('/favicon-48x48.png', (_req: Request, res: Response) => servePublicAsset(res, 'favicon-48x48.png', 'image/png'));
+  app.get('/apple-touch-icon.png', (_req: Request, res: Response) => servePublicAsset(res, 'apple-touch-icon.png', 'image/png'));
+  app.get('/icon-192x192.png', (_req: Request, res: Response) => servePublicAsset(res, 'icon-192x192.png', 'image/png'));
+  app.get('/icon-512x512.png', (_req: Request, res: Response) => servePublicAsset(res, 'icon-512x512.png', 'image/png'));
+  app.get('/site.webmanifest', (_req: Request, res: Response) => servePublicAsset(res, 'site.webmanifest', 'application/manifest+json; charset=utf-8', 3600));
+
+  app.get('/favicon.jpg', (_req: Request, res: Response) => {
+    const publicFavicon = path.resolve(__dirname, 'public', 'favicon.jpg');
+    const distFavicon = path.resolve(__dirname, 'dist', 'favicon.jpg');
+    const assetFavicon = path.resolve(__dirname, 'src', 'assets', 'images', 'shortlinku_favicon_icon_1795423361362.jpg');
+    const targetPath = fs.existsSync(publicFavicon)
+      ? publicFavicon
+      : fs.existsSync(distFavicon)
+        ? distFavicon
+        : assetFavicon;
+    if (fs.existsSync(targetPath)) {
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.sendFile(targetPath);
+    }
+    return res.status(404).end();
   });
 
   app.get('/api/avatars/:filename', (req: Request, res: Response) => {
@@ -5328,6 +5376,126 @@ async function startServer() {
     return res.json({ profile, privateInfo, source: 'token_fallback' });
   });
 
+  // 0b-1. Authenticated User Data Export (Privacy & Account Management)
+  app.get('/api/user/export-data', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const uid = tokenUser.uid;
+    const rawUser = platformStore.users[uid] || {};
+    const sanitizedProfile = {
+      uid,
+      username: rawUser.username || '',
+      fullName: rawUser.fullName || '',
+      role: rawUser.role || 'publisher',
+      activeWorkspace: rawUser.activeWorkspace || 'publisher',
+      status: rawUser.status || 'active',
+      referralCode: rawUser.referralCode || '',
+      availableBalance: Number(rawUser.availableBalance || 0),
+      pendingBalance: Number(rawUser.pendingBalance || 0),
+      totalPaid: Number(rawUser.totalPaid || 0),
+      totalEarnings: Number(rawUser.totalEarnings || 0),
+      advertiserBalance: Number(rawUser.advertiserBalance || 0),
+      badgeType: rawUser.badgeType || '',
+      badgeLabel: rawUser.badgeLabel || '',
+      identityVerified: Boolean(rawUser.identityVerified),
+      createdAt: rawUser.createdAt || '',
+      updatedAt: rawUser.updatedAt || '',
+    };
+    const sanitizedPrivate = {
+      email: rawUser.email || tokenUser.email || '',
+      phone: rawUser.phone || '',
+      country: rawUser.country || 'Indonesia',
+      language: rawUser.language || 'id',
+      timezone: rawUser.timezone || 'Asia/Jakarta',
+      preferredDateFormat: rawUser.preferredDateFormat || 'DD/MM/YYYY',
+      preferredTimeFormat: rawUser.preferredTimeFormat || '24h',
+      emailVerified: Boolean(tokenUser.emailVerified || rawUser.emailVerified),
+    };
+    const shortLinks = Object.values(platformStore.shortLinks || {}).filter((l: any) => l?.userId === uid);
+    const directLinks = Object.values(platformStore.directLinks || {}).filter((d: any) => d?.userId === uid);
+    const websites = Object.values(platformStore.websites || {}).filter((w: any) => w?.userId === uid);
+    const withdrawals = Object.values(platformStore.withdrawals || {}).filter((w: any) => w?.userId === uid);
+    const userClicks = Object.values(platformStore.clicks || {}).filter((c: any) => c?.ownerId === uid);
+
+    return res.json({
+      exportedAt: new Date().toISOString(),
+      platform: 'Shortlinku',
+      profile: sanitizedProfile,
+      privateInfo: sanitizedPrivate,
+      stats: {
+        shortLinksCount: shortLinks.length,
+        directLinksCount: directLinks.length,
+        websitesCount: websites.length,
+        withdrawalsCount: withdrawals.length,
+        totalRecordedClicks: userClicks.length,
+        validClicks: userClicks.filter((c: any) => c?.isValid).length,
+      },
+      shortLinks,
+      directLinks,
+      websites,
+      withdrawals,
+    });
+  });
+
+  // 0b-2. Authenticated User Dual-Role Activation (Publisher -> Both / Advertiser Access)
+  app.post('/api/user/activate-advertiser', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const uid = tokenUser.uid;
+    const now = new Date().toISOString();
+    let target = platformStore.users[uid];
+    if (!target) {
+      const fsUser = await fsGetDoc('users', uid, idToken);
+      if (fsUser) {
+        target = fsUser;
+        platformStore.users[uid] = target;
+      }
+    }
+    if (!target) {
+      return res.status(404).json({ error: 'Profil pengguna tidak ditemukan.' });
+    }
+    if (target.status === 'suspended' || target.status === 'banned' || target.deletionStatus === 'deleted') {
+      return res.status(403).json({ error: 'Akun sedang dibatasi dan tidak dapat mengaktifkan akses Advertiser.' });
+    }
+
+    const nextRole = target.role === 'admin' || target.role === 'super_admin' ? target.role : 'both';
+    platformStore.users[uid] = {
+      ...target,
+      role: nextRole,
+      activeWorkspace: 'advertiser',
+      updatedAt: now,
+    };
+
+    if (idToken) {
+      await fsUpdateDoc(
+        'users',
+        uid,
+        { role: nextRole, activeWorkspace: 'advertiser', updatedAt: now },
+        idToken
+      ).catch(() => false);
+    }
+
+    const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    platformStore.auditLogs[audId] = {
+      id: audId,
+      actorId: uid,
+      actorRole: 'user',
+      action: 'ACTIVATE_ADVERTISER_ROLE',
+      targetType: 'user',
+      targetId: uid,
+      details: `Role upgraded from ${target.role} to ${nextRole}`,
+      createdAt: now,
+    };
+    scheduleSaveStore();
+    return res.json({ ok: true, role: nextRole, activeWorkspace: 'advertiser' });
+  });
+
   // 0b. Authenticated User State Sync -> persistent server mirror store (strictly scoped to caller's verified UID)
   app.post('/api/sync/user-state', async (req: Request, res: Response) => {
     const authHeader = String(req.headers['authorization'] || '');
@@ -6294,15 +6462,25 @@ Tugas evaluasi:
     }
 
     let autoReactivated = false;
-    if (
+    const suspendExpired =
       target.status === 'suspended' &&
       Number(target.suspendedUntilMs || 0) > 0 &&
-      nowMs >= Number(target.suspendedUntilMs)
-    ) {
+      nowMs >= Number(target.suspendedUntilMs);
+    const tempBanExpired =
+      target.status === 'banned' &&
+      target.banType === 'temporary' &&
+      Number(target.bannedUntilMs || 0) > 0 &&
+      nowMs >= Number(target.bannedUntilMs);
+
+    if (suspendExpired || tempBanExpired) {
       target.status = 'active';
       target.suspendDays = 0;
       target.suspendedUntil = '';
       target.suspendedUntilMs = 0;
+      target.bannedUntil = '';
+      target.bannedUntilMs = 0;
+      target.banType = '';
+      target.sanctionType = '';
       target.moderationReason = '';
       target.updatedAt = new Date(nowMs).toISOString();
       platformStore.users[uid] = target;
@@ -6313,10 +6491,12 @@ Tugas evaluasi:
         id: audId,
         actorId: 'auto_moderation_system',
         actorRole: 'system',
-        action: 'AUTO_SUSPEND_EXPIRED',
+        action: tempBanExpired ? 'AUTO_TEMP_BAN_EXPIRED' : 'AUTO_SUSPEND_EXPIRED',
         targetType: 'user',
         targetId: uid,
-        details: 'Masa suspend berakhir, akun diaktifkan kembali secara otomatis.',
+        details: tempBanExpired
+          ? 'Masa banned sementara berakhir, akun diaktifkan kembali secara otomatis.'
+          : 'Masa suspend berakhir, akun diaktifkan kembali secara otomatis.',
         createdAt: target.updatedAt,
       };
       scheduleSaveStore();
@@ -6329,6 +6509,8 @@ Tugas evaluasi:
       suspendedAt: target.suspendedAt || '',
       suspendedUntil: target.suspendedUntil || '',
       suspendedUntilMs: target.suspendedUntilMs || 0,
+      bannedUntil: target.bannedUntil || '',
+      bannedUntilMs: target.bannedUntilMs || 0,
       identityVerified: Boolean(target.identityVerified),
       identityVerificationStatus: target.identityVerificationStatus || 'unverified',
       identityVerifiedAt: target.identityVerifiedAt || '',
@@ -6338,6 +6520,8 @@ Tugas evaluasi:
       updatedAt: target.updatedAt || '',
       banType: target.banType || 'temporary',
       bannedAt: target.bannedAt || '',
+      sanctionType: target.sanctionType || '',
+      violationCategory: target.violationCategory || '',
       moderationReason: target.moderationReason || '',
       moderationSource: target.moderationSource || '',
       violationCount: Number(target.violationCount || 0),
@@ -7167,6 +7351,605 @@ Tugas evaluasi:
 
     saveStoreNow();
     return res.json({ ok: true });
+  });
+
+  // 0e. Dedicated Admin User Management Endpoints (Detail Traffic, Profile Edit, Badge, Sanction)
+  app.get('/api/admin/users/:uid/traffic-details', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid.' });
+
+    const uid = String(req.params.uid || '').trim();
+    const user = platformStore.users[uid];
+    if (!user) return res.status(404).json({ error: 'Data pengguna tidak ditemukan.' });
+
+    const shortLinks = Object.values(platformStore.shortLinks || {}).filter((l: any) => l?.userId === uid);
+    const directLinks = Object.values(platformStore.directLinks || {}).filter((d: any) => d?.userId === uid);
+    const websites = Object.values(platformStore.websites || {}).filter((w: any) => w?.userId === uid);
+    const campaigns = Object.values(platformStore.campaigns || {}).filter((c: any) => c?.advertiserId === uid);
+    const userClicks = Object.values(platformStore.clicks || {})
+      .filter((c: any) => c?.ownerId === uid)
+      .sort((a: any, b: any) => String(b?.createdAt || '').localeCompare(String(a?.createdAt || '')));
+
+    const linkClicksSum =
+      shortLinks.reduce((s: number, l: any) => s + Number(l?.totalClicks || 0), 0) +
+      directLinks.reduce((s: number, d: any) => s + Number(d?.totalClicks || 0), 0);
+    const linkValidSum =
+      shortLinks.reduce((s: number, l: any) => s + Number(l?.validClicks || 0), 0) +
+      directLinks.reduce((s: number, d: any) => s + Number(d?.validClicks || 0), 0);
+
+    const validClicksCount = Math.max(userClicks.filter((c: any) => c?.isValid).length, linkValidSum);
+    const totalClicksCount = Math.max(userClicks.length, linkClicksSum);
+    const invalidClicksCount = Math.max(
+      userClicks.filter((c: any) => !c?.isValid || c?.isBot).length,
+      totalClicksCount - validClicksCount
+    );
+    const validRatePct =
+      totalClicksCount > 0 ? Number(((validClicksCount / totalClicksCount) * 100).toFixed(1)) : 0;
+
+    const earningsFromLinks =
+      shortLinks.reduce((s: number, l: any) => s + Number(l?.earnings || 0), 0) +
+      directLinks.reduce((s: number, d: any) => s + Number(d?.earnings || 0), 0);
+    const earningsUsd = Math.max(Number(user.totalEarnings || 0), earningsFromLinks);
+
+    const countMap = (extractor: (c: any) => string) => {
+      const m = new Map<string, { label: string; total: number; valid: number; invalid: number }>();
+      for (const c of userClicks) {
+        const key = extractor(c) || 'Tidak Diketahui';
+        const cur = m.get(key) || { label: key, total: 0, valid: 0, invalid: 0 };
+        cur.total += 1;
+        if (c?.isValid && !c?.isBot) cur.valid += 1;
+        else cur.invalid += 1;
+        m.set(key, cur);
+      }
+      return Array.from(m.values()).sort((a, b) => b.total - a.total);
+    };
+
+    const dailyMap = new Map<string, { date: string; total: number; valid: number; invalid: number; earningsUsd: number }>();
+    for (const c of userClicks) {
+      const iso = String(c?.createdAt || '');
+      const dayKey = iso ? iso.slice(0, 10) : 'Unknown';
+      const cur = dailyMap.get(dayKey) || { date: dayKey, total: 0, valid: 0, invalid: 0, earningsUsd: 0 };
+      cur.total += 1;
+      if (c?.isValid && !c?.isBot) {
+        cur.valid += 1;
+        cur.earningsUsd = Number((cur.earningsUsd + Number(c?.earnedAmount || 0)).toFixed(6));
+      } else {
+        cur.invalid += 1;
+      }
+      dailyMap.set(dayKey, cur);
+    }
+    const daily = Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+
+    const weeklyMap = new Map<string, { period: string; total: number; valid: number; invalid: number }>();
+    const monthlyMap = new Map<string, { period: string; total: number; valid: number; invalid: number }>();
+    for (const d of daily) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(d.date)) continue;
+      const dt = new Date(`${d.date}T00:00:00Z`);
+      const monthKey = d.date.slice(0, 7);
+      const mCur = monthlyMap.get(monthKey) || { period: monthKey, total: 0, valid: 0, invalid: 0 };
+      mCur.total += d.total;
+      mCur.valid += d.valid;
+      mCur.invalid += d.invalid;
+      monthlyMap.set(monthKey, mCur);
+
+      const dayOfWeek = dt.getUTCDay() || 7;
+      const weekStart = new Date(dt.getTime() - (dayOfWeek - 1) * 86400000).toISOString().slice(0, 10);
+      const wCur = weeklyMap.get(weekStart) || { period: `Mg ${weekStart}`, total: 0, valid: 0, invalid: 0 };
+      wCur.total += d.total;
+      wCur.valid += d.valid;
+      wCur.invalid += d.invalid;
+      weeklyMap.set(weekStart, wCur);
+    }
+
+    return res.json({
+      user,
+      summary: {
+        totalClicks: totalClicksCount,
+        validClicks: validClicksCount,
+        invalidClicks: invalidClicksCount,
+        validRatePct,
+        earningsUsd,
+        shortLinksCount: shortLinks.length,
+        directLinksCount: directLinks.length,
+        websitesCount: websites.length,
+        campaignsCount: campaigns.length,
+      },
+      series: {
+        daily,
+        weekly: Array.from(weeklyMap.values()),
+        monthly: Array.from(monthlyMap.values()),
+      },
+      breakdowns: {
+        countries: countMap((c) => String(c?.country || 'Unknown').toUpperCase()),
+        devices: countMap((c) => String(c?.device || 'desktop')),
+        browsers: countMap((c) => String(c?.browser || 'Browser')),
+        osList: countMap((c) => String(c?.os || 'OS')),
+        referrers: countMap((c) => {
+          const ref = String(c?.referrer || '').trim();
+          if (!ref) return 'Direct / Unknown';
+          try {
+            return new URL(ref).hostname || ref;
+          } catch {
+            return ref.slice(0, 80);
+          }
+        }),
+      },
+      links: {
+        shortLinks,
+        directLinks,
+      },
+      clickEvents: userClicks.slice(0, 200),
+      invalidEvents: userClicks.filter((c: any) => !c?.isValid || c?.isBot).slice(0, 100),
+    });
+  });
+
+  app.put('/api/admin/users/:uid/profile', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid.' });
+
+    const uid = String(req.params.uid || '').trim();
+    const existingUser = platformStore.users[uid];
+    if (!existingUser) return res.status(404).json({ error: 'Data pengguna tidak ditemukan.' });
+    if (existingUser.deletionStatus === 'deleted' || isAccountPermanentlyDeleted(uid, existingUser.email)) {
+      return res.status(403).json({ error: 'Akun ini telah dihapus permanen dan tidak dapat diubah.' });
+    }
+
+    const targetIsSuperAdmin = existingUser.role === 'super_admin' || existingUser.email === SUPER_ADMIN_EMAIL;
+    const isSuperAdminAccountOwner = Boolean(actor.isSuperAdmin && actor.uid === uid);
+    const body = req.body || {};
+
+    if (body.role !== undefined && body.role !== existingUser.role) {
+      if (targetIsSuperAdmin && !isSuperAdminAccountOwner) {
+        return res.status(403).json({
+          error: 'Role akun super_admin hanya dapat diubah oleh pemilik akun super_admin itu sendiri.',
+        });
+      }
+      if (body.role === 'super_admin' && !actor.isSuperAdmin) {
+        return res.status(403).json({
+          error: 'Hanya super_admin yang dapat menetapkan role super_admin.',
+        });
+      }
+    }
+
+    if (targetIsSuperAdmin && !isSuperAdminAccountOwner && body.status && body.status !== existingUser.status) {
+      return res.status(403).json({
+        error: 'Status akun super_admin hanya dapat diubah oleh pemilik akun tersebut.',
+      });
+    }
+
+    const cleanUsername = body.username !== undefined
+      ? String(body.username).trim().toLowerCase().replace(/[^a-z0-9_.-]/g, '').slice(0, 64)
+      : existingUser.username;
+    if (!cleanUsername || cleanUsername.length < 2) {
+      return res.status(400).json({ error: 'Username minimal 2 karakter valid.' });
+    }
+
+    const now = new Date().toISOString();
+    const patch: Record<string, any> = {
+      fullName: body.fullName !== undefined ? String(body.fullName).trim().slice(0, 120) : existingUser.fullName,
+      username: cleanUsername,
+      email: body.email !== undefined ? String(body.email).trim().slice(0, 200) : existingUser.email,
+      phone: body.phone !== undefined ? String(body.phone).trim().slice(0, 40) : existingUser.phone || '',
+      country: body.country !== undefined ? String(body.country).trim().slice(0, 80) : existingUser.country || 'Indonesia',
+      language: body.language !== undefined ? String(body.language).trim().slice(0, 20) : existingUser.language || 'id',
+      timezone: body.timezone !== undefined ? String(body.timezone).trim().slice(0, 64) : existingUser.timezone || 'Asia/Jakarta',
+      role: body.role && ['publisher', 'advertiser', 'both', 'admin', 'super_admin'].includes(String(body.role))
+        ? String(body.role)
+        : existingUser.role,
+      status: body.status && ['active', 'pending', 'suspended', 'banned'].includes(String(body.status))
+        ? String(body.status)
+        : existingUser.status,
+      availableBalance: body.availableBalance !== undefined ? Math.max(0, Number(body.availableBalance) || 0) : existingUser.availableBalance || 0,
+      advertiserBalance: body.advertiserBalance !== undefined ? Math.max(0, Number(body.advertiserBalance) || 0) : existingUser.advertiserBalance || 0,
+      customCpmOverride: body.customCpmOverride !== undefined ? Math.max(0, Number(body.customCpmOverride) || 0) : existingUser.customCpmOverride || 0,
+      updatedAt: now,
+    };
+
+    if (patch.status === 'active' && existingUser.status !== 'active') {
+      patch.suspendDays = 0;
+      patch.suspendedAt = '';
+      patch.suspendedUntil = '';
+      patch.suspendedUntilMs = 0;
+      patch.bannedAt = '';
+      patch.bannedUntil = '';
+      patch.bannedUntilMs = 0;
+      patch.banType = '';
+      patch.sanctionType = '';
+      patch.moderationReason = '';
+      patch.moderationSource = '';
+    }
+
+    platformStore.users[uid] = { ...existingUser, ...patch };
+
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (idToken) {
+      await fsUpdateDoc('users', uid, patch, idToken).catch(() => false);
+    }
+
+    const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    platformStore.auditLogs[audId] = {
+      id: audId,
+      actorId: actor.uid || actor.username,
+      actorRole: actor.actorRole,
+      action: 'ADMIN_EDIT_USER_PROFILE',
+      targetType: 'user',
+      targetId: uid,
+      details: `Updated profile: role=${patch.role}, status=${patch.status}, username=${patch.username}`,
+      createdAt: now,
+    };
+    saveStoreNow();
+    return res.json({ ok: true, user: platformStore.users[uid] });
+  });
+
+  app.post('/api/admin/users/:uid/badge', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid.' });
+
+    const uid = String(req.params.uid || '').trim();
+    const existingUser = platformStore.users[uid];
+    if (!existingUser) return res.status(404).json({ error: 'Data pengguna tidak ditemukan.' });
+    if (existingUser.deletionStatus === 'deleted') {
+      return res.status(403).json({ error: 'Akun sudah dihapus permanen.' });
+    }
+
+    const { badgeType, badgeLabel, badgeColor, note } = req.body || {};
+    const allowedTypes = ['verified_publisher', 'trusted_partner', 'top_publisher', 'official_admin', 'custom'];
+    const resolvedType = allowedTypes.includes(String(badgeType)) ? String(badgeType) : 'verified_publisher';
+    const defaultLabels: Record<string, string> = {
+      verified_publisher: 'Verified Publisher',
+      trusted_partner: 'Trusted Partner',
+      top_publisher: 'Top Publisher',
+      official_admin: 'Official Admin',
+      custom: 'Special Badge',
+    };
+    const defaultColors: Record<string, string> = {
+      verified_publisher: '#2563EB',
+      trusted_partner: '#059669',
+      top_publisher: '#D97706',
+      official_admin: '#4F46E5',
+      custom: '#0F172A',
+    };
+    const resolvedLabel = String(badgeLabel || defaultLabels[resolvedType] || 'Verified Badge').trim().slice(0, 80);
+    const resolvedColor = String(badgeColor || defaultColors[resolvedType] || '#2563EB').trim().slice(0, 32);
+    const now = new Date().toISOString();
+
+    const historyEntry = {
+      id: `bdg_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+      action: existingUser.badgeType ? 'replaced' : 'assigned',
+      badgeType: resolvedType,
+      badgeLabel: resolvedLabel,
+      badgeColor: resolvedColor,
+      note: String(note || '').trim().slice(0, 300),
+      actorId: actor.uid || actor.username,
+      createdAt: now,
+    };
+    const prevHistory = Array.isArray(existingUser.badgeHistory) ? existingUser.badgeHistory : [];
+    const nextHistory = [historyEntry, ...prevHistory].slice(0, 50);
+
+    const badgePatch: Record<string, any> = {
+      badgeType: resolvedType,
+      badgeLabel: resolvedLabel,
+      badgeColor: resolvedColor,
+      badgeAssignedAt: now,
+      badgeHistory: nextHistory,
+      ...(resolvedType === 'verified_publisher' || resolvedType === 'official_admin'
+        ? {
+            identityVerified: true,
+            identityVerificationStatus: 'approved',
+            identityVerifiedAt: existingUser.identityVerifiedAt || now,
+            identityReviewedByType: 'admin',
+            identityRejectionReason: '',
+          }
+        : {}),
+      updatedAt: now,
+    };
+
+    platformStore.users[uid] = { ...existingUser, ...badgePatch };
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (idToken) {
+      await fsUpdateDoc('users', uid, badgePatch, idToken).catch(() => false);
+      const ntfId = `ntf_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      await fsCreateDoc(
+        'notifications',
+        ntfId,
+        {
+          id: ntfId,
+          userId: uid,
+          type: 'system',
+          title: `Badge Baru Diberikan: ${resolvedLabel}`,
+          message: `Admin memberikan badge "${resolvedLabel}" pada akun Anda.${note ? ` Catatan: ${note}` : ''}`,
+          isRead: false,
+          createdAt: now,
+        },
+        idToken
+      ).catch(() => false);
+    }
+
+    const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    platformStore.auditLogs[audId] = {
+      id: audId,
+      actorId: actor.uid || actor.username,
+      actorRole: actor.actorRole,
+      action: 'ADMIN_ASSIGN_BADGE',
+      targetType: 'user',
+      targetId: uid,
+      details: `badgeType=${resolvedType} label="${resolvedLabel}" color=${resolvedColor}`,
+      createdAt: now,
+    };
+    saveStoreNow();
+    return res.json({ ok: true, user: platformStore.users[uid] });
+  });
+
+  app.delete('/api/admin/users/:uid/badge', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid.' });
+
+    const uid = String(req.params.uid || '').trim();
+    const existingUser = platformStore.users[uid];
+    if (!existingUser) return res.status(404).json({ error: 'Data pengguna tidak ditemukan.' });
+
+    const now = new Date().toISOString();
+    const note = String(req.body?.note || req.query?.note || 'Badge dicabut oleh Admin.').trim().slice(0, 300);
+    const prevLabel = existingUser.badgeLabel || existingUser.badgeType || 'Verified Badge';
+    const historyEntry = {
+      id: `bdg_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+      action: 'revoked',
+      badgeType: existingUser.badgeType || 'none',
+      badgeLabel: prevLabel,
+      badgeColor: existingUser.badgeColor || '#64748B',
+      note,
+      actorId: actor.uid || actor.username,
+      createdAt: now,
+    };
+    const prevHistory = Array.isArray(existingUser.badgeHistory) ? existingUser.badgeHistory : [];
+    const nextHistory = [historyEntry, ...prevHistory].slice(0, 50);
+
+    const isAdminRole = existingUser.role === 'admin' || existingUser.role === 'super_admin';
+    const revokePatch: Record<string, any> = {
+      badgeType: '',
+      badgeLabel: '',
+      badgeColor: '',
+      badgeAssignedAt: '',
+      badgeHistory: nextHistory,
+      ...(!isAdminRole
+        ? {
+            identityVerified: false,
+            identityVerificationStatus: 'unverified',
+            identityVerifiedAt: '',
+            identityReviewedByType: 'admin',
+            identityRejectionReason: note,
+          }
+        : {}),
+      updatedAt: now,
+    };
+
+    platformStore.users[uid] = { ...existingUser, ...revokePatch };
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (idToken) {
+      await fsUpdateDoc('users', uid, revokePatch, idToken).catch(() => false);
+      const ntfId = `ntf_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      await fsCreateDoc(
+        'notifications',
+        ntfId,
+        {
+          id: ntfId,
+          userId: uid,
+          type: 'warning',
+          title: `Badge Dicabut: ${prevLabel}`,
+          message: `Admin mencabut badge "${prevLabel}" dari akun Anda. Alasan: ${note}`,
+          isRead: false,
+          createdAt: now,
+        },
+        idToken
+      ).catch(() => false);
+    }
+
+    const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    platformStore.auditLogs[audId] = {
+      id: audId,
+      actorId: actor.uid || actor.username,
+      actorRole: actor.actorRole,
+      action: 'ADMIN_REVOKE_BADGE',
+      targetType: 'user',
+      targetId: uid,
+      details: `Revoked badge "${prevLabel}" note=${note}`,
+      createdAt: now,
+    };
+    saveStoreNow();
+    return res.json({ ok: true, user: platformStore.users[uid] });
+  });
+
+  app.post('/api/admin/users/:uid/sanction', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid.' });
+
+    const uid = String(req.params.uid || '').trim();
+    const existingUser = platformStore.users[uid];
+    if (!existingUser) return res.status(404).json({ error: 'Data pengguna tidak ditemukan.' });
+    if (existingUser.deletionStatus === 'deleted') {
+      return res.status(403).json({ error: 'Akun sudah dihapus permanen.' });
+    }
+
+    const targetIsSuperAdmin = existingUser.role === 'super_admin' || existingUser.email === SUPER_ADMIN_EMAIL;
+    const isSuperAdminAccountOwner = Boolean(actor.isSuperAdmin && actor.uid === uid);
+    if (targetIsSuperAdmin && !isSuperAdminAccountOwner) {
+      return res.status(403).json({
+        error: 'Akun super_admin tidak dapat disuspend atau dibanned oleh akun lain.',
+      });
+    }
+
+    const {
+      action: sanctionAction,
+      violationCategory,
+      reason,
+      adminNotes,
+      evidence,
+      startAt,
+      endAt,
+    } = req.body || {};
+
+    const allowedActions = ['suspend_7', 'suspend_14', 'suspend_30', 'ban_temporary', 'ban_permanent', 'reactivate'];
+    if (!allowedActions.includes(String(sanctionAction))) {
+      return res.status(400).json({ error: 'Jenis sanksi tidak valid.' });
+    }
+
+    const isReactivate = sanctionAction === 'reactivate';
+    const cleanCategory = String(violationCategory || (isReactivate ? 'Pemulihan Akun' : '')).trim().slice(0, 120);
+    const cleanReason = String(reason || (isReactivate ? 'Akun diaktifkan kembali oleh Admin.' : '')).trim().slice(0, 500);
+    if (!isReactivate && (!cleanCategory || !cleanReason)) {
+      return res.status(400).json({ error: 'Kategori pelanggaran dan alasan sanksi wajib diisi.' });
+    }
+
+    const cleanNotes = String(adminNotes || '').trim().slice(0, 1000);
+    const cleanEvidence = String(evidence || '').trim().slice(0, 1000);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const sanctionPatch: Record<string, any> = {
+      sanctionType: String(sanctionAction),
+      violationCategory: cleanCategory,
+      moderationReason: cleanReason,
+      adminNotes: cleanNotes,
+      sanctionEvidence: cleanEvidence,
+      moderationSource: 'admin',
+      updatedAt: nowIso,
+    };
+
+    let startIso = startAt ? new Date(startAt).toISOString() : nowIso;
+    if (Number.isNaN(new Date(startIso).getTime())) startIso = nowIso;
+    const startMs = new Date(startIso).getTime();
+    let endIso = '';
+
+    if (sanctionAction === 'suspend_7' || sanctionAction === 'suspend_14' || sanctionAction === 'suspend_30') {
+      const days = sanctionAction === 'suspend_30' ? 30 : sanctionAction === 'suspend_14' ? 14 : 7;
+      const untilMs = startMs + days * 86400000;
+      endIso = new Date(untilMs).toISOString();
+      sanctionPatch.status = 'suspended';
+      sanctionPatch.suspendDays = days;
+      sanctionPatch.suspendedAt = startIso;
+      sanctionPatch.suspendedUntil = endIso;
+      sanctionPatch.suspendedUntilMs = untilMs;
+      sanctionPatch.banType = '';
+      sanctionPatch.bannedAt = '';
+      sanctionPatch.bannedUntil = '';
+      sanctionPatch.bannedUntilMs = 0;
+      sanctionPatch.violationCount = Number(existingUser.violationCount || 0) + 1;
+    } else if (sanctionAction === 'ban_temporary') {
+      const parsedEnd = endAt ? new Date(endAt).getTime() : 0;
+      const untilMs = parsedEnd > startMs ? parsedEnd : startMs + 30 * 86400000;
+      endIso = new Date(untilMs).toISOString();
+      sanctionPatch.status = 'banned';
+      sanctionPatch.banType = 'temporary';
+      sanctionPatch.bannedAt = startIso;
+      sanctionPatch.bannedUntil = endIso;
+      sanctionPatch.bannedUntilMs = untilMs;
+      sanctionPatch.suspendDays = 0;
+      sanctionPatch.suspendedAt = '';
+      sanctionPatch.suspendedUntil = '';
+      sanctionPatch.suspendedUntilMs = 0;
+      sanctionPatch.violationCount = Number(existingUser.violationCount || 0) + 1;
+    } else if (sanctionAction === 'ban_permanent') {
+      sanctionPatch.status = 'banned';
+      sanctionPatch.banType = 'permanent';
+      sanctionPatch.bannedAt = startIso;
+      sanctionPatch.bannedUntil = '';
+      sanctionPatch.bannedUntilMs = 0;
+      sanctionPatch.suspendDays = 0;
+      sanctionPatch.suspendedAt = '';
+      sanctionPatch.suspendedUntil = '';
+      sanctionPatch.suspendedUntilMs = 0;
+      sanctionPatch.violationCount = Number(existingUser.violationCount || 0) + 1;
+    } else if (sanctionAction === 'reactivate') {
+      sanctionPatch.status = 'active';
+      sanctionPatch.suspendDays = 0;
+      sanctionPatch.suspendedAt = '';
+      sanctionPatch.suspendedUntil = '';
+      sanctionPatch.suspendedUntilMs = 0;
+      sanctionPatch.banType = '';
+      sanctionPatch.bannedAt = '';
+      sanctionPatch.bannedUntil = '';
+      sanctionPatch.bannedUntilMs = 0;
+      sanctionPatch.moderationReason = '';
+      sanctionPatch.moderationSource = '';
+    }
+
+    const historyEntry = {
+      id: `snc_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+      action: String(sanctionAction),
+      statusAfter: sanctionPatch.status,
+      violationCategory: cleanCategory,
+      reason: cleanReason,
+      adminNotes: cleanNotes,
+      evidence: cleanEvidence,
+      startAt: startIso,
+      endAt: endIso,
+      actorId: actor.uid || actor.username,
+      actorRole: actor.actorRole,
+      createdAt: nowIso,
+    };
+    const prevSanctions = Array.isArray(existingUser.sanctionsHistory) ? existingUser.sanctionsHistory : [];
+    sanctionPatch.sanctionsHistory = [historyEntry, ...prevSanctions].slice(0, 100);
+
+    platformStore.users[uid] = { ...existingUser, ...sanctionPatch };
+
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (idToken) {
+      await fsUpdateDoc('users', uid, sanctionPatch, idToken).catch(() => false);
+      const ntfId = `ntf_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      await fsCreateDoc(
+        'notifications',
+        ntfId,
+        {
+          id: ntfId,
+          userId: uid,
+          type: isReactivate ? 'system' : 'warning',
+          title: isReactivate
+            ? 'Akun Diaktifkan Kembali Oleh Admin'
+            : sanctionAction.startsWith('suspend')
+            ? `Akun Disuspend (${sanctionPatch.suspendDays} Hari)`
+            : sanctionAction === 'ban_permanent'
+            ? 'Akun Dibanned Permanen'
+            : 'Akun Dibanned Sementara',
+          message: `${cleanReason}${endIso ? ` Berlaku hingga ${new Date(endIso).toLocaleDateString('id-ID')}.` : ''}`,
+          isRead: false,
+          createdAt: nowIso,
+        },
+        idToken
+      ).catch(() => false);
+    }
+
+    const targetEmail = String(existingUser.email || '').trim();
+    if (!isReactivate && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+      const contactEmail = String(platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
+      void emailService
+        .sendAccountSuspensionAlertEmail({
+          to: targetEmail,
+          fullName: String(existingUser.fullName || existingUser.username || 'Pengguna'),
+          username: String(existingUser.username || 'user'),
+          suspendDays: Number(sanctionPatch.suspendDays || (sanctionAction === 'ban_permanent' ? 999 : 30)),
+          suspendedUntil: endIso || 'Permanen',
+          reason: `${cleanCategory}: ${cleanReason}`,
+          contactEmail,
+        })
+        .catch(() => {});
+    }
+
+    const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    platformStore.auditLogs[audId] = {
+      id: audId,
+      actorId: actor.uid || actor.username,
+      actorRole: actor.actorRole,
+      action: `ADMIN_SANCTION_${String(sanctionAction).toUpperCase()}`,
+      targetType: 'user',
+      targetId: uid,
+      details: `[${cleanCategory}] ${cleanReason}${endIso ? ` until=${endIso}` : ''}`,
+      createdAt: nowIso,
+    };
+    saveStoreNow();
+    return res.json({ ok: true, user: platformStore.users[uid], sanction: historyEntry });
   });
 
   // 1. Public Platform Stats & CPM Rates

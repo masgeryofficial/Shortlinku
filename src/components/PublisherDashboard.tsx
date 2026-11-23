@@ -50,6 +50,10 @@ import {
   CheckCircle2,
   Mail,
   Send,
+  ChevronDown,
+  ArrowLeftRight,
+  UserPlus,
+  Plus,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -98,6 +102,7 @@ import {
   writeAuditLog,
 } from '../lib/dbService';
 import { formatIdr, formatUsdClean, isSafeHttpUrl } from '../lib/defaults';
+import { formatUserDateTime, saveLocalDateTimePrefs } from '../lib/dateFormat';
 import {
   AdSenseIntegration,
   ApiKey,
@@ -135,6 +140,87 @@ import {
   resolvePublisherTabFromSubPath,
 } from '../lib/publisherRoutes';
 
+interface SidebarChildItem {
+  id: PubTab;
+  label: string;
+}
+
+interface SidebarNavGroup {
+  key: string;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+  id?: PubTab;
+  isLogout?: boolean;
+  matchTabs?: PubTab[];
+  children?: SidebarChildItem[];
+}
+
+const PUBLISHER_SIDEBAR_NAV: SidebarNavGroup[] = [
+  { key: 'dashboard', id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  {
+    key: 'create_short_link_group',
+    label: 'Create Short Link',
+    icon: Link2,
+    matchTabs: ['create_link', 'direct_links', 'my_links'],
+    children: [
+      { id: 'direct_links', label: 'Direct Link' },
+      { id: 'my_links', label: 'My Links' },
+    ],
+  },
+  {
+    key: 'my_websites_group',
+    label: 'My Websites',
+    icon: Globe,
+    matchTabs: ['my_websites', 'ad_units', 'website_integration', 'adsense'],
+    children: [
+      { id: 'ad_units', label: 'Ad Units' },
+      { id: 'website_integration', label: 'Website Integration' },
+      { id: 'adsense', label: 'Ad Slots (BYO)' },
+    ],
+  },
+  {
+    key: 'analytics_group',
+    label: 'Analytics',
+    icon: BarChart3,
+    matchTabs: ['analytics', 'reports'],
+    children: [{ id: 'reports', label: 'Laporan Performa' }],
+  },
+  {
+    key: 'earnings_group',
+    label: 'Earnings',
+    icon: Wallet,
+    matchTabs: ['earnings', 'payment_history', 'withdrawals'],
+    children: [
+      { id: 'payment_history', label: 'Payment History' },
+      { id: 'withdrawals', label: 'Withdraw Funds' },
+    ],
+  },
+  {
+    key: 'traffic_banding_group',
+    label: 'Traffic & Banding',
+    icon: Shield,
+    matchTabs: ['fraud_appeals', 'api'],
+    children: [
+      { id: 'fraud_appeals', label: 'Traffic Banding' },
+      { id: 'api', label: 'API Management' },
+    ],
+  },
+  { key: 'referrals', id: 'referrals', label: 'Referral Program', icon: Users },
+  { key: 'premium', id: 'premium', label: 'Premium', icon: Crown },
+  { key: 'notifications', id: 'notifications', label: 'Notification', icon: Bell },
+  {
+    key: 'setting_akun_group',
+    label: 'Setting Akun',
+    icon: Settings,
+    matchTabs: ['settings', 'identity_verification'],
+    children: [
+      { id: 'settings', label: 'Pengaturan Akun' },
+      { id: 'identity_verification', label: 'Permintaan Verifikasi Identitas' },
+    ],
+  },
+  { key: 'logout', label: 'Keluar', icon: LogOut, isLogout: true },
+];
+
 const MENU_ITEMS: { id: PubTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'create_link', label: 'Create Short Link', icon: Link2 },
@@ -149,11 +235,11 @@ const MENU_ITEMS: { id: PubTab; label: string; icon: React.ComponentType<{ class
   { id: 'earnings', label: 'Earnings', icon: Wallet },
   { id: 'payment_history', label: 'Payment History', icon: History },
   { id: 'withdrawals', label: 'Withdraw Funds', icon: ArrowUpRight },
-  { id: 'fraud_appeals', label: 'Trafik & Banding', icon: Shield },
+  { id: 'fraud_appeals', label: 'Traffic & Banding', icon: Shield },
   { id: 'referrals', label: 'Referral Program', icon: Users },
   { id: 'premium', label: 'Premium', icon: Crown },
   { id: 'api', label: 'API Management', icon: KeyRound },
-  { id: 'notifications', label: 'Notifications', icon: Bell },
+  { id: 'notifications', label: 'Notification', icon: Bell },
   { id: 'settings', label: 'Pengaturan Akun', icon: Settings },
   { id: 'identity_verification', label: 'Permintaan Verifikasi Identitas', icon: ScanFace },
   { id: 'support', label: 'Support Center', icon: LifeBuoy },
@@ -163,7 +249,7 @@ const MENU_ITEMS: { id: PubTab; label: string; icon: React.ComponentType<{ class
 interface PublisherDashboardProps {
   subPath?: string;
   onSubPathChange?: (subPath: string) => void;
-  onNavigate: (view: 'landing' | 'advertiser' | 'admin') => void;
+  onNavigate: (view: 'landing' | 'login' | 'advertiser' | 'admin') => void;
   onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
 }
 
@@ -185,6 +271,20 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
   const { formatMoney } = useCurrency();
   const [tab, setTabState] = useState<PubTab>(() => resolvePublisherTabFromSubPath(subPath));
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [advertiserActivationModalOpen, setAdvertiserActivationModalOpen] = useState(false);
+  const [activatingAdvertiser, setActivatingAdvertiser] = useState(false);
+  const profileDropdownRef = React.useRef<HTMLDivElement | null>(null);
+  const [openSidebarGroups, setOpenSidebarGroups] = useState<Record<string, boolean>>(() => {
+    const initialTab = resolvePublisherTabFromSubPath(subPath);
+    const initial: Record<string, boolean> = {};
+    for (const g of PUBLISHER_SIDEBAR_NAV) {
+      if (g.children && g.matchTabs?.includes(initialTab)) {
+        initial[g.key] = true;
+      }
+    }
+    return initial;
+  });
 
   const [resendVerifyBusy, setResendVerifyBusy] = useState(false);
   const [checkingVerifyBusy, setCheckingVerifyBusy] = useState(false);
@@ -197,6 +297,53 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
   useEffect(() => {
     setTabState(resolvePublisherTabFromSubPath(subPath));
   }, [subPath]);
+
+  useEffect(() => {
+    for (const g of PUBLISHER_SIDEBAR_NAV) {
+      if (g.children && g.matchTabs?.includes(tab)) {
+        setOpenSidebarGroups((prev) => (prev[g.key] ? prev : { ...prev, [g.key]: true }));
+      }
+    }
+  }, [tab]);
+
+  useEffect(() => {
+    if (!profileMenuOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (profileDropdownRef.current && !profileDropdownRef.current.contains(e.target as Node)) {
+        setProfileMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setProfileMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [profileMenuOpen]);
+
+  useEffect(() => {
+    if (!profile && !privateInfo) return;
+    saveLocalDateTimePrefs({
+      timezone: privateInfo?.timezone || profile?.timezone || 'Asia/Jakarta',
+      preferredDateFormat: profile?.preferredDateFormat || privateInfo?.preferredDateFormat || 'DD/MM/YYYY',
+      preferredTimeFormat: profile?.preferredTimeFormat || privateInfo?.preferredTimeFormat || '24h',
+      language: privateInfo?.language || profile?.language || 'id',
+    });
+  }, [
+    profile?.timezone,
+    privateInfo?.timezone,
+    profile?.preferredDateFormat,
+    privateInfo?.preferredDateFormat,
+    profile?.preferredTimeFormat,
+    privateInfo?.preferredTimeFormat,
+    profile?.language,
+    privateInfo?.language,
+    profile,
+    privateInfo,
+  ]);
 
   const setTab = useCallback(
     (nextTab: PubTab) => {
@@ -428,10 +575,66 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
     try {
       await logout();
       onNotify('info', 'Anda telah keluar dari akun.');
-      onNavigate('landing');
+      onNavigate('login');
     } catch (err: any) {
       onNotify('error', err?.message || 'Gagal keluar dari akun.');
     }
+  };
+
+  const hasAdvertiserAccess = ['advertiser', 'both', 'admin', 'super_admin'].includes(profile.role);
+
+  const handleOpenAdvertiserWorkspace = async () => {
+    setProfileMenuOpen(false);
+    if (!hasAdvertiserAccess) {
+      setAdvertiserActivationModalOpen(true);
+      return;
+    }
+    try {
+      await updateDoc(doc(db, 'users', profile.uid), {
+        activeWorkspace: 'advertiser',
+        updatedAt: new Date().toISOString(),
+      }).catch(() => {});
+    } catch {
+      // non-fatal
+    }
+    onNavigate('advertiser');
+  };
+
+  const handleActivateAdvertiserRole = async () => {
+    setActivatingAdvertiser(true);
+    try {
+      const idToken = await firebaseUser.getIdToken();
+      const resp = await fetch('/api/user/activate-advertiser', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data?.error || 'Gagal mengaktifkan akses akun Advertiser.');
+      }
+      await updateDoc(doc(db, 'users', profile.uid), {
+        role: data.role || 'both',
+        activeWorkspace: 'advertiser',
+        updatedAt: new Date().toISOString(),
+      }).catch(() => {});
+      await refreshAccount({ keepInDashboard: false });
+      setAdvertiserActivationModalOpen(false);
+      onNotify('success', 'Akses Advertiser aktif! Mengarahkan ke Dashboard Advertiser.');
+      onNavigate('advertiser');
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal mengaktifkan akses Advertiser.');
+    } finally {
+      setActivatingAdvertiser(false);
+    }
+  };
+
+  const userDateTimePrefs = {
+    timezone: privateInfo?.timezone || profile.timezone || 'Asia/Jakarta',
+    preferredDateFormat: profile.preferredDateFormat || privateInfo?.preferredDateFormat || 'DD/MM/YYYY',
+    preferredTimeFormat: profile.preferredTimeFormat || privateInfo?.preferredTimeFormat || '24h',
   };
 
   const copyText = async (text: string, id: string) => {
@@ -916,33 +1119,106 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
           </div>
         </div>
 
-        <nav className="flex-1 overflow-y-auto p-3 space-y-0.5" aria-label="Menu Publisher">
-          {MENU_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = tab === item.id;
-            const href = getPublisherTabFullPath(item.id);
+        <nav className="flex-1 overflow-y-auto p-3 space-y-1" aria-label="Menu Publisher">
+          {PUBLISHER_SIDEBAR_NAV.map((group) => {
+            const Icon = group.icon;
+            if (group.isLogout) {
+              return (
+                <button
+                  key={group.key}
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 transition-colors cursor-pointer"
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{group.label}</span>
+                </button>
+              );
+            }
+
+            if (group.children && group.children.length > 0) {
+              const isOpen = Boolean(openSidebarGroups[group.key]);
+              const isGroupActive = Boolean(group.matchTabs?.includes(tab));
+              return (
+                <div key={group.key} className="space-y-0.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setOpenSidebarGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))
+                    }
+                    aria-expanded={isOpen}
+                    className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-medium transition-colors cursor-pointer ${
+                      isGroupActive
+                        ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 font-semibold'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <Icon className="w-4 h-4 shrink-0" />
+                      <span className="truncate">{group.label}</span>
+                    </span>
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 shrink-0 transition-transform duration-150 ${
+                        isOpen ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
+                  {isOpen && (
+                    <div className="pl-6 pr-1 py-0.5 space-y-0.5">
+                      {group.children.map((child) => {
+                        const childActive = tab === child.id;
+                        const href = getPublisherTabFullPath(child.id);
+                        return (
+                          <a
+                            key={child.id}
+                            href={href}
+                            onClick={(e) => {
+                              if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                                e.preventDefault();
+                                setTab(child.id);
+                              }
+                            }}
+                            className={`w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg text-xs transition-colors cursor-pointer ${
+                              childActive
+                                ? 'bg-gradient-to-r from-blue-600 to-blue-500 text-white font-semibold shadow-[0_3px_10px_rgba(37,99,235,0.25)]'
+                                : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white'
+                            }`}
+                          >
+                            <span className="truncate">{child.label}</span>
+                          </a>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            }
+
+            const itemId = group.id!;
+            const active = tab === itemId;
+            const href = getPublisherTabFullPath(itemId);
             return (
               <a
-                key={item.id}
+                key={group.key}
                 href={href}
                 onClick={(e) => {
                   if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
                     e.preventDefault();
-                    setTab(item.id);
+                    setTab(itemId);
                   }
                 }}
                 className={`w-full flex items-center justify-between gap-2.5 px-3 py-2 rounded-xl text-xs font-medium transition-colors cursor-pointer ${
                   active
                     ? 'bg-gradient-to-r from-blue-600 to-blue-500 text-white shadow-[0_4px_14px_rgba(37,99,235,0.28)]'
-                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white'
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
                 <span className="flex items-center gap-2.5 truncate">
                   <Icon className="w-4 h-4 shrink-0" />
-                  <span className="truncate">{item.label}</span>
+                  <span className="truncate">{group.label}</span>
                 </span>
-                {item.id === 'notifications' && unreadNotifCount > 0 && (
-                  <span className="font-mono text-[11px] font-bold">{unreadNotifCount}</span>
+                {itemId === 'notifications' && unreadNotifCount > 0 && (
+                  <span className="font-mono text-[11px] font-bold tabular-nums">{unreadNotifCount}</span>
                 )}
               </a>
             );
@@ -970,18 +1246,6 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
               {theme === 'dark' ? 'DARK' : 'LIGHT'}
             </span>
           </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('advertiser')}
-            className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold cursor-pointer ${
-              profile.role === 'both'
-                ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800'
-                : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-            }`}
-          >
-            <Megaphone className="w-4 h-4 text-blue-700 dark:text-blue-400" />
-            <span>{profile.role === 'both' ? 'Switch ke Advertiser' : 'Advertiser Dashboard'}</span>
-          </button>
           {isAdmin && (
             <button
               type="button"
@@ -992,14 +1256,6 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
               <span>Admin Panel (Full Control)</span>
             </button>
           )}
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 cursor-pointer"
-          >
-            <LogOut className="w-4 h-4" />
-            <span>Keluar</span>
-          </button>
         </div>
       </aside>
 
@@ -1050,29 +1306,104 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                 <p data-no-translate="true" className="text-[11px] text-slate-500 dark:text-slate-400 truncate font-mono">@{profile.username}</p>
               </div>
             </div>
-            <nav className="flex-1 overflow-y-auto p-3 space-y-0.5">
-              {MENU_ITEMS.map((item) => {
-                const Icon = item.icon;
-                const href = getPublisherTabFullPath(item.id);
+            <nav className="flex-1 overflow-y-auto p-3 space-y-1">
+              {PUBLISHER_SIDEBAR_NAV.map((group) => {
+                const Icon = group.icon;
+                if (group.isLogout) {
+                  return (
+                    <button
+                      key={group.key}
+                      type="button"
+                      onClick={async () => {
+                        setMobileMenuOpen(false);
+                        await handleLogout();
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 cursor-pointer"
+                    >
+                      <Icon className="w-4 h-4 shrink-0" />
+                      <span>{group.label}</span>
+                    </button>
+                  );
+                }
+                if (group.children && group.children.length > 0) {
+                  const isOpen = Boolean(openSidebarGroups[group.key]);
+                  const isGroupActive = Boolean(group.matchTabs?.includes(tab));
+                  return (
+                    <div key={group.key} className="space-y-0.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenSidebarGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))
+                        }
+                        aria-expanded={isOpen}
+                        className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-xs font-medium cursor-pointer ${
+                          isGroupActive
+                            ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 font-semibold'
+                            : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <Icon className="w-4 h-4 shrink-0" />
+                          <span className="truncate">{group.label}</span>
+                        </span>
+                        <ChevronDown className={`w-3.5 h-3.5 shrink-0 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+                      </button>
+                      {isOpen && (
+                        <div className="pl-6 pr-1 py-0.5 space-y-0.5">
+                          {group.children.map((child) => {
+                            const href = getPublisherTabFullPath(child.id);
+                            return (
+                              <a
+                                key={child.id}
+                                href={href}
+                                onClick={(e) => {
+                                  if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                                    e.preventDefault();
+                                    setTab(child.id);
+                                    setMobileMenuOpen(false);
+                                  }
+                                }}
+                                className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs ${
+                                  tab === child.id
+                                    ? 'bg-gradient-to-r from-blue-600 to-blue-500 text-white font-semibold shadow-sm'
+                                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                }`}
+                              >
+                                <span className="truncate">{child.label}</span>
+                              </a>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+                const itemId = group.id!;
+                const href = getPublisherTabFullPath(itemId);
                 return (
                   <a
-                    key={item.id}
+                    key={group.key}
                     href={href}
                     onClick={(e) => {
                       if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
                         e.preventDefault();
-                        setTab(item.id);
+                        setTab(itemId);
                         setMobileMenuOpen(false);
                       }
                     }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium ${
-                      tab === item.id
+                    className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium ${
+                      tab === itemId
                         ? 'bg-gradient-to-r from-blue-600 to-blue-500 text-white shadow-sm'
                         : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                     }`}
                   >
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span>{item.label}</span>
+                    <span className="flex items-center gap-2.5 truncate">
+                      <Icon className="w-4 h-4 shrink-0" />
+                      <span>{group.label}</span>
+                    </span>
+                    {itemId === 'notifications' && unreadNotifCount > 0 && (
+                      <span className="font-mono text-[11px] font-bold">{unreadNotifCount}</span>
+                    )}
                   </a>
                 );
               })}
@@ -1098,13 +1429,6 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                   {theme === 'dark' ? 'DARK' : 'LIGHT'}
                 </span>
               </button>
-              <button
-                type="button"
-                onClick={() => onNavigate('advertiser')}
-                className="w-full text-left px-3 py-2 text-xs font-medium text-blue-700 dark:text-blue-400"
-              >
-                Buka Advertiser Dashboard
-              </button>
               {isAdmin && (
                 <button
                   type="button"
@@ -1114,17 +1438,6 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                   Buka Admin Panel
                 </button>
               )}
-              <button
-                type="button"
-                onClick={async () => {
-                  setMobileMenuOpen(false);
-                  await handleLogout();
-                }}
-                className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 cursor-pointer"
-              >
-                <LogOut className="w-4 h-4" />
-                <span>Keluar</span>
-              </button>
             </div>
           </aside>
         </div>
@@ -1241,36 +1554,149 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
             >
               + Short Link
             </button>
-            <button
-              type="button"
-              onClick={() => setTab('settings')}
-              title="Profil & Pengaturan Akun"
-              className="flex items-center gap-2 pl-1 pr-1 sm:pr-2.5 py-1 rounded-full border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
-            >
-              {profile.avatarUrl && !avatarLoadError ? (
-                <img
-                  src={profile.avatarUrl}
-                  alt={profile.fullName}
-                  onError={() => setAvatarLoadError(true)}
-                  className="w-7 h-7 rounded-full object-cover shrink-0"
+
+            {/* Publisher Navbar Capsule Profile Trigger & Floating Dropdown */}
+            <div ref={profileDropdownRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setProfileMenuOpen((v) => !v)}
+                aria-expanded={profileMenuOpen}
+                aria-haspopup="menu"
+                aria-label="Menu Profil Akun"
+                className="flex items-center gap-1.5 pl-1 pr-2.5 py-1 rounded-full bg-[#F1F3F5] hover:bg-[#E7EAEE] dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200/70 dark:border-slate-700 transition-colors cursor-pointer"
+              >
+                {profile.avatarUrl && !avatarLoadError ? (
+                  <img
+                    src={profile.avatarUrl}
+                    alt={profile.fullName}
+                    onError={() => setAvatarLoadError(true)}
+                    className="w-8 h-8 rounded-full object-cover shrink-0 border border-white dark:border-slate-700"
+                  />
+                ) : (
+                  <div className="w-8 h-8 rounded-full bg-[#2563EB] text-white text-xs font-bold flex items-center justify-center shrink-0">
+                    {(profile.fullName || profile.username || 'U').charAt(0).toUpperCase()}
+                  </div>
+                )}
+                <ChevronDown
+                  className={`w-4 h-4 text-slate-600 dark:text-slate-300 transition-transform duration-150 ${
+                    profileMenuOpen ? 'rotate-180' : ''
+                  }`}
                 />
-              ) : (
-                <div className="w-7 h-7 rounded-full bg-[#1967D2] text-white text-xs font-bold flex items-center justify-center shrink-0">
-                  {(profile.fullName || profile.username || 'U').charAt(0).toUpperCase()}
+              </button>
+
+              {profileMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Menu Profil Publisher"
+                  className="absolute right-0 mt-2.5 w-[min(calc(100vw-1.5rem),288px)] bg-white dark:bg-slate-900 rounded-2xl shadow-[0_14px_38px_rgba(15,23,42,0.14)] border border-slate-200/90 dark:border-slate-700 overflow-hidden z-50"
+                >
+                  {/* Header Account Info */}
+                  <div className="px-4 py-4 flex items-start gap-3">
+                    {profile.avatarUrl && !avatarLoadError ? (
+                      <img
+                        src={profile.avatarUrl}
+                        alt={profile.fullName}
+                        onError={() => setAvatarLoadError(true)}
+                        className="w-11 h-11 rounded-full object-cover shrink-0 border border-slate-200 dark:border-slate-700"
+                      />
+                    ) : (
+                      <div className="w-11 h-11 rounded-full bg-[#2563EB] text-white text-sm font-bold flex items-center justify-center shrink-0">
+                        {(profile.fullName || profile.username || 'U').charAt(0).toUpperCase()}
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1 min-w-0">
+                        <p data-no-translate="true" className="text-sm font-bold text-[#0F172A] dark:text-white truncate">
+                          {profile.fullName}
+                        </p>
+                        <VerificationBadge user={profile} size="xs" />
+                      </div>
+                      <p data-no-translate="true" className="text-xs text-slate-500 dark:text-slate-400 font-mono truncate">
+                        @{profile.username}
+                      </p>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5">
+                        Saldo:{' '}
+                        <span className="font-bold text-[#2563EB] dark:text-blue-400 tabular-nums">
+                          {formatMoney(profile.availableBalance || 0)}
+                        </span>
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="border-t border-slate-100 dark:border-slate-800" />
+
+                  {/* Menu Items 1 - 4 */}
+                  <div className="py-1.5">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setProfileMenuOpen(false);
+                        setTab('settings');
+                      }}
+                      className="w-full flex items-center gap-3 px-4 py-2.5 text-sm font-medium text-[#0F172A] dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800/80 transition-colors cursor-pointer text-left"
+                    >
+                      <Settings className="w-4 h-4 text-[#64748B] dark:text-slate-400 shrink-0" />
+                      <span>Pengaturan Akun</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setProfileMenuOpen(false);
+                        setTab('payment_history');
+                      }}
+                      className="w-full flex items-center gap-3 px-4 py-2.5 text-sm font-medium text-[#0F172A] dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800/80 transition-colors cursor-pointer text-left"
+                    >
+                      <Wallet className="w-4 h-4 text-[#64748B] dark:text-slate-400 shrink-0" />
+                      <span>Saldo &amp; Invoice</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setProfileMenuOpen(false);
+                        setTab('reports');
+                      }}
+                      className="w-full flex items-center gap-3 px-4 py-2.5 text-sm font-medium text-[#0F172A] dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800/80 transition-colors cursor-pointer text-left"
+                    >
+                      <FileBarChart2 className="w-4 h-4 text-[#64748B] dark:text-slate-400 shrink-0" />
+                      <span>Laporan Performa</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => void handleOpenAdvertiserWorkspace()}
+                      className="w-full flex items-center gap-3 px-4 py-2.5 text-sm font-semibold text-[#2563EB] dark:text-blue-400 hover:bg-blue-50/70 dark:hover:bg-blue-950/40 transition-colors cursor-pointer text-left"
+                    >
+                      <ArrowLeftRight className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
+                      <span>Advertiser</span>
+                    </button>
+                  </div>
+
+                  <div className="border-t border-slate-100 dark:border-slate-800" />
+
+                  {/* Menu Item 5: Keluar */}
+                  <div className="py-1.5">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={async () => {
+                        setProfileMenuOpen(false);
+                        await handleLogout();
+                      }}
+                      className="w-full flex items-center gap-3 px-4 py-2.5 text-sm font-semibold text-[#DC2626] dark:text-red-400 hover:bg-red-50/70 dark:hover:bg-red-950/40 transition-colors cursor-pointer text-left"
+                    >
+                      <LogOut className="w-4 h-4 text-[#DC2626] dark:text-red-400 shrink-0" />
+                      <span>Keluar</span>
+                    </button>
+                  </div>
                 </div>
               )}
-              <span data-no-translate="true" className="hidden xl:inline text-xs font-semibold text-slate-900 dark:text-white max-w-[120px] truncate">
-                {profile.fullName}
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/50 hover:bg-red-100 dark:hover:bg-red-950 rounded-lg text-xs font-semibold text-red-700 dark:text-red-300 cursor-pointer whitespace-nowrap"
-              title="Keluar dari akun"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-            </button>
+            </div>
           </div>
         </header>
 
@@ -1372,7 +1798,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                         <p className="text-[11px] text-amber-900/90 dark:text-amber-200/90">
                           Status pengiriman: {emailVerificationDelivery.detail}
                           {emailVerificationDelivery.lastSentAt
-                            ? ` (${new Date(emailVerificationDelivery.lastSentAt).toLocaleString('id-ID')})`
+                            ? ` (${formatUserDateTime(emailVerificationDelivery.lastSentAt, userDateTimePrefs)})`
                             : ''}
                         </p>
                       )}
@@ -1505,9 +1931,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                   <strong>Akun dalam proses penghapusan (30 hari).</strong> Seluruh penghasilan dan data akan dihapus permanen pada{' '}
                   <strong>
                     {profile.scheduledDeletionAt
-                      ? new Date(profile.scheduledDeletionAt).toLocaleDateString('id-ID', {
-                          dateStyle: 'full',
-                        })
+                      ? formatUserDateTime(profile.scheduledDeletionAt, userDateTimePrefs, { dateOnly: true })
                       : 'akhir masa tenggang 30 hari'}
                   </strong>
                   . Batalkan sekarang jika Anda masih ingin menggunakan akun ini.
@@ -2572,7 +2996,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                   <h1 className="text-xl font-bold text-slate-900 dark:text-white">Kelola Short Links ({shortLinks.length})</h1>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">Edit, aktifkan/nonaktifkan, cetak QR Code, dan lihat analitik per tautan.</p>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <input
                     type="text"
                     value={linkSearch}
@@ -2589,6 +3013,14 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                     <option value="active">Active</option>
                     <option value="inactive">Inactive</option>
                   </select>
+                  <button
+                    type="button"
+                    onClick={() => setTab('create_link')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>+ Buat Short Link Baru</span>
+                  </button>
                 </div>
               </div>
 
@@ -3259,7 +3691,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                   updatedAt: new Date().toISOString(),
                 });
                 await logout();
-                onNavigate('landing');
+                onNavigate('login');
               }}
             />
           )}
@@ -3271,6 +3703,74 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
           )}
         </main>
       </div>
+
+      {/* Advertiser Access Activation Modal (Role-guarded switch for Publisher-only accounts) */}
+      {advertiserActivationModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => setAdvertiserActivationModalOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="adv-activation-title"
+        >
+          <div
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl max-w-md w-full p-6 space-y-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 flex items-center justify-center shrink-0">
+                  <Megaphone className="w-5 h-5 text-[#2563EB] dark:text-blue-400" />
+                </div>
+                <div>
+                  <h3 id="adv-activation-title" className="text-base font-bold text-slate-900 dark:text-white">
+                    Aktifkan Akun Advertiser
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Beralih antara Dashboard Publisher &amp; Advertiser dengan satu akun
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAdvertiserActivationModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                aria-label="Tutup dialog"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 p-4 space-y-2 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+              <p>
+                Akun Anda (<strong>@{profile.username}</strong>) saat ini terdaftar hanya sebagai <strong>Publisher</strong> dan belum memiliki akses ke <strong>Dashboard Advertiser</strong>.
+              </p>
+              <p>
+                Dengan mengaktifkan fitur Advertiser, Anda dapat membuat kampanye iklan CPM/CPC, mengatur targeting geografis, dan mengelola saldo iklan menggunakan akun yang sama tanpa perlu keluar atau membuat akun baru.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setAdvertiserActivationModalOpen(false)}
+                className="px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={activatingAdvertiser}
+                onClick={() => void handleActivateAdvertiserRole()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#2563EB] hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap"
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>{activatingAdvertiser ? 'Mengaktifkan...' : 'Aktifkan Akses Advertiser'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* QR Code Modal */}
       {qrModalUrl && (

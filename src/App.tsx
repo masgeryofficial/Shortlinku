@@ -74,7 +74,7 @@ function parseRoute(pathname: string, historyState?: any): ParsedRoute {
     return { view: 'articles', param: clean.slice(9).replace(/^\/+|\/+$/g, '') };
   }
   if (clean === '/about') return { view: 'about' };
-  if (clean === '/publisher') return { view: 'publisher' };
+  if (clean === '/for-publishers') return { view: 'publisher' };
   if (clean === '/advertiser') return { view: 'advertiser_public' };
   if (clean === '/pricing') return { view: 'pricing' };
   if (clean === '/how-it-works') return { view: 'how-it-works' };
@@ -86,6 +86,9 @@ function parseRoute(pathname: string, historyState?: any): ParsedRoute {
   if (clean === '/login') return { view: 'login' };
   if (clean === '/register') return { view: 'register' };
   if (clean === '/verify-email') return { view: 'verify-email' };
+  if (clean === '/publisher' || clean.startsWith('/publisher/')) {
+    return { view: 'dashboard', param: clean.slice(10).replace(/^\/+|\/+$/g, '') };
+  }
   if (clean === '/dashboard' || clean.startsWith('/dashboard/')) {
     return { view: 'dashboard', param: clean.slice(10).replace(/^\/+|\/+$/g, '') };
   }
@@ -325,15 +328,44 @@ function AppRouter() {
       schemaEl.remove();
     }
 
-    if (platformSettings.faviconUrl) {
-      let iconEl = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
-      if (!iconEl) {
-        iconEl = document.createElement('link');
-        iconEl.rel = 'icon';
-        document.head.appendChild(iconEl);
+    const resolvedFavicon =
+      platformSettings.faviconUrl && platformSettings.faviconUrl !== '/favicon.jpg'
+        ? platformSettings.faviconUrl
+        : '/favicon.svg';
+    const upsertIconLink = (
+      selector: string,
+      attrs: { rel: string; href: string; type?: string; sizes?: string }
+    ) => {
+      let el = document.querySelector<HTMLLinkElement>(selector);
+      if (!el) {
+        el = document.createElement('link');
+        el.rel = attrs.rel;
+        if (attrs.sizes) el.sizes.value = attrs.sizes;
+        document.head.appendChild(el);
       }
-      iconEl.href = platformSettings.faviconUrl;
-    }
+      if (attrs.type) el.type = attrs.type;
+      if (el.getAttribute('href') !== attrs.href) {
+        el.href = attrs.href;
+      }
+    };
+    upsertIconLink('link[rel="icon"][type="image/svg+xml"], link[rel="icon"]:not([sizes])', {
+      rel: 'icon',
+      type: resolvedFavicon.endsWith('.svg') ? 'image/svg+xml' : undefined,
+      href: resolvedFavicon,
+    });
+    upsertIconLink('link[rel="shortcut icon"]', {
+      rel: 'shortcut icon',
+      href: resolvedFavicon === '/favicon.svg' ? '/favicon.ico' : resolvedFavicon,
+    });
+    upsertIconLink('link[rel="apple-touch-icon"]', {
+      rel: 'apple-touch-icon',
+      sizes: '180x180',
+      href: resolvedFavicon === '/favicon.svg' ? '/apple-touch-icon.png' : resolvedFavicon,
+    });
+    upsertIconLink('link[rel="manifest"]', {
+      rel: 'manifest',
+      href: '/site.webmanifest',
+    });
   }, [
     route.view,
     route.param,
@@ -381,7 +413,7 @@ function AppRouter() {
     const pathMap: Record<ViewName, string> = {
       landing: '/',
       about: '/about',
-      publisher: '/publisher',
+      publisher: '/for-publishers',
       advertiser_public: '/advertiser',
       pricing: '/pricing',
       'how-it-works': '/how-it-works',
@@ -393,7 +425,7 @@ function AppRouter() {
       login: '/login',
       register: '/register',
       forgot: '/login',
-      dashboard: '/dashboard',
+      dashboard: '/publisher',
       advertiser: '/advertiser/dashboard',
       admin: '/admin/dashboard',
       'admin-login': '/admin/login',
@@ -408,7 +440,7 @@ function AppRouter() {
     const cleanSub = (subPath || '').replace(/^\/+|\/+$/g, '');
     const targetPath =
       view === 'dashboard' && cleanSub
-        ? `/dashboard/${cleanSub}`
+        ? `/publisher/${cleanSub}`
         : view === 'advertiser' && cleanSub
         ? `/advertiser/dashboard/${cleanSub}`
         : view === 'admin' && cleanSub

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { BadgeCheck, ShieldCheck, CheckCircle2, X } from 'lucide-react';
+import { BadgeCheck, ShieldCheck, CheckCircle2, Award, Star, Shield, X } from 'lucide-react';
 import { hasVerifiedBadge } from '../lib/defaults';
 
 export interface VerificationBadgeUser {
@@ -12,6 +12,10 @@ export interface VerificationBadgeUser {
   identityVerificationStatus?: string;
   identityVerifiedAt?: string;
   identityReviewedByType?: string;
+  badgeType?: string;
+  badgeLabel?: string;
+  badgeColor?: string;
+  badgeAssignedAt?: string;
 }
 
 interface VerificationBadgeProps {
@@ -42,12 +46,17 @@ export const VerificationBadge: React.FC<VerificationBadgeProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open]);
 
-  if (!alwaysShow && (!user || !hasVerifiedBadge(user))) return null;
+  const hasCustomBadge = Boolean(user?.badgeType && user.badgeType !== 'none');
+  const verified = hasVerifiedBadge(user);
+
+  if (!alwaysShow && (!user || (!verified && !hasCustomBadge))) return null;
 
   const isSuperAdmin = user?.role === 'super_admin';
   const isAdminRole = user?.role === 'admin' || isSuperAdmin;
   const iconSizeClass =
     size === 'xs' ? 'w-3.5 h-3.5' : size === 'md' ? 'w-5 h-5' : 'w-4 h-4';
+
+  const customColor = user?.badgeColor || '';
   const colorClass = darkBg
     ? 'text-blue-400 hover:text-blue-300'
     : 'text-blue-600 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300';
@@ -56,7 +65,28 @@ export const VerificationBadge: React.FC<VerificationBadgeProps> = ({
     ? 'Super Admin'
     : user?.role === 'admin'
     ? 'Admin'
+    : user?.role === 'advertiser'
+    ? 'Advertiser'
+    : user?.role === 'both'
+    ? 'Publisher & Advertiser'
     : 'Publisher';
+
+  const activeBadgeLabel =
+    label ||
+    (hasCustomBadge && user?.badgeLabel
+      ? user.badgeLabel
+      : isAdminRole
+      ? `${roleDisplay} Terverifikasi`
+      : 'Verified Publisher');
+
+  const BadgeIconComp =
+    user?.badgeType === 'top_publisher'
+      ? Star
+      : user?.badgeType === 'trusted_partner'
+      ? Award
+      : user?.badgeType === 'official_admin'
+      ? Shield
+      : BadgeCheck;
 
   const triggerOpen = (e: React.SyntheticEvent) => {
     e.preventDefault();
@@ -75,11 +105,14 @@ export const VerificationBadge: React.FC<VerificationBadgeProps> = ({
             triggerOpen(e);
           }
         }}
-        title="Klik untuk melihat detail Badge Verifikasi"
-        aria-label="Akun ini telah diverifikasi. Klik untuk melihat detail."
-        className={`inline-flex items-center gap-1 cursor-pointer select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded transition-transform active:scale-95 ${colorClass} ${className}`}
+        title={user?.badgeLabel ? `Badge: ${user.badgeLabel}` : 'Klik untuk melihat detail Badge Verifikasi'}
+        aria-label={user?.badgeLabel ? `Badge ${user.badgeLabel}. Klik untuk detail.` : 'Akun ini telah diverifikasi. Klik untuk melihat detail.'}
+        style={!label && customColor ? { color: customColor } : undefined}
+        className={`inline-flex items-center gap-1 cursor-pointer select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded transition-transform active:scale-95 ${
+          !customColor ? colorClass : ''
+        } ${className}`}
       >
-        <BadgeCheck className={`${iconSizeClass} shrink-0`} />
+        <BadgeIconComp className={`${iconSizeClass} shrink-0`} />
         {label && <span>{label}</span>}
       </span>
 
@@ -102,15 +135,21 @@ export const VerificationBadge: React.FC<VerificationBadgeProps> = ({
             >
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-11 h-11 rounded-full bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 flex items-center justify-center shrink-0">
-                    <BadgeCheck className="w-6 h-6 text-blue-600 dark:text-blue-400" />
+                  <div
+                    className="w-11 h-11 rounded-full bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 flex items-center justify-center shrink-0"
+                    style={customColor ? { borderColor: customColor, color: customColor } : undefined}
+                  >
+                    <BadgeIconComp className={`w-6 h-6 ${!customColor ? 'text-blue-600 dark:text-blue-400' : ''}`} />
                   </div>
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
                       <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
                         {user?.fullName || user?.username || roleDisplay}
                       </p>
-                      <BadgeCheck className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                      <BadgeIconComp
+                        className={`w-4 h-4 shrink-0 ${!customColor ? 'text-blue-600 dark:text-blue-400' : ''}`}
+                        style={customColor ? { color: customColor } : undefined}
+                      />
                     </div>
                     <p className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
                       {user?.username ? `@${user.username} · ` : ''}
@@ -130,16 +169,19 @@ export const VerificationBadge: React.FC<VerificationBadgeProps> = ({
 
               <div className="rounded-xl bg-blue-50/70 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/70 p-4 space-y-2">
                 <div className="flex items-center gap-2">
-                  <BadgeCheck className="w-5 h-5 text-blue-600 dark:text-blue-400 shrink-0" />
+                  <BadgeIconComp
+                    className={`w-5 h-5 shrink-0 ${!customColor ? 'text-blue-600 dark:text-blue-400' : ''}`}
+                    style={customColor ? { color: customColor } : undefined}
+                  />
                   <h3
                     id="verification-badge-dialog-title"
                     className="text-base font-bold text-slate-900 dark:text-white"
                   >
-                    Akun ini telah diverifikasi
+                    {hasCustomBadge ? activeBadgeLabel : 'Akun ini telah diverifikasi'}
                   </h3>
                 </div>
                 <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
-                  Lencana terverifikasi berarti akun telah diverifikasi berdasarkan aktivitasnya di seluruh produk kami dan informasi atau dokumen yang diberikannya
+                  Lencana akun resmi Shortlinku diberikan berdasarkan verifikasi identitas maupun penghargaan kredibilitas oleh tim pengelola platform.
                 </p>
               </div>
 

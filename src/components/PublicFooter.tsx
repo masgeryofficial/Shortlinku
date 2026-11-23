@@ -20,7 +20,7 @@ export function PublicFooter({
   onNavigate,
 }: PublicFooterProps) {
   const platformLinks = [
-    { view: 'publisher', href: '/publisher', label: 'Publisher' },
+    { view: 'publisher', href: '/for-publishers', label: 'Publisher' },
     { view: 'advertiser_public', href: '/advertiser', label: 'Advertiser' },
     { view: 'features', href: '/features', label: 'Features' },
     { view: 'pricing', href: '/pricing', label: 'Pricing' },
