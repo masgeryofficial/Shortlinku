@@ -126,6 +126,7 @@ import { PublisherReportsTab } from './publisher/PublisherReportsTab';
 import { PublisherFraudAppealsTab } from './publisher/PublisherFraudAppealsTab';
 import { PublisherPremiumTab } from './publisher/PublisherPremiumTab';
 import { IdentityVerificationTab } from './publisher/IdentityVerificationTab';
+import { PublisherWelcomeBanner } from './publisher/PublisherWelcomeBanner';
 import { TrafficSourcesWidget } from './publisher/TrafficSourcesWidget';
 import { BulkShortenerTool, SeoAuditTool } from './publisher/BulkShortenerAndSeoTools';
 import { PublisherDashboardSkeleton } from './DashboardSkeleton';
@@ -133,7 +134,6 @@ import { QuickHelpWidget } from './QuickHelpWidget';
 import { SEEDED_HELP_ARTICLES } from '../lib/helpCenterSeeds';
 import { VerificationBadge } from './VerificationBadge';
 import { MobileBottomNav } from './MobileBottomNav';
-import { downloadCsvFile } from '../lib/exportUtils';
 import {
   getPublisherTabFullPath,
   PUBLISHER_TAB_SUBPATHS,
@@ -1965,113 +1965,11 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
           {/* TAB 1: DASHBOARD (13 Metrics + Chart + Recent Links) */}
           {tab === 'dashboard' && (
             <div className="space-y-6">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div>
-                  <h1 className="text-2xl font-bold text-slate-900 dark:text-white flex flex-wrap items-center gap-2">
-                    <span>Ringkasan Publisher</span>
-                    <VerificationBadge
-                      user={profile}
-                      size="sm"
-                      label={
-                        profile.role === 'admin' || profile.role === 'super_admin'
-                          ? 'Admin Terverifikasi'
-                          : 'Terverifikasi'
-                      }
-                      className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 text-xs font-semibold"
-                    />
-                  </h1>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 flex flex-wrap items-center gap-1.5">
-                    <span className="inline-flex items-center gap-1 font-medium text-slate-700 dark:text-slate-200">
-                      <span>Halo, {profile.fullName}</span>
-                      <VerificationBadge user={profile} size="xs" />
-                    </span>
-                    <span>· Kode Referral: <span className="font-mono font-semibold">{profile.referralCode}</span> · Status: {profile.status}</span>
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const headers = ['Tipe', 'Slug / Kode', 'URL Tujuan', 'Mode', 'Total Klik', 'Klik Valid', 'Estimasi USD', 'Status', 'Dibuat'];
-                      const rows: (string | number)[][] = [
-                        ...shortLinks.map((l) => [
-                          'Short Link',
-                          l.slug,
-                          l.originalUrl,
-                          l.redirectMode,
-                          l.totalClicks || 0,
-                          l.validClicks || 0,
-                          Number(l.earnings || 0).toFixed(4),
-                          l.status,
-                          l.createdAt || '',
-                        ]),
-                        ...directLinks.map((d) => [
-                          'Direct Link',
-                          d.code,
-                          d.destinationUrl,
-                          d.mode,
-                          d.totalClicks || 0,
-                          d.validClicks || 0,
-                          Number(d.earnings || 0).toFixed(4),
-                          d.status,
-                          d.createdAt || '',
-                        ]),
-                      ];
-                      downloadCsvFile(
-                        `shortlinku-publisher-stats-${new Date().toISOString().slice(0, 10)}.csv`,
-                        headers,
-                        rows
-                      );
-                      onNotify('success', `Laporan ${rows.length} tautan & penghasilan diunduh (.csv).`);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                    <span>Export CSV</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const payload = {
-                        exportedAt: new Date().toISOString(),
-                        publisher: {
-                          uid: profile.uid,
-                          username: profile.username,
-                          totalEarningsUsd: profile.totalEarnings,
-                          availableBalanceUsd: profile.availableBalance,
-                          pendingBalanceUsd: profile.pendingBalance,
-                          totalPaidUsd: profile.totalPaid,
-                        },
-                        summary: {
-                          totalImpressions,
-                          validImpressions,
-                          validClicks: totalClicks,
-                          ctrPct: Number(ctrPct.toFixed(2)),
-                          effectiveCpmUsd: Number(effectiveCpm.toFixed(4)),
-                        },
-                        shortLinks,
-                        directLinks,
-                        adUnits,
-                      };
-                      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8;' });
-                      const url = URL.createObjectURL(blob);
-                      const a = document.createElement('a');
-                      a.href = url;
-                      a.download = `shortlinku-publisher-stats-${new Date().toISOString().slice(0, 10)}.json`;
-                      document.body.appendChild(a);
-                      a.click();
-                      document.body.removeChild(a);
-                      URL.revokeObjectURL(url);
-                      onNotify('success', 'Statistik klik & penghasilan berhasil diekspor (.json).');
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" />
-                    <span>Export JSON</span>
-                  </button>
-                </div>
-              </div>
+              <PublisherWelcomeBanner
+                fullName={profile.fullName}
+                referralCode={profile.referralCode}
+                status={profile.status}
+              />
 
               {/* TOP SECTION: Two Google AdSense-Inspired #1967D2 Blue Cards (Swipeable Carousel on Mobile, 8+4 Grid on Desktop) */}
               <div className="space-y-2">
