@@ -74,7 +74,7 @@ function parseRoute(pathname: string, historyState?: any): ParsedRoute {
     return { view: 'articles', param: clean.slice(9).replace(/^\/+|\/+$/g, '') };
   }
   if (clean === '/about') return { view: 'about' };
-  if (clean === '/for-publishers') return { view: 'publisher' };
+  if (clean === '/for-publishers' || clean === '/for-publisher') return { view: 'publisher' };
   if (clean === '/advertiser') return { view: 'advertiser_public' };
   if (clean === '/pricing') return { view: 'pricing' };
   if (clean === '/how-it-works') return { view: 'how-it-works' };

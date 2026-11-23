@@ -3,19 +3,26 @@ import {
   ArrowRight,
   BarChart3,
   BookOpen,
+  ChartNoAxesCombined,
   CheckCircle2,
   Code2,
   Globe,
   Home,
   Layers,
+  LayoutGrid,
   Lock,
   Mail,
+  MonitorSmartphone,
+  PanelsTopLeft,
   Send,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Sun,
   Moon,
+  Target,
   Wallet,
+  WalletCards,
   Zap,
   Menu,
   X,
@@ -427,44 +434,53 @@ export function PublicPagesView({ page, onNavigate, onNotify }: PublicPagesViewP
               ))}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-5">
               {[
                 {
+                  icon: LayoutGrid,
                   title: '01. 11 Format Unit Iklan',
                   desc: 'Display Banner, Responsive Banner, In-Article, In-Feed, Native, Sticky, Anchor, Multiplex, Interstitial, Video, dan Mobile Ads.',
                 },
                 {
+                  icon: Code2,
                   title: '02. Generator Kode JavaScript Otomatis',
                   desc: 'Salin tag script asinkron yang ringan untuk langsung dipasang pada header, artikel, maupun sidebar website Anda.',
                 },
                 {
+                  icon: ChartNoAxesCombined,
                   title: '03. Laporan & Ekspor Lengkap',
                   desc: 'Analisis pendapatan harian/bulanan per website, ad unit, negara, perangkat, dan sumber trafik dengan ekspor CSV, Excel, dan PDF.',
                 },
                 {
+                  icon: ShieldCheck,
                   title: '04. Verifikasi Domain Multi-Metode',
                   desc: 'Mendukung Meta Tag, DNS TXT, File HTML, JavaScript snippet, dan API endpoint lengkap dengan alur review ulang.',
                 },
                 {
+                  icon: Wallet,
                   title: '05. Pembayaran Fleksibel & Otomatis',
                   desc: 'Dukungan Bank Transfer lokal, E-Wallet, PayPal, pengaturan informasi pajak, dan opsi pencairan otomatis atau manual.',
                 },
                 {
+                  icon: ShieldAlert,
                   title: '06. Perlindungan Invalid Traffic & Banding',
                   desc: 'Dashboard Traffic Quality Score transparan lengkap dengan pengajuan banding resmi ke tim review admin.',
                 },
-              ].map((f) => (
-                <div
-                  key={f.title}
-                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 space-y-2"
-                >
-                  <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#2563EB] to-[#4F46E5] text-white shadow-sm flex items-center justify-center shrink-0">
-                    <CheckCircle2 className="w-5 h-5 text-white opacity-100" strokeWidth={2.25} />
+              ].map((f) => {
+                const FeatureIcon = f.icon;
+                return (
+                  <div
+                    key={f.title}
+                    className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-3"
+                  >
+                    <div className="w-11 h-11 md:w-[52px] md:h-[52px] rounded-2xl bg-gradient-to-br from-[#2563EB] to-[#4F46E5] text-white shadow-md flex items-center justify-center shrink-0">
+                      <FeatureIcon className="w-5 h-5 md:w-6 md:h-6 text-white opacity-100" strokeWidth={2.2} />
+                    </div>
+                    <h3 className="text-sm sm:text-base font-bold">{f.title}</h3>
+                    <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">{f.desc}</p>
                   </div>
-                  <h3 className="text-sm sm:text-base font-bold">{f.title}</h3>
-                  <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">{f.desc}</p>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </section>
         )}
@@ -520,47 +536,67 @@ export function PublicPagesView({ page, onNavigate, onNotify }: PublicPagesViewP
               ))}
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 sm:gap-5">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5">
               {[
                 {
+                  icon: Target,
                   title: '01. Targeting Presisi Tinggi',
                   desc: 'Filter berdasarkan negara, wilayah, bahasa pengunjung, desktop/mobile/tablet, OS, browser, kategori website, hingga jadwal tayang.',
                 },
                 {
+                  icon: PanelsTopLeft,
                   title: '02. Creative Builder & Live Preview',
                   desc: 'Pratinjau materi banner, gambar, native, dan video dalam tampilan Desktop dan Mobile sebelum kampanye dipublikasikan.',
                 },
                 {
+                  icon: ChartNoAxesCombined,
                   title: '03. Bidding & Anggaran Terkendali',
                   desc: 'Atur Max Bid Cap, Bid Adjustment, batas anggaran harian, peringatan penggunaan 80% budget, dan notifikasi email saldo rendah.',
                 },
-              ].map((item) => (
-                <div
-                  key={item.title}
-                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 space-y-2"
-                >
-                  <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#2563EB] to-[#4F46E5] text-white shadow-sm flex items-center justify-center shrink-0">
-                    <Zap className="w-5 h-5 text-white opacity-100" strokeWidth={2.25} />
+              ].map((item) => {
+                const FeatureIcon = item.icon;
+                return (
+                  <div
+                    key={item.title}
+                    className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-3"
+                  >
+                    <div className="w-11 h-11 md:w-[52px] md:h-[52px] rounded-2xl bg-gradient-to-br from-[#2563EB] to-[#4F46E5] text-white shadow-md flex items-center justify-center shrink-0">
+                      <FeatureIcon className="w-5 h-5 md:w-6 md:h-6 text-white opacity-100" strokeWidth={2.2} />
+                    </div>
+                    <h3 className="text-sm sm:text-base font-bold">{item.title}</h3>
+                    <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">{item.desc}</p>
                   </div>
-                  <h3 className="text-sm sm:text-base font-bold">{item.title}</h3>
-                  <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">{item.desc}</p>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-5">
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-6 space-y-2.5">
-                <h2 className="text-base font-bold">Format Iklan yang Mendukung Mobile &amp; Desktop</h2>
-                <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                  Banner Display, Native Content, Interstitial Fullscreen, Direct &amp; Sponsored Link, serta Video Ads responsif dengan pelacakan tayangan dan klik valid per perangkat.
-                </p>
-              </div>
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-6 space-y-2.5">
-                <h2 className="text-base font-bold">Integrasi Top-Up &amp; Webhook Otomatis</h2>
-                <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                  Isi saldo iklan via QRIS, Virtual Account, Transfer Bank, atau PayPal, serta hubungkan event konversi langsung ke sistem internal lewat HMAC-SHA256 Webhook.
-                </p>
-              </div>
+              {[
+                {
+                  icon: MonitorSmartphone,
+                  title: 'Format Iklan yang Mendukung Mobile & Desktop',
+                  desc: 'Banner Display, Native Content, Interstitial Fullscreen, Direct & Sponsored Link, serta Video Ads responsif dengan pelacakan tayangan dan klik valid per perangkat.',
+                },
+                {
+                  icon: WalletCards,
+                  title: 'Integrasi Top-Up & Webhook Otomatis',
+                  desc: 'Isi saldo iklan via QRIS, Virtual Account, Transfer Bank, atau PayPal, serta hubungkan event konversi langsung ke sistem internal lewat HMAC-SHA256 Webhook.',
+                },
+              ].map((item) => {
+                const FeatureIcon = item.icon;
+                return (
+                  <div
+                    key={item.title}
+                    className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-3"
+                  >
+                    <div className="w-11 h-11 md:w-[52px] md:h-[52px] rounded-2xl bg-gradient-to-br from-[#2563EB] to-[#4F46E5] text-white shadow-md flex items-center justify-center shrink-0">
+                      <FeatureIcon className="w-5 h-5 md:w-6 md:h-6 text-white opacity-100" strokeWidth={2.2} />
+                    </div>
+                    <h2 className="text-sm sm:text-base font-bold">{item.title}</h2>
+                    <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">{item.desc}</p>
+                  </div>
+                );
+              })}
             </div>
           </section>
         )}
