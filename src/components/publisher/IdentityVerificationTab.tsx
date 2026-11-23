@@ -3,8 +3,7 @@ import {
   Camera,
   CheckCircle2,
   Clock,
-  CreditCard,
-  FileUp,
+  IdCard,
   RefreshCw,
   ScanFace,
   ShieldAlert,
@@ -26,31 +25,6 @@ interface IdentityVerificationTabProps {
   profile: UserProfile;
   onRefresh: (opts?: { keepInDashboard?: boolean }) => Promise<void>;
   onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
-}
-
-function resizeImageFileToDataUrl(file: File, maxDim = 1280): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
-    reader.onload = () => {
-      const img = new Image();
-      img.onerror = () => reject(new Error('Format gambar tidak dapat diproses.'));
-      img.onload = () => {
-        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-        const w = Math.max(1, Math.round(img.width * scale));
-        const h = Math.max(1, Math.round(img.height * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return reject(new Error('Canvas tidak tersedia.'));
-        ctx.drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL('image/jpeg', 0.86));
-      };
-      img.src = String(reader.result || '');
-    };
-    reader.readAsDataURL(file);
-  });
 }
 
 function captureVideoFrame(video: HTMLVideoElement, maxDim = 1280, mirror = false): string {
@@ -90,7 +64,6 @@ export function IdentityVerificationTab({
   // KTP Camera & OCR State
   const ktpVideoRef = useRef<HTMLVideoElement>(null);
   const ktpStreamRef = useRef<MediaStream | null>(null);
-  const ktpFileRef = useRef<HTMLInputElement>(null);
   const [ktpCameraOn, setKtpCameraOn] = useState(false);
   const [ktpFacing, setKtpFacing] = useState<'environment' | 'user'>('environment');
   const [ktpCameraError, setKtpCameraError] = useState<string | null>(null);
@@ -109,7 +82,6 @@ export function IdentityVerificationTab({
   const faceVideoRef = useRef<HTMLVideoElement>(null);
   const faceStreamRef = useRef<MediaStream | null>(null);
   const faceScanCanvasRef = useRef<HTMLCanvasElement>(null);
-  const faceFileRef = useRef<HTMLInputElement>(null);
   const prevFrameLumaRef = useRef<number | null>(null);
 
   const [faceCameraOn, setFaceCameraOn] = useState(false);
@@ -173,7 +145,7 @@ export function IdentityVerificationTab({
         setCameraPermState('denied');
         onNotify(
           'info',
-          'Kamera live tidak didukung browser ini. Gunakan tombol Unggah Foto KTP / Foto Wajah untuk langsung membuka kamera ponsel Anda.'
+          'Browser atau perangkat ini tidak mendukung kamera live. Gunakan browser modern (Chrome/Safari) dengan akses kamera aktif untuk scan KTP dan wajah langsung.'
         );
         return;
       }
@@ -318,7 +290,7 @@ export function IdentityVerificationTab({
     setKtpCameraError(null);
     stopKtpCamera();
     if (!navigator.mediaDevices?.getUserMedia) {
-      setKtpCameraError('Browser tidak mendukung akses kamera langsung. Gunakan tombol "Unggah Foto KTP".');
+      setKtpCameraError('Browser tidak mendukung akses kamera langsung. Gunakan browser modern (Chrome/Safari) dengan izin kamera aktif.');
       return;
     }
     try {
@@ -344,8 +316,8 @@ export function IdentityVerificationTab({
       if (err?.name === 'NotAllowedError') setCameraPermState('denied');
       setKtpCameraError(
         err?.name === 'NotAllowedError'
-          ? 'Izin kamera ditolak oleh browser. Izinkan akses kamera atau gunakan "Unggah Foto KTP".'
-          : 'Kamera KTP tidak ditemukan/sedang dipakai aplikasi lain. Gunakan "Unggah Foto KTP".'
+          ? 'Izin kamera ditolak oleh browser. Aktifkan izin kamera di pengaturan browser Anda untuk mengambil foto KTP langsung.'
+          : 'Kamera KTP tidak ditemukan atau sedang dipakai aplikasi lain. Tutup aplikasi kamera lain lalu coba lagi.'
       );
     }
   };
@@ -404,25 +376,11 @@ export function IdentityVerificationTab({
     await runKtpOcrDetection(dataUrl);
   };
 
-  const handleKtpFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      const dataUrl = await resizeImageFileToDataUrl(file, 1280);
-      setKtpImage(dataUrl);
-      stopKtpCamera();
-      await runKtpOcrDetection(dataUrl);
-    } catch (err: any) {
-      onNotify('error', err?.message || 'Gagal memuat foto KTP.');
-    }
-  };
-
   const startFaceCamera = async () => {
     setFaceCameraError(null);
     stopFaceCamera();
     if (!navigator.mediaDevices?.getUserMedia) {
-      setFaceCameraError('Browser tidak mendukung akses kamera depan. Gunakan tombol "Unggah Foto Wajah".');
+      setFaceCameraError('Browser tidak mendukung akses kamera depan. Gunakan browser modern (Chrome/Safari) dengan izin kamera aktif.');
       return;
     }
     try {
@@ -448,8 +406,8 @@ export function IdentityVerificationTab({
       if (err?.name === 'NotAllowedError') setCameraPermState('denied');
       setFaceCameraError(
         err?.name === 'NotAllowedError'
-          ? 'Izin kamera wajah ditolak browser. Izinkan akses kamera atau unggah foto wajah.'
-          : 'Kamera depan tidak ditemukan. Gunakan tombol "Unggah Foto Wajah".'
+          ? 'Izin kamera wajah ditolak browser. Aktifkan izin kamera di pengaturan browser Anda untuk melakukan scan wajah langsung.'
+          : 'Kamera depan tidak ditemukan atau sedang digunakan aplikasi lain. Pastikan kamera tersedia lalu coba lagi.'
       );
     }
   };
@@ -473,21 +431,6 @@ export function IdentityVerificationTab({
       stopFaceCamera();
       onNotify('success', 'Scan wajah selesai dan foto wajah berhasil diambil.');
     }, 1100);
-  };
-
-  const handleFaceFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      const dataUrl = await resizeImageFileToDataUrl(file, 960);
-      setSelfieImage(dataUrl);
-      setFaceDetectedLive(true);
-      stopFaceCamera();
-      onNotify('success', 'Foto verifikasi wajah berhasil dimuat.');
-    } catch (err: any) {
-      onNotify('error', err?.message || 'Gagal memuat foto wajah.');
-    }
   };
 
   const handleSubmitVerification = async (e: React.FormEvent) => {
@@ -760,8 +703,8 @@ export function IdentityVerificationTab({
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
             <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-lg bg-slate-900 dark:bg-slate-800 text-white flex items-center justify-center shrink-0">
-                <CreditCard className="w-4 h-4" />
+              <div className="w-9 h-9 rounded-lg bg-blue-700 text-white flex items-center justify-center shrink-0">
+                <IdCard className="w-4 h-4" />
               </div>
               <div>
                 <h3 className="text-sm font-bold text-slate-900 dark:text-white">
@@ -805,22 +748,6 @@ export function IdentityVerificationTab({
                   </button>
                 </>
               )}
-              <button
-                type="button"
-                onClick={() => ktpFileRef.current?.click()}
-                className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-lg cursor-pointer"
-              >
-                <FileUp className="w-3.5 h-3.5" />
-                <span>Unggah Foto KTP</span>
-              </button>
-              <input
-                ref={ktpFileRef}
-                type="file"
-                accept="image/jpeg,image/png,image/webp"
-                capture="environment"
-                className="hidden"
-                onChange={handleKtpFileUpload}
-              />
             </div>
           </div>
 
@@ -995,22 +922,6 @@ export function IdentityVerificationTab({
                   Tutup Kamera
                 </button>
               )}
-              <button
-                type="button"
-                onClick={() => faceFileRef.current?.click()}
-                className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-lg cursor-pointer"
-              >
-                <FileUp className="w-3.5 h-3.5" />
-                <span>Unggah Foto Wajah</span>
-              </button>
-              <input
-                ref={faceFileRef}
-                type="file"
-                accept="image/jpeg,image/png,image/webp"
-                capture="user"
-                className="hidden"
-                onChange={handleFaceFileUpload}
-              />
             </div>
           </div>
 
