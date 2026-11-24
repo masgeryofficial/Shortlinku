@@ -74,10 +74,11 @@ export function buildUniversalAdEmbedSnippet(
   const origin = getPublicSdkOrigin();
   const fmtAttr = unit.format === 'responsive_banner' ? 'auto' : unit.format;
   const tokenAttr = unit.embedToken ? `\n  data-token="${unit.embedToken}"` : '';
+  const containerDiv = `<div class="shortlinku-ad" data-unit="${unit.id}" data-format="${unit.format}" data-size="${unit.size}"${unit.embedToken ? ` data-token="${unit.embedToken}"` : ''}></div>`;
 
   if (mode === 'blogger') {
     return `<!-- Shortlinku Ad Code: ${unit.name} (${unit.size}) -->
-<div class="shortlinku-ad" data-unit="${unit.id}" data-format="${unit.format}" data-size="${unit.size}"${unit.embedToken ? ` data-token="${unit.embedToken}"` : ''}></div>
+${containerDiv}
 <script async="async" crossorigin="anonymous"
   src="${origin}/ads.js"
   data-ad-unit="${unit.id}"
@@ -90,8 +91,8 @@ export function buildUniversalAdEmbedSnippet(
     return `<?php
 // Shortlinku Ad Code Integration: ${unit.name} (${unit.format} - ${unit.size})
 ?>
-<div id="shortlinku-ad-container"></div>
-<script async crossorigin="anonymous"
+${containerDiv}
+<script async="async" crossorigin="anonymous"
   src="${origin}/ads.js"
   data-ad-unit="${unit.id}"
   data-ad-format="${fmtAttr}"
@@ -99,8 +100,8 @@ export function buildUniversalAdEmbedSnippet(
 </script>`;
   }
 
-  return `<div id="shortlinku-ad-container"></div>
-<script async crossorigin="anonymous"
+  return `${containerDiv}
+<script async="async" crossorigin="anonymous"
   src="${origin}/ads.js"
   data-ad-unit="${unit.id}"
   data-ad-format="${fmtAttr}"

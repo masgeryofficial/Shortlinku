@@ -41,6 +41,8 @@ export interface ExtensionDeps {
   computeEarnedAmount: (country: string, device: string, isValid: boolean, revSharePct?: number) => Promise<{ cpmRate: number; earnedAmount: number }>;
   v1Auth: (req: Request, res: Response, next: NextFunction) => void;
   isUrlSafe: (url: string, blocked?: string) => { safe: boolean; reason?: string };
+  isOutboundUrlSafe?: (url: string) => Promise<{ safe: boolean; reason?: string }>;
+  adminTokenSecret?: string;
   generateSlug: (len?: number) => string;
   verifyAdminToken?: (token: string | undefined) => { u?: string; username?: string; role: string; exp?: number } | null;
 }
@@ -163,9 +165,33 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     computeEarnedAmount,
     v1Auth,
     isUrlSafe,
+    isOutboundUrlSafe,
+    adminTokenSecret,
     generateSlug,
     verifyAdminToken,
   } = deps;
+
+  const effectiveTokenSecret =
+    (adminTokenSecret || process.env.ADMIN_SESSION_SECRET || process.env.ADMIN_TOKEN_SECRET || '').trim() ||
+    crypto.randomBytes(32).toString('hex');
+
+  async function checkOutboundSafe(rawUrl: string): Promise<{ safe: boolean; reason?: string }> {
+    if (isOutboundUrlSafe) return isOutboundUrlSafe(rawUrl);
+    return isUrlSafe(rawUrl);
+  }
+
+  function normalizeServeMediaUrl(rawUrl: string | undefined, publicOrigin: string): string {
+    const clean = String(rawUrl || '').trim();
+    if (!clean) return '';
+    if (clean.startsWith('/api/creatives/') || clean.startsWith('/uploads/')) {
+      return `${publicOrigin}${clean}`;
+    }
+    const creativePathMatch = /^http:\/\/[^/]+(\/api\/creatives\/[^?#]+(?:\?.*)?)$/i.exec(clean);
+    if (creativePathMatch && publicOrigin.startsWith('https://')) {
+      return `${publicOrigin}${creativePathMatch[1]}`;
+    }
+    return clean;
+  }
 
   // Ensure extended persistent collections exist cleanly in mirror store
   if (!platformStore.publisherAdUnits) platformStore.publisherAdUnits = {};
@@ -620,6 +646,23 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     payload: Record<string, any>
   ) {
     if (!webhookUrl || !/^https?:\/\//i.test(webhookUrl)) return;
+    const safety = await checkOutboundSafe(webhookUrl);
+    if (!safety.safe) {
+      const blockedItem = {
+        id: idGen('wh'),
+        userId,
+        event,
+        targetUrl: webhookUrl,
+        statusCode: 0,
+        success: false,
+        responseTimeMs: 0,
+        payloadPreview: safety.reason || 'Webhook URL diblokir oleh kebijakan SSRF',
+        createdAt: new Date().toISOString(),
+      };
+      platformStore.webhookLogs.unshift(blockedItem);
+      scheduleSaveStore();
+      return;
+    }
     const started = Date.now();
     let statusCode = 0;
     let success = false;
@@ -630,6 +673,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Shortlinku-Event': event },
         body: JSON.stringify({ event, timestamp: new Date().toISOString(), data: payload }),
+        redirect: 'manual',
         signal: controller.signal,
       });
       clearTimeout(timeout);
@@ -671,11 +715,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     excludeCampaignIds?: Set<string>;
   }) {
     const merged = new Map<string, Record<string, any>>();
-    const [fsQueried, fsAll] = await Promise.all([
-      fsRunQuery('ad_campaigns', 'status', 'EQUAL', 'active', undefined, 100).catch(() => []),
-      fsListCollection('ad_campaigns', 100).catch(() => []),
-    ]);
-    for (const ad of [...fsQueried, ...fsAll]) {
+    const fsQueried = await fsRunQuery('ad_campaigns', 'status', 'EQUAL', 'active', undefined, 100).catch(() => []);
+    for (const ad of fsQueried) {
       if (ad?.id && ad.status === 'active') {
         merged.set(String(ad.id), ad);
         platformStore.campaigns[String(ad.id)] = { ...(platformStore.campaigns[String(ad.id)] || {}), ...ad };
@@ -689,7 +730,13 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     const nowMs = Date.now();
     const hourWindowAgo = nowMs - 3600 * 1000;
-    const acceptLang = String(params.req.headers['accept-language'] || 'en').slice(0, 5).toLowerCase();
+    const rawAcceptLang = String(params.req.headers['accept-language'] || '').trim().toLowerCase();
+    const acceptLangTags = rawAcceptLang
+      ? rawAcceptLang
+          .split(',')
+          .map((part) => part.split(';')[0]?.trim())
+          .filter((tag) => Boolean(tag) && tag !== '*')
+      : [];
     const siteCategory = String(params.website?.category || params.unit?.category || '').trim().toLowerCase();
 
     const scored: Array<{ campaign: Record<string, any>; score: number }> = [];
@@ -744,16 +791,26 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         if (!brs.some((b) => params.browser.toLowerCase().includes(b))) continue;
       }
 
-      // Language targeting
-      if (Array.isArray(ad.targetLanguages) && ad.targetLanguages.length > 0) {
-        const langs = ad.targetLanguages.map((l: string) => String(l).toLowerCase());
-        if (!langs.some((l) => acceptLang.startsWith(l))) continue;
+      // Language targeting (weighted match + fallback so external sites & multi-tag headers are never left empty)
+      let langWeight = 1.0;
+      if (acceptLangTags.length > 0 && Array.isArray(ad.targetLanguages) && ad.targetLanguages.length > 0) {
+        const langs = ad.targetLanguages.map((l: string) => String(l).trim().toLowerCase()).filter(Boolean);
+        if (langs.length > 0) {
+          const langMatched = langs.some((l) =>
+            acceptLangTags.some((tag) => tag === l || tag.startsWith(`${l}-`) || l.startsWith(`${tag}-`))
+          );
+          langWeight = langMatched ? 1.8 : 0.55;
+        }
       }
 
-      // Website category targeting
+      // Website category targeting (weighted preference + cross-niche backfill instead of hard exclusion)
+      let categoryWeight = 1.0;
       if (siteCategory && Array.isArray(ad.targetCategories) && ad.targetCategories.length > 0) {
-        const cats = ad.targetCategories.map((c: string) => String(c).toLowerCase());
-        if (!cats.some((c) => siteCategory.includes(c) || c.includes(siteCategory))) continue;
+        const cats = ad.targetCategories.map((c: string) => String(c).trim().toLowerCase()).filter(Boolean);
+        if (cats.length > 0) {
+          const catMatched = cats.some((c) => siteCategory.includes(c) || c.includes(siteCategory));
+          categoryWeight = catMatched ? 2.2 : 0.55;
+        }
       }
 
       // Banner size preference boost & format alignment
@@ -788,7 +845,16 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       const priorityWeight = Math.max(0.5, Number(ad.priorityWeight || 1));
       const bidAdj = 1 + Number(ad.bidAdjustmentPct || 0) / 100;
 
-      const score = bidRate * qualityScore * priorityWeight * bidAdj * sizeWeight * formatWeight * premiumMultiplier;
+      const score =
+        bidRate *
+        qualityScore *
+        priorityWeight *
+        bidAdj *
+        sizeWeight *
+        formatWeight *
+        categoryWeight *
+        langWeight *
+        premiumMultiplier;
       eligibleBeforeFreqCap.push({ campaign: ad, score });
 
       // Frequency capping (backfilled from eligibleBeforeFreqCap if no other campaign matches)
@@ -817,6 +883,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
   // --- 2. Embeddable Ad Network SDK & Serving Endpoints (Full Cross-Origin CORS) ---
   app.use(['/sdk', '/ads.js', '/api/ad-unit', '/api/public/ad-report'], (req: Request, res: Response, next: NextFunction) => {
+    res.removeHeader('X-Frame-Options');
     applySdkCors(res);
     if (req.method === 'OPTIONS') {
       return res.status(204).end();
@@ -827,6 +894,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   function serveAdSdkScript(req: Request, res: Response) {
     const host = getPublicOrigin(req);
     const forceDebug = String(req.query.debug || '') === '1';
+    res.removeHeader('X-Frame-Options');
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
     res.setHeader('Cache-Control', 'public, max-age=60');
     applySdkCors(res);
@@ -943,6 +1011,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       if (o && o !== 'null' && o !== 'undefined') return o;
       if (window.location.href && /^https?:/i.test(window.location.href)) {
         return new URL(window.location.href).origin;
+      }
+      if (document.referrer && /^https?:/i.test(document.referrer)) {
+        return new URL(document.referrer).origin;
       }
     } catch(_) {}
     return '';
@@ -1922,25 +1993,51 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       if (s.getAttribute('data-slu-bound')) continue;
       var uId = s.getAttribute('data-ad-unit') || s.getAttribute('data-shortlinku-unit') || s.getAttribute('data-unit');
       if (!uId) continue;
-      s.setAttribute('data-slu-bound', '1');
       var fmt = s.getAttribute('data-ad-format') || s.getAttribute('data-size') || 'responsive';
       var tok = s.getAttribute('data-token') || '';
       var target = null;
       var prev = s.previousElementSibling;
-      if (prev && prev.id === 'shortlinku-ad-container' && !prev.getAttribute('data-unit') && !prev.getAttribute('data-loaded')) {
+      if (prev && prev.classList && prev.classList.contains('shortlinku-ad') && prev.getAttribute('data-unit') === uId) {
+        target = prev;
+      } else if (prev && prev.id === 'shortlinku-ad-container' && !prev.getAttribute('data-unit') && !prev.getAttribute('data-loaded')) {
         target = prev;
       } else {
-        var containers = document.querySelectorAll('#shortlinku-ad-container:not([data-loaded]):not([data-unit])');
-        if (containers.length > 0) target = containers[0];
+        var matchedSlot = document.querySelector('.shortlinku-ad[data-unit="' + uId + '"]:not([data-loaded])');
+        if (matchedSlot) {
+          target = matchedSlot;
+        } else {
+          var containers = document.querySelectorAll('#shortlinku-ad-container:not([data-loaded]):not([data-unit])');
+          if (containers.length > 0) target = containers[0];
+        }
       }
       if (!target) {
+        var alreadyLoaded = document.querySelector('.shortlinku-ad[data-unit="' + uId + '"][data-loaded]');
+        if (alreadyLoaded) {
+          s.setAttribute('data-slu-bound', '1');
+          continue;
+        }
+        var inHead = s.parentNode && (s.parentNode === document.head || String(s.parentNode.nodeName || '').toLowerCase() === 'head');
+        if (inHead && !document.body) {
+          continue;
+        }
         target = document.createElement('div');
-        if (s.parentNode) s.parentNode.insertBefore(target, s);
+        if (inHead && document.body) {
+          document.body.appendChild(target);
+        } else if (s.parentNode) {
+          s.parentNode.insertBefore(target, s);
+        } else if (document.body) {
+          document.body.appendChild(target);
+        } else {
+          continue;
+        }
       }
-      target.className = (target.className ? target.className + ' ' : '') + 'shortlinku-ad';
-      target.setAttribute('data-unit', uId);
-      target.setAttribute('data-size', fmt);
-      if (tok) target.setAttribute('data-token', tok);
+      s.setAttribute('data-slu-bound', '1');
+      if (!target.classList || !target.classList.contains('shortlinku-ad')) {
+        target.className = (target.className ? target.className + ' ' : '') + 'shortlinku-ad';
+      }
+      if (!target.getAttribute('data-unit')) target.setAttribute('data-unit', uId);
+      if (!target.getAttribute('data-size')) target.setAttribute('data-size', fmt);
+      if (tok && !target.getAttribute('data-token')) target.setAttribute('data-token', tok);
       if (s.getAttribute('data-debug') === '1') target.setAttribute('data-debug', '1');
       if (s.getAttribute('data-test') === '1') target.setAttribute('data-test', '1');
     }
@@ -2056,36 +2153,35 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
       const effectiveWebsiteStatus = website?.verificationStatus || unit.websiteStatus || 'pending';
       const registeredDomain = normalizeHostname(website?.domain || unit.websiteDomain || website?.url || '');
-      const isLocalOrigin = !visitorHost || visitorHost === 'localhost' || visitorHost === '127.0.0.1' || visitorHost === serverHost;
 
-      if (!isPreview && !isLocalOrigin && effectiveWebsiteStatus !== 'verified') {
+      if (!isPreview && (effectiveWebsiteStatus === 'suspended' || effectiveWebsiteStatus === 'rejected')) {
         const denyReason =
-          effectiveWebsiteStatus === 'suspended'
-            ? 'domain_suspended'
-            : effectiveWebsiteStatus === 'rejected'
-            ? 'domain_rejected'
-            : 'domain_pending_approval';
+          effectiveWebsiteStatus === 'suspended' ? 'domain_suspended' : 'domain_rejected';
         recordSdkRequestHealth({
           status: 'failed',
           eventType: 'serve',
           unitId,
           websiteDomain: registeredDomain,
-          origin: visitorHost,
+          origin: visitorHost || serverHost,
           userId: unit.userId,
           reason: denyReason,
-          message: `Website ${registeredDomain} berstatus ${effectiveWebsiteStatus}. Hanya domain terverifikasi (Approved) yang dapat menayangkan iklan live.`,
+          message: `Website ${registeredDomain || unit.websiteId} berstatus ${effectiveWebsiteStatus} dan tidak diizinkan menayangkan iklan.`,
         });
         return res.json({ filled: false, reason: denyReason });
       }
 
-      // Validate external site domain against registered website domain (handles www, subdomain, Blogger ccTLD & preview)
-      const domainMatches =
-        isLocalOrigin ||
-        isPreview ||
-        !registeredDomain ||
-        domainsMatchForServing(visitorHost, registeredDomain);
+      const visitor = analyzeVisitor(req, unitId, req.query.ref);
+      const settings = await getLivePlatformSettings();
 
-      if (!domainMatches) {
+      const blockedDomainList = String(settings?.blockedDomains || '')
+        .split(/[\n,;]+/)
+        .map((d) => normalizeHostname(d))
+        .filter(Boolean);
+      if (
+        !isPreview &&
+        visitorHost &&
+        blockedDomainList.some((b) => visitorHost === b || visitorHost.endsWith(`.${b}`))
+      ) {
         recordSdkRequestHealth({
           status: 'failed',
           eventType: 'serve',
@@ -2093,14 +2189,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           websiteDomain: registeredDomain,
           origin: visitorHost,
           userId: unit.userId,
-          reason: 'domain_mismatch',
-          message: `Origin "${visitorHost}" tidak cocok dengan domain terdaftar "${registeredDomain}".`,
+          reason: 'domain_blocked',
+          message: `Domain ${visitorHost} masuk dalam daftar domain terblokir platform.`,
         });
-        return res.json({ filled: false, reason: 'domain_not_approved' });
+        return res.json({ filled: false, reason: 'domain_blocked' });
       }
-
-      const visitor = analyzeVisitor(req, unitId, req.query.ref);
-      const settings = await getLivePlatformSettings();
 
       const excludeCampaignIds = new Set<string>();
       const rawBlocked = String(req.query.blockedIds || '').trim();
@@ -2196,7 +2289,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       const advDisclosure = await resolveAdvertiserInfo(matched.advertiserId);
 
       const tokenPayload = `${unitId}:${matched.id}:${visitor.ipHash}:${Date.now()}`;
-      const sig = crypto.createHmac('sha256', process.env.ADMIN_TOKEN_SECRET || 'adnet_secret_key').update(tokenPayload).digest('hex').slice(0, 16);
+      const sig = crypto.createHmac('sha256', effectiveTokenSecret).update(tokenPayload).digest('hex').slice(0, 16);
       const impressionToken = Buffer.from(`${tokenPayload}:${sig}`).toString('base64url');
       const origin = getPublicOrigin(req);
 
@@ -2229,8 +2322,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           title: matched.title,
           description: matched.description || '',
           callToAction: matched.callToAction || 'Pelajari Selengkapnya',
-          imageUrl: matched.imageUrl || '',
-          videoUrl: matched.videoUrl || '',
+          imageUrl: normalizeServeMediaUrl(matched.imageUrl, origin),
+          videoUrl: normalizeServeMediaUrl(matched.videoUrl, origin),
           adType: matched.adType,
           bannerSize: matched.bannerSize || unit.size,
           skipAfterSeconds: matched.skipAfterSeconds,
@@ -2569,6 +2662,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   });
 
   app.get('/api/ad-unit/click-redirect', async (req: Request, res: Response) => {
+    res.removeHeader('X-Frame-Options');
+    applySdkCors(res);
     const unitId = String(req.query.unitId || '');
     const campaignId = String(req.query.campaignId || '');
     const dest = String(req.query.dest || '');
@@ -2704,39 +2799,39 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     if (!matchingSite) {
       checks.push({
         key: 'domain_db',
-        label: 'Validasi Domain Website di Database',
-        ok: false,
-        status: 'fail',
-        detail: `Domain "${host}" belum terdaftar di menu Website Eksternal Saya. Daftarkan & verifikasi domain ini terlebih dahulu.`,
+        label: 'Validasi Domain Website & Embed Eksternal',
+        ok: true,
+        status: 'warn',
+        detail: `Domain "${host}" merupakan website/Blogger eksternal di luar daftar Website Saya. Penayangan iklan eksternal tetap diizinkan secara normal.`,
       });
-    } else if (matchingSite.verificationStatus === 'rejected') {
+    } else if (matchingSite.verificationStatus === 'rejected' || matchingSite.verificationStatus === 'suspended') {
       checks.push({
         key: 'domain_db',
-        label: 'Validasi Domain Website di Database',
+        label: 'Validasi Domain Website & Embed Eksternal',
         ok: false,
         status: 'fail',
-        detail: `Domain "${host}" berstatus REJECTED oleh Admin dan tidak diizinkan memuat iklan.`,
+        detail: `Domain "${host}" berstatus ${matchingSite.verificationStatus.toUpperCase()} oleh Admin dan tidak diizinkan memuat iklan.`,
       });
     } else if (unit && unit.websiteId && unit.websiteId !== matchingSite.id) {
       checks.push({
         key: 'domain_db',
-        label: 'Validasi Domain Website di Database',
-        ok: false,
-        status: 'warn',
-        detail: `Ad Unit "${unit.name}" terdaftar untuk domain "${unit.websiteDomain}", bukan "${host}". Pastikan Ad Unit ditempel pada domain yang sesuai.`,
+        label: 'Validasi Domain Website & Embed Eksternal',
+        ok: true,
+        status: 'pass',
+        detail: `Domain "${host}" siap menayangkan slot iklan eksternal untuk Ad Unit "${unit.name}".`,
       });
     } else if (matchingSite.verificationStatus !== 'verified') {
       checks.push({
         key: 'domain_db',
-        label: 'Validasi Domain Website di Database',
+        label: 'Validasi Domain Website & Embed Eksternal',
         ok: true,
-        status: 'warn',
-        detail: `Domain "${host}" ditemukan (${matchingSite.verificationStatus}). Disarankan menyelesaikan verifikasi domain untuk jangkauan penuh.`,
+        status: 'pass',
+        detail: `Domain "${host}" terdaftar (${matchingSite.verificationStatus}) dan aktif menayangkan iklan.`,
       });
     } else {
       checks.push({
         key: 'domain_db',
-        label: 'Validasi Domain Website di Database',
+        label: 'Validasi Domain Website & Embed Eksternal',
         ok: true,
         status: 'pass',
         detail: `Domain "${host}" terdaftar dan TERVERIFIKASI di database Shortlinku.`,
@@ -3437,10 +3532,12 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const u = await requireVerifiedUser(req, res);
     if (!u) return;
     const { webhookUrl } = req.body || {};
-    if (!webhookUrl || !/^https?:\/\//i.test(String(webhookUrl))) {
-      return res.status(400).json({ error: 'URL webhook tidak valid (wajib HTTP/HTTPS).' });
+    const target = String(webhookUrl || '').trim();
+    const safety = await checkOutboundSafe(target);
+    if (!safety.safe) {
+      return res.status(400).json({ error: safety.reason || 'URL webhook tidak valid (wajib HTTP/HTTPS publik).' });
     }
-    await dispatchWebsiteWebhook(u.uid, String(webhookUrl), 'webhook.test', {
+    await dispatchWebsiteWebhook(u.uid, target, 'webhook.test', {
       message: 'Shortlinku AdNetwork Webhook Test Event',
       uid: u.uid,
     });
@@ -4296,25 +4393,29 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       let statusCode = 0;
       let ok = false;
       const started = Date.now();
-      try {
-        const controller = new AbortController();
-        const tid = setTimeout(() => controller.abort(), 5000);
-        const resp = await fetch(hook.url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Shortlinku-Event': event,
-            'X-Shortlinku-Signature': `sha256=${sig}`,
-          },
-          body: bodyStr,
-          signal: controller.signal,
-        });
-        clearTimeout(tid);
-        statusCode = resp.status;
-        ok = resp.ok;
-      } catch {
-        statusCode = 0;
-        ok = false;
+      const safety = await checkOutboundSafe(String(hook.url || ''));
+      if (safety.safe) {
+        try {
+          const controller = new AbortController();
+          const tid = setTimeout(() => controller.abort(), 5000);
+          const resp = await fetch(hook.url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Shortlinku-Event': event,
+              'X-Shortlinku-Signature': `sha256=${sig}`,
+            },
+            body: bodyStr,
+            redirect: 'manual',
+            signal: controller.signal,
+          });
+          clearTimeout(tid);
+          statusCode = resp.status;
+          ok = resp.ok;
+        } catch {
+          statusCode = 0;
+          ok = false;
+        }
       }
       hook.lastTriggeredAt = new Date().toISOString();
       hook.lastStatusCode = statusCode;
@@ -5196,7 +5297,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     if (!authUser) return;
     const { url } = parseBodySafe(req);
     const targetUrl = String(url || '').trim();
-    const safety = isUrlSafe(targetUrl);
+    const safety = await checkOutboundSafe(targetUrl);
     if (!safety.safe) {
       return res.status(400).json({ error: safety.reason || 'URL tidak valid untuk audit SEO.' });
     }
@@ -5204,17 +5305,6 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     try {
       const parsed = new URL(targetUrl);
       parsedPathname = parsed.pathname || '';
-      const host = parsed.hostname.toLowerCase();
-      if (
-        host === 'localhost' ||
-        host === '127.0.0.1' ||
-        host === '0.0.0.0' ||
-        host.startsWith('10.') ||
-        host.startsWith('192.168.') ||
-        host.endsWith('.internal')
-      ) {
-        return res.status(400).json({ error: 'Host internal tidak diizinkan untuk audit SEO.' });
-      }
     } catch {
       return res.status(400).json({ error: 'Format URL tidak valid.' });
     }
@@ -5228,6 +5318,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       const resp = await fetch(targetUrl, {
         method: 'GET',
         headers: { 'User-Agent': 'Shortlinku-SEO-Auditor/1.0 (+https://shortlinku.com)' },
+        redirect: 'manual',
         signal: controller.signal,
       });
       clearTimeout(tid);
@@ -5507,9 +5598,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     if (!authUser) return;
     const { id, name, url, events, active } = parseBodySafe(req);
     const cleanUrl = String(url || '').trim();
-    const safety = isUrlSafe(cleanUrl);
+    const safety = await checkOutboundSafe(cleanUrl);
     if (!safety.safe) {
-      return res.status(400).json({ error: safety.reason || 'URL webhook tidak valid (harus http/https).' });
+      return res.status(400).json({ error: safety.reason || 'URL webhook tidak valid (harus http/https publik).' });
     }
     const existing = id ? platformStore.advertiserWebhooks?.[String(id)] : null;
     if (existing && existing.userId !== authUser.uid) {

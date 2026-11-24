@@ -17,6 +17,7 @@ import { useAuth } from '../context/AuthContext';
 import { useCurrency } from '../context/CurrencyContext';
 import { BrandMark } from './BrandMark';
 import { ALL_COUNTRIES } from '../lib/countries';
+import { formatAuthErrorMessage } from '../lib/authErrors';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 interface AuthPagesProps {
@@ -31,6 +32,7 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate }: 
   const { currency, setCurrency, hasExplicitPreference } = useCurrency();
   const [mode, setMode] = useState<'login' | 'register' | 'forgot'>(initialMode);
   const [busy, setBusy] = useState(false);
+  const submitLockRef = React.useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [needsEmailProviderHint, setNeedsEmailProviderHint] = useState(false);
@@ -68,42 +70,79 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate }: 
   };
 
   const handleGoogle = async () => {
+    if (submitLockRef.current || busy) return;
+    submitLockRef.current = true;
     setBusy(true);
     setError(null);
+    setNeedsEmailProviderHint(false);
     try {
-      const res = await signInWithGoogle(refInput || undefined);
+      const res = await signInWithGoogle(refInput.trim() || undefined);
       onSuccess(res);
     } catch (err: any) {
-      setError(err?.message || 'Gagal masuk menggunakan Google.');
+      setError(formatAuthErrorMessage(err, 'google'));
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleEmailLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current || busy) return;
+    const cleanEmail = email.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError('Format alamat email tidak valid.');
+      return;
+    }
+    if (!password) {
+      setError('Kata sandi wajib diisi.');
+      return;
+    }
+    submitLockRef.current = true;
     setBusy(true);
     setError(null);
     setNeedsEmailProviderHint(false);
     try {
-      const res = await loginWithEmail(email.trim(), password);
+      const res = await loginWithEmail(cleanEmail, password);
       onSuccess(res);
     } catch (err: any) {
       if (err?.code === 'auth/operation-not-allowed') {
         setNeedsEmailProviderHint(true);
-        setError('Login Email/Password belum diaktifkan di Firebase Console. Anda dapat langsung menggunakan Google Login di atas.');
-      } else {
-        setError(err?.message || 'Email atau kata sandi tidak sesuai.');
       }
+      setError(formatAuthErrorMessage(err, 'login'));
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current || busy) return;
     setError(null);
     setNeedsEmailProviderHint(false);
+
+    const cleanFullName = fullName.trim();
+    const cleanUsername = username.trim();
+    const cleanEmail = email.trim();
+    const cleanPhone = phone.trim();
+
+    if (cleanFullName.length < 2) {
+      setError('Nama lengkap minimal 2 karakter.');
+      return;
+    }
+    if (cleanUsername.length < 3 || !/^[a-zA-Z0-9_.-]+$/.test(cleanUsername)) {
+      setError('Username minimal 3 karakter dan hanya boleh berisi huruf, angka, titik, garis bawah (_), atau tanda hubung (-).');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError('Format alamat email tidak valid.');
+      return;
+    }
+    if (cleanPhone.replace(/\D/g, '').length < 8) {
+      setError('Nomor telepon minimal 8 digit angka yang valid.');
+      return;
+    }
     if (password.length < 6) {
       setError('Kata sandi minimal 6 karakter.');
       return;
@@ -116,14 +155,16 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate }: 
       setError('Anda harus menyetujui Syarat & Ketentuan Shortlinku.');
       return;
     }
+
+    submitLockRef.current = true;
     setBusy(true);
     try {
       const res = await registerWithEmail({
-        fullName: fullName.trim(),
-        username: username.trim(),
-        email: email.trim(),
+        fullName: cleanFullName,
+        username: cleanUsername,
+        email: cleanEmail,
         password,
-        phone: phone.trim(),
+        phone: cleanPhone,
         country,
         role,
         referredBy: refInput.trim() || undefined,
@@ -131,32 +172,39 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate }: 
       setInfo(
         platformSettings.requireEmailSmtpVerification
           ? 'Akun berhasil dibuat! Email aktivasi telah dikirim melalui SMTP platform. Silakan cek kotak masuk email Anda untuk mengaktifkan akun.'
-          : 'Akun berhasil dibuat! Email verifikasi telah dikirim. Silakan cek kotak masuk atau gunakan Google Login.'
+          : 'Akun berhasil dibuat! Anda sedang diarahkan ke dashboard.'
       );
       onSuccess(res);
     } catch (err: any) {
       if (err?.code === 'auth/operation-not-allowed') {
         setNeedsEmailProviderHint(true);
-        setError('Pendaftaran Email/Password belum diaktifkan di Firebase Console. Gunakan Google Login untuk masuk instan.');
-      } else {
-        setError(err?.message || 'Gagal mendaftarkan akun.');
       }
+      setError(formatAuthErrorMessage(err, 'register'));
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleForgot = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current || busy) return;
+    const cleanEmail = email.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError('Masukkan alamat email yang valid.');
+      return;
+    }
+    submitLockRef.current = true;
     setBusy(true);
     setError(null);
     setInfo(null);
     try {
-      await sendResetEmail(email.trim());
+      await sendResetEmail(cleanEmail);
       setInfo('Tautan reset kata sandi telah dikirim ke email Anda.');
     } catch (err: any) {
-      setError(err?.message || 'Gagal mengirim email reset kata sandi.');
+      setError(formatAuthErrorMessage(err, 'reset'));
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };

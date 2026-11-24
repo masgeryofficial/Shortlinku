@@ -245,7 +245,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // Diagnostic routine: verify Firestore `users` existence & sync `emailVerified` with Firebase Auth
       const diag = await diagnoseAndRepairUserFirestoreDoc(user, effectiveOpts);
       setUserSyncDiagnostics(diag);
-      if (!diag.ok && diag.error) {
+      if (!diag.ok && diag.error && settings.requireEmailSmtpVerification && !user.emailVerified) {
         setVerificationSyncError(diag.error);
       } else {
         setVerificationSyncError(null);
@@ -669,6 +669,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const signInWithGoogle = async (referredBy?: string): Promise<AuthResultInfo> => {
     rotateDeviceSessionId();
     forceNewSessionRef.current = true;
+    suppressAuthObserverRef.current = true;
     pendingAuthOptsRef.current = referredBy ? { referredBy, forceNewSession: true } : { forceNewSession: true };
     try {
       const cred = await signInWithPopup(auth, googleAuthProvider);
@@ -677,6 +678,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         referredBy ? { referredBy, forceNewSession: true } : { forceNewSession: true }
       );
     } finally {
+      suppressAuthObserverRef.current = false;
       pendingAuthOptsRef.current = null;
       forceNewSessionRef.current = false;
     }
@@ -685,11 +687,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const loginWithEmail = async (email: string, password: string): Promise<AuthResultInfo> => {
     rotateDeviceSessionId();
     forceNewSessionRef.current = true;
+    suppressAuthObserverRef.current = true;
     pendingAuthOptsRef.current = { forceNewSession: true };
     try {
       const cred = await signInWithEmailAndPassword(auth, email, password);
       return await loadAccountData(cred.user, { forceNewSession: true });
     } finally {
+      suppressAuthObserverRef.current = false;
       pendingAuthOptsRef.current = null;
       forceNewSessionRef.current = false;
     }

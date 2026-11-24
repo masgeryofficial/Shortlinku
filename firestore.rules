@@ -125,6 +125,45 @@ service cloud.firestore {
         && data.updatedAt is string && data.updatedAt.size() <= 64;
     }
 
+    function isRegApprovalRequired() {
+      return exists(/databases/$(database)/documents/admin_settings/public)
+        && get(/databases/$(database)/documents/admin_settings/public).data.get('requireRegistrationApproval', false) == true;
+    }
+
+    function isValidUserCreateProfile(data) {
+      return data.keys().hasAll(['uid', 'username', 'fullName', 'role', 'status', 'referralCode', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'username', 'fullName', 'avatarUrl', 'role', 'activeWorkspace', 'status', 'deletionStatus', 'referralCode', 'referredBy', 'availableBalance', 'pendingBalance', 'totalPaid', 'totalEarnings', 'advertiserBalance', 'promoCreditBalance', 'sessionEpoch', 'phone', 'country', 'language', 'timezone', 'preferredDateFormat', 'preferredTimeFormat', 'preferredCurrency', 'emailVerified', 'smtpEmailVerified', 'emailVerifiedAt', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.username is string && data.username.size() >= 2 && data.username.size() <= 64
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 350000))
+        && data.role in ['publisher', 'advertiser', 'both']
+        && (!('activeWorkspace' in data) || data.activeWorkspace in ['publisher', 'advertiser'])
+        && data.status in ['active', 'pending']
+        && (!('deletionStatus' in data) || data.deletionStatus == 'none')
+        && data.referralCode is string && data.referralCode.size() >= 3 && data.referralCode.size() <= 32
+        && (!('referredBy' in data) || (data.referredBy is string && data.referredBy.size() <= 128))
+        && (!('availableBalance' in data) || data.availableBalance == 0)
+        && (!('pendingBalance' in data) || data.pendingBalance == 0)
+        && (!('totalPaid' in data) || data.totalPaid == 0)
+        && (!('totalEarnings' in data) || data.totalEarnings == 0)
+        && (!('advertiserBalance' in data) || data.advertiserBalance == 0)
+        && (!('promoCreditBalance' in data) || data.promoCreditBalance == 0)
+        && (!('sessionEpoch' in data) || (data.sessionEpoch is number && data.sessionEpoch >= 1))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 40))
+        && (!('country' in data) || (data.country is string && data.country.size() <= 80))
+        && (!('language' in data) || (data.language is string && data.language.size() <= 20))
+        && (!('timezone' in data) || (data.timezone is string && data.timezone.size() <= 64))
+        && (!('preferredDateFormat' in data) || data.preferredDateFormat in ['DD/MM/YYYY', 'MM/DD/YYYY', 'YYYY-MM-DD', 'DD MMM YYYY'])
+        && (!('preferredTimeFormat' in data) || data.preferredTimeFormat in ['24h', '12h'])
+        && (!('preferredCurrency' in data) || data.preferredCurrency in ['USD', 'IDR', 'EUR', 'GBP', 'SGD'])
+        && (!('emailVerified' in data) || data.emailVerified == request.auth.token.email_verified)
+        && (!('smtpEmailVerified' in data) || data.smtpEmailVerified == request.auth.token.email_verified)
+        && (!('emailVerifiedAt' in data) || (data.emailVerifiedAt is string && data.emailVerifiedAt.size() <= 64))
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
     function isValidUserPrivate(data) {
       return data.keys().hasAll(['uid', 'email', 'updatedAt'])
         && data.keys().hasOnly(['uid', 'email', 'phone', 'country', 'language', 'timezone', 'preferredDateFormat', 'preferredTimeFormat', 'twoFactorEnabled', 'emailNotifications', 'privacyPublicProfile', 'emailVerified', 'updatedAt'])
@@ -742,26 +781,15 @@ service cloud.firestore {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
       allow list: if isAdmin();
       allow create: if isValidId(uid) && isSignedIn() && isOwner(uid)
-        && isValidUserProfile(incoming())
         && !exists(/databases/$(database)/documents/deleted_accounts/$(uid))
         && incoming().uid == request.auth.uid
-        && (incoming().role in ['publisher', 'advertiser', 'both'] || isAdmin())
         && (
-          isAdmin() ||
-          (incoming().status == 'pending'
-            && exists(/databases/$(database)/documents/admin_settings/public)
-            && get(/databases/$(database)/documents/admin_settings/public).data.requireRegistrationApproval == true) ||
-          (incoming().status == 'active'
-            && (!exists(/databases/$(database)/documents/admin_settings/public)
-              || !('requireRegistrationApproval' in get(/databases/$(database)/documents/admin_settings/public).data)
-              || get(/databases/$(database)/documents/admin_settings/public).data.requireRegistrationApproval != true))
-        )
-        && (!('emailVerified' in incoming()) || incoming().emailVerified == request.auth.token.email_verified)
-        && (!('smtpEmailVerified' in incoming()) || incoming().smtpEmailVerified == request.auth.token.email_verified || isAdmin())
-        && (!('deletionStatus' in incoming()) || incoming().deletionStatus == 'none')
-        && (!('availableBalance' in incoming()) || incoming().availableBalance == 0)
-        && (!('pendingBalance' in incoming()) || incoming().pendingBalance == 0)
-        && (!('advertiserBalance' in incoming()) || incoming().advertiserBalance == 0);
+          (isAdmin() && isValidUserProfile(incoming())) ||
+          (
+            isValidUserCreateProfile(incoming())
+            && incoming().status == (isRegApprovalRequired() ? 'pending' : 'active')
+          )
+        );
       allow update: if isValidId(uid) && isSignedIn() && isValidUserProfile(incoming())
         && !('deletionStatus' in existing() && existing().deletionStatus == 'deleted')
         && (

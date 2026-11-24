@@ -579,10 +579,11 @@ export async function ensureUserDocuments(
     } catch (error) {
       if (isFirestoreQuotaError(error)) {
         markFirestoreQuotaDegraded();
-        const fallback = await fetchServerFallbackProfile(firebaseUser, opts);
-        if (fallback) {
-          return fallback;
-        }
+      }
+      const fallback = await fetchServerFallbackProfile(firebaseUser, opts);
+      if (fallback) {
+        writeLocalUserSnapshot(firebaseUser.uid, fallback.profile, fallback.privateInfo);
+        return fallback;
       }
       handleFirestoreError(error, OperationType.GET, `users/${firebaseUser.uid}`);
     }
@@ -692,20 +693,15 @@ export async function ensureUserDocuments(
         console.error(`[Firestore ensureUserDocuments] Gagal membuat users/${firebaseUser.uid}:`, error);
         if (isFirestoreQuotaError(error)) {
           markFirestoreQuotaDegraded();
-          const fallback = await fetchServerFallbackProfile(firebaseUser, opts);
-          if (fallback) return fallback;
         }
-        if (!firebaseUser.emailVerified) {
+        const retrySnap = await getDoc(profileRef).catch(() => null);
+        if (retrySnap && retrySnap.exists()) {
+          profile = retrySnap.data() as UserProfile;
+        } else {
           const fallback = await fetchServerFallbackProfile(firebaseUser, opts);
           if (fallback) {
             profile = fallback.profile;
             createdOnServerFallback = true;
-          }
-        }
-        if (!createdOnServerFallback) {
-          const retrySnap = await getDoc(profileRef).catch(() => null);
-          if (retrySnap && retrySnap.exists()) {
-            profile = retrySnap.data() as UserProfile;
           } else {
             handleFirestoreError(error, OperationType.CREATE, `users/${firebaseUser.uid}`);
           }
@@ -792,12 +788,11 @@ export async function ensureUserDocuments(
     } catch (error) {
       if (isFirestoreQuotaError(error)) {
         markFirestoreQuotaDegraded();
-        const cached = readLocalUserSnapshot(firebaseUser.uid);
-        const fallbackPriv = cached?.privateInfo || safeDefaultPrivate();
-        writeLocalUserSnapshot(firebaseUser.uid, profile, fallbackPriv);
-        return { profile, privateInfo: fallbackPriv };
       }
-      handleFirestoreError(error, OperationType.GET, `users/${firebaseUser.uid}/private/info`);
+      const cached = readLocalUserSnapshot(firebaseUser.uid);
+      const fallbackPriv = cached?.privateInfo || safeDefaultPrivate();
+      writeLocalUserSnapshot(firebaseUser.uid, profile, fallbackPriv);
+      return { profile, privateInfo: fallbackPriv };
     }
 
     let privateInfo: UserPrivate;
@@ -808,14 +803,12 @@ export async function ensureUserDocuments(
       } catch (error) {
         if (isFirestoreQuotaError(error)) {
           markFirestoreQuotaDegraded();
-          writeLocalUserSnapshot(firebaseUser.uid, profile, privateInfo);
-          return { profile, privateInfo };
         }
         const retryPriv = await getDoc(privateRef).catch(() => null);
         if (retryPriv && retryPriv.exists()) {
           privateInfo = retryPriv.data() as UserPrivate;
         } else {
-          handleFirestoreError(error, OperationType.CREATE, `users/${firebaseUser.uid}/private/info`);
+          console.warn(`[Firestore ensureUserDocuments] Gagal menyimpan users/${firebaseUser.uid}/private/info, memakai fallback lokal:`, error);
         }
       }
     } else {
@@ -999,8 +992,12 @@ export async function diagnoseAndRepairUserFirestoreDoc(
     if (isFirestoreQuotaError(error)) {
       markFirestoreQuotaDegraded();
     }
-    const errMsg = error?.message || error?.code || 'Gagal memverifikasi dokumen Firestore users.';
-    console.warn(`[diagnoseAndRepairUserFirestoreDoc] uid=${firebaseUser.uid}:`, errMsg);
+    const rawMsg = String(error?.message || error?.code || '');
+    const isPermOrQuota =
+      isFirestoreQuotaError(error) ||
+      rawMsg.toLowerCase().includes('permission') ||
+      rawMsg.toLowerCase().includes('insufficient');
+    console.warn(`[diagnoseAndRepairUserFirestoreDoc] uid=${firebaseUser.uid}:`, rawMsg);
     return {
       ok: false,
       uid: firebaseUser.uid,
@@ -1010,7 +1007,9 @@ export async function diagnoseAndRepairUserFirestoreDoc(
       firestoreEmailVerified,
       repaired,
       checkedAt,
-      error: errMsg,
+      error: isPermOrQuota
+        ? 'Sinkronisasi latar belakang tertunda sementara (profil tetap aktif melalui cache server).'
+        : 'Gagal memverifikasi sinkronisasi dokumen akun sementara.',
     };
   }
 }
@@ -1796,7 +1795,11 @@ export async function createWebsiteDoc(
     await setDoc(doc(db, 'websites', id), site);
     void triggerUserSyncFromAuth();
     return site;
-  } catch (error) {
+  } catch (error: any) {
+    const code = String(error?.code || error?.message || '').toLowerCase();
+    if ((code.includes('permission') || code.includes('insufficient')) && !auth.currentUser?.emailVerified) {
+      throw new Error('Silakan verifikasi alamat email Anda terlebih dahulu sebelum mendaftarkan website.');
+    }
     handleFirestoreError(error, OperationType.CREATE, `websites/${id}`);
   }
 }

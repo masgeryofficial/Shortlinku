@@ -17,6 +17,7 @@ import {
   Webhook,
 } from 'lucide-react';
 import { PublisherAdUnit, Website } from '../../types';
+import { getPublicSdkOrigin } from '../../lib/debug_ad_sdk';
 
 interface PublisherWebsiteIntegrationTabProps {
   websites: Website[];
@@ -50,8 +51,7 @@ export const PublisherWebsiteIntegrationTab: React.FC<PublisherWebsiteIntegratio
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [cmsGuide, setCmsGuide] = useState<CmsGuideKey>('html');
 
-  const origin =
-    typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app';
+  const origin = getPublicSdkOrigin() || 'https://shortlinku.app';
 
   const activeSite =
     websites.find((w) => w.id === selectedSiteId) || websites[0] || null;
@@ -74,10 +74,10 @@ export const PublisherWebsiteIntegrationTab: React.FC<PublisherWebsiteIntegratio
   const dnsRecordCode = `Host / Name : @ (${siteDomain})\nType        : TXT\nTTL         : Auto / 3600\nValue       : ${verifyToken}`;
   const htmlFileContent = `shortlinku-site-verification: ${verifyToken}\n`;
   const htmlFileSummary = `Nama File : shortlinku-verify-${verifyToken}.html\nURL Akses : https://${siteDomain}/shortlinku-verify-${verifyToken}.html\nIsi File  : shortlinku-site-verification: ${verifyToken}`;
-  const adExchangeScriptOnly = `<script async crossorigin="anonymous" src="${origin}/sdk/adnetwork.js" data-publisher="${uidValue}"></script>`;
+  const adExchangeScriptOnly = `<script async="async" crossorigin="anonymous" src="${origin}/sdk/adnetwork.js" data-publisher="${uidValue}"></script>`;
   const adSlotHtmlCode = `<div class="shortlinku-ad" data-unit="${unitIdValue}" data-size="${unitSizeValue}"></div>`;
   const fullAdEmbedCode = `<!-- 1. Muat Script AdNetwork SDK Shortlinku (cukup 1x sebelum </body>) -->\n${adExchangeScriptOnly}\n\n<!-- 2. Letakkan Container Ad Unit di posisi iklan (Sidebar / Artikel / Footer) -->\n${adSlotHtmlCode}`;
-  const linkWrapperCode = `<!-- Script Link Wrapper & Auto-Monetisasi Shortlinku (letakkan sebelum </body>) -->\n<script src="${origin}/sdk/shortlinku.js" data-site="${siteId}" data-mode="monetized" async></script>\n<script>\n  // Contoh penggunaan pada tautan keluar:\n  // window.ShortlinkuSDK?.wrapUrl('https://tujuan-anda.com');\n</script>`;
+  const linkWrapperCode = `<!-- Script Link Wrapper & Auto-Monetisasi Shortlinku (letakkan sebelum </body>) -->\n<script src="${origin}/sdk/shortlinku.js" data-site="${siteId}" data-mode="monetized" async="async"></script>\n<script>\n  // Contoh penggunaan pada tautan keluar:\n  // window.ShortlinkuSDK?.wrapUrl('https://tujuan-anda.com');\n</script>`;
   const webhookPayloadCode = `POST ${webhookTarget}\nContent-Type: application/json\n\n{\n  "event": "ad:impression",\n  "siteId": "${siteId}",\n  "domain": "${siteDomain}",\n  "unitId": "${unitIdValue}",\n  "timestamp": "${new Date().toISOString()}"\n}`;
 
   const copySnippet = async (id: string, text: string, label: string) => {

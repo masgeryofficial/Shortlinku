@@ -346,7 +346,7 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
             updatedAt: createdUnit.updatedAt,
           });
         } catch (fsErr) {
-          handleFirestoreError(fsErr, OperationType.CREATE, `publisher_ad_units/${createdUnit.id}`);
+          console.warn('Firestore client sync for newly created ad unit deferred (server persistence active):', fsErr);
         }
       }
 

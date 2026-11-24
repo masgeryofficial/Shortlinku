@@ -11,6 +11,16 @@ interface PublicFooterProps {
   onNavigate: (view: any, subPath?: string) => void;
 }
 
+function sanitizeFooterHtml(raw?: string): string {
+  if (!raw || !raw.trim()) return '';
+  return raw
+    .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, '')
+    .replace(/<(iframe|object|embed|form)[\s\S]*?>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<(iframe|object|embed)\b[^>]*\/?>/gi, '')
+    .replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/(href|src)\s*=\s*(['"])\s*(javascript:|data:text\/html)[^'"]*\2/gi, '$1="#"');
+}
+
 export function PublicFooter({
   siteName = 'SHORTLINKU',
   contactEmail,
@@ -105,7 +115,7 @@ export function PublicFooter({
 
         {customFooterHtml && (
           <div className="mt-6 pt-5 border-t border-slate-800/80">
-            <div dangerouslySetInnerHTML={{ __html: customFooterHtml }} />
+            <div dangerouslySetInnerHTML={{ __html: sanitizeFooterHtml(customFooterHtml) }} />
           </div>
         )}
 

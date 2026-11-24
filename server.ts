@@ -1,5 +1,7 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
 import http from 'http';
+import net from 'net';
+import dns from 'dns';
 import rateLimit from 'express-rate-limit';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
@@ -331,8 +333,9 @@ interface AdvertiserCampaignBudgetAlert {
   acknowledged?: boolean;
 }
 
-const ADMIN_PANEL_USER = process.env.ADMIN_PANEL_USER || 'Admin';
-const ADMIN_PANEL_PASS = process.env.ADMIN_PANEL_PASS || 'Admin';
+const ADMIN_PANEL_USER = (process.env.ADMIN_PANEL_USER || 'Admin').trim();
+const ENV_ADMIN_PANEL_PASS = (process.env.ADMIN_PANEL_PASS || '').trim();
+const HAS_ENV_ADMIN_PASS = ENV_ADMIN_PANEL_PASS.length > 0;
 const SUPER_ADMIN_EMAIL = 'nadiafebriana310@gmail.com';
 const ACCOUNT_DELETION_GRACE_DAYS = 30;
 const ACCOUNT_DELETION_GRACE_MS = ACCOUNT_DELETION_GRACE_DAYS * 86400000;
@@ -343,7 +346,7 @@ const defaultAdminProfile = (): AdminPanelProfile => ({
   email: SUPER_ADMIN_EMAIL,
   role: 'admin',
   avatarUrl: '',
-  passwordHash: bcrypt.hashSync(ADMIN_PANEL_PASS, 10),
+  passwordHash: HAS_ENV_ADMIN_PASS ? bcrypt.hashSync(ENV_ADMIN_PANEL_PASS, 10) : '',
   twoFactorEnabled: false,
   twoFactorSecret: '',
   twoFactorBackupCodes: [],
@@ -994,13 +997,59 @@ function resolveSmartDestination(pubLink: Record<string, any>, country: string, 
   return target;
 }
 
+function isPrivateOrReservedIp(ipRaw: string): boolean {
+  let ip = String(ipRaw || '').trim().toLowerCase();
+  if (!ip) return true;
+  if (ip.startsWith('[') && ip.endsWith(']')) ip = ip.slice(1, -1);
+  if (ip.includes('%')) ip = ip.split('%')[0];
+  if (ip.startsWith('::ffff:')) {
+    ip = ip.slice('::ffff:'.length);
+  }
+  const ipVer = net.isIP(ip);
+  if (ipVer === 4) {
+    const parts = ip.split('.').map((n) => Number(n));
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (ipVer === 6) {
+    if (ip === '::' || ip === '::1') return true;
+    if (ip.startsWith('fc') || ip.startsWith('fd')) return true;
+    if (ip.startsWith('fe8') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb')) return true;
+    if (ip.startsWith('ff')) return true;
+    return false;
+  }
+  return false;
+}
+
 function isUrlSafe(urlStr: string, blockedCsv = ''): { safe: boolean; reason?: string } {
   try {
     const u = new URL(urlStr);
     if (!['http:', 'https:'].includes(u.protocol)) {
       return { safe: false, reason: 'Protokol URL tidak valid.' };
     }
-    const host = u.hostname.toLowerCase();
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      !host ||
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host === 'metadata.google.internal' ||
+      host === '0' ||
+      /^\d+$/.test(host) ||
+      /^0x[0-9a-f]+$/i.test(host) ||
+      isPrivateOrReservedIp(host)
+    ) {
+      return { safe: false, reason: 'Host internal, loopback, atau alamat IP privat tidak diizinkan.' };
+    }
     const blocked = blockedCsv.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
     if (blocked.some((b) => host === b || host.endsWith(`.${b}`))) {
       return { safe: false, reason: `Domain ${host} masuk daftar blokir keamanan.` };
@@ -1008,6 +1057,33 @@ function isUrlSafe(urlStr: string, blockedCsv = ''): { safe: boolean; reason?: s
     return { safe: true };
   } catch {
     return { safe: false, reason: 'URL tujuan rusak atau tidak valid.' };
+  }
+}
+
+async function isOutboundUrlSafe(urlStr: string): Promise<{ safe: boolean; reason?: string }> {
+  const base = isUrlSafe(urlStr);
+  if (!base.safe) return base;
+  try {
+    const u = new URL(urlStr);
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (net.isIP(host)) {
+      return isPrivateOrReservedIp(host)
+        ? { safe: false, reason: 'Alamat IP privat atau loopback tidak diizinkan.' }
+        : { safe: true };
+    }
+    const records = await Promise.race([
+      dns.promises.lookup(host, { all: true }),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error('DNS lookup timeout')), 2500)),
+    ]);
+    if (!Array.isArray(records) || records.length === 0) {
+      return { safe: false, reason: `Domain ${host} gagal diresolusi.` };
+    }
+    if (records.some((r) => isPrivateOrReservedIp(r.address))) {
+      return { safe: false, reason: `Domain ${host} mengarah ke alamat jaringan internal/privat.` };
+    }
+    return { safe: true };
+  } catch {
+    return { safe: false, reason: 'Gagal memverifikasi alamat DNS tujuan.' };
   }
 }
 
@@ -2280,9 +2356,29 @@ async function startServer() {
     const adm = platformStore.adminProfile || defaultAdminProfile();
     if (!platformStore.adminProfile) platformStore.adminProfile = adm;
 
-    const passMatches = adm.passwordHash
-      ? bcrypt.compareSync(p, adm.passwordHash)
-      : p === ADMIN_PANEL_PASS;
+    if (HAS_ENV_ADMIN_PASS && ENV_ADMIN_PANEL_PASS && (!adm.passwordHash || bcrypt.compareSync('Admin', adm.passwordHash))) {
+      adm.passwordHash = bcrypt.hashSync(ENV_ADMIN_PANEL_PASS, 10);
+      adm.updatedAt = new Date().toISOString();
+      scheduleSaveStore();
+    }
+
+    const usingUnconfiguredDefaultHash =
+      !HAS_ENV_ADMIN_PASS && adm.passwordHash && bcrypt.compareSync('Admin', adm.passwordHash);
+    if (!adm.passwordHash || usingUnconfiguredDefaultHash) {
+      appendAdminLoginLog(req, {
+        username: u || '(kosong)',
+        email: adm.email,
+        role: 'visitor',
+        method: 'credentials',
+        status: 'blocked',
+        details: 'Login username/password Admin belum dikonfigurasi. Gunakan Google/Email Super Admin atau atur ADMIN_PANEL_PASS.',
+      });
+      return res.status(401).json({
+        error: 'Login sandi Admin Panel belum aktif. Masuk menggunakan Email/Google Super Admin atau konfigurasi ADMIN_PANEL_PASS.',
+      });
+    }
+
+    const passMatches = bcrypt.compareSync(p, adm.passwordHash);
 
     if (u !== adm.username || !passMatches) {
       appendAdminLoginLog(req, {
@@ -2523,7 +2619,8 @@ async function startServer() {
     }
 
     const curPass = String(currentPassword || '');
-    const curOk = adm.passwordHash ? bcrypt.compareSync(curPass, adm.passwordHash) : curPass === ADMIN_PANEL_PASS;
+    const bootstrapUnset = !adm.passwordHash || (!HAS_ENV_ADMIN_PASS && bcrypt.compareSync('Admin', adm.passwordHash));
+    const curOk = bootstrapUnset ? actor.isSuperAdmin : bcrypt.compareSync(curPass, adm.passwordHash);
     if (!curOk) {
       appendAdminLoginLog(req, {
         username: actor.username,
@@ -8453,10 +8550,16 @@ Tugas evaluasi:
       }
 
       if (verificationMethod === 'html_file') {
-        const baseOrigin = new URL(/^https?:\/\//i.test(url) ? url : `https://${url}`).origin;
-        const verifyFileUrl = `${baseOrigin}/shortlinku-verify-${verificationToken}.html`;
+        const normalizedTarget = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+        const originCheck = await isOutboundUrlSafe(normalizedTarget);
+        if (!originCheck.safe) {
+          return res.status(400).json({ verified: false, method: 'html_file', detail: originCheck.reason });
+        }
+        const baseOrigin = new URL(normalizedTarget).origin;
+        const verifyFileUrl = `${baseOrigin}/shortlinku-verify-${encodeURIComponent(String(verificationToken))}.html`;
         const fileResp = await fetch(verifyFileUrl, {
           headers: { 'User-Agent': 'ShortlinkuVerifier/1.0' },
+          redirect: 'manual',
           signal: AbortSignal.timeout(6000),
         });
         if (!fileResp.ok) {
@@ -8478,15 +8581,25 @@ Tugas evaluasi:
       }
 
       // Meta tag or JS snippet verification via live HTTP fetch
-      const siteResp = await fetch(url, {
+      const targetUrl = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+      const siteSafety = await isOutboundUrlSafe(targetUrl);
+      if (!siteSafety.safe) {
+        return res.status(400).json({
+          verified: false,
+          method: verificationMethod,
+          detail: siteSafety.reason || 'URL target tidak diizinkan.',
+        });
+      }
+      const siteResp = await fetch(targetUrl, {
         headers: { 'User-Agent': 'ShortlinkuVerifier/1.0' },
+        redirect: 'manual',
         signal: AbortSignal.timeout(6000),
       });
       if (!siteResp.ok) {
         return res.json({
           verified: false,
           method: verificationMethod,
-          detail: `Gagal mengakses ${url} (HTTP ${siteResp.status}).`,
+          detail: `Gagal mengakses ${targetUrl} (HTTP ${siteResp.status}).`,
         });
       }
       const html = await siteResp.text();
@@ -8496,7 +8609,7 @@ Tugas evaluasi:
         method: verificationMethod,
         detail: matched
           ? 'Token verifikasi Shortlinku ditemukan pada halaman website Anda.'
-          : `Token "${verificationToken}" belum ditemukan di HTML ${url}.`,
+          : `Token "${verificationToken}" belum ditemukan di HTML ${targetUrl}.`,
       });
     } catch (err: any) {
       res.json({
@@ -9347,6 +9460,8 @@ Tugas evaluasi:
     computeEarnedAmount,
     v1Auth,
     isUrlSafe,
+    isOutboundUrlSafe,
+    adminTokenSecret: ADMIN_TOKEN_SECRET,
     generateSlug,
   });
   realtimeBroadcaster = adNetExt.broadcastRealtime;
@@ -9399,6 +9514,7 @@ Tugas evaluasi:
     const xfProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
     const xfHost = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
     const host = `${xfProto}://${xfHost}`;
+    res.removeHeader('X-Frame-Options');
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
