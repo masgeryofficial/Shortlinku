@@ -52,6 +52,9 @@ export interface IdentityVerification {
   systemScore?: number;
   systemDetectedSummary?: string;
   faceMatched?: boolean;
+  storageEncrypted?: boolean;
+  retentionDays?: number;
+  retentionExpiresAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -696,6 +699,8 @@ export interface ApiKey {
   createdAt: string;
 }
 
+export type NotificationRoleContext = 'publisher' | 'advertiser' | 'both' | 'admin';
+
 export interface NotificationItem {
   id: string;
   userId: string;
@@ -704,6 +709,10 @@ export interface NotificationItem {
   message: string;
   isRead: boolean;
   createdAt: string;
+  roleContext?: NotificationRoleContext;
+  category?: string;
+  targetTab?: string;
+  relatedId?: string;
 }
 
 export interface SupportTicket {

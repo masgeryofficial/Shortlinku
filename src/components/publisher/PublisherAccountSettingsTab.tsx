@@ -224,6 +224,20 @@ export function PublisherAccountSettingsTab({
     }
   }, [privateInfo, appLanguage]);
 
+  useEffect(() => {
+    const focusNotifPrefs = () => {
+      setSubTab('privacy');
+      window.setTimeout(() => {
+        document.getElementById('notification-settings')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 120);
+    };
+    if (window.location.hash === '#notification-settings') {
+      focusNotifPrefs();
+    }
+    window.addEventListener('shortlinku:open-notif-settings', focusNotifPrefs);
+    return () => window.removeEventListener('shortlinku:open-notif-settings', focusNotifPrefs);
+  }, []);
+
   const currentUser = auth.currentUser;
   const providerList = currentUser?.providerData || [];
   const hasPasswordProvider = providerList.some((p) => p.providerId === 'password');
@@ -1943,7 +1957,7 @@ export function PublisherAccountSettingsTab({
       {subTab === 'privacy' && (
         <div className="space-y-6">
           {/* Preferensi Notifikasi & Privasi */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+          <div id="notification-settings" className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4 scroll-mt-24">
             <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
               <div>
                 <h3 className="text-sm font-bold text-slate-900 dark:text-white">Preferensi Privasi &amp; Notifikasi</h3>

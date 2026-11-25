@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Copy,
   Check,
+  CheckCheck,
   KeyRound,
   Trash2,
   Printer,
@@ -19,6 +20,8 @@ import {
   createApiKeyDoc,
   createSupportTicketDoc,
   createWithdrawalDoc,
+  markAllNotificationsRead,
+  markNotificationsRead,
   revokeApiKeyDoc,
   writeAuditLog,
 } from '../../lib/dbService';
@@ -70,6 +73,9 @@ interface SubViewProps {
   onRefresh: (opts?: { keepInDashboard?: boolean }) => Promise<void>;
   onTicketUpdated?: (ticket: SupportTicket) => void;
   onOpenIdentityVerification?: () => void;
+  onMarkNotificationRead?: (item: NotificationItem) => void | Promise<void>;
+  onMarkAllNotificationsRead?: () => void | Promise<void>;
+  onSelectNotification?: (item: NotificationItem) => void | Promise<void>;
   onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
   onLogoutAll: () => Promise<void>;
 }
@@ -88,9 +94,13 @@ export function PublisherAnalyticsAndMonetization({
   onRefresh,
   onTicketUpdated,
   onOpenIdentityVerification,
+  onMarkNotificationRead,
+  onMarkAllNotificationsRead,
+  onSelectNotification,
   onNotify,
   onLogoutAll,
 }: SubViewProps) {
+  const [notifFilter, setNotifFilter] = useState<'all' | 'unread' | 'withdrawal' | 'kyc' | 'system'>('all');
   const { isAdmin } = useAuth();
   const { formatMoney } = useCurrency();
   const isPrivilegedAdmin = Boolean(
@@ -1269,11 +1279,67 @@ add_shortcode('shortlinku_ad', 'shortlinku_ad_shortcode');`}</pre>
 
   // --- NOTIFICATIONS TAB ---
   if (tab === 'notifications') {
+    const unreadNotifs = notifications.filter((n) => !n.isRead);
+    const filteredNotifs = notifications.filter((n) => {
+      if (notifFilter === 'unread') return !n.isRead;
+      const hay = `${n.category || ''} ${n.type} ${n.title} ${n.message}`.toLowerCase();
+      if (notifFilter === 'withdrawal') return n.type === 'withdrawal' || hay.includes('penarikan') || hay.includes('penghasilan') || hay.includes('earning');
+      if (notifFilter === 'kyc') return hay.includes('kyc') || hay.includes('verifikasi');
+      if (notifFilter === 'system') return n.type === 'announcement' || n.type === 'maintenance' || n.type === 'system' || n.type === 'warning';
+      return true;
+    });
+
     return (
       <div className="space-y-6 max-w-3xl">
-        <div>
-          <h2 className="text-xl font-bold text-slate-900 dark:text-white">Notifikasi &amp; Pengumuman</h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">Informasi pembayaran, kebijakan moderasi akun, pemeliharaan, dan pembaruan platform.</p>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-xl font-bold text-slate-900 dark:text-white">Notifikasi &amp; Pengumuman</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Informasi pencairan dana, verifikasi identitas (KYC), website, penghasilan, dan pembaruan platform.
+            </p>
+          </div>
+          {unreadNotifs.length > 0 && (
+            <button
+              type="button"
+              onClick={async () => {
+                if (onMarkAllNotificationsRead) {
+                  await onMarkAllNotificationsRead();
+                } else {
+                  await markAllNotificationsRead(profile.uid, notifications);
+                  await onRefresh({ keepInDashboard: true });
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-950 text-blue-700 dark:text-blue-300 text-xs font-semibold cursor-pointer self-start sm:self-auto"
+            >
+              <CheckCheck className="w-3.5 h-3.5" />
+              <span>Tandai Semua Dibaca ({unreadNotifs.length})</span>
+            </button>
+          )}
+        </div>
+
+        <div className="flex flex-wrap gap-1.5">
+          {(
+            [
+              { id: 'all', label: `Semua (${notifications.length})` },
+              { id: 'unread', label: `Belum Dibaca (${unreadNotifs.length})` },
+              { id: 'withdrawal', label: 'Penghasilan & Payout' },
+              { id: 'kyc', label: 'KYC & Website' },
+              { id: 'system', label: 'Sistem & Pengumuman' },
+            ] as const
+          ).map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              onClick={() => setNotifFilter(f.id)}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                notifFilter === f.id
+                  ? 'bg-slate-900 dark:bg-blue-600 text-white'
+                  : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+              }`}
+            >
+              {f.label}
+            </button>
+          ))}
         </div>
 
         <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-xl p-5 space-y-2">
@@ -1301,16 +1367,37 @@ add_shortcode('shortlinku_ad', 'shortlinku_ad_shortcode');`}</pre>
         </div>
 
         <div className="space-y-3">
-          {notifications.length === 0 ? (
+          {filteredNotifs.length === 0 ? (
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 text-sm text-slate-500 dark:text-slate-400">
-              Belum ada notifikasi baru.
+              {notifFilter === 'unread' ? 'Semua notifikasi telah dibaca.' : 'Belum ada notifikasi pada kategori ini.'}
             </div>
           ) : (
-            notifications.map((n) => (
-              <div key={n.id} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex items-start justify-between gap-4">
-                <div className="space-y-1">
+            filteredNotifs.map((n) => (
+              <div
+                key={n.id}
+                className={`border rounded-xl p-5 flex items-start justify-between gap-4 transition-colors ${
+                  !n.isRead
+                    ? 'bg-blue-50/45 dark:bg-blue-950/20 border-blue-200 dark:border-blue-900/60'
+                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!n.isRead) {
+                      if (onMarkNotificationRead) {
+                        await onMarkNotificationRead(n);
+                      } else {
+                        await markNotificationsRead(profile.uid, [n]);
+                        await onRefresh({ keepInDashboard: true });
+                      }
+                    }
+                    await onSelectNotification?.(n);
+                  }}
+                  className="text-left space-y-1 flex-1 min-w-0 cursor-pointer"
+                >
                   <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                    <Bell className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
+                    <Bell className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400 shrink-0" />
                     <span className="font-semibold text-slate-700 dark:text-slate-300 uppercase">{n.type}</span>
                     <span>·</span>
                     <span>
@@ -1320,18 +1407,23 @@ add_shortcode('shortlinku_ad', 'shortlinku_ad_shortcode');`}</pre>
                         preferredTimeFormat: profile.preferredTimeFormat || privateInfo?.preferredTimeFormat,
                       })}
                     </span>
+                    {!n.isRead && <span className="w-2 h-2 rounded-full bg-blue-600 dark:bg-blue-400 shrink-0" />}
                   </div>
                   <p className="text-sm font-bold text-slate-900 dark:text-white">{n.title}</p>
-                  <p className="text-xs text-slate-600 dark:text-slate-300">{n.message}</p>
-                </div>
-                {!n.isRead && n.userId === profile.uid && (
+                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">{n.message}</p>
+                </button>
+                {!n.isRead && (
                   <button
                     type="button"
                     onClick={async () => {
-                      await updateDoc(doc(db, 'notifications', n.id), { isRead: true });
-                      await onRefresh();
+                      if (onMarkNotificationRead) {
+                        await onMarkNotificationRead(n);
+                      } else {
+                        await markNotificationsRead(profile.uid, [n]);
+                        await onRefresh({ keepInDashboard: true });
+                      }
                     }}
-                    className="text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap cursor-pointer"
+                    className="text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap cursor-pointer shrink-0"
                   >
                     Tandai Dibaca
                   </button>

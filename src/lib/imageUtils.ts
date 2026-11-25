@@ -74,7 +74,7 @@ export async function compressImageFileToDataUrl(
 export function resolveKycImageSrc(
   primaryUrl?: string,
   fallbackData?: string,
-  opts?: { token?: string; adminToken?: string }
+  _opts?: { token?: string; adminToken?: string }
 ): string {
   const raw = String(primaryUrl || '').trim();
   const backup = String(fallbackData || '').trim();
@@ -84,14 +84,7 @@ export function resolveKycImageSrc(
   }
 
   if (raw.startsWith('/api/kyc/image/')) {
-    if (opts?.adminToken) {
-      return `${raw}?adminToken=${encodeURIComponent(opts.adminToken)}`;
-    }
-    if (opts?.token) {
-      return `${raw}?token=${encodeURIComponent(opts.token)}`;
-    }
-    // Avoid firing unauthenticated /api/kyc/image/ requests that return 403 while token resolves
-    return backup || '';
+    return backup || raw;
   }
 
   return raw || backup || '';

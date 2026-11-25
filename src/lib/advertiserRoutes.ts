@@ -6,6 +6,7 @@ export type AdvertiserTab =
   | 'webhooks'
   | 'billing'
   | 'activity_log'
+  | 'notifications'
   | 'premium'
   | 'support'
   | 'account_settings';
@@ -18,6 +19,7 @@ export const ADVERTISER_TAB_SUBPATHS: Record<AdvertiserTab, string> = {
   webhooks: 'webhooks',
   billing: 'saldo-invoice',
   activity_log: 'log-aktivitas',
+  notifications: 'notifikasi',
   premium: 'premium',
   support: 'support-center',
   account_settings: 'pengaturan-akun',
@@ -33,6 +35,8 @@ const SUBPATH_TO_ADVERTISER_TAB: Record<string, AdvertiserTab> = {
   'saldo-invoice': 'billing',
   'log-aktivitas': 'activity_log',
   'activity-log': 'activity_log',
+  notifikasi: 'notifications',
+  notifications: 'notifications',
   premium: 'premium',
   'support-center': 'support',
   'pengaturan-akun': 'account_settings',

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   LayoutDashboard,
   Link2,
@@ -93,12 +93,15 @@ import {
   fetchUserWebsites,
   fetchUserWithdrawals,
   getCountryCpmRates,
+  markAllNotificationsRead,
+  markNotificationsRead,
   reportUserViolation,
   syncPublisherClicksAndEarnings,
   toggleAdSenseStatus,
   updateDirectLinkDoc,
   updateShortLinkDoc,
   updateWebsiteDoc,
+  upsertClientNotification,
   writeAuditLog,
 } from '../lib/dbService';
 import { formatIdr, formatUsdClean, isSafeHttpUrl } from '../lib/defaults';
@@ -133,6 +136,7 @@ import { PublisherDashboardSkeleton } from './DashboardSkeleton';
 import { QuickHelpWidget } from './QuickHelpWidget';
 import { SEEDED_HELP_ARTICLES } from '../lib/helpCenterSeeds';
 import { VerificationBadge } from './VerificationBadge';
+import { NotificationPopover } from './NotificationPopover';
 import { MobileBottomNav } from './MobileBottomNav';
 import {
   getPublisherTabFullPath,
@@ -374,6 +378,9 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
   const [withdrawals, setWithdrawals] = useState<Withdrawal[]>([]);
   const [apiKeys, setApiKeys] = useState<ApiKey[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [notifPopoverOpen, setNotifPopoverOpen] = useState(false);
+  const emittedPubMilestonesRef = useRef<Set<string>>(new Set());
+  const readNotifMapRef = useRef<Record<string, boolean>>({});
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [cpmRates, setCpmRates] = useState<CountryCpmRate[]>([]);
 
@@ -461,6 +468,9 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
       setClicks(cl);
       setWithdrawals(wd);
       setApiKeys(ak);
+      for (const n of nf) {
+        if (n?.id && n.isRead) readNotifMapRef.current[n.id] = true;
+      }
       setNotifications(nf);
       setTickets(tk);
       setCpmRates(rates);
@@ -562,11 +572,145 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
       }
       return;
     }
+    if (evt.type === 'notification:created' && evt.data?.id) {
+      const incoming = evt.data as NotificationItem;
+      const roleCtx = incoming.roleContext;
+      if (!roleCtx || roleCtx === 'publisher' || roleCtx === 'both') {
+        setNotifications((prev) => {
+          const exists = prev.some((n) => n.id === incoming.id);
+          const mergedItem: NotificationItem = {
+            ...incoming,
+            isRead: Boolean(incoming.isRead || readNotifMapRef.current[incoming.id]),
+          };
+          if (exists) {
+            return prev.map((n) => (n.id === incoming.id ? { ...n, ...mergedItem } : n));
+          }
+          return [mergedItem, ...prev];
+        });
+      }
+      return;
+    }
+    if (evt.type === 'notification:read') {
+      const ids: string[] = Array.isArray(evt.data?.ids) ? evt.data.ids : [];
+      if (evt.data?.all) {
+        setNotifications((prev) =>
+          prev.map((n) => {
+            readNotifMapRef.current[n.id] = true;
+            return { ...n, isRead: true };
+          })
+        );
+      } else if (ids.length > 0) {
+        for (const id of ids) readNotifMapRef.current[id] = true;
+        const idSet = new Set(ids);
+        setNotifications((prev) =>
+          prev.map((n) => (idSet.has(n.id) ? { ...n, isRead: true } : n))
+        );
+      }
+      return;
+    }
     if (evt.type === 'ad:impression' || evt.type === 'ad:click' || evt.type === 'wallet:updated' || evt.type === 'fraud:alert') {
       void refreshAccount({ keepInDashboard: true });
       void loadAll();
     }
   });
+
+  // Real-time Firestore listener for Publisher Notifications (personal + global 'all')
+  useEffect(() => {
+    if (!firebaseUser?.uid) return;
+    const mergeIncomingFsNotifs = (fsItems: NotificationItem[]) => {
+      setNotifications((prev) => {
+        const map = new Map<string, NotificationItem>();
+        for (const p of prev) {
+          if (p?.id) map.set(p.id, p);
+        }
+        for (const f of fsItems) {
+          if (!f?.id) continue;
+          const existing = map.get(f.id);
+          const isRead = Boolean(f.isRead || existing?.isRead || readNotifMapRef.current[f.id]);
+          if (isRead) readNotifMapRef.current[f.id] = true;
+          map.set(f.id, {
+            ...(existing || {}),
+            ...f,
+            isRead,
+          });
+        }
+        return Array.from(map.values()).sort((a, b) =>
+          String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+        );
+      });
+    };
+
+    const unsubPersonal = onSnapshot(
+      query(collection(db, 'notifications'), where('userId', '==', firebaseUser.uid)),
+      (snap) => mergeIncomingFsNotifs(snap.docs.map((d) => d.data() as NotificationItem)),
+      () => {}
+    );
+    const unsubGlobal = onSnapshot(
+      query(collection(db, 'notifications'), where('userId', '==', 'all')),
+      (snap) => mergeIncomingFsNotifs(snap.docs.map((d) => d.data() as NotificationItem)),
+      () => {}
+    );
+    return () => {
+      unsubPersonal();
+      unsubGlobal();
+    };
+  }, [firebaseUser?.uid]);
+
+  // Deterministic Publisher Earnings & Traffic Milestone Notifications
+  useEffect(() => {
+    if (!firebaseUser?.uid || !profile || loadingData) return;
+    const totalEarn = Number(profile.totalEarnings || 0);
+    const earnTiers = [100, 50, 10, 5, 1];
+    const reachedEarn = earnTiers.find((t) => totalEarn >= t);
+    if (reachedEarn) {
+      const mId = `pub_earn_${reachedEarn}`;
+      if (!emittedPubMilestonesRef.current.has(mId) && !notifications.some((n) => n.id === mId)) {
+        emittedPubMilestonesRef.current.add(mId);
+        void upsertClientNotification({
+          id: mId,
+          userId: profile.uid,
+          type: 'system',
+          title: `Target Penghasilan $${reachedEarn} Tercapai`,
+          message: `Selamat! Total penghasilan Publisher Anda telah mencapai ${formatUsdClean(totalEarn)} (target $${reachedEarn}).`,
+          roleContext: 'publisher',
+          category: 'earnings',
+          targetTab: 'earnings',
+          emitRealtime: false,
+        }).then((item) => {
+          if (item) {
+            setNotifications((prev) => (prev.some((n) => n.id === item.id) ? prev : [item, ...prev]));
+          }
+        });
+      }
+    }
+
+    const totalValid =
+      clicks.filter((c) => c.isValid).length +
+      adUnits.reduce((s, u) => s + Number(u.clicks || 0), 0);
+    const clickTiers = [1000, 100, 10];
+    const reachedClicks = clickTiers.find((t) => totalValid >= t);
+    if (reachedClicks) {
+      const cId = `pub_clicks_${reachedClicks}`;
+      if (!emittedPubMilestonesRef.current.has(cId) && !notifications.some((n) => n.id === cId)) {
+        emittedPubMilestonesRef.current.add(cId);
+        void upsertClientNotification({
+          id: cId,
+          userId: profile.uid,
+          type: 'system',
+          title: `Pencapaian ${reachedClicks} Klik Valid Publisher`,
+          message: `Tautan & unit iklan Anda telah mengumpulkan ${totalValid.toLocaleString('id-ID')} klik valid.`,
+          roleContext: 'publisher',
+          category: 'traffic',
+          targetTab: 'analytics',
+          emitRealtime: false,
+        }).then((item) => {
+          if (item) {
+            setNotifications((prev) => (prev.some((n) => n.id === item.id) ? prev : [item, ...prev]));
+          }
+        });
+      }
+    }
+  }, [firebaseUser?.uid, profile, loadingData, clicks, adUnits, notifications]);
 
   useEffect(() => {
     setAvatarLoadError(false);
@@ -1078,7 +1222,73 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
     return matchesSearch && matchesStatus;
   });
 
-  const unreadNotifCount = notifications.filter((n) => !n.isRead).length;
+  const publisherVisibleNotifications = notifications.filter(
+    (n) => !n.roleContext || n.roleContext === 'publisher' || n.roleContext === 'both'
+  );
+  const unreadNotifCount = publisherVisibleNotifications.filter((n) => !n.isRead).length;
+
+  const handleMarkPublisherNotifRead = async (item: NotificationItem) => {
+    readNotifMapRef.current[item.id] = true;
+    setNotifications((prev) =>
+      prev.map((n) => (n.id === item.id ? { ...n, isRead: true } : n))
+    );
+    await markNotificationsRead(profile.uid, [item]);
+  };
+
+  const handleMarkAllPublisherNotifsRead = async () => {
+    const unread = publisherVisibleNotifications.filter((n) => !n.isRead);
+    if (unread.length === 0) return;
+    for (const n of unread) {
+      readNotifMapRef.current[n.id] = true;
+    }
+    const idSet = new Set(unread.map((n) => n.id));
+    setNotifications((prev) =>
+      prev.map((n) => (idSet.has(n.id) ? { ...n, isRead: true } : n))
+    );
+    await markAllNotificationsRead(profile.uid, unread);
+  };
+
+  const handleSelectPublisherNotification = (item: NotificationItem) => {
+    const allowedTabs: PubTab[] = [
+      'dashboard',
+      'my_links',
+      'my_websites',
+      'identity_verification',
+      'analytics',
+      'earnings',
+      'payment_history',
+      'withdrawals',
+      'referrals',
+      'notifications',
+      'settings',
+      'support',
+    ];
+    if (item.targetTab && allowedTabs.includes(item.targetTab as PubTab)) {
+      setTab(item.targetTab as PubTab);
+      return;
+    }
+    const hay = `${item.category || ''} ${item.title || ''} ${item.message || ''}`.toLowerCase();
+    if (hay.includes('kyc') || hay.includes('verifikasi identitas') || hay.includes('ktp')) {
+      setTab('identity_verification');
+    } else if (item.type === 'withdrawal' || hay.includes('penarikan') || hay.includes('payout')) {
+      setTab('withdrawals');
+    } else if (hay.includes('website') || hay.includes('domain')) {
+      setTab('my_websites');
+    } else if (hay.includes('penghasilan') || hay.includes('cpm') || hay.includes('earning')) {
+      setTab('earnings');
+    } else if (hay.includes('tiket') || hay.includes('support')) {
+      setTab('support');
+    } else {
+      setTab('notifications');
+    }
+  };
+
+  const handleOpenPublisherNotifSettings = () => {
+    setTab('settings');
+    window.setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('shortlinku:open-notif-settings'));
+    }, 80);
+  };
 
   return (
     <div className="sl-app-shell min-h-screen bg-[#F7F8FA] dark:bg-slate-950 dark:text-slate-100 flex transition-colors overflow-x-hidden">
@@ -1526,20 +1736,21 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
             >
               <HelpCircle className="w-4 h-4" />
             </button>
-            <button
-              type="button"
-              onClick={() => setTab('notifications')}
-              title="Notifikasi"
-              aria-label="Notifikasi"
-              className="relative p-2 rounded-full text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-            >
-              <Bell className="w-4 h-4" />
-              {unreadNotifCount > 0 && (
-                <span className="absolute top-1 right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-[#1967D2] text-white text-[9px] font-bold flex items-center justify-center leading-none">
-                  {unreadNotifCount > 9 ? '9+' : unreadNotifCount}
-                </span>
-              )}
-            </button>
+            <NotificationPopover
+              roleContext="publisher"
+              notifications={publisherVisibleNotifications}
+              unreadCount={unreadNotifCount}
+              dateTimePrefs={userDateTimePrefs}
+              open={notifPopoverOpen}
+              onOpenChange={setNotifPopoverOpen}
+              onMarkOneRead={handleMarkPublisherNotifRead}
+              onMarkAllRead={handleMarkAllPublisherNotifsRead}
+              onSelectNotification={handleSelectPublisherNotification}
+              onOpenSettings={handleOpenPublisherNotifSettings}
+              onViewAll={() => setTab('notifications')}
+              buttonClassName="relative p-2 rounded-full text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              iconClassName="w-4 h-4"
+            />
             <button
               type="button"
               onClick={loadAll}
@@ -3511,7 +3722,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
               clicks={clicks}
               withdrawals={withdrawals}
               apiKeys={apiKeys}
-              notifications={notifications}
+              notifications={publisherVisibleNotifications}
               tickets={tickets}
               onRefresh={async (opts) => {
                 await refreshAccount(opts);
@@ -3521,6 +3732,9 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                 setTickets((prev) => prev.map((tk) => (tk.id === updated.id ? { ...tk, ...updated } : tk)));
               }}
               onOpenIdentityVerification={() => setTab('identity_verification')}
+              onMarkNotificationRead={handleMarkPublisherNotifRead}
+              onMarkAllNotificationsRead={handleMarkAllPublisherNotifsRead}
+              onSelectNotification={handleSelectPublisherNotification}
               onNotify={onNotify}
               onLogoutAll={async () => {
                 if (firebaseUser) {

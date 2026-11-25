@@ -1603,22 +1603,43 @@ export function AdminExtraTabs({
         <form
           onSubmit={async (e) => {
             e.preventDefault();
-            if (!requireFirebaseAdmin()) return;
             try {
               const id = generateId('ntf');
-              await setDoc(doc(db, 'notifications', id), {
+              const targetUid = notifTarget.trim() || 'all';
+              const createdAt = new Date().toISOString();
+              const cleanTitle = notifTitle.trim();
+              const cleanMessage = notifMessage.trim();
+
+              if (isFirebaseAdmin) {
+                await setDoc(doc(db, 'notifications', id), {
+                  id,
+                  userId: targetUid,
+                  type: notifType,
+                  title: cleanTitle,
+                  message: cleanMessage,
+                  isRead: false,
+                  createdAt,
+                });
+                await writeAuditLog(adminUid, 'admin', 'NOTIFICATION_SENT', 'notification', id, `${notifType} -> ${targetUid}`);
+              }
+
+              const serverOk = await onRunServerAction?.('send_notification', {
                 id,
-                userId: notifTarget.trim() || 'all',
+                userId: targetUid,
                 type: notifType,
-                title: notifTitle.trim(),
-                message: notifMessage.trim(),
-                isRead: false,
-                createdAt: new Date().toISOString(),
+                title: cleanTitle,
+                message: cleanMessage,
+                createdAt,
               });
-              await writeAuditLog(adminUid, 'admin', 'NOTIFICATION_SENT', 'notification', id, `${notifType} -> ${notifTarget}`);
+
+              if (!isFirebaseAdmin && !serverOk) {
+                requireFirebaseAdmin();
+                return;
+              }
+
               setNotifTitle('');
               setNotifMessage('');
-              onNotify('success', 'Notifikasi berhasil dikirim.');
+              onNotify('success', 'Notifikasi berhasil dikirim secara real-time.');
             } catch (err: any) {
               onNotify('error', err?.message || 'Gagal mengirim notifikasi.');
             }

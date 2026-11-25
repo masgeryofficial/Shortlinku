@@ -58,6 +58,115 @@ const THEME_UPLOAD_DIR = path.resolve(__dirname, 'uploads', 'themes');
 fs.mkdirSync(THEME_UPLOAD_DIR, { recursive: true });
 const MAX_AVATAR_BYTES = 130 * 1024 * 1024; // Mendukung upload foto profil hingga 100 MB+ (batas aman 130 MB)
 const MAX_CREATIVE_BYTES = 80 * 1024 * 1024; // Mendukung upload kreatif video & gambar iklan hingga 80 MB
+const MAX_KYC_IMAGE_BYTES = 10 * 1024 * 1024;
+const KYC_RETENTION_DAYS = 365;
+const KYC_ENC_MAGIC = Buffer.from('SLKYC1', 'ascii');
+const KYC_FS_ALLOWED_FIELDS = new Set([
+  'id',
+  'userId',
+  'username',
+  'email',
+  'nik',
+  'fullName',
+  'birthDate',
+  'address',
+  'ktpImageUrl',
+  'selfieImageUrl',
+  'ktpImageData',
+  'selfieImageData',
+  'status',
+  'reviewedByType',
+  'reviewedById',
+  'reviewNote',
+  'systemScore',
+  'systemDetectedSummary',
+  'faceMatched',
+  'createdAt',
+  'updatedAt',
+]);
+
+function getKycEncryptionKey(): Buffer {
+  const configured = String(process.env.KYC_ENCRYPTION_KEY || '').trim();
+  if (configured) {
+    if (/^[0-9a-fA-F]{64}$/.test(configured)) {
+      return Buffer.from(configured, 'hex');
+    }
+    return crypto.createHash('sha256').update(configured).digest();
+  }
+  const baseSecret =
+    String(process.env.ADMIN_SESSION_SECRET || '').trim() ||
+    `${API_KEY}:shortlinku-admin-panel`;
+  return crypto.createHash('sha256').update(`${baseSecret}:kyc-pii-aes-256-gcm-v1`).digest();
+}
+
+function encryptKycBuffer(plainBuf: Buffer): Buffer {
+  const key = getKycEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(plainBuf), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([KYC_ENC_MAGIC, iv, tag, encrypted]);
+}
+
+function decryptKycBuffer(rawBuf: Buffer): { decrypted: Buffer; wasEncrypted: boolean } {
+  if (
+    rawBuf.length >= KYC_ENC_MAGIC.length + 12 + 16 &&
+    rawBuf.subarray(0, KYC_ENC_MAGIC.length).equals(KYC_ENC_MAGIC)
+  ) {
+    const key = getKycEncryptionKey();
+    const ivStart = KYC_ENC_MAGIC.length;
+    const tagStart = ivStart + 12;
+    const dataStart = tagStart + 16;
+    const iv = rawBuf.subarray(ivStart, tagStart);
+    const tag = rawBuf.subarray(tagStart, dataStart);
+    const ciphertext = rawBuf.subarray(dataStart);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    return { decrypted, wasEncrypted: true };
+  }
+  return { decrypted: rawBuf, wasEncrypted: false };
+}
+
+function writeFileAtomic(targetPath: string, data: Buffer) {
+  const tmpPath = `${targetPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, data, { mode: 0o600 });
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+function toFsIdentityVerificationDoc(rec: Record<string, any>): Record<string, any> {
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(rec || {})) {
+    if (v !== undefined && KYC_FS_ALLOWED_FIELDS.has(k)) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function computeKycRetentionExpiresAt(createdAt?: string): string {
+  const baseMs = createdAt ? Date.parse(createdAt) : NaN;
+  const startMs = Number.isFinite(baseMs) ? baseMs : Date.now();
+  return new Date(startMs + KYC_RETENTION_DAYS * 86400000).toISOString();
+}
+
+function enrichKycRecordWithRetention(rec: Record<string, any>): Record<string, any> {
+  return {
+    ...rec,
+    storageEncrypted: true,
+    retentionDays: KYC_RETENTION_DAYS,
+    retentionExpiresAt: rec.retentionExpiresAt || computeKycRetentionExpiresAt(rec.createdAt),
+  };
+}
 
 function getGeminiClient() {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -81,6 +190,8 @@ function parseBase64Image(input: string): { mimeType: string; data: string; ext:
 
 const DATA_STORE_DIR = path.resolve(__dirname, 'data');
 fs.mkdirSync(DATA_STORE_DIR, { recursive: true });
+const KYC_VAULT_DIR = path.join(DATA_STORE_DIR, 'kyc_vault');
+fs.mkdirSync(KYC_VAULT_DIR, { recursive: true });
 const PLATFORM_STORE_FILE = path.join(DATA_STORE_DIR, 'platform_store.json');
 
 interface AdminPanelProfile {
@@ -298,6 +409,8 @@ interface PlatformMirrorStore {
   publicAdvertisers?: Record<string, Record<string, any>>;
   advertiserWebhooks?: Record<string, Record<string, any>>;
   monetizedAdEvents?: any[];
+  notifications?: Record<string, Record<string, any>>;
+  userNotificationReads?: Record<string, Record<string, boolean>>;
   themeState?: ServerThemeState;
 }
 
@@ -395,6 +508,8 @@ const emptyStore = (): PlatformMirrorStore => ({
   publicAdvertisers: {},
   advertiserWebhooks: {},
   monetizedAdEvents: [],
+  notifications: {},
+  userNotificationReads: {},
   themeState: createDefaultThemeState(),
 });
 
@@ -435,6 +550,8 @@ function loadPlatformStore(): PlatformMirrorStore {
         publicAdvertisers: parsed?.publicAdvertisers || {},
         advertiserWebhooks: parsed?.advertiserWebhooks || {},
         monetizedAdEvents: Array.isArray(parsed?.monetizedAdEvents) ? parsed.monetizedAdEvents : [],
+        notifications: parsed?.notifications || {},
+        userNotificationReads: parsed?.userNotificationReads || {},
         themeState: createDefaultThemeState(parsed?.themeState),
       };
     }
@@ -510,11 +627,20 @@ function upsertCampaignItems(items: any[]) {
     if (!key) continue;
     const prev = platformStore.campaigns[key];
     if (!prev) {
-      platformStore.campaigns[key] = { ...item };
+      const nextItem = { ...item };
+      if (nextItem.maxBidCap === undefined || nextItem.maxBidCap === null) {
+        delete nextItem.maxBidCap;
+      }
+      platformStore.campaigns[key] = nextItem;
     } else {
-      platformStore.campaigns[key] = {
-        ...prev,
-        ...item,
+      const prevUpdated = String(prev.updatedAt || '');
+      const nextUpdated = String(item.updatedAt || '');
+      const itemIsNewer = !prevUpdated || nextUpdated >= prevUpdated;
+      const base = itemIsNewer ? prev : item;
+      const newer = itemIsNewer ? item : prev;
+      const merged: Record<string, any> = {
+        ...base,
+        ...newer,
         impressions: Math.max(Number(prev.impressions || 0), Number(item.impressions || 0)),
         validClicks: Math.max(Number(prev.validClicks || 0), Number(item.validClicks || 0)),
         conversions: Math.max(Number(prev.conversions || 0), Number(item.conversions || 0)),
@@ -522,12 +648,17 @@ function upsertCampaignItems(items: any[]) {
         status:
           prev.status === 'completed' || item.status === 'completed'
             ? 'completed'
-            : item.status || prev.status,
-        updatedAt:
-          String(prev.updatedAt || '') > String(item.updatedAt || '')
-            ? prev.updatedAt
-            : item.updatedAt || prev.updatedAt,
+            : newer.status || base.status,
+        updatedAt: itemIsNewer ? item.updatedAt || prev.updatedAt : prev.updatedAt,
       };
+      if (
+        itemIsNewer &&
+        item.pricingModel !== undefined &&
+        (item.maxBidCap === undefined || item.maxBidCap === null)
+      ) {
+        delete merged.maxBidCap;
+      }
+      platformStore.campaigns[key] = merged;
     }
   }
 }
@@ -559,6 +690,269 @@ function upsertTicketItems(items: any[]) {
       };
     }
   }
+}
+
+function mergeIdentityVerificationRecord(
+  prev: Record<string, any> | undefined,
+  next: Record<string, any>
+): Record<string, any> {
+  if (!prev) return { ...next };
+  const prevUpdated = String(prev.updatedAt || prev.createdAt || '');
+  const nextUpdated = String(next.updatedAt || next.createdAt || '');
+  const nextIsAdminOverride = next.reviewedByType === 'admin' && prev.reviewedByType !== 'admin';
+  const prevIsAdminOverride = prev.reviewedByType === 'admin' && next.reviewedByType !== 'admin';
+  const preferNextDecision = nextIsAdminOverride || (!prevIsAdminOverride && nextUpdated >= prevUpdated);
+
+  const primary = preferNextDecision ? next : prev;
+  const secondary = preferNextDecision ? prev : next;
+
+  return {
+    ...secondary,
+    ...primary,
+    id: prev.id || next.id,
+    userId: prev.userId || next.userId,
+    createdAt: prev.createdAt || next.createdAt,
+    ktpImageUrl: primary.ktpImageUrl || secondary.ktpImageUrl || '',
+    selfieImageUrl: primary.selfieImageUrl || secondary.selfieImageUrl || '',
+    ...(primary.ktpImageData || secondary.ktpImageData
+      ? { ktpImageData: primary.ktpImageData || secondary.ktpImageData }
+      : {}),
+    ...(primary.selfieImageData || secondary.selfieImageData
+      ? { selfieImageData: primary.selfieImageData || secondary.selfieImageData }
+      : {}),
+    ...(primary.reviewNote || secondary.reviewNote
+      ? { reviewNote: primary.reviewNote || secondary.reviewNote }
+      : {}),
+    ...(primary.systemDetectedSummary || secondary.systemDetectedSummary
+      ? { systemDetectedSummary: primary.systemDetectedSummary || secondary.systemDetectedSummary }
+      : {}),
+    updatedAt: nextUpdated >= prevUpdated ? next.updatedAt || prev.updatedAt : prev.updatedAt,
+  };
+}
+
+function upsertIdentityVerificationItems(items: any[]) {
+  if (!Array.isArray(items)) return;
+  platformStore.identityVerifications = platformStore.identityVerifications || {};
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const key = String(item.id || '').trim();
+    if (!key) continue;
+    platformStore.identityVerifications[key] = mergeIdentityVerificationRecord(
+      platformStore.identityVerifications[key],
+      item
+    );
+  }
+}
+
+function getKycFilePaths(filename: string) {
+  return {
+    vaultEnc: path.join(KYC_VAULT_DIR, `${filename}.enc`),
+    uploadEnc: path.join(KYC_UPLOAD_DIR, `${filename}.enc`),
+    vaultLegacy: path.join(KYC_VAULT_DIR, filename),
+    uploadLegacy: path.join(KYC_UPLOAD_DIR, filename),
+  };
+}
+
+function hasKycFileStored(rec: Record<string, any>, kind: 'ktp' | 'selfie'): boolean {
+  const inlineData = kind === 'ktp' ? rec?.ktpImageData : rec?.selfieImageData;
+  if (typeof inlineData === 'string' && inlineData.startsWith('data:image/')) return true;
+  const rawUrl = String(kind === 'ktp' ? rec?.ktpImageUrl || '' : rec?.selfieImageUrl || '').trim();
+  if (!rawUrl.startsWith('/api/kyc/image/')) return Boolean(rawUrl);
+  const filename = rawUrl.replace('/api/kyc/image/', '').split('?')[0];
+  if (!filename) return false;
+  const p = getKycFilePaths(filename);
+  return (
+    fs.existsSync(p.vaultEnc) ||
+    fs.existsSync(p.uploadEnc) ||
+    fs.existsSync(p.vaultLegacy) ||
+    fs.existsSync(p.uploadLegacy)
+  );
+}
+
+function ensureEncryptedKycDiskCache(rec: Record<string, any>) {
+  if (!rec) return;
+  const entries: Array<{ url?: string; data?: string }> = [
+    { url: rec.ktpImageUrl, data: rec.ktpImageData },
+    { url: rec.selfieImageUrl, data: rec.selfieImageData },
+  ];
+  for (const entry of entries) {
+    const urlStr = String(entry.url || '').trim();
+    const dataStr = String(entry.data || '').trim();
+    if (!urlStr.startsWith('/api/kyc/image/')) continue;
+    const filename = urlStr.replace('/api/kyc/image/', '').split('?')[0];
+    if (!/^kyc_[a-zA-Z0-9_-]+_[a-zA-Z0-9_-]+_(ktp|selfie)\.(jpg|png|webp)$/i.test(filename)) continue;
+    const paths = getKycFilePaths(filename);
+
+    // Sync encrypted copies between persistent data/kyc_vault and uploads/kyc
+    try {
+      if (fs.existsSync(paths.vaultEnc) && !fs.existsSync(paths.uploadEnc)) {
+        writeFileAtomic(paths.uploadEnc, fs.readFileSync(paths.vaultEnc));
+      } else if (fs.existsSync(paths.uploadEnc) && !fs.existsSync(paths.vaultEnc)) {
+        writeFileAtomic(paths.vaultEnc, fs.readFileSync(paths.uploadEnc));
+      }
+    } catch {
+      // ignore cross-directory sync error
+    }
+
+    if (fs.existsSync(paths.vaultEnc) && fs.existsSync(paths.uploadEnc)) continue;
+    if (!dataStr.startsWith('data:image/')) continue;
+    const parsed = parseBase64Image(dataStr);
+    if (!parsed) continue;
+    try {
+      const encBuf = encryptKycBuffer(Buffer.from(parsed.data, 'base64'));
+      if (!fs.existsSync(paths.vaultEnc)) writeFileAtomic(paths.vaultEnc, encBuf);
+      if (!fs.existsSync(paths.uploadEnc)) writeFileAtomic(paths.uploadEnc, encBuf);
+    } catch {
+      // ignore disk cache hydration error
+    }
+  }
+}
+
+// Sync any persisted KYC files between data/kyc_vault and uploads/kyc at startup
+(function syncKycVaultAtStartup() {
+  try {
+    for (const file of fs.readdirSync(KYC_VAULT_DIR)) {
+      if (!file.endsWith('.enc')) continue;
+      const src = path.join(KYC_VAULT_DIR, file);
+      const dst = path.join(KYC_UPLOAD_DIR, file);
+      if (!fs.existsSync(dst)) {
+        writeFileAtomic(dst, fs.readFileSync(src));
+      }
+    }
+    for (const file of fs.readdirSync(KYC_UPLOAD_DIR)) {
+      if (!file.endsWith('.enc')) continue;
+      const src = path.join(KYC_UPLOAD_DIR, file);
+      const dst = path.join(KYC_VAULT_DIR, file);
+      if (!fs.existsSync(dst)) {
+        writeFileAtomic(dst, fs.readFileSync(src));
+      }
+    }
+    for (const rec of Object.values(platformStore.identityVerifications || {})) {
+      if (rec) ensureEncryptedKycDiskCache(rec);
+    }
+  } catch {
+    // non-fatal startup vault sync
+  }
+})();
+
+const notifFsFetchCache = new Map<string, { items: Record<string, any>[]; expiresAt: number }>();
+let realtimeBroadcaster: ((target: 'all' | 'admin' | `user:${string}`, type: string, data: any) => void) | null = null;
+
+function upsertPlatformNotification(input: {
+  id: string;
+  userId: string;
+  type: 'announcement' | 'maintenance' | 'payment' | 'withdrawal' | 'campaign' | 'warning' | 'system';
+  title: string;
+  message: string;
+  isRead?: boolean;
+  createdAt?: string;
+  roleContext?: 'publisher' | 'advertiser' | 'both' | 'admin';
+  category?: string;
+  targetTab?: string;
+  relatedId?: string;
+  emitRealtime?: boolean;
+}) {
+  const id = String(input.id || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  const userId = String(input.userId || '').trim().slice(0, 128);
+  const title = String(input.title || '').trim().slice(0, 160);
+  const message = String(input.message || '').trim().slice(0, 2000);
+  if (!id || !userId || !title || !message) return null;
+
+  platformStore.notifications = platformStore.notifications || {};
+  const existing = platformStore.notifications[id];
+  const createdAt = existing?.createdAt || input.createdAt || new Date().toISOString();
+  const isRead =
+    userId !== 'all'
+      ? Boolean(existing?.isRead || input.isRead || platformStore.userNotificationReads?.[userId]?.[id])
+      : Boolean(input.isRead);
+
+  const record: Record<string, any> = {
+    ...(existing || {}),
+    id,
+    userId,
+    type: input.type,
+    title,
+    message,
+    isRead,
+    createdAt,
+    ...(input.roleContext ? { roleContext: input.roleContext } : {}),
+    ...(input.category ? { category: input.category } : {}),
+    ...(input.targetTab ? { targetTab: input.targetTab } : {}),
+    ...(input.relatedId ? { relatedId: input.relatedId } : {}),
+  };
+
+  const isBrandNew = !existing;
+  const contentChanged =
+    existing && (existing.title !== title || existing.message !== message || existing.type !== input.type);
+
+  platformStore.notifications[id] = record;
+
+  // Prune oldest notifications beyond 2500 total records safely while preserving recent ones
+  const allKeys = Object.keys(platformStore.notifications);
+  if (allKeys.length > 2500) {
+    const sorted = Object.values(platformStore.notifications).sort((a, b) =>
+      String(b?.createdAt || '').localeCompare(String(a?.createdAt || ''))
+    );
+    const keepMap: Record<string, Record<string, any>> = {};
+    for (const item of sorted.slice(0, 2200)) {
+      if (item?.id) keepMap[String(item.id)] = item;
+    }
+    platformStore.notifications = keepMap;
+  }
+
+  scheduleSaveStore();
+
+  if (input.emitRealtime !== false && (isBrandNew || contentChanged)) {
+    const target = userId === 'all' ? 'all' : (`user:${userId}` as `user:${string}`);
+    realtimeBroadcaster?.(target, 'notification:created', record);
+  }
+  return record;
+}
+
+async function getResolvedNotificationsForUser(uid: string, bearerToken?: string): Promise<Record<string, any>[]> {
+  const userReads = platformStore.userNotificationReads?.[uid] || {};
+  const merged = new Map<string, Record<string, any>>();
+
+  for (const item of Object.values(platformStore.notifications || {}) as Record<string, any>[]) {
+    if (!item?.id) continue;
+    if (item.userId !== uid && item.userId !== 'all') continue;
+    merged.set(String(item.id), { ...item });
+  }
+
+  const cached = notifFsFetchCache.get(uid);
+  let fsItems: Record<string, any>[] = [];
+  if (cached && Date.now() < cached.expiresAt) {
+    fsItems = cached.items;
+  } else if (bearerToken) {
+    const [personalDocs, globalDocs] = await Promise.all([
+      fsRunQuery('notifications', 'userId', 'EQUAL', uid, bearerToken, 100).catch(() => []),
+      fsRunQuery('notifications', 'userId', 'EQUAL', 'all', bearerToken, 50).catch(() => []),
+    ]);
+    fsItems = [...personalDocs, ...globalDocs];
+    notifFsFetchCache.set(uid, { items: fsItems, expiresAt: Date.now() + 12_000 });
+  }
+
+  for (const fsDoc of fsItems) {
+    if (!fsDoc?.id) continue;
+    if (fsDoc.userId !== uid && fsDoc.userId !== 'all') continue;
+    const id = String(fsDoc.id);
+    const prev = merged.get(id);
+    merged.set(id, {
+      ...(prev || {}),
+      ...fsDoc,
+      ...(prev?.roleContext ? { roleContext: prev.roleContext } : {}),
+      ...(prev?.category ? { category: prev.category } : {}),
+      ...(prev?.targetTab ? { targetTab: prev.targetTab } : {}),
+      ...(prev?.relatedId ? { relatedId: prev.relatedId } : {}),
+      isRead: Boolean((fsDoc.userId === uid && (fsDoc.isRead || prev?.isRead)) || userReads[id]),
+    });
+  }
+
+  const resolved: Record<string, any>[] = Array.from(merged.values()).map((item) => ({
+    ...item,
+    isRead: Boolean((item.userId === uid && item.isRead) || userReads[String(item.id)]),
+  }));
+  return resolved.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
 }
 
 async function verifyFirebaseTokenDetails(
@@ -1655,6 +2049,39 @@ function finalizePermanentAccountDeletion(uid: string, emailHint?: string, reaso
     if (item?.userId === uid) delete platformStore.tickets[id];
   }
 
+  let purgedKycCount = 0;
+  for (const [id, item] of Object.entries(platformStore.identityVerifications || {})) {
+    if (item?.userId === uid) {
+      delete platformStore.identityVerifications![id];
+      purgedKycCount += 1;
+    }
+  }
+  for (const dir of [KYC_UPLOAD_DIR, KYC_VAULT_DIR]) {
+    try {
+      const kycFiles = fs.readdirSync(dir);
+      for (const f of kycFiles) {
+        if (f.startsWith(`kyc_${uid}_`)) {
+          fs.unlinkSync(path.join(dir, f));
+        }
+      }
+    } catch {
+      // ignore missing kyc files
+    }
+  }
+  if (purgedKycCount > 0) {
+    const kycAudId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    platformStore.auditLogs[kycAudId] = {
+      id: kycAudId,
+      actorId: 'account_lifecycle_system',
+      actorRole: 'system',
+      action: 'KYC_DATA_PURGED_ON_ACCOUNT_DELETION',
+      targetType: 'identity_verification',
+      targetId: uid,
+      details: `Removed ${purgedKycCount} KYC record(s) and encrypted document files upon permanent account deletion.`,
+      createdAt: nowIso,
+    };
+  }
+
   try {
     const avatarFiles = fs.readdirSync(AVATAR_UPLOAD_DIR);
     for (const f of avatarFiles) {
@@ -1770,7 +2197,6 @@ const RESERVED_PREFIXES = new Set([
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
-  let realtimeBroadcaster: ((target: 'all' | 'admin' | `user:${string}`, type: string, data: any) => void) | null = null;
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
   app.use(['/api/ad-unit', '/api/sdk'], express.text({ type: 'text/plain', limit: '256kb' }));
@@ -5831,8 +6257,7 @@ async function startServer() {
     if (Array.isArray(clicks)) upsertStoreItems(platformStore.clicks, clicks.filter((x) => x?.ownerId === uid));
     if (Array.isArray(tickets)) upsertTicketItems(tickets.filter((x) => x?.userId === uid));
     if (Array.isArray(identityVerifications)) {
-      platformStore.identityVerifications = platformStore.identityVerifications || {};
-      upsertStoreItems(platformStore.identityVerifications, identityVerifications.filter((x) => x?.userId === uid));
+      upsertIdentityVerificationItems(identityVerifications.filter((x) => x?.userId === uid));
     }
 
     scheduleSaveStore();
@@ -5953,79 +6378,369 @@ async function startServer() {
     return res.json({ ok: true, item: created });
   });
 
-  // 0b1. Identity Verification (KYC) — KTP OCR, Face Verification, Private Image Access, System & Admin Review
+  // 0b0a. Persistent Per-User Notifications & Cross-Device Read State (handles both UID & global 'all' broadcasts)
+  app.get('/api/notifications', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const items = await getResolvedNotificationsForUser(tokenUser.uid, idToken);
+    const unreadCount = items.filter((item) => !item.isRead).length;
+    return res.json({ ok: true, items, unreadCount });
+  });
+
+  app.post('/api/notifications', express.json({ limit: '64kb' }), async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+
+    const uid = tokenUser.uid;
+    const body = req.body || {};
+    const allowedTypes = ['announcement', 'maintenance', 'payment', 'withdrawal', 'campaign', 'warning', 'system'] as const;
+    const type = allowedTypes.includes(body.type) ? body.type : 'system';
+    const title = String(body.title || '').trim().slice(0, 160);
+    const message = String(body.message || '').trim().slice(0, 2000);
+    if (!title || !message) {
+      return res.status(400).json({ error: 'Judul dan pesan notifikasi wajib diisi.' });
+    }
+
+    const id =
+      String(body.id || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128) ||
+      `ntf_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+
+    const created = upsertPlatformNotification({
+      id,
+      userId: uid,
+      type,
+      title,
+      message,
+      createdAt: typeof body.createdAt === 'string' && body.createdAt ? body.createdAt : new Date().toISOString(),
+      roleContext: body.roleContext,
+      category: typeof body.category === 'string' ? body.category.slice(0, 64) : undefined,
+      targetTab: typeof body.targetTab === 'string' ? body.targetTab.slice(0, 64) : undefined,
+      relatedId: typeof body.relatedId === 'string' ? body.relatedId.slice(0, 128) : undefined,
+      emitRealtime: body.emitRealtime !== false,
+    });
+
+    if (created && (type === 'warning' || type === 'system') && idToken) {
+      await fsCreateDoc(
+        'notifications',
+        created.id,
+        {
+          id: created.id,
+          userId: uid,
+          type: created.type,
+          title: created.title,
+          message: created.message,
+          isRead: Boolean(created.isRead),
+          createdAt: created.createdAt,
+        },
+        idToken
+      ).catch(() => false);
+    }
+
+    notifFsFetchCache.delete(uid);
+    return res.json({ ok: true, item: created });
+  });
+
+  app.post('/api/notifications/read', express.json({ limit: '128kb' }), async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const uid = tokenUser.uid;
+    const rawIds: string[] = Array.isArray(req.body?.ids)
+      ? req.body.ids.map((x: any) => String(x || '').trim()).filter(Boolean)
+      : req.body?.id
+      ? [String(req.body.id).trim()]
+      : [];
+
+    if (rawIds.length === 0) {
+      return res.json({ ok: true, markedCount: 0 });
+    }
+
+    platformStore.userNotificationReads = platformStore.userNotificationReads || {};
+    platformStore.userNotificationReads[uid] = platformStore.userNotificationReads[uid] || {};
+    platformStore.notifications = platformStore.notifications || {};
+
+    const personalIdsToFsSync: string[] = [];
+    for (const id of rawIds.slice(0, 300)) {
+      platformStore.userNotificationReads[uid][id] = true;
+      const existing = platformStore.notifications[id];
+      if (existing && existing.userId === uid) {
+        existing.isRead = true;
+        personalIdsToFsSync.push(id);
+      } else if (!existing) {
+        personalIdsToFsSync.push(id);
+      }
+    }
+
+    scheduleSaveStore();
+    notifFsFetchCache.delete(uid);
+
+    if (idToken && personalIdsToFsSync.length > 0) {
+      await Promise.allSettled(
+        personalIdsToFsSync.slice(0, 25).map((id) =>
+          fsUpdateDoc('notifications', id, { isRead: true }, idToken).catch(() => false)
+        )
+      );
+    }
+
+    realtimeBroadcaster?.(`user:${uid}`, 'notification:read', { ids: rawIds });
+    return res.json({ ok: true, markedCount: rawIds.length });
+  });
+
+  app.post('/api/notifications/read-all', express.json({ limit: '128kb' }), async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const uid = tokenUser.uid;
+    const clientIds: string[] = Array.isArray(req.body?.ids)
+      ? req.body.ids.map((x: any) => String(x || '').trim()).filter(Boolean)
+      : [];
+
+    const allItems = await getResolvedNotificationsForUser(uid, idToken);
+    platformStore.userNotificationReads = platformStore.userNotificationReads || {};
+    platformStore.userNotificationReads[uid] = platformStore.userNotificationReads[uid] || {};
+    platformStore.notifications = platformStore.notifications || {};
+
+    const markedSet = new Set<string>(clientIds);
+    const personalUnreadIds: string[] = [];
+    for (const item of allItems) {
+      const nid = String(item.id);
+      markedSet.add(nid);
+      if (item.userId === uid && !item.isRead) {
+        personalUnreadIds.push(nid);
+      }
+    }
+
+    for (const nid of markedSet) {
+      platformStore.userNotificationReads[uid][nid] = true;
+      if (platformStore.notifications[nid]?.userId === uid) {
+        platformStore.notifications[nid].isRead = true;
+      }
+    }
+
+    saveStoreNow();
+    notifFsFetchCache.delete(uid);
+
+    if (idToken && personalUnreadIds.length > 0) {
+      await Promise.allSettled(
+        personalUnreadIds.slice(0, 30).map((nid) =>
+          fsUpdateDoc('notifications', nid, { isRead: true }, idToken).catch(() => false)
+        )
+      );
+    }
+
+    realtimeBroadcaster?.(`user:${uid}`, 'notification:read', { ids: Array.from(markedSet), all: true });
+    return res.json({ ok: true, markedCount: markedSet.size });
+  });
+
+  // 0b1. Identity Verification (KYC) — KTP OCR, Face Verification, Encrypted Private Image Access, System & Admin Review
   app.get('/api/kyc/image/:filename', async (req: Request, res: Response) => {
     const filename = String(req.params.filename || '');
-    const match = filename.match(/^kyc_([a-zA-Z0-9_-]+)_([a-zA-Z0-9_-]+)_(ktp|selfie)\.(jpg|png|webp)$/i);
+    const match =
+      filename.match(/^kyc_([a-zA-Z0-9_-]+?)_(kyc_[a-zA-Z0-9]+_[a-zA-Z0-9]+)_(ktp|selfie)\.(jpg|png|webp)$/i) ||
+      filename.match(/^kyc_([a-zA-Z0-9-]+)_([a-zA-Z0-9_-]+)_(ktp|selfie)\.(jpg|png|webp)$/i);
     if (!match) {
       return res.status(400).json({ error: 'Nama file verifikasi identitas tidak valid.' });
     }
-    const ownerUid = match[1];
+    const kycIdFromName = match[2];
+    const kind = match[3].toLowerCase() as 'ktp' | 'selfie';
+    const storedRec =
+      platformStore.identityVerifications?.[kycIdFromName] ||
+      Object.values(platformStore.identityVerifications || {}).find(
+        (item) =>
+          item?.ktpImageUrl?.endsWith(`/${filename}`) ||
+          item?.selfieImageUrl?.endsWith(`/${filename}`)
+      );
+    const ownerUid = String(storedRec?.userId || match[1]);
 
     const authHeader = String(req.headers['authorization'] || '');
-    const headerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const queryToken = String(req.query.token || '').trim();
-    const idToken = headerToken || queryToken;
-    const adminToken = String(req.headers['x-admin-token'] || req.query.adminToken || '').trim();
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const adminToken = String(req.headers['x-admin-token'] || '').trim();
+
+    if (!idToken && !adminToken) {
+      return res.status(401).json({ error: 'Autentikasi diperlukan untuk mengakses dokumen identitas pribadi.' });
+    }
 
     let authorized = false;
-    if (adminToken && verifyAdminToken(adminToken)) {
+    let actorUid = 'anonymous';
+    let actorRole = 'unknown';
+
+    const parsedAdmin = adminToken ? verifyAdminToken(adminToken) : null;
+    if (parsedAdmin) {
       authorized = true;
+      actorUid = parsedAdmin.u || 'admin';
+      actorRole = parsedAdmin.role || 'admin';
     } else if (idToken) {
       const tokenUser = await verifyFirebaseTokenDetails(idToken);
       if (tokenUser) {
+        actorUid = tokenUser.uid;
         if (tokenUser.uid === ownerUid) {
           authorized = true;
-        } else if (tokenUser.email === SUPER_ADMIN_EMAIL) {
+          actorRole = platformStore.users[tokenUser.uid]?.role || 'publisher';
+        } else if (tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() && tokenUser.emailVerified) {
           authorized = true;
+          actorRole = 'super_admin';
         } else {
           const storeUser = platformStore.users[tokenUser.uid];
           if (storeUser?.role === 'admin' || storeUser?.role === 'super_admin') {
             authorized = true;
+            actorRole = storeUser.role;
           } else {
             const adminDoc = await fsGetDoc('admins', tokenUser.uid, idToken);
-            if (adminDoc?.role === 'admin' || adminDoc?.role === 'super_admin') authorized = true;
+            if (adminDoc?.role === 'admin' || adminDoc?.role === 'super_admin') {
+              authorized = true;
+              actorRole = adminDoc.role;
+            }
           }
         }
       }
     }
 
+    const ip = getClientIp(req);
+    const ipMasked = ip.includes('.') ? ip.split('.').slice(0, 3).join('.') + '.xxx' : ip.slice(0, 12) + '***';
+
     if (!authorized) {
+      const denyAudId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      platformStore.auditLogs[denyAudId] = {
+        id: denyAudId,
+        actorId: actorUid,
+        actorRole,
+        action: 'KYC_DOCUMENT_ACCESS_DENIED',
+        targetType: 'identity_verification',
+        targetId: kycIdFromName,
+        details: `owner=${ownerUid} kind=${kind} ip=${ipMasked}`,
+        createdAt: new Date().toISOString(),
+      };
+      scheduleSaveStore();
       return res.status(403).json({ error: 'Akses ditolak untuk dokumen identitas pribadi.' });
     }
 
-    const kycIdFromName = match[2];
-    const kind = match[3].toLowerCase() as 'ktp' | 'selfie';
-    const filePath = path.join(KYC_UPLOAD_DIR, filename);
+    const {
+      vaultEnc: vaultEncPath,
+      uploadEnc: uploadEncPath,
+      vaultLegacy: vaultLegacyPath,
+      uploadLegacy: uploadLegacyPath,
+    } = getKycFilePaths(filename);
     const ext = path.extname(filename).slice(1).toLowerCase();
-    if (!fs.existsSync(filePath)) {
-      const rec =
-        platformStore.identityVerifications?.[kycIdFromName] ||
-        Object.values(platformStore.identityVerifications || {}).find(
-          (item) =>
-            item?.ktpImageUrl?.endsWith(`/${filename}`) ||
-            item?.selfieImageUrl?.endsWith(`/${filename}`)
-        );
-      const inlineData = kind === 'ktp' ? rec?.ktpImageData : rec?.selfieImageData;
-      if (typeof inlineData === 'string' && inlineData.startsWith('data:image/')) {
-        const parsedInline = parseBase64Image(inlineData);
-        if (parsedInline) {
-          const buf = Buffer.from(parsedInline.data, 'base64');
-          try {
-            fs.writeFileSync(filePath, buf);
-          } catch {
-            // ignore restore failure
+    const defaultMime = AVATAR_MIME_MAP[ext] || 'image/jpeg';
+
+    const logKycAccess = (source: string) => {
+      const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      platformStore.auditLogs[audId] = {
+        id: audId,
+        actorId: actorUid,
+        actorRole,
+        action: 'KYC_DOCUMENT_ACCESSED',
+        targetType: 'identity_verification',
+        targetId: kycIdFromName,
+        details: `owner=${ownerUid} kind=${kind} source=${source} ip=${ipMasked}`,
+        createdAt: new Date().toISOString(),
+      };
+      scheduleSaveStore();
+    };
+
+    const sendPrivateImage = (buf: Buffer, mimeType: string, source: string) => {
+      logKycAccess(source);
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      return res.send(buf);
+    };
+
+    for (const [label, encPath, mirrorPath] of [
+      ['encrypted_vault', vaultEncPath, uploadEncPath],
+      ['encrypted_disk', uploadEncPath, vaultEncPath],
+    ] as const) {
+      if (fs.existsSync(encPath)) {
+        try {
+          const rawEnc = fs.readFileSync(encPath);
+          const { decrypted } = decryptKycBuffer(rawEnc);
+          if (!fs.existsSync(mirrorPath)) {
+            try {
+              writeFileAtomic(mirrorPath, rawEnc);
+            } catch {
+              // ignore mirror sync failure
+            }
           }
-          res.setHeader('Content-Type', parsedInline.mimeType);
-          res.setHeader('Cache-Control', 'private, no-store');
-          return res.send(buf);
+          return sendPrivateImage(decrypted, defaultMime, label);
+        } catch {
+          // fallback below if encrypted file corrupted
         }
       }
-      return res.status(404).json({ error: 'Dokumen foto verifikasi tidak ditemukan.' });
     }
-    res.setHeader('Content-Type', AVATAR_MIME_MAP[ext] || 'image/jpeg');
-    res.setHeader('Cache-Control', 'private, no-store');
-    return res.sendFile(filePath);
+
+    for (const legacyFilePath of [vaultLegacyPath, uploadLegacyPath]) {
+      if (fs.existsSync(legacyFilePath)) {
+        try {
+          const rawLegacy = fs.readFileSync(legacyFilePath);
+          const { decrypted, wasEncrypted } = decryptKycBuffer(rawLegacy);
+          if (!wasEncrypted) {
+            try {
+              const encPayload = encryptKycBuffer(decrypted);
+              writeFileAtomic(vaultEncPath, encPayload);
+              writeFileAtomic(uploadEncPath, encPayload);
+              const verifyEnc = decryptKycBuffer(fs.readFileSync(vaultEncPath)).decrypted;
+              if (verifyEnc.equals(decrypted)) {
+                fs.unlinkSync(legacyFilePath);
+              }
+            } catch {
+              // keep legacy file if upgrade fails
+            }
+          }
+          return sendPrivateImage(decrypted, defaultMime, 'legacy_disk_upgraded');
+        } catch {
+          // fallback below
+        }
+      }
+    }
+
+    let rec =
+      platformStore.identityVerifications?.[kycIdFromName] ||
+      Object.values(platformStore.identityVerifications || {}).find(
+        (item) =>
+          item?.ktpImageUrl?.endsWith(`/${filename}`) ||
+          item?.selfieImageUrl?.endsWith(`/${filename}`)
+      );
+
+    if ((!rec || (!rec.ktpImageData && !rec.selfieImageData)) && idToken) {
+      const fsDoc = await fsGetDoc('identity_verifications', kycIdFromName, idToken).catch(() => null);
+      if (fsDoc && (fsDoc.userId === ownerUid || authorized)) {
+        upsertIdentityVerificationItems([fsDoc]);
+        scheduleSaveStore();
+        rec = platformStore.identityVerifications?.[kycIdFromName] || fsDoc;
+      }
+    }
+
+    const inlineData = kind === 'ktp' ? rec?.ktpImageData : rec?.selfieImageData;
+    if (typeof inlineData === 'string' && inlineData.startsWith('data:image/')) {
+      const parsedInline = parseBase64Image(inlineData);
+      if (parsedInline) {
+        const buf = Buffer.from(parsedInline.data, 'base64');
+        try {
+          const encPayload = encryptKycBuffer(buf);
+          writeFileAtomic(vaultEncPath, encPayload);
+          writeFileAtomic(uploadEncPath, encPayload);
+        } catch {
+          // ignore cache hydration failure
+        }
+        return sendPrivateImage(buf, parsedInline.mimeType, 'firestore_snapshot_encrypted');
+      }
+    }
+
+    return res.status(404).json({ error: 'Dokumen foto verifikasi tidak ditemukan.' });
   });
 
   app.get('/api/kyc/my-requests', async (req: Request, res: Response) => {
@@ -6034,10 +6749,53 @@ async function startServer() {
     const tokenUser = await verifyFirebaseTokenDetails(idToken);
     if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
 
-    const items = Object.values(platformStore.identityVerifications || {})
+    const fsDocs = await fsRunQuery('identity_verifications', 'userId', 'EQUAL', tokenUser.uid, idToken, 50).catch(
+      () => []
+    );
+    if (fsDocs.length > 0) {
+      upsertIdentityVerificationItems(fsDocs.filter((d) => d?.userId === tokenUser.uid));
+      scheduleSaveStore();
+    }
+
+    const rawKycItems = Object.values(platformStore.identityVerifications || {}) as Record<string, any>[];
+    const items: Record<string, any>[] = rawKycItems
       .filter((x) => x?.userId === tokenUser.uid)
-      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
-    return res.json({ items });
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+      .map((item): Record<string, any> => {
+        ensureEncryptedKycDiskCache(item);
+        return {
+          ...enrichKycRecordWithRetention(item),
+          hasKtpFile: hasKycFileStored(item, 'ktp'),
+          hasSelfieFile: hasKycFileStored(item, 'selfie'),
+        };
+      });
+
+    if (items.length > 0) {
+      const latest = items[0];
+      const existingUser = platformStore.users[tokenUser.uid];
+      if (existingUser && !existingUser.identityVerificationId && latest.id) {
+        platformStore.users[tokenUser.uid] = {
+          ...existingUser,
+          identityVerified: latest.status === 'approved',
+          identityVerificationStatus: latest.status,
+          identityVerifiedAt: latest.status === 'approved' ? latest.updatedAt || latest.createdAt : '',
+          identityVerificationId: latest.id,
+          identityReviewedByType: latest.reviewedByType || 'system',
+          identityRejectionReason: latest.status === 'rejected' ? String(latest.reviewNote || '') : '',
+        };
+        scheduleSaveStore();
+      }
+    }
+
+    return res.json({
+      items,
+      retentionPolicy: {
+        encryptedAtRest: true,
+        algorithm: 'AES-256-GCM',
+        retentionDays: KYC_RETENTION_DAYS,
+        deletedOnAccountRemoval: true,
+      },
+    });
   });
 
   app.post('/api/kyc/detect-ktp', express.json({ limit: '15mb' }), async (req: Request, res: Response) => {
@@ -6106,15 +6864,35 @@ async function startServer() {
     const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     const tokenUser = await verifyFirebaseTokenDetails(idToken);
     if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    if (!tokenUser.emailVerified) {
+
+    const uid = tokenUser.uid;
+    let existingUser = platformStore.users[uid];
+    if (!existingUser) {
+      const fsUser = await fsGetDoc('users', uid, idToken).catch(() => null);
+      if (fsUser) {
+        platformStore.users[uid] = fsUser;
+        existingUser = fsUser;
+      }
+    }
+    const isEmailVerified = Boolean(
+      tokenUser.emailVerified ||
+        existingUser?.smtpEmailVerified === true ||
+        tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()
+    );
+    if (!isEmailVerified) {
       return res.status(403).json({ error: 'Email harus diverifikasi terlebih dahulu sebelum mengajukan verifikasi identitas.' });
     }
 
-    const uid = tokenUser.uid;
     const ktpParsed = parseBase64Image(String(req.body?.ktpImageBase64 || ''));
     const selfieParsed = parseBase64Image(String(req.body?.selfieImageBase64 || ''));
     if (!ktpParsed || !selfieParsed) {
       return res.status(400).json({ error: 'Foto KTP dan Foto Selfie Scan Wajah wajib diambil.' });
+    }
+
+    const ktpPlainBuf = Buffer.from(ktpParsed.data, 'base64');
+    const selfiePlainBuf = Buffer.from(selfieParsed.data, 'base64');
+    if (ktpPlainBuf.length > MAX_KYC_IMAGE_BYTES || selfiePlainBuf.length > MAX_KYC_IMAGE_BYTES) {
+      return res.status(400).json({ error: 'Ukuran gambar KTP atau selfie melebihi batas maksimum 10 MB.' });
     }
 
     const submittedNik = String(req.body?.nik || '').replace(/\D/g, '').slice(0, 16);
@@ -6130,16 +6908,7 @@ async function startServer() {
       return res.status(400).json({ error: 'NIK, Nama Lengkap, Tanggal Lahir, dan Alamat Lengkap wajib terisi lengkap.' });
     }
 
-    const kycId = `kyc_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
-    const ktpFilename = `kyc_${uid}_${kycId}_ktp.${ktpParsed.ext}`;
-    const selfieFilename = `kyc_${uid}_${kycId}_selfie.${selfieParsed.ext}`;
-
-    fs.writeFileSync(path.join(KYC_UPLOAD_DIR, ktpFilename), Buffer.from(ktpParsed.data, 'base64'));
-    fs.writeFileSync(path.join(KYC_UPLOAD_DIR, selfieFilename), Buffer.from(selfieParsed.data, 'base64'));
-
-    const ktpImageUrl = `/api/kyc/image/${ktpFilename}`;
-    const selfieImageUrl = `/api/kyc/image/${selfieFilename}`;
-
+    let aiUnavailableFallback = false;
     let aiEval: {
       isValidKtp: boolean;
       isLiveHumanFace: boolean;
@@ -6148,9 +6917,17 @@ async function startServer() {
       dataConsistent: boolean;
       systemSummary: string;
       decisionReason: string;
+    } = {
+      isValidKtp: true,
+      isLiveHumanFace: scanDetectedFace,
+      faceMatched: false,
+      matchScore: 0,
+      dataConsistent: true,
+      systemSummary: '',
+      decisionReason: '',
     };
 
-    try {
+    const runAiKycEval = async () => {
       const ai = getGeminiClient();
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
@@ -6196,7 +6973,22 @@ Tugas evaluasi:
           },
         },
       });
-      const parsedEval = JSON.parse(response.text || '{}');
+      return JSON.parse(response.text || '{}');
+    };
+
+    try {
+      let parsedEval: any;
+      try {
+        parsedEval = await runAiKycEval();
+      } catch (firstErr: any) {
+        const msg = String(firstErr?.message || '');
+        if (/503|UNAVAILABLE|429|RESOURCE_EXHAUSTED|high demand/i.test(msg)) {
+          await new Promise((r) => setTimeout(r, 1200));
+          parsedEval = await runAiKycEval();
+        } else {
+          throw firstErr;
+        }
+      }
       aiEval = {
         isValidKtp: Boolean(parsedEval.isValidKtp),
         isLiveHumanFace: Boolean(parsedEval.isLiveHumanFace),
@@ -6207,16 +6999,60 @@ Tugas evaluasi:
         decisionReason: String(parsedEval.decisionReason || '').trim().slice(0, 580),
       };
     } catch (err: any) {
-      return res.status(502).json({
-        error: err?.message || 'Gagal menjalankan verifikasi wajah & KTP melalui sistem AI.',
-      });
+      const errMsg = String(err?.message || '');
+      if (/503|UNAVAILABLE|429|RESOURCE_EXHAUSTED|high demand/i.test(errMsg)) {
+        aiUnavailableFallback = true;
+        aiEval = {
+          isValidKtp: true,
+          isLiveHumanFace: scanDetectedFace,
+          faceMatched: false,
+          matchScore: 0,
+          dataConsistent: true,
+          systemSummary: 'Layanan verifikasi AI otomatis sedang sibuk; pengajuan dialihkan ke antrean tinjauan manual Admin.',
+          decisionReason: 'Dokumen e-KTP & hasil scan wajah diterima aman dan menunggu verifikasi manual Admin.',
+        };
+      } else {
+        return res.status(502).json({
+          error: errMsg || 'Gagal menjalankan verifikasi wajah & KTP melalui sistem AI.',
+        });
+      }
     }
+
+    const kycId = `kyc_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    const ktpFilename = `kyc_${uid}_${kycId}_ktp.${ktpParsed.ext}`;
+    const selfieFilename = `kyc_${uid}_${kycId}_selfie.${selfieParsed.ext}`;
+    const ktpPaths = getKycFilePaths(ktpFilename);
+    const selfiePaths = getKycFilePaths(selfieFilename);
+
+    try {
+      const encKtp = encryptKycBuffer(ktpPlainBuf);
+      const encSelfie = encryptKycBuffer(selfiePlainBuf);
+      writeFileAtomic(ktpPaths.vaultEnc, encKtp);
+      writeFileAtomic(ktpPaths.uploadEnc, encKtp);
+      writeFileAtomic(selfiePaths.vaultEnc, encSelfie);
+      writeFileAtomic(selfiePaths.uploadEnc, encSelfie);
+    } catch {
+      try {
+        for (const p of [ktpPaths.vaultEnc, ktpPaths.uploadEnc, selfiePaths.vaultEnc, selfiePaths.uploadEnc]) {
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        }
+      } catch {
+        // ignore rollback cleanup errors
+      }
+      return res.status(500).json({ error: 'Gagal mengenkripsi dan menyimpan foto verifikasi secara aman.' });
+    }
+
+    const ktpImageUrl = `/api/kyc/image/${ktpFilename}`;
+    const selfieImageUrl = `/api/kyc/image/${selfieFilename}`;
 
     const autoKycEnabled = platformStore.settings?.autoKycApprovalEnabled !== false;
     let status: 'pending' | 'approved' | 'rejected' = 'pending';
     let reviewNote = aiEval.decisionReason || 'Menunggu peninjauan Admin.';
 
-    if (!aiEval.isValidKtp) {
+    if (aiUnavailableFallback) {
+      status = 'pending';
+      reviewNote = aiEval.decisionReason;
+    } else if (!aiEval.isValidKtp) {
       status = 'rejected';
       reviewNote = aiEval.decisionReason || 'Foto KTP tidak valid atau data identitas tidak terbaca dengan jelas.';
     } else if (!aiEval.isLiveHumanFace || !scanDetectedFace) {
@@ -6239,21 +7075,32 @@ Tugas evaluasi:
     }
 
     const nowIso = new Date().toISOString();
-    const existingUser = platformStore.users[uid] || {};
-    const username = String(existingUser.username || tokenUser.email?.split('@')[0] || 'publisher').slice(0, 64);
+    const userObj = existingUser || {};
+    const username = String(userObj.username || tokenUser.email?.split('@')[0] || 'publisher').slice(0, 64);
 
-    const ktpCompactRaw = String(req.body?.ktpImageCompact || req.body?.ktpImageBase64 || '').trim();
-    const selfieCompactRaw = String(req.body?.selfieImageCompact || req.body?.selfieImageBase64 || '').trim();
+    const ktpCompactCand = String(req.body?.ktpImageCompact || '').trim();
+    const ktpBaseCand = String(req.body?.ktpImageBase64 || '').trim();
+    const selfieCompactCand = String(req.body?.selfieImageCompact || '').trim();
+    const selfieBaseCand = String(req.body?.selfieImageBase64 || '').trim();
+
     const ktpImageData =
-      ktpCompactRaw.startsWith('data:image/') && ktpCompactRaw.length <= 340000 ? ktpCompactRaw : '';
+      parseBase64Image(ktpCompactCand) && ktpCompactCand.length <= 340000
+        ? ktpCompactCand
+        : parseBase64Image(ktpBaseCand) && ktpBaseCand.length <= 340000
+        ? ktpBaseCand
+        : '';
     const selfieImageData =
-      selfieCompactRaw.startsWith('data:image/') && selfieCompactRaw.length <= 340000 ? selfieCompactRaw : '';
+      parseBase64Image(selfieCompactCand) && selfieCompactCand.length <= 340000
+        ? selfieCompactCand
+        : parseBase64Image(selfieBaseCand) && selfieBaseCand.length <= 340000
+        ? selfieBaseCand
+        : '';
 
     const verificationRecord = {
       id: kycId,
       userId: uid,
       username,
-      email: existingUser.email || tokenUser.email || '',
+      email: userObj.email || tokenUser.email || '',
       nik: submittedNik,
       fullName: submittedFullName,
       birthDate: submittedBirthDate,
@@ -6273,8 +7120,7 @@ Tugas evaluasi:
       updatedAt: nowIso,
     };
 
-    platformStore.identityVerifications = platformStore.identityVerifications || {};
-    platformStore.identityVerifications[kycId] = verificationRecord;
+    upsertIdentityVerificationItems([verificationRecord]);
 
     const userPatch = {
       identityVerified: status === 'approved',
@@ -6287,10 +7133,32 @@ Tugas evaluasi:
     };
 
     platformStore.users[uid] = {
-      ...existingUser,
+      ...userObj,
       uid,
       ...userPatch,
     };
+
+    const kycNotifId = `ntf_kyc_${kycId}_${status}`;
+    const kycNotif = upsertPlatformNotification({
+      id: kycNotifId,
+      userId: uid,
+      type: status === 'rejected' ? 'warning' : 'system',
+      title:
+        status === 'approved'
+          ? 'Verifikasi Identitas Disetujui — Badge Publisher Aktif'
+          : status === 'rejected'
+          ? 'Verifikasi Identitas Ditolak Sistem'
+          : 'Permintaan Verifikasi Identitas Diterima (Menunggu Admin)',
+      message:
+        status === 'pending'
+          ? `Pengajuan verifikasi identitas (${submittedFullName}) telah tersimpan aman dan sedang menunggu peninjauan Admin.`
+          : reviewNote.slice(0, 580),
+      createdAt: nowIso,
+      roleContext: 'publisher',
+      category: 'kyc',
+      targetTab: 'identity_verification',
+      relatedId: kycId,
+    });
 
     const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     platformStore.auditLogs[audId] = {
@@ -6300,14 +7168,38 @@ Tugas evaluasi:
       action: `KYC_${status.toUpperCase()}_BY_SYSTEM`,
       targetType: 'identity_verification',
       targetId: kycId,
-      details: `uid=${uid} score=${aiEval.matchScore}% status=${status}`,
+      details: `uid=${uid} score=${aiEval.matchScore}% status=${status} encrypted=AES-256-GCM`,
       createdAt: nowIso,
     };
     saveStoreNow();
 
+    const [fsDocSaved, fsUserSaved] = await Promise.all([
+      fsCreateDoc('identity_verifications', kycId, toFsIdentityVerificationDoc(verificationRecord), idToken).catch(
+        () => false
+      ),
+      fsUpdateDoc('users', uid, userPatch, idToken).catch(() => false),
+      kycNotif
+        ? fsCreateDoc(
+            'notifications',
+            kycNotif.id,
+            {
+              id: kycNotif.id,
+              userId: uid,
+              type: kycNotif.type,
+              title: kycNotif.title,
+              message: kycNotif.message,
+              isRead: false,
+              createdAt: kycNotif.createdAt,
+            },
+            idToken
+          ).catch(() => false)
+        : Promise.resolve(false),
+    ]);
+
     return res.json({
       ok: true,
-      verification: verificationRecord,
+      firestoreSynced: Boolean(fsDocSaved && fsUserSaved),
+      verification: enrichKycRecordWithRetention(verificationRecord),
       userPatch,
     });
   });
@@ -6735,8 +7627,7 @@ Tugas evaluasi:
     if (Array.isArray(body.tickets)) upsertTicketItems(body.tickets);
     if (Array.isArray(body.auditLogs)) upsertStoreItems(platformStore.auditLogs, body.auditLogs);
     if (Array.isArray(body.identityVerifications)) {
-      platformStore.identityVerifications = platformStore.identityVerifications || {};
-      upsertStoreItems(platformStore.identityVerifications, body.identityVerifications);
+      upsertIdentityVerificationItems(body.identityVerifications);
     }
     if (Array.isArray(body.articles)) {
       platformStore.articles = platformStore.articles || {};
@@ -6855,13 +7746,14 @@ Tugas evaluasi:
     try {
       const authHeader = String(req.headers['authorization'] || '');
       const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
-      const [settings, rates, activeCampaigns, fsArticles, fsHelpArticles, fsTickets] = await Promise.all([
+      const [settings, rates, activeCampaigns, fsArticles, fsHelpArticles, fsTickets, fsKycs] = await Promise.all([
         getLivePlatformSettings(),
         fsListCollection('country_cpm_rates', 50),
         fsRunQuery('ad_campaigns', 'status', 'EQUAL', 'active'),
         fsListCollection('articles', 100).catch(() => []),
         fsListCollection('help_articles', 100).catch(() => []),
         fsListCollection('support_tickets', 200, bearer).catch(() => []),
+        fsListCollection('identity_verifications', 200, bearer).catch(() => []),
       ]);
 
       if (settings) platformStore.settings = settings;
@@ -6877,6 +7769,10 @@ Tugas evaluasi:
       }
       if (fsTickets.length) {
         upsertTicketItems(fsTickets);
+      }
+      if (fsKycs.length) {
+        upsertIdentityVerificationItems(fsKycs);
+        scheduleSaveStore();
       }
 
       const sortDesc = (a: any, b: any) => String(b?.createdAt || '').localeCompare(String(a?.createdAt || ''));
@@ -6895,7 +7791,9 @@ Tugas evaluasi:
         clicks: Object.values(platformStore.clicks).sort(sortDesc),
         tickets: enrichTickets(Object.values(platformStore.tickets).sort(sortDesc)),
         auditLogs: Object.values(platformStore.auditLogs).sort(sortDesc),
-        identityVerifications: Object.values(platformStore.identityVerifications || {}).sort(sortDesc),
+        identityVerifications: Object.values(platformStore.identityVerifications || {})
+          .sort(sortDesc)
+          .map(enrichKycRecordWithRetention),
         articles: Object.values(platformStore.articles || {}).sort(sortDesc),
         helpArticles: Object.values(platformStore.helpArticles || {}).sort(sortDesc),
         guestLinks: Array.from(guestLinks.values()).sort(sortDesc),
@@ -7204,6 +8102,33 @@ Tugas evaluasi:
           u.updatedAt = now;
         }
       }
+      if (existingSite.userId) {
+        const siteLabel = String(existingSite.domain || existingSite.name || siteId);
+        upsertPlatformNotification({
+          id: `ntf_web_${siteId}_${nextStatus}`,
+          userId: String(existingSite.userId),
+          type: nextStatus === 'rejected' || nextStatus === 'suspended' ? 'warning' : 'system',
+          title:
+            nextStatus === 'verified'
+              ? `Website Disetujui: ${siteLabel}`
+              : nextStatus === 'rejected'
+              ? `Website Ditolak: ${siteLabel}`
+              : nextStatus === 'suspended'
+              ? `Website Ditangguhkan: ${siteLabel}`
+              : `Status Website Diperbarui: ${siteLabel}`,
+          message:
+            nextStatus === 'verified'
+              ? `Domain ${siteLabel} telah diverifikasi Admin dan siap menayangkan unit iklan.`
+              : payload.rejectionReason
+              ? `Status domain ${siteLabel} menjadi ${nextStatus.toUpperCase()}. Catatan: ${payload.rejectionReason}`
+              : `Status domain ${siteLabel} diperbarui menjadi ${nextStatus.toUpperCase()}.`,
+          createdAt: now,
+          roleContext: 'publisher',
+          category: 'website',
+          targetTab: 'my_websites',
+          relatedId: siteId,
+        });
+      }
       logAudit('website', siteId, `status=${nextStatus}${payload.rejectionReason ? ` reason=${payload.rejectionReason}` : ''}`);
     } else if (action === 'campaign_status' && payload?.id && platformStore.campaigns[payload.id]) {
       const cmp = platformStore.campaigns[payload.id];
@@ -7222,6 +8147,33 @@ Tugas evaluasi:
           relatedId: String(payload.id),
           actor: 'admin',
         });
+        const nextCmpStatus = String(payload.status);
+        if (prevStatus !== nextCmpStatus) {
+          upsertPlatformNotification({
+            id: `ntf_cmp_${payload.id}_${nextCmpStatus}`,
+            userId: String(cmp.advertiserId),
+            type: nextCmpStatus === 'rejected' ? 'warning' : 'campaign',
+            title:
+              nextCmpStatus === 'active'
+                ? `Kampanye Disetujui & Aktif: ${cmp.name || payload.id}`
+                : nextCmpStatus === 'rejected'
+                ? `Kampanye Ditolak: ${cmp.name || payload.id}`
+                : nextCmpStatus === 'paused'
+                ? `Kampanye Dijeda Admin: ${cmp.name || payload.id}`
+                : `Status Kampanye Diperbarui: ${cmp.name || payload.id}`,
+            message:
+              nextCmpStatus === 'active'
+                ? `Kampanye "${cmp.name || payload.id}" kini aktif dan mulai ditayangkan ke jaringan Shortlinku.`
+                : nextCmpStatus === 'rejected'
+                ? `Kampanye "${cmp.name || payload.id}" ditolak.${payload.rejectionReason ? ` Alasan: ${payload.rejectionReason}` : ''}`
+                : `Status kampanye "${cmp.name || payload.id}" berubah menjadi ${nextCmpStatus.toUpperCase()}.`,
+            createdAt: now,
+            roleContext: 'advertiser',
+            category: 'campaign',
+            targetTab: 'campaigns',
+            relatedId: String(payload.id),
+          });
+        }
       }
       logAudit('ad_campaign', payload.id, payload.status || 'updated');
     } else if (action === 'delete_campaign' && payload?.id) {
@@ -7250,27 +8202,89 @@ Tugas evaluasi:
           ? 'Disetujui oleh Admin Panel. Badge Terverifikasi & akses penarikan pembayaran diaktifkan.'
           : 'Ditolak oleh Admin Panel. Silakan ulangi foto KTP & verifikasi wajah yang jelas.';
       const note = String(payload.note || defaultNote).trim().slice(0, 580);
-      platformStore.identityVerifications[payload.id] = {
+      const updatedKyc = mergeIdentityVerificationRecord(rec, {
         ...rec,
         status: nextStatus,
         reviewedByType: 'admin',
         reviewedById: actor.uid || actor.username,
         reviewNote: note,
         updatedAt: now,
+      });
+      platformStore.identityVerifications[payload.id] = updatedKyc;
+
+      const userKycPatch = {
+        identityVerified: nextStatus === 'approved',
+        identityVerificationStatus: nextStatus,
+        identityVerifiedAt: nextStatus === 'approved' ? now : '',
+        identityVerificationId: rec.id,
+        identityReviewedByType: 'admin',
+        identityRejectionReason: nextStatus === 'rejected' ? note : '',
+        updatedAt: now,
       };
       if (rec.userId && platformStore.users[rec.userId]) {
         platformStore.users[rec.userId] = {
           ...platformStore.users[rec.userId],
-          identityVerified: nextStatus === 'approved',
-          identityVerificationStatus: nextStatus,
-          identityVerifiedAt: nextStatus === 'approved' ? now : '',
-          identityVerificationId: rec.id,
-          identityReviewedByType: 'admin',
-          identityRejectionReason: nextStatus === 'rejected' ? note : '',
-          updatedAt: now,
+          ...userKycPatch,
         };
       }
+
+      if (rec.userId) {
+        upsertPlatformNotification({
+          id: `ntf_kyc_${rec.id}_${nextStatus}_admin`,
+          userId: String(rec.userId),
+          type: nextStatus === 'approved' ? 'system' : 'warning',
+          title:
+            nextStatus === 'approved'
+              ? 'Verifikasi Identitas Disetujui Admin — Badge Publisher Aktif'
+              : 'Verifikasi Identitas Ditolak Admin',
+          message: note,
+          createdAt: now,
+          roleContext: 'publisher',
+          category: 'kyc',
+          targetTab: 'identity_verification',
+          relatedId: String(rec.id),
+        });
+      }
+
+      const authHeader = String(req.headers['authorization'] || '');
+      const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (bearer) {
+        await Promise.all([
+          fsUpdateDoc(
+            'identity_verifications',
+            payload.id,
+            {
+              status: nextStatus,
+              reviewedByType: 'admin',
+              reviewedById: actor.uid || actor.username,
+              reviewNote: note,
+              updatedAt: now,
+            },
+            bearer
+          ).catch(() => false),
+          rec.userId ? fsUpdateDoc('users', rec.userId, userKycPatch, bearer).catch(() => false) : Promise.resolve(false),
+        ]);
+      }
       logAudit('identity_verification', payload.id, `decision=${nextStatus} by=admin note=${note}`);
+    } else if (action === 'send_notification' && payload?.title && payload?.message) {
+      const notifId = String(payload.id || `ntf_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`);
+      const targetUser = String(payload.userId || 'all').trim() || 'all';
+      const notifType = ['announcement', 'maintenance', 'payment', 'withdrawal', 'campaign', 'warning', 'system'].includes(
+        String(payload.type)
+      )
+        ? payload.type
+        : 'announcement';
+      upsertPlatformNotification({
+        id: notifId,
+        userId: targetUser,
+        type: notifType,
+        title: String(payload.title).trim(),
+        message: String(payload.message).trim(),
+        createdAt: payload.createdAt || now,
+        roleContext: 'both',
+        category: notifType,
+      });
+      logAudit('notification', notifId, `${notifType} -> ${targetUser}`);
     } else if (action === 'upsert_article' && payload?.id) {
       platformStore.articles = platformStore.articles || {};
       platformStore.articles[payload.id] = {
@@ -7349,6 +8363,37 @@ Tugas evaluasi:
         }
       }
 
+      if (targetUid) {
+        const amtLabel = `$${Number(updatedWd.amount || 0).toFixed(2)}`;
+        upsertPlatformNotification({
+          id: `ntf_wd_${payload.id}_${nextStatus}`,
+          userId: targetUid,
+          type: nextStatus === 'rejected' ? 'warning' : 'withdrawal',
+          title:
+            nextStatus === 'paid'
+              ? `Penarikan Dana Dibayarkan (${amtLabel})`
+              : nextStatus === 'approved'
+              ? `Penarikan Dana Disetujui (${amtLabel})`
+              : nextStatus === 'refunded'
+              ? `Dana Penarikan Dikembalikan ke Saldo (${amtLabel})`
+              : nextStatus === 'rejected'
+              ? `Penarikan Dana Ditolak (${amtLabel})`
+              : `Status Penarikan Diperbarui (${amtLabel})`,
+          message:
+            nextStatus === 'paid'
+              ? `Penarikan dana via ${updatedWd.method || 'Rekening'} sebesar ${amtLabel} telah dibayarkan.${updatedWd.adminNote ? ` Catatan: ${updatedWd.adminNote}` : ''}`
+              : nextStatus === 'refunded'
+              ? `Dana sebesar ${amtLabel} dikembalikan ke Saldo Tersedia Anda.${updatedWd.adminNote ? ` Catatan: ${updatedWd.adminNote}` : ''}`
+              : updatedWd.adminNote ||
+                `Status penarikan dana ${amtLabel} (${updatedWd.method || '-'}) kini ${nextStatus.toUpperCase()}.`,
+          createdAt: now,
+          roleContext: 'publisher',
+          category: 'withdrawal',
+          targetTab: 'withdrawals',
+          relatedId: String(payload.id),
+        });
+      }
+
       logAudit(
         'withdrawal',
         String(payload.id),
@@ -7410,6 +8455,30 @@ Tugas evaluasi:
           (Number(targetUser.advertiserBalance || 0) + Number(updatedTp.amountUsd || 0)).toFixed(4)
         );
         targetUser.updatedAt = now;
+      }
+
+      if (targetUid) {
+        const usdAmt = Number(updatedTp.amountUsd || 0).toFixed(2);
+        upsertPlatformNotification({
+          id: `ntf_topup_${payload.id}_${nextStatus}`,
+          userId: targetUid,
+          type: nextStatus === 'rejected' ? 'warning' : 'payment',
+          title:
+            nextStatus === 'paid'
+              ? `Top-Up Saldo Disetujui (+$${usdAmt})`
+              : nextStatus === 'rejected'
+              ? `Top-Up Saldo Ditolak ($${usdAmt})`
+              : `Status Top-Up Diperbarui ($${usdAmt})`,
+          message:
+            nextStatus === 'paid'
+              ? `Pembayaran top-up ${String(updatedTp.method || '').toUpperCase()} senilai $${usdAmt} terverifikasi dan telah ditambahkan ke Saldo Iklan Anda.`
+              : updatedTp.adminNote || `Status top-up $${usdAmt} diperbarui menjadi ${nextStatus.toUpperCase()}.`,
+          createdAt: now,
+          roleContext: 'advertiser',
+          category: 'payment',
+          targetTab: 'billing',
+          relatedId: String(payload.id),
+        });
       }
 
       logAudit(

@@ -11,6 +11,7 @@ import {
   Image as ImageIcon,
   Copy,
   CheckCircle2,
+  CheckCheck,
   Clock,
   ExternalLink,
   CreditCard,
@@ -68,7 +69,12 @@ import {
   fetchUserNotifications,
   fetchUserTickets,
   fetchUserTopups,
+  markAllNotificationsRead,
+  markNotificationsRead,
   reportUserViolation,
+  stripUndefined,
+  updateAdCampaignDoc,
+  upsertClientNotification,
   writeAuditLog,
 } from '../lib/dbService';
 import {
@@ -106,6 +112,12 @@ import { LanguageMenu } from './LanguageMenu';
 import { CurrencyMenu } from './CurrencyMenu';
 import { VerificationBadge } from './VerificationBadge';
 import { AdvertiserAccountSettingsTab } from './advertiser/AdvertiserAccountSettingsTab';
+import {
+  NotificationPopover,
+  formatRelativeNotificationTime,
+  getNotificationVisualMeta,
+} from './NotificationPopover';
+import { formatUserDateTime } from '../lib/dateFormat';
 import { LowBalanceAlertCard } from './advertiser/LowBalanceAlertCard';
 import { AdvertiserPerformanceCharts } from './advertiser/AdvertiserPerformanceCharts';
 import { QuickTopUpWidget } from './advertiser/QuickTopUpWidget';
@@ -180,6 +192,8 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [readNotifIds, setReadNotifIds] = useState<Record<string, boolean>>({});
+  const readNotifMapRef = useRef<Record<string, boolean>>({});
+  const [notifFilter, setNotifFilter] = useState<'all' | 'unread' | 'campaign' | 'payment' | 'warning'>('all');
   const [lowBalanceNotifRead, setLowBalanceNotifRead] = useState<boolean>(false);
   const [notifMenuOpen, setNotifMenuOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
@@ -309,6 +323,8 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
 
   // Create / Clone / Edit campaign form + live preview
   const [editingCampaignId, setEditingCampaignId] = useState<string | null>(null);
+  const [optimizingCpcCampaignId, setOptimizingCpcCampaignId] = useState<string | null>(null);
+  const bidOptimizationSectionRef = useRef<HTMLDivElement | null>(null);
   const [cloningFromName, setCloningFromName] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [campaignObjective, setCampaignObjective] = useState<CampaignObjective>('traffic');
@@ -381,6 +397,9 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       });
       setTopups(topupList);
       setTickets(ticketList);
+      for (const n of notifList) {
+        if (n?.id && n.isRead) readNotifMapRef.current[n.id] = true;
+      }
       setNotifications(notifList);
       if (Array.isArray(ledgerResp?.items)) {
         setLedger(ledgerResp.items);
@@ -581,6 +600,38 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       });
     } else if (evt.type === 'chat:message' && evt.data?.ticketId && evt.data?.senderRole === 'admin' && !evt.data?.isInternalNote) {
       onNotify('info', `Balasan Live Chat baru dari Admin: "${String(evt.data.message || '').slice(0, 60)}"`);
+    } else if (evt.type === 'notification:created' && evt.data?.id) {
+      const incoming = evt.data as NotificationItem;
+      const roleCtx = incoming.roleContext;
+      if (!roleCtx || roleCtx === 'advertiser' || roleCtx === 'both') {
+        setNotifications((prev) => {
+          const exists = prev.some((n) => n.id === incoming.id);
+          const mergedItem: NotificationItem = {
+            ...incoming,
+            isRead: Boolean(incoming.isRead || readNotifMapRef.current[incoming.id]),
+          };
+          if (exists) {
+            return prev.map((n) => (n.id === incoming.id ? { ...n, ...mergedItem } : n));
+          }
+          return [mergedItem, ...prev];
+        });
+      }
+    } else if (evt.type === 'notification:read') {
+      const ids: string[] = Array.isArray(evt.data?.ids) ? evt.data.ids : [];
+      if (evt.data?.all) {
+        setNotifications((prev) =>
+          prev.map((n) => {
+            readNotifMapRef.current[n.id] = true;
+            return { ...n, isRead: true };
+          })
+        );
+      } else if (ids.length > 0) {
+        for (const id of ids) readNotifMapRef.current[id] = true;
+        const idSet = new Set(ids);
+        setNotifications((prev) =>
+          prev.map((n) => (idSet.has(n.id) ? { ...n, isRead: true } : n))
+        );
+      }
     }
   });
 
@@ -666,15 +717,21 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
           if (data.smtpStatus) setSmtpStatus(data.smtpStatus);
           if (data.triggered && data.log) {
             const notifId = `lba_${String(data.log.id || Date.now()).replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 120);
-            void setDoc(doc(db, 'notifications', notifId), {
+            void upsertClientNotification({
               id: notifId,
               userId: profile.uid,
               type: 'warning',
               title: 'Peringatan Saldo Iklan Rendah',
               message: `Advertising Balance Anda (${formatUsdClean(balance)}) berada di bawah ambang batas alert (${formatUsdClean(data.log.thresholdUsd)}). Segera top up saldo iklan Anda.`,
-              isRead: false,
+              roleContext: 'advertiser',
+              category: 'balance',
+              targetTab: 'billing',
               createdAt: data.log.triggeredAt || new Date().toISOString(),
-            }).catch(() => {});
+            }).then((item) => {
+              if (item) {
+                setNotifications((prev) => (prev.some((n) => n.id === item.id) ? prev : [item, ...prev]));
+              }
+            });
 
             onNotify(
               'info',
@@ -744,15 +801,22 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
 
         const existingDoc = await getDoc(doc(db, 'notifications', notifId)).catch(() => null);
         if (!existingDoc?.exists()) {
-          void setDoc(doc(db, 'notifications', notifId), {
+          void upsertClientNotification({
             id: notifId,
             userId: profile.uid,
             type: 'warning',
             title: `Anggaran Kampanye Mencapai ${pct}%`,
             message: `Kampanye "${cmp.name}" telah memakai ${formatUsdClean(cmp.spentBudget)} dari ${formatUsdClean(cmp.totalBudget)} (${pct}%). Segera top up atau jeda kampanye bila diperlukan.`,
-            isRead: false,
+            roleContext: 'advertiser',
+            category: 'budget',
+            targetTab: 'campaigns',
+            relatedId: cmp.id,
             createdAt: new Date().toISOString(),
-          }).catch(() => {});
+          }).then((item) => {
+            if (item) {
+              setNotifications((prev) => (prev.some((n) => n.id === item.id) ? prev : [item, ...prev]));
+            }
+          });
         }
 
         onNotify(
@@ -783,9 +847,9 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     };
   }, [firebaseUser, profile?.uid, campaigns, onNotify]);
 
-  // Campaign Health Alert: notify once per session when an active campaign's CPC/bid is unchanged > 7 days
+  // Campaign Health Alert: notify once per 7-day bucket when an active campaign's CPC/bid is unchanged > 7 days
   useEffect(() => {
-    if (!firebaseUser || campaigns.length === 0) return;
+    if (!firebaseUser || !profile?.uid || campaigns.length === 0) return;
     const nowMs = Date.now();
     for (const cmp of campaigns) {
       if (cmp.status !== 'active') continue;
@@ -795,13 +859,74 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       const daysSince = Math.floor((nowMs - refMs) / 86400000);
       if (daysSince > 7 && !notifiedHealthCampaignIdsRef.current.has(cmp.id)) {
         notifiedHealthCampaignIdsRef.current.add(cmp.id);
+        const healthNotifId = `hlt_${cmp.id.replace(/[^a-zA-Z0-9_-]/g, '_')}_w${Math.floor(daysSince / 7)}`.slice(0, 120);
+        void upsertClientNotification({
+          id: healthNotifId,
+          userId: profile.uid,
+          type: 'warning',
+          title: `Campaign Health Alert: CPC "${cmp.name}"`,
+          message: `CPC/Bid kampanye "${cmp.name}" tidak berubah selama ${daysSince} hari. Pertimbangkan optimasi manual bid rate.`,
+          roleContext: 'advertiser',
+          category: 'campaign',
+          targetTab: 'campaigns',
+          relatedId: cmp.id,
+          emitRealtime: false,
+        }).then((item) => {
+          if (item) {
+            setNotifications((prev) => (prev.some((n) => n.id === item.id) ? prev : [item, ...prev]));
+          }
+        });
         onNotify(
           'info',
           `Campaign Health Alert: CPC/Bid kampanye "${cmp.name}" tidak berubah selama ${daysSince} hari. Pertimbangkan optimasi manual bid rate.`
         );
       }
     }
-  }, [firebaseUser, campaigns, onNotify]);
+  }, [firebaseUser, profile?.uid, campaigns, onNotify]);
+
+  // Real-time Firestore listener for Advertiser Notifications (personal + global 'all')
+  useEffect(() => {
+    if (!firebaseUser?.uid) return;
+    const mergeIncomingFsNotifs = (fsItems: NotificationItem[]) => {
+      setNotifications((prev) => {
+        const map = new Map<string, NotificationItem>();
+        for (const p of prev) {
+          if (p?.id) map.set(p.id, p);
+        }
+        for (const f of fsItems) {
+          if (!f?.id) continue;
+          const existing = map.get(f.id);
+          const isRead = Boolean(
+            f.isRead || existing?.isRead || readNotifMapRef.current[f.id] || readNotifIds[f.id]
+          );
+          if (isRead) readNotifMapRef.current[f.id] = true;
+          map.set(f.id, {
+            ...(existing || {}),
+            ...f,
+            isRead,
+          });
+        }
+        return Array.from(map.values()).sort((a, b) =>
+          String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+        );
+      });
+    };
+
+    const unsubPersonal = onSnapshot(
+      query(collection(db, 'notifications'), where('userId', '==', firebaseUser.uid)),
+      (snap) => mergeIncomingFsNotifs(snap.docs.map((d) => d.data() as NotificationItem)),
+      () => {}
+    );
+    const unsubGlobal = onSnapshot(
+      query(collection(db, 'notifications'), where('userId', '==', 'all')),
+      (snap) => mergeIncomingFsNotifs(snap.docs.map((d) => d.data() as NotificationItem)),
+      () => {}
+    );
+    return () => {
+      unsubPersonal();
+      unsubGlobal();
+    };
+  }, [firebaseUser?.uid, readNotifIds]);
 
   const configuredBankAccounts: BankTransferAccount[] = (
     Array.isArray(platformSettings.advertiserBankAccounts)
@@ -1165,12 +1290,23 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
   const handleToggleCampaignStatus = async (campaign: AdCampaign) => {
     if (campaign.status !== 'active' && campaign.status !== 'paused') return;
     const nextStatus = campaign.status === 'active' ? 'paused' : 'active';
+    const now = new Date().toISOString();
     setTogglingCampaignId(campaign.id);
     try {
-      await updateDoc(doc(db, 'ad_campaigns', campaign.id), {
-        status: nextStatus,
-        updatedAt: new Date().toISOString(),
-      });
+      await updateAdCampaignDoc(
+        campaign.id,
+        {
+          status: nextStatus,
+          updatedAt: now,
+        },
+        {
+          syncedCampaign: {
+            ...campaign,
+            status: nextStatus,
+            updatedAt: now,
+          },
+        }
+      );
       void recordActivityLog({
         type: 'campaign_status',
         title: `Status Kampanye: ${campaign.name}`,
@@ -1203,12 +1339,26 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       onNotify('error', 'Strategi bidding tidak dapat diubah pada kampanye yang telah selesai atau ditolak.');
       return;
     }
+    const now = new Date().toISOString();
     setUpdatingBiddingId(campaign.id);
     try {
-      await updateDoc(doc(db, 'ad_campaigns', campaign.id), {
-        biddingStrategy: nextStrategy,
-        updatedAt: new Date().toISOString(),
-      });
+      await updateAdCampaignDoc(
+        campaign.id,
+        {
+          biddingStrategy: nextStrategy,
+          cpcLastUpdatedAt: now,
+          updatedAt: now,
+        },
+        {
+          syncedCampaign: {
+            ...campaign,
+            biddingStrategy: nextStrategy,
+            cpcLastUpdatedAt: now,
+            updatedAt: now,
+          },
+        }
+      );
+      notifiedHealthCampaignIdsRef.current.delete(campaign.id);
       const label =
         nextStrategy === 'auto_optimize_conversions'
           ? 'Auto-Optimize for Conversions'
@@ -1340,6 +1490,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
 
   const resetCampaignForm = () => {
     setEditingCampaignId(null);
+    setOptimizingCpcCampaignId(null);
     setCloningFromName(null);
     setName('');
     setCampaignObjective('traffic');
@@ -1375,13 +1526,19 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     setAdSchedule('24/7');
   };
 
-  const populateCampaignFormFrom = (cmp: AdCampaign, mode: 'clone' | 'edit') => {
+  const populateCampaignFormFrom = (
+    cmp: AdCampaign,
+    mode: 'clone' | 'edit',
+    opts?: { focusCpc?: boolean }
+  ) => {
     if (mode === 'clone') {
       setEditingCampaignId(null);
+      setOptimizingCpcCampaignId(null);
       setCloningFromName(cmp.name);
       setName(`${cmp.name} (Copy A/B)`);
     } else {
       setEditingCampaignId(cmp.id);
+      setOptimizingCpcCampaignId(opts?.focusCpc ? cmp.id : null);
       setCloningFromName(null);
       setName(cmp.name);
     }
@@ -1399,11 +1556,33 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     setDisplayDurationSeconds(String(cmp.displayDurationSeconds ?? 8));
     setPricingModel(cmp.pricingModel || 'cpm');
     setBiddingStrategy(cmp.biddingStrategy || 'manual_cpc');
-    setBidRate(String(cmp.bidRate ?? 2.5));
-    setMaxBidCap(cmp.maxBidCap ? String(cmp.maxBidCap) : '');
-    setBidAdjustmentPct(String(cmp.bidAdjustmentPct ?? 0));
-    setDailyBudget(String(cmp.dailyBudget ?? 10));
-    setTotalBudget(String(cmp.totalBudget ?? 50));
+    setBidRate(
+      cmp.bidRate !== undefined && cmp.bidRate !== null && Number.isFinite(Number(cmp.bidRate))
+        ? String(cmp.bidRate)
+        : '2.50'
+    );
+    setMaxBidCap(
+      cmp.maxBidCap !== undefined && cmp.maxBidCap !== null && Number.isFinite(Number(cmp.maxBidCap))
+        ? String(cmp.maxBidCap)
+        : ''
+    );
+    setBidAdjustmentPct(
+      cmp.bidAdjustmentPct !== undefined &&
+        cmp.bidAdjustmentPct !== null &&
+        Number.isFinite(Number(cmp.bidAdjustmentPct))
+        ? String(cmp.bidAdjustmentPct)
+        : '0'
+    );
+    setDailyBudget(
+      cmp.dailyBudget !== undefined && cmp.dailyBudget !== null && Number.isFinite(Number(cmp.dailyBudget))
+        ? String(cmp.dailyBudget)
+        : '10'
+    );
+    setTotalBudget(
+      cmp.totalBudget !== undefined && cmp.totalBudget !== null && Number.isFinite(Number(cmp.totalBudget))
+        ? String(cmp.totalBudget)
+        : '50'
+    );
     setStartDate(cmp.startDate || new Date().toISOString().slice(0, 10));
     setEndDate(cmp.endDate || '');
     setGeoTargetingMode(cmp.geoTargetingMode || 'all');
@@ -1421,6 +1600,14 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     setAudienceSegmentsText((cmp.audienceSegments || []).join(', '));
     setAdSchedule(cmp.adSchedule || '24/7');
     setTab('create');
+    if (mode === 'edit' && opts?.focusCpc) {
+      window.setTimeout(() => {
+        bidOptimizationSectionRef.current?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'center',
+        });
+      }, 90);
+    }
   };
 
   const handleCloneCampaign = (cmp: AdCampaign) => {
@@ -1431,8 +1618,18 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     );
   };
 
-  const handleEditCampaign = (cmp: AdCampaign) => {
-    populateCampaignFormFrom(cmp, 'edit');
+  const handleEditCampaign = (cmp: AdCampaign, opts?: { focusCpc?: boolean }) => {
+    populateCampaignFormFrom(cmp, 'edit', opts);
+  };
+
+  const getMinBidFloor = (model: PricingModel): number => {
+    if (model === 'cpc') {
+      return Math.max(0.01, Number(platformSettings.minCpcFloorUsd ?? 0.01));
+    }
+    if (model === 'cpm' || model === 'vcpm') {
+      return Math.max(0.01, Number(platformSettings.minCpmFloorUsd ?? 0.4));
+    }
+    return 0.01;
   };
 
   const handleCreateCampaign = async (e: React.FormEvent) => {
@@ -1454,25 +1651,88 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       return;
     }
 
-    const numericBid = Number(bidRate) || 1;
-    const numericDaily = Number(dailyBudget) || 5;
-    const numericTotal = Number(totalBudget) || 25;
-    const numericMaxBidCap = maxBidCap.trim() ? Number(maxBidCap) : undefined;
-    const numericBidAdj = Number(bidAdjustmentPct) || 0;
+    const existingCmp = editingCampaignId
+      ? campaigns.find((c) => c.id === editingCampaignId)
+      : undefined;
+
+    const rawBidStr = bidRate.trim();
+    const numericBid = Number(rawBidStr);
+    if (!rawBidStr || !Number.isFinite(numericBid) || numericBid <= 0) {
+      onNotify('error', 'Bid Rate harus berupa angka valid lebih besar dari $0.00.');
+      return;
+    }
+
+    const minBidFloor = getMinBidFloor(pricingModel);
+    const isNewOrBidUpdated =
+      !existingCmp ||
+      Number(existingCmp.bidRate ?? 0) !== numericBid ||
+      existingCmp.pricingModel !== pricingModel;
+    if (isNewOrBidUpdated && numericBid < minBidFloor) {
+      onNotify(
+        'error',
+        `Minimum Bid Rate untuk model ${pricingModel.toUpperCase()} adalah $${minBidFloor.toFixed(2)}.`
+      );
+      return;
+    }
+
+    const rawDailyStr = dailyBudget.trim();
+    const numericDaily = Number(rawDailyStr);
+    if (!rawDailyStr || !Number.isFinite(numericDaily) || numericDaily <= 0) {
+      onNotify('error', 'Daily Budget harus berupa angka valid lebih besar dari 0.');
+      return;
+    }
+
+    const rawTotalStr = totalBudget.trim();
+    const numericTotal = Number(rawTotalStr);
+    if (!rawTotalStr || !Number.isFinite(numericTotal) || numericTotal <= 0) {
+      onNotify('error', 'Total Budget harus berupa angka valid lebih besar dari 0.');
+      return;
+    }
+
+    const rawMaxBidCap = maxBidCap.trim();
+    let validMaxBidCap: number | undefined;
+    if (rawMaxBidCap !== '') {
+      const parsedCap = Number(rawMaxBidCap);
+      if (!Number.isFinite(parsedCap) || parsedCap <= 0) {
+        onNotify(
+          'error',
+          'Max Bid Cap harus berupa angka valid lebih besar dari 0, atau kosongkan jika opsional.'
+        );
+        return;
+      }
+      if (parsedCap < numericBid) {
+        onNotify(
+          'error',
+          `Max Bid Cap ($${parsedCap.toFixed(2)}) tidak boleh lebih kecil dari Bid Rate ($${numericBid.toFixed(2)}), atau kosongkan kolom Max Bid Cap.`
+        );
+        return;
+      }
+      validMaxBidCap = parsedCap;
+    }
+
+    const rawBidAdjStr = bidAdjustmentPct.trim();
+    const numericBidAdj = rawBidAdjStr === '' ? 0 : Number(rawBidAdjStr);
+    if (!Number.isFinite(numericBidAdj) || numericBidAdj < -90 || numericBidAdj > 500) {
+      onNotify('error', 'Bid Adjustment harus berada di antara -90% sampai +500%.');
+      return;
+    }
+
     const normalizedCountries =
       geoTargetingMode === 'all' ? [] : geoTargetCountries.slice(0, 250);
     const numSkipSec = Math.max(0, Math.min(60, Math.round(Number(skipAfterSeconds) || 5)));
     const numCloseSec = Math.max(0, Math.min(60, Math.round(Number(closeAfterSeconds) || 5)));
     const numDisplaySec = Math.max(1, Math.min(120, Math.round(Number(displayDurationSeconds) || 8)));
+    const trimmedVideoUrl = videoUrl.trim();
+    const trimmedImageUrl = imageUrl.trim();
 
-    const extendedTargetPayload = {
+    const extendedTargetPayload = stripUndefined({
       campaignObjective,
       callToAction: callToAction.trim() || 'Kunjungi Sekarang',
-      videoUrl: videoUrl.trim() || undefined,
+      ...(trimmedVideoUrl ? { videoUrl: trimmedVideoUrl } : {}),
       skipAfterSeconds: numSkipSec,
       closeAfterSeconds: numCloseSec,
       displayDurationSeconds: numDisplaySec,
-      maxBidCap: Number.isFinite(numericMaxBidCap) ? numericMaxBidCap : undefined,
+      ...(validMaxBidCap !== undefined ? { maxBidCap: validMaxBidCap } : {}),
       bidAdjustmentPct: numericBidAdj,
       targetRegions: parseCsvList(targetRegionsText),
       targetLanguages: parseCsvList(targetLanguagesText),
@@ -1482,26 +1742,35 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       targetCategories: parseCsvList(targetCategoriesText),
       audienceSegments: parseCsvList(audienceSegmentsText),
       adSchedule: adSchedule.trim() || '24/7',
-    };
+    });
 
     setSubmitting(true);
     try {
       if (editingCampaignId) {
-        const existingCmp = campaigns.find((c) => c.id === editingCampaignId);
         const now = new Date().toISOString();
+        const prevMaxCap =
+          existingCmp?.maxBidCap !== undefined &&
+          existingCmp?.maxBidCap !== null &&
+          Number.isFinite(Number(existingCmp.maxBidCap))
+            ? Number(existingCmp.maxBidCap)
+            : undefined;
         const bidChanged =
           !existingCmp ||
           Number(existingCmp.bidRate ?? 0) !== numericBid ||
-          existingCmp.pricingModel !== pricingModel;
+          existingCmp.pricingModel !== pricingModel ||
+          prevMaxCap !== validMaxBidCap ||
+          Number(existingCmp.bidAdjustmentPct ?? 0) !== numericBidAdj ||
+          (existingCmp.biddingStrategy || 'manual_cpc') !== biddingStrategy ||
+          optimizingCpcCampaignId === editingCampaignId;
 
-        await updateDoc(doc(db, 'ad_campaigns', editingCampaignId), {
+        const updatePayload = stripUndefined({
           name: name.trim(),
           adType,
           bannerSize,
           title: title.trim(),
           description: description.trim(),
           destinationUrl: safety.normalized,
-          imageUrl: imageUrl.trim(),
+          imageUrl: trimmedImageUrl,
           pricingModel,
           biddingStrategy,
           bidRate: numericBid,
@@ -1512,11 +1781,45 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
           geoTargetingMode,
           geoTargetCountries: normalizedCountries,
           ...extendedTargetPayload,
-          videoUrl: videoUrl.trim(),
-          ...(maxBidCap.trim() ? { maxBidCap: Number(maxBidCap) } : {}),
+          videoUrl: trimmedVideoUrl,
+          ...(validMaxBidCap !== undefined ? { maxBidCap: validMaxBidCap } : {}),
           ...(bidChanged ? { cpcLastUpdatedAt: now } : {}),
           updatedAt: now,
         });
+
+        const clearMaxBidCap =
+          validMaxBidCap === undefined && existingCmp?.maxBidCap !== undefined;
+
+        const syncedCampaign: AdCampaign | undefined = existingCmp
+          ? {
+              ...existingCmp,
+              ...updatePayload,
+              updatedAt: now,
+            }
+          : undefined;
+        if (syncedCampaign && clearMaxBidCap) {
+          delete syncedCampaign.maxBidCap;
+        }
+
+        await updateAdCampaignDoc(editingCampaignId, updatePayload, {
+          clearMaxBidCap,
+          syncedCampaign,
+        });
+
+        if (syncedCampaign) {
+          setCampaigns((prev) =>
+            prev.map((c) => (c.id === editingCampaignId ? syncedCampaign : c))
+          );
+        }
+        if (bidChanged) {
+          notifiedHealthCampaignIdsRef.current.delete(editingCampaignId);
+          setDismissedHealthIds((prev) => {
+            if (!prev[editingCampaignId]) return prev;
+            const next = { ...prev };
+            delete next[editingCampaignId];
+            return next;
+          });
+        }
 
         await writeAuditLog(
           profile.uid,
@@ -1524,33 +1827,52 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
           'CAMPAIGN_UPDATED',
           'ad_campaign',
           editingCampaignId,
-          `${name.trim()} (${geoTargetingMode})`
+          `${name.trim()} (${pricingModel.toUpperCase()} $${numericBid.toFixed(2)}, ${geoTargetingMode})`
         );
         void recordActivityLog({
           type: 'campaign_status',
           title: `Kampanye Diperbarui: ${name.trim()}`,
           description: bidChanged
-            ? `Pengaturan & CPC/Bid diperbarui ke ${pricingModel.toUpperCase()} $${numericBid.toFixed(2)}.`
+            ? `Pengaturan & CPC/Bid diperbarui ke ${pricingModel.toUpperCase()} $${numericBid.toFixed(2)}${validMaxBidCap !== undefined ? ` (Max Cap $${validMaxBidCap.toFixed(2)})` : ''}.`
             : `Pengaturan & targeting kampanye diperbarui.`,
           status: existingCmp?.status || 'active',
           relatedId: editingCampaignId,
         });
+        if (bidChanged) {
+          void upsertClientNotification({
+            id: `cpc_upd_${editingCampaignId}_${Date.now().toString(36)}`,
+            userId: profile.uid,
+            type: 'campaign',
+            title: `CPC/Bid Diperbarui: ${name.trim()}`,
+            message: `Tarif ${pricingModel.toUpperCase()} diperbarui menjadi $${numericBid.toFixed(2)}${validMaxBidCap !== undefined ? ` (Max Bid Cap $${validMaxBidCap.toFixed(2)})` : ''}.`,
+            roleContext: 'advertiser',
+            category: 'campaign',
+            targetTab: 'campaigns',
+            relatedId: editingCampaignId,
+            createdAt: now,
+          });
+        }
         resetCampaignForm();
-        await loadCampaigns();
+        await loadCampaigns({ silent: true });
         setTab('campaigns');
-        onNotify('success', 'Perubahan kampanye iklan berhasil disimpan.');
+        onNotify(
+          'success',
+          bidChanged
+            ? `CPC/Bid (${pricingModel.toUpperCase()} $${numericBid.toFixed(2)}) & perubahan kampanye berhasil disimpan.`
+            : 'Perubahan kampanye iklan berhasil disimpan.'
+        );
       } else {
         const wasCloneSource = cloningFromName;
         const cmp = await createAdCampaignDoc(
           profile.uid,
-          {
+          stripUndefined({
             name: name.trim(),
             adType,
             bannerSize,
             title: title.trim(),
             description: description.trim(),
             destinationUrl: safety.normalized,
-            imageUrl: imageUrl.trim() || undefined,
+            ...(trimmedImageUrl ? { imageUrl: trimmedImageUrl } : {}),
             pricingModel,
             biddingStrategy,
             bidRate: numericBid,
@@ -1559,9 +1881,9 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
             geoTargetingMode,
             geoTargetCountries: normalizedCountries,
             startDate,
-            endDate: endDate || undefined,
+            ...(endDate ? { endDate } : {}),
             ...extendedTargetPayload,
-          },
+          }),
           isSuperAdminAccount || isAdmin
         );
         await writeAuditLog(
@@ -1592,7 +1914,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
         );
       }
     } catch (err: any) {
-      onNotify('error', err.message || 'Gagal menyimpan kampanye iklan.');
+      onNotify('error', err?.message || 'Gagal menyimpan kampanye iklan.');
     } finally {
       setSubmitting(false);
     }
@@ -1714,21 +2036,69 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     }
   }, [isLowBalanceWarningActive, profile?.uid]);
 
-  const unreadNotifications = notifications.filter(
-    (n) => !n.isRead && !readNotifIds[n.id]
-  );
-  const hasUnreadLowBalance = isLowBalanceWarningActive && !lowBalanceNotifRead;
-  const unreadNotifCount =
-    unreadNotifications.length + (hasUnreadLowBalance ? 1 : 0) + campaignsAt80Pct.length;
+  const advertiserBaseNotifications = notifications
+    .filter((n) => !n.roleContext || n.roleContext === 'advertiser' || n.roleContext === 'both')
+    .map((n) => ({
+      ...n,
+      isRead: Boolean(n.isRead || readNotifIds[n.id] || readNotifMapRef.current[n.id]),
+    }));
 
-  useEffect(() => {
-    if (unreadNotifCount === 0 && notifMenuOpen) {
-      setNotifMenuOpen(false);
+  const hasUnreadLowBalance = isLowBalanceWarningActive && !lowBalanceNotifRead;
+  const syntheticAdvertiserNotifications: NotificationItem[] = [];
+
+  if (
+    hasUnreadLowBalance &&
+    !advertiserBaseNotifications.some((n) => !n.isRead && n.id.startsWith('lba_'))
+  ) {
+    syntheticAdvertiserNotifications.push({
+      id: 'synth_lba_active',
+      userId: profile.uid,
+      type: 'warning',
+      title: 'Saldo Iklan di Bawah Threshold',
+      message: `Saldo saat ini ${formatMoney(profile.advertiserBalance || 0)}. Klik untuk top up saldo iklan Anda.`,
+      isRead: false,
+      createdAt: new Date().toISOString(),
+      roleContext: 'advertiser',
+      category: 'balance',
+      targetTab: 'billing',
+    });
+  }
+
+  for (const { campaign: c, pct } of campaignsAt80Pct) {
+    const expectedPrefix = `cmp80_${c.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+    if (!advertiserBaseNotifications.some((n) => n.id.startsWith(expectedPrefix))) {
+      syntheticAdvertiserNotifications.push({
+        id: `synth_cmp80_${c.id}`,
+        userId: profile.uid,
+        type: 'warning',
+        title: `Budget Kampanye ${pct}% · ${c.name}`,
+        message: `Terpakai ${formatMoney(Number(c.spentBudget || 0))} dari ${formatMoney(Number(c.totalBudget || 0))}.`,
+        isRead: false,
+        createdAt: c.updatedAt || c.createdAt || new Date().toISOString(),
+        roleContext: 'advertiser',
+        category: 'budget',
+        targetTab: 'campaigns',
+        relatedId: c.id,
+      });
     }
-  }, [unreadNotifCount, notifMenuOpen]);
+  }
+
+  const allAdvertiserNotifications = [
+    ...syntheticAdvertiserNotifications,
+    ...advertiserBaseNotifications,
+  ].sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+
+  const unreadNotifCount = allAdvertiserNotifications.filter((n) => !n.isRead).length;
+
+  const advDateTimePrefs = {
+    timezone: privateInfo?.timezone || profile.timezone || 'Asia/Jakarta',
+    preferredDateFormat: profile.preferredDateFormat || privateInfo?.preferredDateFormat || 'DD/MM/YYYY',
+    preferredTimeFormat: profile.preferredTimeFormat || privateInfo?.preferredTimeFormat || '24h',
+  };
 
   const persistReadNotifIds = (ids: string[]) => {
     if (ids.length === 0) return;
+    for (const id of ids) readNotifMapRef.current[id] = true;
     setReadNotifIds((prev) => {
       const next = { ...prev };
       for (const id of ids) next[id] = true;
@@ -1750,16 +2120,6 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     }
   };
 
-  const handleMarkNotificationRead = async (notif: NotificationItem) => {
-    persistReadNotifIds([notif.id]);
-    setNotifications((prev) =>
-      prev.map((item) => (item.id === notif.id ? { ...item, isRead: true } : item))
-    );
-    if (notif.userId === profile.uid) {
-      await updateDoc(doc(db, 'notifications', notif.id), { isRead: true }).catch(() => {});
-    }
-  };
-
   const handleMarkLowBalanceNotifRead = () => {
     setLowBalanceNotifRead(true);
     try {
@@ -1769,19 +2129,31 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     }
   };
 
+  const handleMarkNotificationRead = async (notif: NotificationItem) => {
+    if (notif.id === 'synth_lba_active') {
+      handleMarkLowBalanceNotifRead();
+      return;
+    }
+    if (notif.id.startsWith('synth_cmp80_') && notif.relatedId) {
+      await handleAcknowledgeBudgetAlert(notif.relatedId);
+      return;
+    }
+    persistReadNotifIds([notif.id]);
+    setNotifications((prev) =>
+      prev.map((item) => (item.id === notif.id ? { ...item, isRead: true } : item))
+    );
+    await markNotificationsRead(profile.uid, [notif]);
+  };
+
   const handleMarkAllNotificationsRead = async () => {
-    const idsToMark = unreadNotifications.map((n) => n.id);
-    setNotifMenuOpen(false);
+    const realUnread = advertiserBaseNotifications.filter((n) => !n.isRead);
+    const idsToMark = realUnread.map((n) => n.id);
     if (idsToMark.length > 0) {
       persistReadNotifIds(idsToMark);
       setNotifications((prev) =>
         prev.map((item) => (idsToMark.includes(item.id) ? { ...item, isRead: true } : item))
       );
-      await Promise.allSettled(
-        unreadNotifications
-          .filter((n) => n.userId === profile.uid)
-          .map((n) => updateDoc(doc(db, 'notifications', n.id), { isRead: true }))
-      );
+      await markAllNotificationsRead(profile.uid, realUnread);
     }
 
     if (isLowBalanceWarningActive) {
@@ -1793,6 +2165,43 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
         campaignsAt80Pct.map(({ campaign }) => handleAcknowledgeBudgetAlert(campaign.id))
       );
     }
+  };
+
+  const handleSelectAdvertiserNotification = (notif: NotificationItem) => {
+    const allowedTabs: AdvertiserTab[] = [
+      'campaigns',
+      'create',
+      'reports',
+      'conversion_tracking',
+      'webhooks',
+      'billing',
+      'activity_log',
+      'notifications',
+      'premium',
+      'support',
+      'account_settings',
+    ];
+    if (notif.targetTab && allowedTabs.includes(notif.targetTab as AdvertiserTab)) {
+      setTab(notif.targetTab as AdvertiserTab);
+      return;
+    }
+    const hay = `${notif.category || ''} ${notif.title || ''} ${notif.message || ''}`.toLowerCase();
+    if (notif.type === 'payment' || hay.includes('top up') || hay.includes('top-up') || hay.includes('saldo') || hay.includes('invoice')) {
+      setTab('billing');
+    } else if (notif.type === 'campaign' || hay.includes('kampanye') || hay.includes('cpc') || hay.includes('bid') || hay.includes('budget')) {
+      setTab('campaigns');
+    } else if (hay.includes('tiket') || hay.includes('support')) {
+      setTab('support');
+    } else {
+      setTab('notifications');
+    }
+  };
+
+  const handleOpenAdvertiserNotifSettings = () => {
+    setTab('account_settings');
+    window.setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('shortlinku:open-notif-settings'));
+    }, 80);
   };
 
   const handleSwitchWorkspaceToPublisher = async () => {
@@ -1817,7 +2226,10 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     }
   };
 
-  const activeMenuLabel = ADV_MENU_ITEMS.find((item) => item.id === tab)?.label || 'Kampanye Saya';
+  const activeMenuLabel =
+    tab === 'notifications'
+      ? 'Semua Notifikasi'
+      : ADV_MENU_ITEMS.find((item) => item.id === tab)?.label || 'Kampanye Saya';
 
   const topbarSearchResults = (() => {
     const q = topbarSearch.trim().toLowerCase();
@@ -2236,132 +2648,25 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
               <HelpCircle className="w-4 h-4 sm:w-[18px] sm:h-[18px]" />
             </button>
 
-            {/* Notification Bell with Unread Badge & Dropdown */}
-            <div className="relative">
-              <button
-                type="button"
-                disabled={unreadNotifCount === 0}
-                onClick={() => {
-                  if (unreadNotifCount === 0) return;
-                  setNotifMenuOpen((prev) => !prev);
-                  setProfileMenuOpen(false);
-                }}
-                title={
-                  unreadNotifCount > 0 ? 'Notifikasi Advertiser' : 'Tidak ada notifikasi belum dibaca'
-                }
-                aria-label="Notifikasi"
-                aria-disabled={unreadNotifCount === 0}
-                aria-expanded={unreadNotifCount > 0 && notifMenuOpen}
-                className="relative p-1.5 sm:p-2 rounded-full text-slate-600 dark:text-slate-300 hover:bg-[#1769FF]/10 hover:text-[#1769FF] dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0 disabled:opacity-50 disabled:cursor-default disabled:hover:bg-transparent disabled:hover:text-slate-600 dark:disabled:hover:bg-transparent dark:disabled:hover:text-slate-300"
-              >
-                <Bell className="w-4 h-4 sm:w-[18px] sm:h-[18px]" />
-                {unreadNotifCount > 0 && (
-                  <span className="absolute top-0.5 right-0.5 sm:top-1 sm:right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-[#1769FF] text-white text-[9px] font-bold flex items-center justify-center leading-none shadow-xs">
-                    {unreadNotifCount > 9 ? '9+' : unreadNotifCount}
-                  </span>
-                )}
-              </button>
-
-              {notifMenuOpen && unreadNotifCount > 0 && (
-                <>
-                  <div
-                    className="fixed inset-0 z-40"
-                    onClick={() => setNotifMenuOpen(false)}
-                    aria-hidden="true"
-                  />
-                  <div className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-2rem)] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xl z-50 overflow-hidden">
-                    <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="text-xs font-bold text-[#14264B] dark:text-white">
-                          Notifikasi ({unreadNotifCount} baru)
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setNotifMenuOpen(false);
-                            setTab('activity_log');
-                          }}
-                          className="text-[11px] font-semibold text-[#1769FF] hover:underline cursor-pointer"
-                        >
-                          Log Aktivitas
-                        </button>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void handleMarkAllNotificationsRead()}
-                        className="w-full py-1.5 px-2.5 rounded-lg bg-[#1769FF]/10 hover:bg-[#1769FF]/15 text-[#1769FF] dark:text-blue-400 text-[11px] font-semibold transition-colors cursor-pointer text-center"
-                      >
-                        Tandai semua telah dibaca
-                      </button>
-                    </div>
-                    <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
-                      {hasUnreadLowBalance && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            handleMarkLowBalanceNotifRead();
-                            setNotifMenuOpen(false);
-                            setTab('billing');
-                          }}
-                          className="w-full text-left px-4 py-3 bg-[#F59E0B]/10 hover:bg-[#F59E0B]/15 transition-colors cursor-pointer"
-                        >
-                          <p className="text-xs font-bold text-[#14264B] dark:text-amber-200">
-                            Saldo Iklan di Bawah Threshold
-                          </p>
-                          <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
-                            Saldo saat ini {formatMoney(profile.advertiserBalance || 0)}. Klik untuk top up.
-                          </p>
-                        </button>
-                      )}
-                      {campaignsAt80Pct.map(({ campaign: c, pct }) => (
-                        <button
-                          key={`cmp80-${c.id}`}
-                          type="button"
-                          onClick={() => {
-                            void handleAcknowledgeBudgetAlert(c.id);
-                            setNotifMenuOpen(false);
-                            setTab('campaigns');
-                          }}
-                          className="w-full text-left px-4 py-3 bg-[#1769FF]/5 dark:bg-blue-950/30 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <p className="text-xs font-semibold text-[#14264B] dark:text-white line-clamp-1">
-                              Budget Kampanye {pct}% · {c.name}
-                            </p>
-                            <span className="w-2 h-2 rounded-full bg-[#1769FF] shrink-0 mt-1" />
-                          </div>
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2 mt-0.5">
-                            Terpakai {formatMoney(Number(c.spentBudget || 0))} dari{' '}
-                            {formatMoney(Number(c.totalBudget || 0))}.
-                          </p>
-                        </button>
-                      ))}
-                      {unreadNotifications.slice(0, 6).map((n) => (
-                        <button
-                          key={n.id}
-                          type="button"
-                          onClick={() => {
-                            void handleMarkNotificationRead(n);
-                            setNotifMenuOpen(false);
-                          }}
-                          className="w-full text-left px-4 py-3 bg-[#1769FF]/5 dark:bg-blue-950/30 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <p className="text-xs font-semibold text-[#14264B] dark:text-white line-clamp-1">
-                              {n.title}
-                            </p>
-                            <span className="w-2 h-2 rounded-full bg-[#1769FF] shrink-0 mt-1" />
-                          </div>
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2 mt-0.5">
-                            {n.message}
-                          </p>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </>
-              )}
-            </div>
+            {/* Notification Bell with Facebook-style Popover */}
+            <NotificationPopover
+              roleContext="advertiser"
+              notifications={allAdvertiserNotifications}
+              unreadCount={unreadNotifCount}
+              dateTimePrefs={advDateTimePrefs}
+              open={notifMenuOpen}
+              onOpenChange={(nextOpen) => {
+                setNotifMenuOpen(nextOpen);
+                if (nextOpen) setProfileMenuOpen(false);
+              }}
+              onMarkOneRead={handleMarkNotificationRead}
+              onMarkAllRead={handleMarkAllNotificationsRead}
+              onSelectNotification={handleSelectAdvertiserNotification}
+              onOpenSettings={handleOpenAdvertiserNotifSettings}
+              onViewAll={() => setTab('notifications')}
+              buttonClassName="relative p-1.5 sm:p-2 rounded-full text-slate-600 dark:text-slate-300 hover:bg-[#1769FF]/10 hover:text-[#1769FF] dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+              iconClassName="w-4 h-4 sm:w-[18px] sm:h-[18px]"
+            />
 
             {/* Balance Chip */}
             <button
@@ -2980,7 +3285,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                         <div className="flex items-center gap-2 shrink-0">
                           <button
                             type="button"
-                            onClick={() => handleEditCampaign(c)}
+                            onClick={() => handleEditCampaign(c, { focusCpc: true })}
                             className="px-3 py-1.5 bg-[#F59E0B] hover:bg-amber-600 text-white text-[11px] font-semibold rounded-lg cursor-pointer"
                           >
                             Optimalkan CPC
@@ -3362,7 +3667,10 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                                     {c.name}
                                   </p>
                                   <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                                    {c.adType} · {c.pricingModel.toUpperCase()}
+                                    {c.adType} · {c.pricingModel.toUpperCase()} {formatMoney(Number(c.bidRate || 0))}
+                                    {c.maxBidCap !== undefined && c.maxBidCap !== null
+                                      ? ` · Cap ${formatMoney(Number(c.maxBidCap))}`
+                                      : ''}
                                   </p>
                                 </div>
                               </div>
@@ -3881,74 +4189,93 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Model Harga</label>
-                  <select
-                    value={pricingModel}
-                    onChange={(e) => setPricingModel(e.target.value as PricingModel)}
-                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
-                  >
-                    <option value="cpm">CPM (Per 1K Impresi)</option>
-                    <option value="cpc">CPC (Per Klik Valid)</option>
-                    <option value="vcpm">vCPM (Viewable CPM)</option>
-                    <option value="cpa">CPA (Per Konversi)</option>
-                    <option value="fixed">Fixed Placement</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Bid Rate (USD)</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    required
-                    value={bidRate}
-                    onChange={(e) => setBidRate(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Max Bid Cap (USD)</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    value={maxBidCap}
-                    onChange={(e) => setMaxBidCap(e.target.value)}
-                    placeholder="Opsional"
-                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Bid Adjustment (%)</label>
-                  <input
-                    type="number"
-                    step="1"
-                    value={bidAdjustmentPct}
-                    onChange={(e) => setBidAdjustmentPct(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Daily Budget (USD)</label>
-                  <input
-                    type="number"
-                    step="1"
-                    required
-                    value={dailyBudget}
-                    onChange={(e) => setDailyBudget(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Total Budget (USD)</label>
-                  <input
-                    type="number"
-                    step="1"
-                    required
-                    value={totalBudget}
-                    onChange={(e) => setTotalBudget(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
-                  />
+              <div ref={bidOptimizationSectionRef} className="space-y-3">
+                {optimizingCpcCampaignId && optimizingCpcCampaignId === editingCampaignId && (
+                  <div className="flex items-start gap-2 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-950 dark:text-amber-100">
+                    <Activity className="w-4 h-4 text-[#F59E0B] shrink-0 mt-0.5" />
+                    <p>
+                      <span className="font-bold">Mode Optimasi CPC / Bid:</span>{' '}
+                      Sesuaikan Bid Rate, Model Harga, Max Bid Cap, atau strategi bidding di bawah, lalu klik <span className="font-semibold">Simpan Perubahan Kampanye</span>.
+                    </p>
+                  </div>
+                )}
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Model Harga</label>
+                    <select
+                      value={pricingModel}
+                      onChange={(e) => setPricingModel(e.target.value as PricingModel)}
+                      className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
+                    >
+                      <option value="cpm">CPM (Per 1K Impresi)</option>
+                      <option value="cpc">CPC (Per Klik Valid)</option>
+                      <option value="vcpm">vCPM (Viewable CPM)</option>
+                      <option value="cpa">CPA (Per Konversi)</option>
+                      <option value="fixed">Fixed Placement</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Bid Rate (USD) · Min ${getMinBidFloor(pricingModel).toFixed(2)}
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      required
+                      value={bidRate}
+                      onChange={(e) => setBidRate(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Max Bid Cap (USD)</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      value={maxBidCap}
+                      onChange={(e) => setMaxBidCap(e.target.value)}
+                      placeholder="Opsional"
+                      className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Bid Adjustment (%)</label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="-90"
+                      max="500"
+                      value={bidAdjustmentPct}
+                      onChange={(e) => setBidAdjustmentPct(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Daily Budget (USD)</label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="1"
+                      required
+                      value={dailyBudget}
+                      onChange={(e) => setDailyBudget(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Total Budget (USD)</label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="1"
+                      required
+                      value={totalBudget}
+                      onChange={(e) => setTotalBudget(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -4838,6 +5165,138 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
             campaigns={campaigns}
             topups={topups}
           />
+        )}
+
+        {/* Full Notifications Center Tab */}
+        {tab === 'notifications' && (
+          <div className="space-y-6 max-w-3xl">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h1 className="text-2xl font-bold text-slate-900 dark:text-white">Semua Notifikasi Advertiser</h1>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Status kampanye, Campaign Health Alert, pembaruan CPC/Bid, saldo, top-up, dan pengumuman Admin.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {unreadNotifCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleMarkAllNotificationsRead()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-950 text-blue-700 dark:text-blue-300 text-xs font-semibold cursor-pointer"
+                  >
+                    <CheckCheck className="w-3.5 h-3.5" />
+                    <span>Tandai Semua Dibaca ({unreadNotifCount})</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleOpenAdvertiserNotifSettings}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <Settings className="w-3.5 h-3.5" />
+                  <span>Pengaturan</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  { id: 'all', label: `Semua (${allAdvertiserNotifications.length})` },
+                  { id: 'unread', label: `Belum Dibaca (${unreadNotifCount})` },
+                  { id: 'campaign', label: 'Kampanye & CPC' },
+                  { id: 'payment', label: 'Saldo & Pembayaran' },
+                  { id: 'warning', label: 'Peringatan & Sistem' },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setNotifFilter(f.id)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                    notifFilter === f.id
+                      ? 'bg-slate-900 dark:bg-blue-600 text-white'
+                      : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+
+            {(() => {
+              const filteredAdvNotifs = allAdvertiserNotifications.filter((n) => {
+                if (notifFilter === 'unread') return !n.isRead;
+                const hay = `${n.category || ''} ${n.type} ${n.title} ${n.message}`.toLowerCase();
+                if (notifFilter === 'campaign') return n.type === 'campaign' || hay.includes('kampanye') || hay.includes('cpc') || hay.includes('bid') || hay.includes('budget');
+                if (notifFilter === 'payment') return n.type === 'payment' || hay.includes('saldo') || hay.includes('top up') || hay.includes('top-up') || hay.includes('invoice');
+                if (notifFilter === 'warning') return n.type === 'warning' || n.type === 'announcement' || n.type === 'maintenance' || n.type === 'system';
+                return true;
+              });
+
+              if (filteredAdvNotifs.length === 0) {
+                return (
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+                    {notifFilter === 'unread' ? 'Semua notifikasi telah dibaca.' : 'Belum ada notifikasi pada kategori ini.'}
+                  </div>
+                );
+              }
+
+              return (
+                <div className="space-y-3">
+                  {filteredAdvNotifs.map((n) => {
+                    const { Icon, badgeClass, label } = getNotificationVisualMeta(n);
+                    const fullFormatted = formatUserDateTime(n.createdAt, advDateTimePrefs);
+                    return (
+                      <div
+                        key={n.id}
+                        className={`border rounded-xl p-4 sm:p-5 flex items-start justify-between gap-4 transition-colors ${
+                          !n.isRead
+                            ? 'bg-blue-50/45 dark:bg-blue-950/20 border-blue-200 dark:border-blue-900/60'
+                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!n.isRead) await handleMarkNotificationRead(n);
+                            handleSelectAdvertiserNotification(n);
+                          }}
+                          className="flex items-start gap-3 text-left flex-1 min-w-0 cursor-pointer"
+                        >
+                          <div className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 ${badgeClass}`}>
+                            <Icon className="w-[18px] h-[18px]" />
+                          </div>
+                          <div className="space-y-1 min-w-0 flex-1">
+                            <div className="flex items-center flex-wrap gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                              <span className="font-semibold text-slate-700 dark:text-slate-300">{label}</span>
+                              <span>·</span>
+                              <time dateTime={n.createdAt} title={fullFormatted}>
+                                {formatRelativeNotificationTime(n.createdAt)}
+                              </time>
+                              <span>({fullFormatted})</span>
+                              {!n.isRead && <span className="w-2 h-2 rounded-full bg-blue-600 dark:bg-blue-400 shrink-0" />}
+                            </div>
+                            <p className="text-sm font-bold text-slate-900 dark:text-white">{n.title}</p>
+                            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">{n.message}</p>
+                          </div>
+                        </button>
+                        {!n.isRead && (
+                          <button
+                            type="button"
+                            onClick={() => void handleMarkNotificationRead(n)}
+                            className="text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap cursor-pointer shrink-0"
+                          >
+                            Tandai Dibaca
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
+          </div>
         )}
 
         {/* Premium Membership Tab */}

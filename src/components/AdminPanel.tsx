@@ -77,7 +77,7 @@ import {
 import { SEEDED_ARTICLES } from '../lib/articleSeeds';
 import { SEEDED_HELP_ARTICLES } from '../lib/helpCenterSeeds';
 import { DEFAULT_CPM_RATES, DEFAULT_PLATFORM_SETTINGS, formatUsdClean, generateId, hasVerifiedBadge } from '../lib/defaults';
-import { resolveKycImageSrc } from '../lib/imageUtils';
+import { ProtectedKycImage } from './ProtectedKycImage';
 import {
   ADMIN_TAB_SUBPATHS,
   AdminTab,
@@ -2749,11 +2749,17 @@ export function AdminPanel({
                                 onClick={async () => {
                                   try {
                                     if (isFirebaseAdmin) {
+                                      const safePriority = Number.isFinite(Number(weightDraft.priorityWeight))
+                                        ? Number(weightDraft.priorityWeight)
+                                        : 1;
+                                      const safeQuality = Number.isFinite(Number(weightDraft.qualityScore))
+                                        ? Number(weightDraft.qualityScore)
+                                        : 80;
                                       await updateDoc(doc(db, 'ad_campaigns', c.id), {
                                         status: 'active',
                                         rejectionReason: '',
-                                        priorityWeight: weightDraft.priorityWeight,
-                                        qualityScore: weightDraft.qualityScore,
+                                        priorityWeight: safePriority,
+                                        qualityScore: safeQuality,
                                         updatedAt: new Date().toISOString(),
                                       });
                                       await writeAuditLog(actorUid, 'admin', 'CAMPAIGN_APPROVED', 'ad_campaign', c.id);
@@ -2905,9 +2911,15 @@ export function AdminPanel({
                                 onClick={async () => {
                                   try {
                                     if (isFirebaseAdmin) {
+                                      const safePriority = Number.isFinite(Number(weightDraft.priorityWeight))
+                                        ? Number(weightDraft.priorityWeight)
+                                        : 1;
+                                      const safeQuality = Number.isFinite(Number(weightDraft.qualityScore))
+                                        ? Number(weightDraft.qualityScore)
+                                        : 80;
                                       await updateDoc(doc(db, 'ad_campaigns', c.id), {
-                                        priorityWeight: weightDraft.priorityWeight,
-                                        qualityScore: weightDraft.qualityScore,
+                                        priorityWeight: safePriority,
+                                        qualityScore: safeQuality,
                                         updatedAt: new Date().toISOString(),
                                       });
                                     }
@@ -3163,14 +3175,6 @@ export function AdminPanel({
                 ) : (
                   <div className="space-y-4">
                     {visibleKycs.map((v) => {
-                      const ktpSrc = resolveKycImageSrc(v.ktpImageUrl, v.ktpImageData, {
-                        token: firebaseIdToken,
-                        adminToken: adminPanelSession?.token,
-                      });
-                      const selfieSrc = resolveKycImageSrc(v.selfieImageUrl, v.selfieImageData, {
-                        token: firebaseIdToken,
-                        adminToken: adminPanelSession?.token,
-                      });
                       return (
                         <div key={v.id} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
                           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-3">
@@ -3250,43 +3254,27 @@ export function AdminPanel({
                             {/* Foto e-KTP */}
                             <div className="border border-slate-200 dark:border-slate-700 rounded-lg p-3 space-y-2">
                               <p className="text-xs font-bold text-slate-800 dark:text-slate-200">Foto e-KTP</p>
-                              {ktpSrc ? (
-                                <img
-                                  src={ktpSrc}
-                                  alt={`KTP ${v.fullName}`}
-                                  onError={(e) => {
-                                    if (v.ktpImageData && e.currentTarget.src !== v.ktpImageData) {
-                                      e.currentTarget.src = v.ktpImageData;
-                                    }
-                                  }}
-                                  className="w-full h-44 object-contain bg-slate-900 rounded-md"
-                                />
-                              ) : (
-                                <div className="h-44 bg-slate-100 dark:bg-slate-800 rounded-md flex items-center justify-center text-xs text-slate-400">
-                                  Foto e-KTP tidak tersedia
-                                </div>
-                              )}
+                              <ProtectedKycImage
+                                src={v.ktpImageUrl}
+                                fallbackData={v.ktpImageData}
+                                adminToken={adminPanelSession?.token}
+                                alt={`KTP ${v.fullName}`}
+                                missingLabel="Foto e-KTP tidak tersedia"
+                                className="w-full h-44 object-contain bg-slate-900 rounded-md"
+                              />
                             </div>
 
                             {/* Foto Scan Wajah */}
                             <div className="border border-slate-200 dark:border-slate-700 rounded-lg p-3 space-y-2">
                               <p className="text-xs font-bold text-slate-800 dark:text-slate-200">Foto Scan Wajah (Kamera)</p>
-                              {selfieSrc ? (
-                                <img
-                                  src={selfieSrc}
-                                  alt={`Wajah ${v.fullName}`}
-                                  onError={(e) => {
-                                    if (v.selfieImageData && e.currentTarget.src !== v.selfieImageData) {
-                                      e.currentTarget.src = v.selfieImageData;
-                                    }
-                                  }}
-                                  className="w-full h-44 object-contain bg-slate-900 rounded-md"
-                                />
-                              ) : (
-                                <div className="h-44 bg-slate-100 dark:bg-slate-800 rounded-md flex items-center justify-center text-xs text-slate-400">
-                                  Foto wajah tidak tersedia
-                                </div>
-                              )}
+                              <ProtectedKycImage
+                                src={v.selfieImageUrl}
+                                fallbackData={v.selfieImageData}
+                                adminToken={adminPanelSession?.token}
+                                alt={`Wajah ${v.fullName}`}
+                                missingLabel="Foto wajah tidak tersedia"
+                                className="w-full h-44 object-contain bg-slate-900 rounded-md"
+                              />
                             </div>
                           </div>
 
