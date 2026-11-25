@@ -130,6 +130,7 @@ import { PublisherFraudAppealsTab } from './publisher/PublisherFraudAppealsTab';
 import { PublisherPremiumTab } from './publisher/PublisherPremiumTab';
 import { IdentityVerificationTab } from './publisher/IdentityVerificationTab';
 import { PublisherWelcomeBanner } from './publisher/PublisherWelcomeBanner';
+import { PublisherSummaryCards } from './publisher/PublisherSummaryCards';
 import { TrafficSourcesWidget } from './publisher/TrafficSourcesWidget';
 import { BulkShortenerTool, SeoAuditTool } from './publisher/BulkShortenerAndSeoTools';
 import { PublisherDashboardSkeleton } from './DashboardSkeleton';
@@ -2228,125 +2229,20 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                 status={profile.status}
               />
 
-              {/* TOP SECTION: Two Google AdSense-Inspired #1967D2 Blue Cards (Swipeable Carousel on Mobile, 8+4 Grid on Desktop) */}
-              <div className="space-y-2">
-                <div className="flex lg:grid lg:grid-cols-12 items-stretch gap-3.5 sm:gap-4 overflow-x-auto snap-x snap-mandatory pb-1.5 lg:pb-0 -mx-4 px-4 sm:mx-0 sm:px-0">
-                  {/* Estimated Earnings Blue Card */}
-                  <section className="w-[86%] max-w-[360px] sm:w-[76%] sm:max-w-[520px] lg:w-auto lg:max-w-none shrink-0 lg:col-span-8 snap-start rounded-2xl bg-gradient-to-br from-[#1967D2] via-[#1967D2] to-[#1557B0] text-white p-4 sm:p-5 lg:p-6 shadow-[0_6px_24px_rgba(25,103,210,0.22)] flex flex-col justify-between gap-4">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className="text-[11px] sm:text-xs font-semibold uppercase tracking-wider text-blue-100">
-                          Estimated Earnings
-                        </p>
-                        <p className="text-[11px] text-blue-100/85 mt-1">
-                          Total Estimated Earnings
-                        </p>
-                        <p className="text-2xl sm:text-3xl xl:text-[34px] font-extrabold font-mono tabular-nums tracking-tight leading-tight mt-0.5 break-all sm:break-normal">
-                          {formatMoney(profile.totalEarnings)}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setTab('earnings')}
-                        className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white text-[11px] font-semibold transition-colors cursor-pointer"
-                      >
-                        <span>Detail</span>
-                        <ArrowRight className="w-3 h-3" />
-                      </button>
-                    </div>
-
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3 pt-3 border-t border-white/20">
-                      <div className="rounded-xl bg-white/10 px-3 py-2 min-w-0">
-                        <p className="text-[10px] sm:text-[11px] text-blue-100/90 truncate">
-                          Today&apos;s Earnings
-                        </p>
-                        <p className="text-xs sm:text-sm xl:text-base font-bold font-mono tabular-nums mt-0.5 truncate">
-                          {formatMoney(todaysEarnings)}
-                        </p>
-                      </div>
-                      <div className="rounded-xl bg-white/10 px-3 py-2 min-w-0">
-                        <p className="text-[10px] sm:text-[11px] text-blue-100/90 truncate">
-                          Yesterday&apos;s Earnings
-                        </p>
-                        <p className="text-xs sm:text-sm xl:text-base font-bold font-mono tabular-nums mt-0.5 truncate">
-                          {formatMoney(yesterdaysEarnings)}
-                        </p>
-                      </div>
-                      <div className="rounded-xl bg-white/10 px-3 py-2 min-w-0">
-                        <p className="text-[10px] sm:text-[11px] text-blue-100/90 truncate">
-                          Monthly Earnings
-                        </p>
-                        <p className="text-xs sm:text-sm xl:text-base font-bold font-mono tabular-nums mt-0.5 truncate">
-                          {formatMoney(monthlyEarnings)}
-                        </p>
-                      </div>
-                      <div className="rounded-xl bg-white/10 px-3 py-2 min-w-0">
-                        <p className="text-[10px] sm:text-[11px] text-blue-100/90 truncate">
-                          Pending Balance
-                        </p>
-                        <p className="text-xs sm:text-sm xl:text-base font-bold font-mono tabular-nums mt-0.5 truncate">
-                          {formatMoney(profile.pendingBalance)}
-                        </p>
-                      </div>
-                      <div className="col-span-2 rounded-xl bg-white/10 px-3 py-2 min-w-0 flex sm:flex-col items-center sm:items-start justify-between gap-2">
-                        <p className="text-[10px] sm:text-[11px] text-blue-100/90 truncate">
-                          Total Paid
-                        </p>
-                        <p className="text-xs sm:text-sm xl:text-base font-bold font-mono tabular-nums sm:mt-0.5 truncate">
-                          {formatMoney(profile.totalPaid)}
-                        </p>
-                      </div>
-                    </div>
-                  </section>
-
-                  {/* Available Balance Blue Card */}
-                  <section className="w-[82%] max-w-[330px] sm:w-[60%] sm:max-w-[360px] lg:w-auto lg:max-w-none shrink-0 lg:col-span-4 snap-start rounded-2xl bg-gradient-to-br from-[#1967D2] via-[#2563EB] to-[#4285F4] text-white p-4 sm:p-5 lg:p-6 shadow-[0_6px_24px_rgba(66,133,244,0.24)] flex flex-col justify-between gap-4">
-                    <div className="space-y-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="text-[11px] sm:text-xs font-semibold uppercase tracking-wider text-blue-100">
-                          Available Balance
-                        </p>
-                        <Wallet className="w-4 h-4 text-blue-100 shrink-0" />
-                      </div>
-                      <p className="text-2xl sm:text-[26px] xl:text-3xl font-extrabold font-mono tabular-nums tracking-tight leading-tight break-all sm:break-normal">
-                        {formatMoney(profile.availableBalance)}
-                      </p>
-                      <div className="space-y-2 pt-1 text-[11px] sm:text-xs text-blue-100/95">
-                        <div className="rounded-xl bg-white/10 px-3 py-2 flex items-center justify-between gap-2">
-                          <span className="truncate">Last Payment</span>
-                          <span className="font-mono font-bold tabular-nums text-white shrink-0">
-                            {lastPaidWithdrawal
-                              ? formatMoney(lastPaidWithdrawal.amount || 0)
-                              : formatMoney(0)}
-                          </span>
-                        </div>
-                        <div className="rounded-xl bg-white/10 px-3 py-2 flex items-center justify-between gap-2">
-                          <span className="truncate">Min. Withdrawal</span>
-                          <span className="font-mono font-bold tabular-nums text-white shrink-0">
-                            {formatMoney(minWithdrawalUsd)}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => setTab('withdrawals')}
-                      className="w-full py-2.5 px-4 bg-white hover:bg-blue-50 text-[#1967D2] text-xs sm:text-sm font-bold rounded-xl shadow-sm transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <span>Withdraw</span>
-                      <ArrowUpRight className="w-4 h-4" />
-                    </button>
-                  </section>
-                </div>
-
-                {/* Mobile Carousel Swipe Hint */}
-                <div className="lg:hidden flex items-center justify-center gap-1.5 text-[10px] font-medium text-slate-500 dark:text-slate-400">
-                  <span className="w-4 h-1 rounded-full bg-[#1967D2]" />
-                  <span className="w-1.5 h-1 rounded-full bg-slate-300 dark:bg-slate-700" />
-                  <span className="ml-1">Geser kartu untuk Available Balance &amp; Withdraw</span>
-                </div>
-              </div>
+              {/* TOP SECTION: Two Separate Cards — Estimated Earnings (3-item Carousel) & Available Balance */}
+              <PublisherSummaryCards
+                todaysEarnings={todaysEarnings}
+                yesterdaysEarnings={yesterdaysEarnings}
+                monthlyEarnings={monthlyEarnings}
+                availableBalance={profile.availableBalance}
+                lastPaymentAmount={lastPaidWithdrawal ? lastPaidWithdrawal.amount || 0 : 0}
+                minWithdrawalAmount={minWithdrawalUsd}
+                pendingBalance={profile.pendingBalance}
+                totalPaid={profile.totalPaid}
+                formatMoney={formatMoney}
+                onOpenEarnings={() => setTab('earnings')}
+                onOpenWithdraw={() => setTab('withdrawals')}
+              />
 
               {/* MIDDLE SECTION: Performance Panel (9 Metrics + Deltas + Sparklines) & Sites / Shortlinks Performance */}
               <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
