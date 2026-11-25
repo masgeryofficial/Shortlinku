@@ -342,6 +342,8 @@ interface AdvertiserLowBalanceAlertConfig {
   cooldownHours: number;
   lastKnownBalanceUsd: number;
   alertTriggeredWhileBelow: boolean;
+  alertReadWhileBelow?: boolean;
+  lastAlertReadAt?: string;
   lastAlertSentAt?: string;
   lastAlertBalanceUsd?: number;
   lastDeliveryStatus?: LowBalanceAlertDeliveryStatus;
@@ -411,6 +413,14 @@ interface PlatformMirrorStore {
   monetizedAdEvents?: any[];
   notifications?: Record<string, Record<string, any>>;
   userNotificationReads?: Record<string, Record<string, boolean>>;
+  userNotificationReadAt?: Record<string, Record<string, string>>;
+  userNotificationReadRoles?: Record<
+    string,
+    {
+      publisher?: Record<string, string>;
+      advertiser?: Record<string, string>;
+    }
+  >;
   themeState?: ServerThemeState;
 }
 
@@ -510,6 +520,8 @@ const emptyStore = (): PlatformMirrorStore => ({
   monetizedAdEvents: [],
   notifications: {},
   userNotificationReads: {},
+  userNotificationReadAt: {},
+  userNotificationReadRoles: {},
   themeState: createDefaultThemeState(),
 });
 
@@ -552,6 +564,8 @@ function loadPlatformStore(): PlatformMirrorStore {
         monetizedAdEvents: Array.isArray(parsed?.monetizedAdEvents) ? parsed.monetizedAdEvents : [],
         notifications: parsed?.notifications || {},
         userNotificationReads: parsed?.userNotificationReads || {},
+        userNotificationReadAt: parsed?.userNotificationReadAt || {},
+        userNotificationReadRoles: parsed?.userNotificationReadRoles || {},
         themeState: createDefaultThemeState(parsed?.themeState),
       };
     }
@@ -838,6 +852,112 @@ function ensureEncryptedKycDiskCache(rec: Record<string, any>) {
 const notifFsFetchCache = new Map<string, { items: Record<string, any>[]; expiresAt: number }>();
 let realtimeBroadcaster: ((target: 'all' | 'admin' | `user:${string}`, type: string, data: any) => void) | null = null;
 
+function normalizeNotifRoleContext(raw: any): 'publisher' | 'advertiser' | undefined {
+  return raw === 'publisher' || raw === 'advertiser' ? raw : undefined;
+}
+
+function isNotifVisibleToRole(item: Record<string, any>, roleContext?: 'publisher' | 'advertiser'): boolean {
+  if (!roleContext) return true;
+  const rc = item?.roleContext;
+  return !rc || rc === roleContext || rc === 'both';
+}
+
+function resolveNotificationReadForUser(
+  item: Record<string, any>,
+  uid: string,
+  roleContext?: 'publisher' | 'advertiser'
+): { isRead: boolean; readAt?: string } {
+  const id = String(item?.id || '');
+  const itemRole = item?.roleContext;
+  const isSharedOrGlobal = item?.userId === 'all' || !itemRole || itemRole === 'both';
+  const roleMap = platformStore.userNotificationReadRoles?.[uid];
+  const directRead = Boolean(item?.userId === uid && item?.isRead);
+  const userReadFlag = Boolean(platformStore.userNotificationReads?.[uid]?.[id]);
+  const userReadAt = platformStore.userNotificationReadAt?.[uid]?.[id];
+
+  if (roleContext) {
+    const roleReadAt = roleMap?.[roleContext]?.[id];
+    if (isSharedOrGlobal) {
+      if (roleReadAt) return { isRead: true, readAt: roleReadAt };
+      // Only fall back to non-role-scoped flag if neither role bucket has claimed this shared ID
+      const otherRole = roleContext === 'publisher' ? 'advertiser' : 'publisher';
+      const claimedByOtherRoleOnly = Boolean(roleMap?.[otherRole]?.[id]);
+      if (!claimedByOtherRoleOnly && (directRead || userReadFlag)) {
+        return {
+          isRead: true,
+          readAt: item?.readAt || userReadAt,
+        };
+      }
+      return { isRead: false };
+    }
+    const isRead = Boolean(directRead || userReadFlag || roleReadAt);
+    const readAt = isRead ? item?.readAt || userReadAt || roleReadAt : undefined;
+    return { isRead, ...(readAt ? { readAt } : {}) };
+  }
+
+  const anyRoleReadAt = roleMap?.publisher?.[id] || roleMap?.advertiser?.[id];
+  const isRead = Boolean(directRead || userReadFlag || anyRoleReadAt);
+  const readAt = isRead ? item?.readAt || userReadAt || anyRoleReadAt : undefined;
+  return { isRead, ...(readAt ? { readAt } : {}) };
+}
+
+function markNotificationReadInStore(
+  uid: string,
+  nid: string,
+  readAt: string,
+  roleContext?: 'publisher' | 'advertiser',
+  itemSnapshot?: Record<string, any>
+): { marked: boolean; syncPersonalFs: boolean } {
+  platformStore.userNotificationReads = platformStore.userNotificationReads || {};
+  platformStore.userNotificationReads[uid] = platformStore.userNotificationReads[uid] || {};
+  platformStore.userNotificationReadAt = platformStore.userNotificationReadAt || {};
+  platformStore.userNotificationReadAt[uid] = platformStore.userNotificationReadAt[uid] || {};
+  platformStore.userNotificationReadRoles = platformStore.userNotificationReadRoles || {};
+  platformStore.userNotificationReadRoles[uid] = platformStore.userNotificationReadRoles[uid] || {};
+  platformStore.notifications = platformStore.notifications || {};
+
+  const existing = platformStore.notifications[nid];
+  const targetItem = existing || itemSnapshot;
+
+  // Ownership check: never let one user mark another user's private notification
+  if (targetItem?.userId && targetItem.userId !== uid && targetItem.userId !== 'all') {
+    return { marked: false, syncPersonalFs: false };
+  }
+  // Role isolation check: Publisher cannot mark Advertiser-only notifications and vice versa
+  if (roleContext && targetItem && !isNotifVisibleToRole(targetItem, roleContext)) {
+    return { marked: false, syncPersonalFs: false };
+  }
+
+  const itemRole = targetItem?.roleContext;
+  const isSharedOrGlobal = targetItem?.userId === 'all' || (roleContext && (!itemRole || itemRole === 'both'));
+
+  if (roleContext) {
+    platformStore.userNotificationReadRoles[uid][roleContext] =
+      platformStore.userNotificationReadRoles[uid][roleContext] || {};
+    platformStore.userNotificationReadRoles[uid][roleContext]![nid] =
+      platformStore.userNotificationReadRoles[uid][roleContext]![nid] || readAt;
+  }
+
+  if (!isSharedOrGlobal) {
+    platformStore.userNotificationReads[uid][nid] = true;
+    platformStore.userNotificationReadAt[uid][nid] =
+      platformStore.userNotificationReadAt[uid][nid] || readAt;
+    if (existing && existing.userId === uid) {
+      existing.isRead = true;
+      existing.readAt = existing.readAt || readAt;
+    }
+    return { marked: true, syncPersonalFs: !existing || existing.userId === uid };
+  }
+
+  if (!roleContext) {
+    platformStore.userNotificationReads[uid][nid] = true;
+    platformStore.userNotificationReadAt[uid][nid] =
+      platformStore.userNotificationReadAt[uid][nid] || readAt;
+  }
+
+  return { marked: true, syncPersonalFs: false };
+}
+
 function upsertPlatformNotification(input: {
   id: string;
   userId: string;
@@ -845,6 +965,7 @@ function upsertPlatformNotification(input: {
   title: string;
   message: string;
   isRead?: boolean;
+  readAt?: string;
   createdAt?: string;
   roleContext?: 'publisher' | 'advertiser' | 'both' | 'admin';
   category?: string;
@@ -861,10 +982,22 @@ function upsertPlatformNotification(input: {
   platformStore.notifications = platformStore.notifications || {};
   const existing = platformStore.notifications[id];
   const createdAt = existing?.createdAt || input.createdAt || new Date().toISOString();
+  const persistedRoleReadAt =
+    userId !== 'all'
+      ? (input.roleContext === 'publisher' || input.roleContext === 'advertiser'
+          ? platformStore.userNotificationReadRoles?.[userId]?.[input.roleContext]?.[id]
+          : undefined) || platformStore.userNotificationReadAt?.[userId]?.[id]
+      : undefined;
   const isRead =
     userId !== 'all'
-      ? Boolean(existing?.isRead || input.isRead || platformStore.userNotificationReads?.[userId]?.[id])
+      ? Boolean(
+          existing?.isRead ||
+            input.isRead ||
+            platformStore.userNotificationReads?.[userId]?.[id] ||
+            persistedRoleReadAt
+        )
       : Boolean(input.isRead);
+  const readAt = isRead ? existing?.readAt || input.readAt || persistedRoleReadAt : undefined;
 
   const record: Record<string, any> = {
     ...(existing || {}),
@@ -874,6 +1007,7 @@ function upsertPlatformNotification(input: {
     title,
     message,
     isRead,
+    ...(readAt ? { readAt } : {}),
     createdAt,
     ...(input.roleContext ? { roleContext: input.roleContext } : {}),
     ...(input.category ? { category: input.category } : {}),
@@ -909,13 +1043,17 @@ function upsertPlatformNotification(input: {
   return record;
 }
 
-async function getResolvedNotificationsForUser(uid: string, bearerToken?: string): Promise<Record<string, any>[]> {
-  const userReads = platformStore.userNotificationReads?.[uid] || {};
+async function getResolvedNotificationsForUser(
+  uid: string,
+  bearerToken?: string,
+  roleContext?: 'publisher' | 'advertiser'
+): Promise<Record<string, any>[]> {
   const merged = new Map<string, Record<string, any>>();
 
   for (const item of Object.values(platformStore.notifications || {}) as Record<string, any>[]) {
     if (!item?.id) continue;
     if (item.userId !== uid && item.userId !== 'all') continue;
+    if (!isNotifVisibleToRole(item, roleContext)) continue;
     merged.set(String(item.id), { ...item });
   }
 
@@ -937,21 +1075,28 @@ async function getResolvedNotificationsForUser(uid: string, bearerToken?: string
     if (fsDoc.userId !== uid && fsDoc.userId !== 'all') continue;
     const id = String(fsDoc.id);
     const prev = merged.get(id);
-    merged.set(id, {
+    const combined: Record<string, any> = {
       ...(prev || {}),
       ...fsDoc,
       ...(prev?.roleContext ? { roleContext: prev.roleContext } : {}),
       ...(prev?.category ? { category: prev.category } : {}),
       ...(prev?.targetTab ? { targetTab: prev.targetTab } : {}),
       ...(prev?.relatedId ? { relatedId: prev.relatedId } : {}),
-      isRead: Boolean((fsDoc.userId === uid && (fsDoc.isRead || prev?.isRead)) || userReads[id]),
-    });
+      ...(prev?.readAt || fsDoc.readAt ? { readAt: prev?.readAt || fsDoc.readAt } : {}),
+      isRead: Boolean(fsDoc.userId === uid && (fsDoc.isRead || prev?.isRead)),
+    };
+    if (!isNotifVisibleToRole(combined, roleContext)) continue;
+    merged.set(id, combined);
   }
 
-  const resolved: Record<string, any>[] = Array.from(merged.values()).map((item) => ({
-    ...item,
-    isRead: Boolean((item.userId === uid && item.isRead) || userReads[String(item.id)]),
-  }));
+  const resolved: Record<string, any>[] = Array.from(merged.values()).map((item) => {
+    const readState = resolveNotificationReadForUser(item, uid, roleContext);
+    return {
+      ...item,
+      isRead: readState.isRead,
+      ...(readState.readAt ? { readAt: readState.readAt } : {}),
+    };
+  });
   return resolved.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
 }
 
@@ -5141,9 +5286,11 @@ async function startServer() {
     existing.lastKnownBalanceUsd = numericBalance;
 
     if (numericBalance >= existing.thresholdUsd) {
-      const recovered = Boolean(existing.alertTriggeredWhileBelow);
+      const recovered = Boolean(existing.alertTriggeredWhileBelow || existing.alertReadWhileBelow);
       if (recovered) {
         existing.alertTriggeredWhileBelow = false;
+        existing.alertReadWhileBelow = false;
+        delete existing.lastAlertReadAt;
         existing.updatedAt = now;
         scheduleSaveStore();
       }
@@ -5202,6 +5349,7 @@ async function startServer() {
     };
 
     existing.alertTriggeredWhileBelow = true;
+    existing.alertReadWhileBelow = false;
     existing.lastAlertSentAt = now;
     existing.lastAlertBalanceUsd = numericBalance;
     existing.lastDeliveryStatus = delivery.status;
@@ -5321,6 +5469,7 @@ async function startServer() {
     if (!tokenUser) {
       return res.status(401).json({ error: 'Token pengguna tidak valid.' });
     }
+    const uid = tokenUser.uid;
     const campaignId = String(req.params.campaignId || '').trim();
     if (!campaignId) {
       return res.status(400).json({ error: 'Campaign ID wajib diisi.' });
@@ -5328,8 +5477,9 @@ async function startServer() {
     if (!platformStore.advertiserCampaignAlerts) {
       platformStore.advertiserCampaignAlerts = {};
     }
+    const now = new Date().toISOString();
     const existing = platformStore.advertiserCampaignAlerts[campaignId];
-    if (existing && existing.uid !== tokenUser.uid) {
+    if (existing && existing.uid !== uid) {
       return res.status(403).json({ error: 'Akses ditolak.' });
     }
     if (existing) {
@@ -5341,17 +5491,29 @@ async function startServer() {
       const cmp = platformStore.campaigns?.[campaignId];
       platformStore.advertiserCampaignAlerts[campaignId] = {
         campaignId,
-        uid: tokenUser.uid,
+        uid,
         campaignName: String(cmp?.name || campaignId),
         pct: cmp?.totalBudget ? Math.min(100, Math.round((Number(cmp.spentBudget || 0) / Number(cmp.totalBudget)) * 100)) : 80,
         spentBudget: Number(cmp?.spentBudget || 0),
         totalBudget: Number(cmp?.totalBudget || 0),
-        notifiedAt: new Date().toISOString(),
+        notifiedAt: now,
         acknowledged: true,
       };
     }
-    scheduleSaveStore();
-    return res.json({ ok: true, campaignId });
+    const cmpNotifId = `cmp80_${campaignId.replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 120);
+    markNotificationReadInStore(uid, cmpNotifId, now, 'advertiser');
+    saveStoreNow();
+    notifFsFetchCache.delete(uid);
+
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (idToken) {
+      await fsUpdateDoc('notifications', cmpNotifId, { isRead: true, readAt: now }, idToken)
+        .catch(() => fsUpdateDoc('notifications', cmpNotifId, { isRead: true }, idToken))
+        .catch(() => false);
+    }
+
+    return res.json({ ok: true, campaignId, readAt: now });
   });
 
   // 0b2. Ad Conversion Tracking Pixel & Post-Click Conversion Attribution
@@ -5741,6 +5903,53 @@ async function startServer() {
       smtpConfigured: isSmtpConfigured(),
       smtpStatus: getPublicSmtpStatus(),
     });
+  });
+
+  app.post('/api/advertiser/low-balance-alert/acknowledge', async (req: Request, res: Response) => {
+    const tokenUser = await resolveVerifiedUserToken(req);
+    if (!tokenUser) {
+      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    }
+    const uid = tokenUser.uid;
+    const now = new Date().toISOString();
+    if (!platformStore.advertiserBalanceAlerts) {
+      platformStore.advertiserBalanceAlerts = {};
+    }
+    const cfg = getOrInitAdvertiserAlertConfig(
+      uid,
+      tokenUser.email || '',
+      Number(platformStore.users[uid]?.advertiserBalance || 0)
+    );
+    cfg.alertReadWhileBelow = true;
+    cfg.lastAlertReadAt = now;
+    cfg.updatedAt = now;
+    platformStore.advertiserBalanceAlerts[uid] = cfg;
+
+    // Also mark any persisted lba_* notifications for this advertiser as read
+    const lbaIdsToSync: string[] = [];
+    for (const item of Object.values(platformStore.notifications || {}) as Record<string, any>[]) {
+      if (item?.userId === uid && String(item.id || '').startsWith('lba_')) {
+        markNotificationReadInStore(uid, String(item.id), now, 'advertiser', item);
+        lbaIdsToSync.push(String(item.id));
+      }
+    }
+
+    saveStoreNow();
+    notifFsFetchCache.delete(uid);
+
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (idToken && lbaIdsToSync.length > 0) {
+      await Promise.allSettled(
+        lbaIdsToSync.slice(0, 20).map((nid) =>
+          fsUpdateDoc('notifications', nid, { isRead: true, readAt: now }, idToken)
+            .catch(() => fsUpdateDoc('notifications', nid, { isRead: true }, idToken))
+            .catch(() => false)
+        )
+      );
+    }
+
+    return res.json({ ok: true, readAt: now, alertReadWhileBelow: true });
   });
 
   app.post('/api/advertiser/low-balance-alert/test', async (req: Request, res: Response) => {
@@ -6378,7 +6587,7 @@ async function startServer() {
     return res.json({ ok: true, item: created });
   });
 
-  // 0b0a. Persistent Per-User Notifications & Cross-Device Read State (handles both UID & global 'all' broadcasts)
+  // 0b0a. Persistent Per-User Notifications & Cross-Device Read State (handles both UID & global 'all' broadcasts, role-isolated)
   app.get('/api/notifications', async (req: Request, res: Response) => {
     const authHeader = String(req.headers['authorization'] || '');
     const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -6386,9 +6595,18 @@ async function startServer() {
     if (!tokenUser) {
       return res.status(401).json({ error: 'Token pengguna tidak valid.' });
     }
-    const items = await getResolvedNotificationsForUser(tokenUser.uid, idToken);
+    const roleContext = normalizeNotifRoleContext(req.query?.roleContext);
+    const items = await getResolvedNotificationsForUser(tokenUser.uid, idToken, roleContext);
     const unreadCount = items.filter((item) => !item.isRead).length;
-    return res.json({ ok: true, items, unreadCount });
+    const readIds: string[] = [];
+    const readAtMap: Record<string, string> = {};
+    for (const item of items) {
+      if (item.isRead && item.id) {
+        readIds.push(String(item.id));
+        if (item.readAt) readAtMap[String(item.id)] = String(item.readAt);
+      }
+    }
+    return res.json({ ok: true, items, unreadCount, readIds, readAtMap });
   });
 
   app.post('/api/notifications', express.json({ limit: '64kb' }), async (req: Request, res: Response) => {
@@ -6427,6 +6645,8 @@ async function startServer() {
       emitRealtime: body.emitRealtime !== false,
     });
 
+    saveStoreNow();
+
     if (created && (type === 'warning' || type === 'system') && idToken) {
       await fsCreateDoc(
         'notifications',
@@ -6438,6 +6658,11 @@ async function startServer() {
           title: created.title,
           message: created.message,
           isRead: Boolean(created.isRead),
+          ...(created.readAt ? { readAt: created.readAt } : {}),
+          ...(created.roleContext ? { roleContext: created.roleContext } : {}),
+          ...(created.category ? { category: created.category } : {}),
+          ...(created.targetTab ? { targetTab: created.targetTab } : {}),
+          ...(created.relatedId ? { relatedId: created.relatedId } : {}),
           createdAt: created.createdAt,
         },
         idToken
@@ -6456,6 +6681,7 @@ async function startServer() {
       return res.status(401).json({ error: 'Token pengguna tidak valid.' });
     }
     const uid = tokenUser.uid;
+    const roleContext = normalizeNotifRoleContext(req.body?.roleContext);
     const rawIds: string[] = Array.isArray(req.body?.ids)
       ? req.body.ids.map((x: any) => String(x || '').trim()).filter(Boolean)
       : req.body?.id
@@ -6463,38 +6689,50 @@ async function startServer() {
       : [];
 
     if (rawIds.length === 0) {
-      return res.json({ ok: true, markedCount: 0 });
+      return res.json({ ok: true, markedCount: 0, markedIds: [] });
     }
 
-    platformStore.userNotificationReads = platformStore.userNotificationReads || {};
-    platformStore.userNotificationReads[uid] = platformStore.userNotificationReads[uid] || {};
-    platformStore.notifications = platformStore.notifications || {};
+    const now = new Date().toISOString();
+    const allResolved = await getResolvedNotificationsForUser(uid, idToken);
+    const byId = new Map<string, Record<string, any>>();
+    for (const item of allResolved) {
+      if (item?.id) byId.set(String(item.id), item);
+    }
 
+    const markedIds: string[] = [];
     const personalIdsToFsSync: string[] = [];
     for (const id of rawIds.slice(0, 300)) {
-      platformStore.userNotificationReads[uid][id] = true;
-      const existing = platformStore.notifications[id];
-      if (existing && existing.userId === uid) {
-        existing.isRead = true;
-        personalIdsToFsSync.push(id);
-      } else if (!existing) {
-        personalIdsToFsSync.push(id);
+      const snapshot = byId.get(id) || platformStore.notifications?.[id];
+      const result = markNotificationReadInStore(uid, id, now, roleContext, snapshot);
+      if (result.marked) {
+        markedIds.push(id);
+        if (result.syncPersonalFs) {
+          personalIdsToFsSync.push(id);
+        }
       }
     }
 
-    scheduleSaveStore();
+    saveStoreNow();
     notifFsFetchCache.delete(uid);
 
     if (idToken && personalIdsToFsSync.length > 0) {
       await Promise.allSettled(
-        personalIdsToFsSync.slice(0, 25).map((id) =>
-          fsUpdateDoc('notifications', id, { isRead: true }, idToken).catch(() => false)
+        personalIdsToFsSync.slice(0, 30).map((id) =>
+          fsUpdateDoc('notifications', id, { isRead: true, readAt: now }, idToken)
+            .then((ok) => ok || fsUpdateDoc('notifications', id, { isRead: true }, idToken))
+            .catch(() => false)
         )
       );
     }
 
-    realtimeBroadcaster?.(`user:${uid}`, 'notification:read', { ids: rawIds });
-    return res.json({ ok: true, markedCount: rawIds.length });
+    if (markedIds.length > 0) {
+      realtimeBroadcaster?.(`user:${uid}`, 'notification:read', {
+        ids: markedIds,
+        readAt: now,
+        ...(roleContext ? { roleContext } : {}),
+      });
+    }
+    return res.json({ ok: true, markedCount: markedIds.length, markedIds, readAt: now });
   });
 
   app.post('/api/notifications/read-all', express.json({ limit: '128kb' }), async (req: Request, res: Response) => {
@@ -6505,29 +6743,35 @@ async function startServer() {
       return res.status(401).json({ error: 'Token pengguna tidak valid.' });
     }
     const uid = tokenUser.uid;
+    const roleContext = normalizeNotifRoleContext(req.body?.roleContext);
     const clientIds: string[] = Array.isArray(req.body?.ids)
       ? req.body.ids.map((x: any) => String(x || '').trim()).filter(Boolean)
       : [];
 
-    const allItems = await getResolvedNotificationsForUser(uid, idToken);
-    platformStore.userNotificationReads = platformStore.userNotificationReads || {};
-    platformStore.userNotificationReads[uid] = platformStore.userNotificationReads[uid] || {};
-    platformStore.notifications = platformStore.notifications || {};
+    const now = new Date().toISOString();
+    const roleItems = await getResolvedNotificationsForUser(uid, idToken, roleContext);
+    const byId = new Map<string, Record<string, any>>();
+    const candidateIds = new Set<string>();
 
-    const markedSet = new Set<string>(clientIds);
-    const personalUnreadIds: string[] = [];
-    for (const item of allItems) {
+    for (const item of roleItems) {
       const nid = String(item.id);
-      markedSet.add(nid);
-      if (item.userId === uid && !item.isRead) {
-        personalUnreadIds.push(nid);
-      }
+      byId.set(nid, item);
+      candidateIds.add(nid);
+    }
+    for (const cid of clientIds.slice(0, 300)) {
+      candidateIds.add(cid);
     }
 
-    for (const nid of markedSet) {
-      platformStore.userNotificationReads[uid][nid] = true;
-      if (platformStore.notifications[nid]?.userId === uid) {
-        platformStore.notifications[nid].isRead = true;
+    const markedIds: string[] = [];
+    const personalUnreadIds: string[] = [];
+    for (const nid of candidateIds) {
+      const snapshot = byId.get(nid) || platformStore.notifications?.[nid];
+      const result = markNotificationReadInStore(uid, nid, now, roleContext, snapshot);
+      if (result.marked) {
+        markedIds.push(nid);
+        if (result.syncPersonalFs && (!snapshot || !snapshot.isRead)) {
+          personalUnreadIds.push(nid);
+        }
       }
     }
 
@@ -6537,13 +6781,20 @@ async function startServer() {
     if (idToken && personalUnreadIds.length > 0) {
       await Promise.allSettled(
         personalUnreadIds.slice(0, 30).map((nid) =>
-          fsUpdateDoc('notifications', nid, { isRead: true }, idToken).catch(() => false)
+          fsUpdateDoc('notifications', nid, { isRead: true, readAt: now }, idToken)
+            .then((ok) => ok || fsUpdateDoc('notifications', nid, { isRead: true }, idToken))
+            .catch(() => false)
         )
       );
     }
 
-    realtimeBroadcaster?.(`user:${uid}`, 'notification:read', { ids: Array.from(markedSet), all: true });
-    return res.json({ ok: true, markedCount: markedSet.size });
+    realtimeBroadcaster?.(`user:${uid}`, 'notification:read', {
+      ids: markedIds,
+      readAt: now,
+      all: true,
+      ...(roleContext ? { roleContext } : {}),
+    });
+    return res.json({ ok: true, markedCount: markedIds.length, markedIds, readAt: now });
   });
 
   // 0b1. Identity Verification (KYC) — KTP OCR, Face Verification, Encrypted Private Image Access, System & Admin Review

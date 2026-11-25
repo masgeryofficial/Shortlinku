@@ -193,6 +193,8 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [readNotifIds, setReadNotifIds] = useState<Record<string, boolean>>({});
   const readNotifMapRef = useRef<Record<string, boolean>>({});
+  const optimisticReadIdsRef = useRef<Record<string, string>>({});
+  const notificationsLoadedRef = useRef<boolean>(false);
   const [notifFilter, setNotifFilter] = useState<'all' | 'unread' | 'campaign' | 'payment' | 'warning'>('all');
   const [lowBalanceNotifRead, setLowBalanceNotifRead] = useState<boolean>(false);
   const [notifMenuOpen, setNotifMenuOpen] = useState(false);
@@ -265,7 +267,17 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
   const [dateTo, setDateTo] = useState('');
 
   useEffect(() => {
-    if (!firebaseUser?.uid) return;
+    notificationsLoadedRef.current = false;
+    readNotifMapRef.current = {};
+    optimisticReadIdsRef.current = {};
+    notified80CampaignIdsRef.current = new Set();
+    notifiedHealthCampaignIdsRef.current = new Set();
+    lastEvaluatedBalanceRef.current = null;
+    if (!firebaseUser?.uid) {
+      setReadNotifIds({});
+      setLowBalanceNotifRead(false);
+      return;
+    }
     try {
       const saved = localStorage.getItem(`shortlinku_adv_dash_alert_${firebaseUser.uid}`);
       if (saved === 'false') setDashboardAlertEnabled(false);
@@ -274,12 +286,15 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       const savedReadNotifs = localStorage.getItem(`shortlinku_adv_read_notifs_${firebaseUser.uid}`);
       if (savedReadNotifs) {
         const parsed = JSON.parse(savedReadNotifs);
-        if (parsed && typeof parsed === 'object') setReadNotifIds(parsed);
+        setReadNotifIds(parsed && typeof parsed === 'object' ? parsed : {});
+      } else {
+        setReadNotifIds({});
       }
       const savedLbaRead = localStorage.getItem(`shortlinku_adv_lba_read_${firebaseUser.uid}`);
-      if (savedLbaRead === 'true') setLowBalanceNotifRead(true);
+      setLowBalanceNotifRead(savedLbaRead === 'true');
     } catch {
-      // ignore storage failure
+      setReadNotifIds({});
+      setLowBalanceNotifRead(false);
     }
   }, [firebaseUser?.uid]);
 
@@ -371,7 +386,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
         fetchUserCampaigns(firebaseUser.uid),
         fetchUserTopups(firebaseUser.uid),
         fetchUserTickets(firebaseUser.uid).catch(() => []),
-        fetchUserNotifications(firebaseUser.uid).catch(() => []),
+        fetchUserNotifications(firebaseUser.uid, 'advertiser').catch(() => []),
         idToken
           ? fetch('/api/wallet/ledger?roleContext=advertiser', {
               headers: { Authorization: `Bearer ${idToken}` },
@@ -397,10 +412,20 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       });
       setTopups(topupList);
       setTickets(ticketList);
-      for (const n of notifList) {
-        if (n?.id && n.isRead) readNotifMapRef.current[n.id] = true;
-      }
-      setNotifications(notifList);
+      const nextReadMap: Record<string, boolean> = {};
+      const syncedNotifs = notifList.map((n) => {
+        const optReadAt = n?.id ? optimisticReadIdsRef.current[n.id] : undefined;
+        const isRead = Boolean(n?.isRead || optReadAt);
+        if (n?.id && isRead) nextReadMap[n.id] = true;
+        return {
+          ...n,
+          isRead,
+          ...(isRead ? { readAt: n.readAt || optReadAt } : {}),
+        };
+      });
+      readNotifMapRef.current = nextReadMap;
+      notificationsLoadedRef.current = true;
+      setNotifications(syncedNotifs);
       if (Array.isArray(ledgerResp?.items)) {
         setLedger(ledgerResp.items);
       }
@@ -608,7 +633,12 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
           const exists = prev.some((n) => n.id === incoming.id);
           const mergedItem: NotificationItem = {
             ...incoming,
-            isRead: Boolean(incoming.isRead || readNotifMapRef.current[incoming.id]),
+            isRead: Boolean(
+              incoming.isRead || readNotifMapRef.current[incoming.id] || optimisticReadIdsRef.current[incoming.id]
+            ),
+            ...(incoming.readAt || optimisticReadIdsRef.current[incoming.id]
+              ? { readAt: incoming.readAt || optimisticReadIdsRef.current[incoming.id] }
+              : {}),
           };
           if (exists) {
             return prev.map((n) => (n.id === incoming.id ? { ...n, ...mergedItem } : n));
@@ -617,19 +647,28 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
         });
       }
     } else if (evt.type === 'notification:read') {
+      const eventRole = evt.data?.roleContext;
+      if (eventRole && eventRole !== 'advertiser') return;
+      const eventReadAt = typeof evt.data?.readAt === 'string' ? evt.data.readAt : new Date().toISOString();
       const ids: string[] = Array.isArray(evt.data?.ids) ? evt.data.ids : [];
       if (evt.data?.all) {
         setNotifications((prev) =>
           prev.map((n) => {
+            if (n.roleContext && n.roleContext !== 'advertiser' && n.roleContext !== 'both') return n;
             readNotifMapRef.current[n.id] = true;
-            return { ...n, isRead: true };
+            optimisticReadIdsRef.current[n.id] = n.readAt || eventReadAt;
+            return { ...n, isRead: true, readAt: n.readAt || eventReadAt };
           })
         );
+        setLowBalanceNotifRead(true);
       } else if (ids.length > 0) {
-        for (const id of ids) readNotifMapRef.current[id] = true;
+        for (const id of ids) {
+          readNotifMapRef.current[id] = true;
+          optimisticReadIdsRef.current[id] = eventReadAt;
+        }
         const idSet = new Set(ids);
         setNotifications((prev) =>
-          prev.map((n) => (idSet.has(n.id) ? { ...n, isRead: true } : n))
+          prev.map((n) => (idSet.has(n.id) ? { ...n, isRead: true, readAt: n.readAt || eventReadAt } : n))
         );
       }
     }
@@ -676,6 +715,21 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
         const data = await resp.json().catch(() => null);
         if (!cancelled && resp.ok && data?.ok) {
           setLowBalanceAlertConfig(data.config || null);
+          if (data.config?.alertReadWhileBelow === true) {
+            setLowBalanceNotifRead(true);
+            try {
+              localStorage.setItem(`shortlinku_adv_lba_read_${firebaseUser.uid}`, 'true');
+            } catch {
+              // ignore storage errors
+            }
+          } else if (data.config?.alertReadWhileBelow === false) {
+            setLowBalanceNotifRead(false);
+            try {
+              localStorage.removeItem(`shortlinku_adv_lba_read_${firebaseUser.uid}`);
+            } catch {
+              // ignore storage errors
+            }
+          }
           setSmtpConfigured(Boolean(data.smtpConfigured));
           if (data.smtpStatus) setSmtpStatus(data.smtpStatus);
         }
@@ -712,7 +766,19 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
         });
         const data = await resp.json().catch(() => null);
         if (!cancelled && resp.ok && data?.ok) {
-          if (data.config) setLowBalanceAlertConfig(data.config);
+          if (data.config) {
+            setLowBalanceAlertConfig(data.config);
+            if (data.config.alertReadWhileBelow === true) {
+              setLowBalanceNotifRead(true);
+            } else if (data.triggered) {
+              setLowBalanceNotifRead(false);
+              try {
+                localStorage.removeItem(`shortlinku_adv_lba_read_${profile.uid}`);
+              } catch {
+                // ignore
+              }
+            }
+          }
           setSmtpConfigured(Boolean(data.smtpConfigured));
           if (data.smtpStatus) setSmtpStatus(data.smtpStatus);
           if (data.triggered && data.log) {
@@ -757,7 +823,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
 
   // Automated 80% Campaign Total Budget Alert Sync + Push Notification Dispatch
   useEffect(() => {
-    if (!firebaseUser || !profile) return;
+    if (!firebaseUser || !profile || loading || !notificationsLoadedRef.current) return;
     let cancelled = false;
 
     const evaluate80BudgetAlerts = async () => {
@@ -767,6 +833,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
         return c.status === 'active' && total > 0 && spent / total >= 0.8;
       });
 
+      const ackedOnServer = new Set<string>();
       try {
         const idToken = await auth.currentUser?.getIdToken();
         if (idToken) {
@@ -780,6 +847,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
             for (const c of triggered80) {
               if (!activeIds.has(c.id)) {
                 serverAckMap[c.id] = true;
+                ackedOnServer.add(c.id);
               }
             }
             if (Object.keys(serverAckMap).length > 0) {
@@ -798,26 +866,32 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
 
         const pct = Math.min(100, Math.round((Number(cmp.spentBudget || 0) / Number(cmp.totalBudget)) * 100));
         const notifId = `cmp80_${cmp.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 120);
+        const alreadyInNotifications = notifications.some((n) => n.id === notifId);
+        if (alreadyInNotifications || ackedOnServer.has(cmp.id)) {
+          continue;
+        }
 
         const existingDoc = await getDoc(doc(db, 'notifications', notifId)).catch(() => null);
-        if (!existingDoc?.exists()) {
-          void upsertClientNotification({
-            id: notifId,
-            userId: profile.uid,
-            type: 'warning',
-            title: `Anggaran Kampanye Mencapai ${pct}%`,
-            message: `Kampanye "${cmp.name}" telah memakai ${formatUsdClean(cmp.spentBudget)} dari ${formatUsdClean(cmp.totalBudget)} (${pct}%). Segera top up atau jeda kampanye bila diperlukan.`,
-            roleContext: 'advertiser',
-            category: 'budget',
-            targetTab: 'campaigns',
-            relatedId: cmp.id,
-            createdAt: new Date().toISOString(),
-          }).then((item) => {
-            if (item) {
-              setNotifications((prev) => (prev.some((n) => n.id === item.id) ? prev : [item, ...prev]));
-            }
-          });
+        if (existingDoc?.exists()) {
+          continue;
         }
+
+        void upsertClientNotification({
+          id: notifId,
+          userId: profile.uid,
+          type: 'warning',
+          title: `Anggaran Kampanye Mencapai ${pct}%`,
+          message: `Kampanye "${cmp.name}" telah memakai ${formatUsdClean(cmp.spentBudget)} dari ${formatUsdClean(cmp.totalBudget)} (${pct}%). Segera top up atau jeda kampanye bila diperlukan.`,
+          roleContext: 'advertiser',
+          category: 'budget',
+          targetTab: 'campaigns',
+          relatedId: cmp.id,
+          createdAt: new Date().toISOString(),
+        }).then((item) => {
+          if (item) {
+            setNotifications((prev) => (prev.some((n) => n.id === item.id) ? prev : [item, ...prev]));
+          }
+        });
 
         onNotify(
           'info',
@@ -845,11 +919,11 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     return () => {
       cancelled = true;
     };
-  }, [firebaseUser, profile?.uid, campaigns, onNotify]);
+  }, [firebaseUser, profile?.uid, loading, campaigns, notifications, onNotify]);
 
   // Campaign Health Alert: notify once per 7-day bucket when an active campaign's CPC/bid is unchanged > 7 days
   useEffect(() => {
-    if (!firebaseUser || !profile?.uid || campaigns.length === 0) return;
+    if (!firebaseUser || !profile?.uid || loading || !notificationsLoadedRef.current || campaigns.length === 0) return;
     const nowMs = Date.now();
     for (const cmp of campaigns) {
       if (cmp.status !== 'active') continue;
@@ -860,6 +934,9 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       if (daysSince > 7 && !notifiedHealthCampaignIdsRef.current.has(cmp.id)) {
         notifiedHealthCampaignIdsRef.current.add(cmp.id);
         const healthNotifId = `hlt_${cmp.id.replace(/[^a-zA-Z0-9_-]/g, '_')}_w${Math.floor(daysSince / 7)}`.slice(0, 120);
+        if (notifications.some((n) => n.id === healthNotifId)) {
+          continue;
+        }
         void upsertClientNotification({
           id: healthNotifId,
           userId: profile.uid,
@@ -882,7 +959,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
         );
       }
     }
-  }, [firebaseUser, profile?.uid, campaigns, onNotify]);
+  }, [firebaseUser, profile?.uid, loading, campaigns, notifications, onNotify]);
 
   // Real-time Firestore listener for Advertiser Notifications (personal + global 'all')
   useEffect(() => {
@@ -895,15 +972,34 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
         }
         for (const f of fsItems) {
           if (!f?.id) continue;
+          if (f.roleContext && f.roleContext !== 'advertiser' && f.roleContext !== 'both') {
+            continue;
+          }
           const existing = map.get(f.id);
-          const isRead = Boolean(
-            f.isRead || existing?.isRead || readNotifMapRef.current[f.id] || readNotifIds[f.id]
-          );
+          const isShared = f.userId === 'all' || !f.roleContext || f.roleContext === 'both';
+          const isRead = isShared
+            ? Boolean(
+                existing?.isRead ||
+                  readNotifMapRef.current[f.id] ||
+                  optimisticReadIdsRef.current[f.id] ||
+                  readNotifIds[f.id]
+              )
+            : Boolean(
+                f.isRead ||
+                  existing?.isRead ||
+                  readNotifMapRef.current[f.id] ||
+                  optimisticReadIdsRef.current[f.id] ||
+                  readNotifIds[f.id]
+              );
           if (isRead) readNotifMapRef.current[f.id] = true;
+          const readAt = isRead
+            ? existing?.readAt || f.readAt || optimisticReadIdsRef.current[f.id]
+            : undefined;
           map.set(f.id, {
             ...(existing || {}),
             ...f,
             isRead,
+            ...(readAt ? { readAt } : {}),
           });
         }
         return Array.from(map.values()).sort((a, b) =>
@@ -2038,17 +2134,23 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
 
   const advertiserBaseNotifications = notifications
     .filter((n) => !n.roleContext || n.roleContext === 'advertiser' || n.roleContext === 'both')
-    .map((n) => ({
-      ...n,
-      isRead: Boolean(n.isRead || readNotifIds[n.id] || readNotifMapRef.current[n.id]),
-    }));
+    .map((n) => {
+      const optReadAt = optimisticReadIdsRef.current[n.id];
+      const isRead = Boolean(n.isRead || readNotifIds[n.id] || readNotifMapRef.current[n.id] || optReadAt);
+      return {
+        ...n,
+        isRead,
+        ...(isRead && (n.readAt || optReadAt) ? { readAt: n.readAt || optReadAt } : {}),
+      };
+    });
 
-  const hasUnreadLowBalance = isLowBalanceWarningActive && !lowBalanceNotifRead;
+  const hasUnreadLowBalance =
+    isLowBalanceWarningActive && !lowBalanceNotifRead && !lowBalanceAlertConfig?.alertReadWhileBelow;
   const syntheticAdvertiserNotifications: NotificationItem[] = [];
 
   if (
     hasUnreadLowBalance &&
-    !advertiserBaseNotifications.some((n) => !n.isRead && n.id.startsWith('lba_'))
+    !advertiserBaseNotifications.some((n) => n.id.startsWith('lba_'))
   ) {
     syntheticAdvertiserNotifications.push({
       id: 'synth_lba_active',
@@ -2096,9 +2198,13 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     preferredTimeFormat: profile.preferredTimeFormat || privateInfo?.preferredTimeFormat || '24h',
   };
 
-  const persistReadNotifIds = (ids: string[]) => {
+  const persistReadNotifIds = (ids: string[], readAtIso?: string) => {
     if (ids.length === 0) return;
-    for (const id of ids) readNotifMapRef.current[id] = true;
+    const nowIso = readAtIso || new Date().toISOString();
+    for (const id of ids) {
+      readNotifMapRef.current[id] = true;
+      optimisticReadIdsRef.current[id] = optimisticReadIdsRef.current[id] || nowIso;
+    }
     setReadNotifIds((prev) => {
       const next = { ...prev };
       for (const id of ids) next[id] = true;
@@ -2120,51 +2226,93 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     }
   };
 
-  const handleMarkLowBalanceNotifRead = () => {
+  const handleMarkLowBalanceNotifRead = async () => {
+    const nowIso = new Date().toISOString();
     setLowBalanceNotifRead(true);
+    setLowBalanceAlertConfig((prev) =>
+      prev ? { ...prev, alertReadWhileBelow: true, lastAlertReadAt: nowIso } : prev
+    );
+    setNotifications((prev) =>
+      prev.map((item) => {
+        if (!item.id.startsWith('lba_')) return item;
+        readNotifMapRef.current[item.id] = true;
+        optimisticReadIdsRef.current[item.id] = item.readAt || nowIso;
+        return { ...item, isRead: true, readAt: item.readAt || nowIso };
+      })
+    );
     try {
       localStorage.setItem(`shortlinku_adv_lba_read_${profile.uid}`, 'true');
     } catch {
       // ignore storage errors
     }
+    try {
+      const idToken = await auth.currentUser?.getIdToken().catch(() => '');
+      if (idToken) {
+        await fetch('/api/advertiser/low-balance-alert/acknowledge', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+      }
+    } catch {
+      // keep local acknowledgment
+    }
   };
 
   const handleMarkNotificationRead = async (notif: NotificationItem) => {
-    if (notif.id === 'synth_lba_active') {
-      handleMarkLowBalanceNotifRead();
+    const nowIso = notif.readAt || new Date().toISOString();
+    if (notif.id === 'synth_lba_active' || notif.id.startsWith('lba_')) {
+      if (!notif.id.startsWith('synth_')) {
+        persistReadNotifIds([notif.id], nowIso);
+        setNotifications((prev) =>
+          prev.map((item) => (item.id === notif.id ? { ...item, isRead: true, readAt: item.readAt || nowIso } : item))
+        );
+        await markNotificationsRead(profile.uid, [notif], 'advertiser');
+      }
+      await handleMarkLowBalanceNotifRead();
       return;
     }
-    if (notif.id.startsWith('synth_cmp80_') && notif.relatedId) {
+    if ((notif.id.startsWith('synth_cmp80_') || notif.id.startsWith('cmp80_')) && notif.relatedId) {
+      if (!notif.id.startsWith('synth_')) {
+        persistReadNotifIds([notif.id], nowIso);
+        setNotifications((prev) =>
+          prev.map((item) => (item.id === notif.id ? { ...item, isRead: true, readAt: item.readAt || nowIso } : item))
+        );
+        await markNotificationsRead(profile.uid, [notif], 'advertiser');
+      }
       await handleAcknowledgeBudgetAlert(notif.relatedId);
       return;
     }
-    persistReadNotifIds([notif.id]);
+    persistReadNotifIds([notif.id], nowIso);
     setNotifications((prev) =>
-      prev.map((item) => (item.id === notif.id ? { ...item, isRead: true } : item))
+      prev.map((item) => (item.id === notif.id ? { ...item, isRead: true, readAt: item.readAt || nowIso } : item))
     );
-    await markNotificationsRead(profile.uid, [notif]);
+    await markNotificationsRead(profile.uid, [notif], 'advertiser');
   };
 
   const handleMarkAllNotificationsRead = async () => {
+    const nowIso = new Date().toISOString();
     const realUnread = advertiserBaseNotifications.filter((n) => !n.isRead);
     const idsToMark = realUnread.map((n) => n.id);
+    const tasks: Promise<any>[] = [];
     if (idsToMark.length > 0) {
-      persistReadNotifIds(idsToMark);
+      persistReadNotifIds(idsToMark, nowIso);
       setNotifications((prev) =>
-        prev.map((item) => (idsToMark.includes(item.id) ? { ...item, isRead: true } : item))
+        prev.map((item) => (idsToMark.includes(item.id) ? { ...item, isRead: true, readAt: item.readAt || nowIso } : item))
       );
-      await markAllNotificationsRead(profile.uid, realUnread);
+      tasks.push(markAllNotificationsRead(profile.uid, realUnread, 'advertiser'));
     }
 
-    if (isLowBalanceWarningActive) {
-      handleMarkLowBalanceNotifRead();
+    if (isLowBalanceWarningActive || advertiserBaseNotifications.some((n) => !n.isRead && n.id.startsWith('lba_'))) {
+      tasks.push(handleMarkLowBalanceNotifRead());
     }
 
     if (campaignsAt80Pct.length > 0) {
-      await Promise.allSettled(
-        campaignsAt80Pct.map(({ campaign }) => handleAcknowledgeBudgetAlert(campaign.id))
-      );
+      for (const { campaign } of campaignsAt80Pct) {
+        tasks.push(handleAcknowledgeBudgetAlert(campaign.id));
+      }
     }
+
+    await Promise.allSettled(tasks);
   };
 
   const handleSelectAdvertiserNotification = (notif: NotificationItem) => {

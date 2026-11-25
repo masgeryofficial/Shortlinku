@@ -2609,7 +2609,7 @@ export async function upsertClientNotification(input: {
     }
   }
 
-  // Firestore rules strictly permit client creates with type in ['warning', 'system'] and ONLY the 7 base keys
+  // Firestore rules strictly permit client creates with type in ['warning', 'system']
   if ((input.type === 'warning' || input.type === 'system') && auth.currentUser?.uid === input.userId) {
     try {
       const existing = await getDoc(doc(db, 'notifications', safeId)).catch(() => null);
@@ -2620,8 +2620,13 @@ export async function upsertClientNotification(input: {
           type: input.type,
           title: input.title.slice(0, 160),
           message: input.message.slice(0, 2000),
-          isRead: false,
-          createdAt: now,
+          isRead: Boolean(serverItem?.isRead),
+          ...(serverItem?.readAt ? { readAt: serverItem.readAt } : {}),
+          ...(input.roleContext ? { roleContext: input.roleContext } : {}),
+          ...(input.category ? { category: input.category.slice(0, 64) } : {}),
+          ...(input.targetTab ? { targetTab: input.targetTab.slice(0, 64) } : {}),
+          ...(input.relatedId ? { relatedId: input.relatedId.slice(0, 128) } : {}),
+          createdAt: serverItem?.createdAt || now,
         });
       }
     } catch {
@@ -2646,9 +2651,14 @@ export async function upsertClientNotification(input: {
   );
 }
 
-export async function markNotificationsRead(userId: string, items: NotificationItem[]): Promise<void> {
+export async function markNotificationsRead(
+  userId: string,
+  items: NotificationItem[],
+  roleContext?: 'publisher' | 'advertiser'
+): Promise<{ markedIds: string[]; readAt: string }> {
   const ids = items.map((i) => i.id).filter(Boolean);
-  if (ids.length === 0) return;
+  const now = new Date().toISOString();
+  if (ids.length === 0) return { markedIds: [], readAt: now };
   if (typeof auth.authStateReady === 'function') {
     await auth.authStateReady().catch(() => {});
   }
@@ -2663,22 +2673,36 @@ export async function markNotificationsRead(userId: string, items: NotificationI
           'Content-Type': 'application/json',
           Authorization: `Bearer ${idToken}`,
         },
-        body: JSON.stringify({ ids }),
+        body: JSON.stringify({
+          ids,
+          ...(roleContext ? { roleContext } : {}),
+        }),
       }).catch(() => null)
     );
   }
 
   for (const item of items) {
-    if (item.userId === userId) {
-      tasks.push(updateDoc(doc(db, 'notifications', item.id), { isRead: true }).catch(() => null));
+    const isShared = item.userId === 'all' || !item.roleContext || item.roleContext === 'both';
+    if (item.userId === userId && (!roleContext || !isShared)) {
+      tasks.push(
+        updateDoc(doc(db, 'notifications', item.id), { isRead: true, readAt: item.readAt || now })
+          .catch(() => updateDoc(doc(db, 'notifications', item.id), { isRead: true }))
+          .catch(() => null)
+      );
     }
   }
 
   await Promise.allSettled(tasks);
+  return { markedIds: ids, readAt: now };
 }
 
-export async function markAllNotificationsRead(userId: string, items: NotificationItem[]): Promise<void> {
+export async function markAllNotificationsRead(
+  userId: string,
+  items: NotificationItem[],
+  roleContext?: 'publisher' | 'advertiser'
+): Promise<{ markedIds: string[]; readAt: string }> {
   const ids = items.map((i) => i.id).filter(Boolean);
+  const now = new Date().toISOString();
   if (typeof auth.authStateReady === 'function') {
     await auth.authStateReady().catch(() => {});
   }
@@ -2693,25 +2717,38 @@ export async function markAllNotificationsRead(userId: string, items: Notificati
           'Content-Type': 'application/json',
           Authorization: `Bearer ${idToken}`,
         },
-        body: JSON.stringify({ ids }),
+        body: JSON.stringify({
+          ids,
+          ...(roleContext ? { roleContext } : {}),
+        }),
       }).catch(() => null)
     );
   }
 
   for (const item of items) {
-    if (item.userId === userId && !item.isRead) {
-      tasks.push(updateDoc(doc(db, 'notifications', item.id), { isRead: true }).catch(() => null));
+    const isShared = item.userId === 'all' || !item.roleContext || item.roleContext === 'both';
+    if (item.userId === userId && !item.isRead && (!roleContext || !isShared)) {
+      tasks.push(
+        updateDoc(doc(db, 'notifications', item.id), { isRead: true, readAt: item.readAt || now })
+          .catch(() => updateDoc(doc(db, 'notifications', item.id), { isRead: true }))
+          .catch(() => null)
+      );
     }
   }
 
   await Promise.allSettled(tasks);
+  return { markedIds: ids, readAt: now };
 }
 
-export async function fetchUserNotifications(userId: string): Promise<NotificationItem[]> {
+export async function fetchUserNotifications(
+  userId: string,
+  roleContext?: 'publisher' | 'advertiser'
+): Promise<NotificationItem[]> {
   if (typeof auth.authStateReady === 'function') {
     await auth.authStateReady().catch(() => {});
   }
   const idToken = await auth.currentUser?.getIdToken().catch(() => '');
+  const queryRole = roleContext ? `?roleContext=${encodeURIComponent(roleContext)}` : '';
 
   const [fsPersonal, fsGlobal, serverItems] = await Promise.all([
     getDocs(query(collection(db, 'notifications'), where('userId', '==', userId)))
@@ -2721,7 +2758,7 @@ export async function fetchUserNotifications(userId: string): Promise<Notificati
       .then((snap) => snap.docs.map((d) => d.data() as NotificationItem))
       .catch(() => [] as NotificationItem[]),
     idToken
-      ? fetch('/api/notifications', {
+      ? fetch(`/api/notifications${queryRole}`, {
           headers: { Authorization: `Bearer ${idToken}` },
           cache: 'no-store',
         })
@@ -2736,18 +2773,29 @@ export async function fetchUserNotifications(userId: string): Promise<Notificati
 
   const merged = new Map<string, NotificationItem>();
   for (const item of [...fsPersonal, ...fsGlobal]) {
-    if (item?.id) merged.set(item.id, item);
+    if (!item?.id) continue;
+    if (roleContext && item.roleContext && item.roleContext !== roleContext && item.roleContext !== 'both') {
+      continue;
+    }
+    merged.set(item.id, item);
   }
   for (const srv of serverItems) {
     if (!srv?.id) continue;
+    if (roleContext && srv.roleContext && srv.roleContext !== roleContext && srv.roleContext !== 'both') {
+      continue;
+    }
     const prev = merged.get(srv.id);
     if (!prev) {
       merged.set(srv.id, srv);
     } else {
+      const isShared = srv.userId === 'all' || !srv.roleContext || srv.roleContext === 'both';
+      const isRead = isShared && roleContext ? Boolean(srv.isRead) : Boolean(prev.isRead || srv.isRead);
+      const readAt = isRead ? srv.readAt || prev.readAt : undefined;
       merged.set(srv.id, {
         ...prev,
         ...srv,
-        isRead: Boolean(prev.isRead || srv.isRead),
+        isRead,
+        ...(readAt ? { readAt } : {}),
       });
     }
   }

@@ -381,6 +381,15 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
   const [notifPopoverOpen, setNotifPopoverOpen] = useState(false);
   const emittedPubMilestonesRef = useRef<Set<string>>(new Set());
   const readNotifMapRef = useRef<Record<string, boolean>>({});
+  const optimisticReadIdsRef = useRef<Record<string, string>>({});
+  const notificationsLoadedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    notificationsLoadedRef.current = false;
+    readNotifMapRef.current = {};
+    optimisticReadIdsRef.current = {};
+    emittedPubMilestonesRef.current = new Set();
+  }, [firebaseUser?.uid]);
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [cpmRates, setCpmRates] = useState<CountryCpmRate[]>([]);
 
@@ -452,7 +461,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
         fetchUserClicks(firebaseUser.uid),
         fetchUserWithdrawals(firebaseUser.uid),
         fetchUserApiKeys(firebaseUser.uid),
-        fetchUserNotifications(firebaseUser.uid),
+        fetchUserNotifications(firebaseUser.uid, 'publisher'),
         fetchUserTickets(firebaseUser.uid),
         getCountryCpmRates(),
         idToken
@@ -468,10 +477,20 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
       setClicks(cl);
       setWithdrawals(wd);
       setApiKeys(ak);
-      for (const n of nf) {
-        if (n?.id && n.isRead) readNotifMapRef.current[n.id] = true;
-      }
-      setNotifications(nf);
+      const nextReadMap: Record<string, boolean> = {};
+      const syncedNotifs = nf.map((n) => {
+        const optReadAt = n?.id ? optimisticReadIdsRef.current[n.id] : undefined;
+        const isRead = Boolean(n?.isRead || optReadAt);
+        if (n?.id && isRead) nextReadMap[n.id] = true;
+        return {
+          ...n,
+          isRead,
+          ...(isRead ? { readAt: n.readAt || optReadAt } : {}),
+        };
+      });
+      readNotifMapRef.current = nextReadMap;
+      notificationsLoadedRef.current = true;
+      setNotifications(syncedNotifs);
       setTickets(tk);
       setCpmRates(rates);
       setAdUnits(Array.isArray(unitsResp?.items) ? unitsResp.items : []);
@@ -580,7 +599,12 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
           const exists = prev.some((n) => n.id === incoming.id);
           const mergedItem: NotificationItem = {
             ...incoming,
-            isRead: Boolean(incoming.isRead || readNotifMapRef.current[incoming.id]),
+            isRead: Boolean(
+              incoming.isRead || readNotifMapRef.current[incoming.id] || optimisticReadIdsRef.current[incoming.id]
+            ),
+            ...(incoming.readAt || optimisticReadIdsRef.current[incoming.id]
+              ? { readAt: incoming.readAt || optimisticReadIdsRef.current[incoming.id] }
+              : {}),
           };
           if (exists) {
             return prev.map((n) => (n.id === incoming.id ? { ...n, ...mergedItem } : n));
@@ -591,19 +615,27 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
       return;
     }
     if (evt.type === 'notification:read') {
+      const eventRole = evt.data?.roleContext;
+      if (eventRole && eventRole !== 'publisher') return;
+      const eventReadAt = typeof evt.data?.readAt === 'string' ? evt.data.readAt : new Date().toISOString();
       const ids: string[] = Array.isArray(evt.data?.ids) ? evt.data.ids : [];
       if (evt.data?.all) {
         setNotifications((prev) =>
           prev.map((n) => {
+            if (n.roleContext && n.roleContext !== 'publisher' && n.roleContext !== 'both') return n;
             readNotifMapRef.current[n.id] = true;
-            return { ...n, isRead: true };
+            optimisticReadIdsRef.current[n.id] = n.readAt || eventReadAt;
+            return { ...n, isRead: true, readAt: n.readAt || eventReadAt };
           })
         );
       } else if (ids.length > 0) {
-        for (const id of ids) readNotifMapRef.current[id] = true;
+        for (const id of ids) {
+          readNotifMapRef.current[id] = true;
+          optimisticReadIdsRef.current[id] = eventReadAt;
+        }
         const idSet = new Set(ids);
         setNotifications((prev) =>
-          prev.map((n) => (idSet.has(n.id) ? { ...n, isRead: true } : n))
+          prev.map((n) => (idSet.has(n.id) ? { ...n, isRead: true, readAt: n.readAt || eventReadAt } : n))
         );
       }
       return;
@@ -625,13 +657,23 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
         }
         for (const f of fsItems) {
           if (!f?.id) continue;
+          if (f.roleContext && f.roleContext !== 'publisher' && f.roleContext !== 'both') {
+            continue;
+          }
           const existing = map.get(f.id);
-          const isRead = Boolean(f.isRead || existing?.isRead || readNotifMapRef.current[f.id]);
+          const isShared = f.userId === 'all' || !f.roleContext || f.roleContext === 'both';
+          const isRead = isShared
+            ? Boolean(existing?.isRead || readNotifMapRef.current[f.id] || optimisticReadIdsRef.current[f.id])
+            : Boolean(f.isRead || existing?.isRead || readNotifMapRef.current[f.id] || optimisticReadIdsRef.current[f.id]);
           if (isRead) readNotifMapRef.current[f.id] = true;
+          const readAt = isRead
+            ? existing?.readAt || f.readAt || optimisticReadIdsRef.current[f.id]
+            : undefined;
           map.set(f.id, {
             ...(existing || {}),
             ...f,
             isRead,
+            ...(readAt ? { readAt } : {}),
           });
         }
         return Array.from(map.values()).sort((a, b) =>
@@ -658,7 +700,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
 
   // Deterministic Publisher Earnings & Traffic Milestone Notifications
   useEffect(() => {
-    if (!firebaseUser?.uid || !profile || loadingData) return;
+    if (!firebaseUser?.uid || !profile || loadingData || !notificationsLoadedRef.current) return;
     const totalEarn = Number(profile.totalEarnings || 0);
     const earnTiers = [100, 50, 10, 5, 1];
     const reachedEarn = earnTiers.find((t) => totalEarn >= t);
@@ -1228,24 +1270,28 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
   const unreadNotifCount = publisherVisibleNotifications.filter((n) => !n.isRead).length;
 
   const handleMarkPublisherNotifRead = async (item: NotificationItem) => {
+    const nowIso = item.readAt || new Date().toISOString();
     readNotifMapRef.current[item.id] = true;
+    optimisticReadIdsRef.current[item.id] = nowIso;
     setNotifications((prev) =>
-      prev.map((n) => (n.id === item.id ? { ...n, isRead: true } : n))
+      prev.map((n) => (n.id === item.id ? { ...n, isRead: true, readAt: n.readAt || nowIso } : n))
     );
-    await markNotificationsRead(profile.uid, [item]);
+    await markNotificationsRead(profile.uid, [item], 'publisher');
   };
 
   const handleMarkAllPublisherNotifsRead = async () => {
     const unread = publisherVisibleNotifications.filter((n) => !n.isRead);
     if (unread.length === 0) return;
+    const nowIso = new Date().toISOString();
     for (const n of unread) {
       readNotifMapRef.current[n.id] = true;
+      optimisticReadIdsRef.current[n.id] = n.readAt || nowIso;
     }
     const idSet = new Set(unread.map((n) => n.id));
     setNotifications((prev) =>
-      prev.map((n) => (idSet.has(n.id) ? { ...n, isRead: true } : n))
+      prev.map((n) => (idSet.has(n.id) ? { ...n, isRead: true, readAt: n.readAt || nowIso } : n))
     );
-    await markAllNotificationsRead(profile.uid, unread);
+    await markAllNotificationsRead(profile.uid, unread, 'publisher');
   };
 
   const handleSelectPublisherNotification = (item: NotificationItem) => {

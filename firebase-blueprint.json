@@ -464,6 +464,11 @@
         "title": { "type": "string", "maxLength": 160 },
         "message": { "type": "string", "maxLength": 2000 },
         "isRead": { "type": "boolean" },
+        "readAt": { "type": "string", "format": "date-time" },
+        "roleContext": { "type": "string", "enum": ["publisher", "advertiser", "both", "admin"] },
+        "category": { "type": "string", "maxLength": 64 },
+        "targetTab": { "type": "string", "maxLength": 64 },
+        "relatedId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "userId", "type", "title", "message", "isRead", "createdAt"]

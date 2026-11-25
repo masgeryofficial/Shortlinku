@@ -708,6 +708,7 @@ export interface NotificationItem {
   title: string;
   message: string;
   isRead: boolean;
+  readAt?: string;
   createdAt: string;
   roleContext?: NotificationRoleContext;
   category?: string;
@@ -1107,6 +1108,8 @@ export interface AdvertiserLowBalanceAlertConfig {
   cooldownHours: number;
   lastKnownBalanceUsd: number;
   alertTriggeredWhileBelow: boolean;
+  alertReadWhileBelow?: boolean;
+  lastAlertReadAt?: string;
   lastAlertSentAt?: string;
   lastAlertBalanceUsd?: number;
   lastDeliveryStatus?: LowBalanceAlertDeliveryStatus;

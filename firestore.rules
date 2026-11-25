@@ -492,13 +492,18 @@ service cloud.firestore {
 
     function isValidNotification(data) {
       return data.keys().hasAll(['id', 'userId', 'type', 'title', 'message', 'isRead', 'createdAt'])
-        && data.keys().hasOnly(['id', 'userId', 'type', 'title', 'message', 'isRead', 'createdAt'])
+        && data.keys().hasOnly(['id', 'userId', 'type', 'title', 'message', 'isRead', 'readAt', 'roleContext', 'category', 'targetTab', 'relatedId', 'createdAt'])
         && isValidId(data.id)
         && data.userId is string && data.userId.size() <= 128
         && data.type in ['announcement', 'maintenance', 'payment', 'withdrawal', 'campaign', 'warning', 'system']
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
         && data.message is string && data.message.size() >= 1 && data.message.size() <= 2000
         && data.isRead is bool
+        && (!('readAt' in data) || (data.readAt is string && data.readAt.size() <= 64))
+        && (!('roleContext' in data) || data.roleContext in ['publisher', 'advertiser', 'both', 'admin'])
+        && (!('category' in data) || (data.category is string && data.category.size() <= 64))
+        && (!('targetTab' in data) || (data.targetTab is string && data.targetTab.size() <= 64))
+        && (!('relatedId' in data) || (data.relatedId is string && data.relatedId.size() <= 128))
         && data.createdAt is string && data.createdAt.size() <= 64;
     }
 
@@ -1128,7 +1133,10 @@ service cloud.firestore {
       );
       allow update: if isValidId(notifId) && isVerified() && isValidNotification(incoming()) && (
         isAdmin() ||
-        (existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['isRead']))
+        (existing().userId == request.auth.uid
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'readAt']))
       );
       allow delete: if isAdmin();
     }

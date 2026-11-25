@@ -1305,7 +1305,7 @@ add_shortcode('shortlinku_ad', 'shortlinku_ad_shortcode');`}</pre>
                 if (onMarkAllNotificationsRead) {
                   await onMarkAllNotificationsRead();
                 } else {
-                  await markAllNotificationsRead(profile.uid, notifications);
+                  await markAllNotificationsRead(profile.uid, notifications, 'publisher');
                   await onRefresh({ keepInDashboard: true });
                 }
               }}
@@ -1388,7 +1388,7 @@ add_shortcode('shortlinku_ad', 'shortlinku_ad_shortcode');`}</pre>
                       if (onMarkNotificationRead) {
                         await onMarkNotificationRead(n);
                       } else {
-                        await markNotificationsRead(profile.uid, [n]);
+                        await markNotificationsRead(profile.uid, [n], 'publisher');
                         await onRefresh({ keepInDashboard: true });
                       }
                     }
@@ -1419,7 +1419,7 @@ add_shortcode('shortlinku_ad', 'shortlinku_ad_shortcode');`}</pre>
                       if (onMarkNotificationRead) {
                         await onMarkNotificationRead(n);
                       } else {
-                        await markNotificationsRead(profile.uid, [n]);
+                        await markNotificationsRead(profile.uid, [n], 'publisher');
                         await onRefresh({ keepInDashboard: true });
                       }
                     }}
