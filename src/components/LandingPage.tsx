@@ -31,12 +31,11 @@ import { LanguageMenu } from './LanguageMenu';
 import { CurrencyMenu } from './CurrencyMenu';
 import { MobileBottomNav } from './MobileBottomNav';
 import { PublicFooter } from './PublicFooter';
+import { PublicTestimonialsCarousel } from './PublicTestimonialsCarousel';
 import { createShortLinkDoc, getCountryCpmRates } from '../lib/dbService';
 import { DEFAULT_CPM_RATES, PAYMENT_METHODS, formatIdr, isSafeHttpUrl } from '../lib/defaults';
-import { CountryCpmRate } from '../types';
+import { CountryCpmRate, PublicTestimonial } from '../types';
 import heroWomanImg from '../assets/images/hero_analytics_woman_1794903506400.jpg';
-import avatarRizky from '../assets/images/avatar_publisher_rizky_1794508516680.jpg';
-import avatarSinta from '../assets/images/avatar_advertiser_sinta_1794508517476.jpg';
 
 interface LandingPageProps {
   onNavigate: (view: any, subPath?: string) => void;
@@ -84,12 +83,32 @@ export function LandingPage({ onNavigate, onNotify }: LandingPageProps) {
   const customFooterHtml = sanitizeCustomThemeHtml(platformSettings.themeFooterHtml);
 
   const [cpmRates, setCpmRates] = useState<CountryCpmRate[]>(DEFAULT_CPM_RATES);
-  const [publicStats, setPublicStats] = useState({
-    totalClicks: 0,
-    totalUsers: 0,
-    totalCountries: DEFAULT_CPM_RATES.filter((r) => r.countryCode !== 'OTHER').length,
-    totalEarningsUsd: 0,
+  const [publicStats, setPublicStats] = useState<{
+    totalClicks: number;
+    totalUsers: number;
+    totalCountries: number;
+    totalEarningsUsd: number;
+  } | null>(() => {
+    try {
+      const raw = sessionStorage.getItem('shortlinku_public_stats_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (
+          parsed &&
+          typeof parsed.totalClicks === 'number' &&
+          typeof parsed.totalUsers === 'number' &&
+          typeof parsed.totalCountries === 'number' &&
+          typeof parsed.totalEarningsUsd === 'number'
+        ) {
+          return parsed;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return null;
   });
+  const [serverTestimonials, setServerTestimonials] = useState<PublicTestimonial[] | null>(null);
 
   const [activeNav, setActiveNav] = useState<'home' | 'features' | 'publisher' | 'advertiser' | 'pricing' | 'articles' | 'api' | 'faq' | 'payment-proofs' | 'help'>('home');
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
@@ -112,20 +131,36 @@ export function LandingPage({ onNavigate, onNotify }: LandingPageProps) {
   const urlInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    getCountryCpmRates().then(setCpmRates).catch(() => {});
-    fetch('/api/public/stats')
+    let active = true;
+    getCountryCpmRates().then((rates) => {
+      if (active) setCpmRates(rates);
+    }).catch(() => {});
+    fetch('/api/public/stats', { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
+        if (!active) return;
         if (data?.stats) {
-          setPublicStats({
+          const nextStats = {
             totalClicks: Number(data.stats.totalClicks || 0),
             totalUsers: Number(data.stats.totalUsers || 0),
             totalCountries: Number(data.stats.totalCountries || 0),
             totalEarningsUsd: Number(data.stats.totalEarningsUsd || 0),
-          });
+          };
+          setPublicStats(nextStats);
+          try {
+            sessionStorage.setItem('shortlinku_public_stats_v1', JSON.stringify(nextStats));
+          } catch {
+            // ignore storage errors
+          }
+        }
+        if (Array.isArray(data?.settings?.testimonials)) {
+          setServerTestimonials(data.settings.testimonials);
         }
       })
       .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handleShortenSubmit = async (e: React.FormEvent) => {
@@ -656,7 +691,7 @@ export function LandingPage({ onNavigate, onNotify }: LandingPageProps) {
                   <div>
                     <p className="text-[11px] font-semibold text-[#64748B] dark:text-slate-400">Live CPM &amp; Analytics</p>
                     <p className="text-sm font-extrabold font-mono tabular-nums text-[#0F172A] dark:text-white">
-                      {publicStats.totalClicks.toLocaleString('id-ID')} Klik · Real-Time
+                      {publicStats ? publicStats.totalClicks.toLocaleString('id-ID') : '—'} Klik · Real-Time
                     </p>
                   </div>
                 </div>
@@ -672,25 +707,25 @@ export function LandingPage({ onNavigate, onNotify }: LandingPageProps) {
           {[
             {
               label: 'Total Klik',
-              val: publicStats.totalClicks.toLocaleString('id-ID'),
-              desc: 'Kunjungan & iklan terpantau',
+              val: publicStats ? publicStats.totalClicks.toLocaleString('id-ID') : '—',
+              desc: 'Kunjungan valid tercatat',
               icon: MousePointerClick,
             },
             {
               label: 'Total Pengguna',
-              val: publicStats.totalUsers.toLocaleString('id-ID'),
+              val: publicStats ? publicStats.totalUsers.toLocaleString('id-ID') : '—',
               desc: 'Publisher & Advertiser aktif',
               icon: Users,
             },
             {
               label: 'Total Negara',
-              val: publicStats.totalCountries.toLocaleString('id-ID'),
-              desc: 'Cakupan tarif CPM global',
+              val: publicStats ? publicStats.totalCountries.toLocaleString('id-ID') : '—',
+              desc: 'Negara dari data & traffic valid',
               icon: Globe,
             },
             {
               label: 'Total Penghasilan',
-              val: formatMoney(publicStats.totalEarningsUsd),
+              val: publicStats ? formatMoney(publicStats.totalEarningsUsd) : '—',
               desc: 'Akumulasi komisi Publisher',
               icon: DollarSign,
             },
@@ -866,54 +901,15 @@ export function LandingPage({ onNavigate, onNotify }: LandingPageProps) {
       </section>
 
       {/* Testimonials */}
-      <section className="max-w-7xl mx-auto px-4 sm:px-6 py-16 space-y-8">
-        <div className="max-w-2xl">
-          <h2 className="text-2xl sm:text-3xl font-extrabold text-[#0F172A] dark:text-white tracking-tight">
-            Dipercaya Publisher &amp; Pengiklan
-          </h2>
-          <p className="text-sm text-[#64748B] dark:text-slate-300 mt-1.5">
-            Pengalaman nyata pengguna yang memanfaatkan SHORTLINKU untuk pengelolaan tautan dan kampanye digital.
-          </p>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-          <div className="bg-white dark:bg-slate-900 border border-[#E2E8F0] dark:border-slate-800 rounded-2xl p-6 shadow-sm space-y-4">
-            <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
-              &ldquo;Setelah menghubungkan domain dan Ad Units di SHORTLINKU, rasio traffic valid naik signifikan dan pencairan ke BCA selalu tepat waktu di tanggal 1 dan 15.&rdquo;
-            </p>
-            <div className="flex items-center gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
-              <img
-                src={avatarRizky}
-                alt="Rizky Pratama"
-                referrerPolicy="no-referrer"
-                className="w-11 h-11 rounded-full object-cover border border-[#E2E8F0]"
-              />
-              <div>
-                <p className="text-sm font-bold text-[#0F172A] dark:text-white">Rizky Pratama</p>
-                <p className="text-xs text-[#64748B] dark:text-slate-400">Digital Publisher · TeknoPortal Indonesia</p>
-              </div>
-            </div>
-          </div>
-
-          <div className="bg-white dark:bg-slate-900 border border-[#E2E8F0] dark:border-slate-800 rounded-2xl p-6 shadow-sm space-y-4">
-            <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
-              &ldquo;Kontrol anggaran harian dan persetujuan materi banner 300x250 di Advertiser Manager sangat membantu. Kami memantau impresi dan klik valid real-time tanpa khawatir bot traffic.&rdquo;
-            </p>
-            <div className="flex items-center gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
-              <img
-                src={avatarSinta}
-                alt="Sinta Maharani"
-                referrerPolicy="no-referrer"
-                className="w-11 h-11 rounded-full object-cover border border-[#E2E8F0]"
-              />
-              <div>
-                <p className="text-sm font-bold text-[#0F172A] dark:text-white">Sinta Maharani</p>
-                <p className="text-xs text-[#64748B] dark:text-slate-400">Performance Marketing Lead · Nusantara Commerce</p>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
+      <PublicTestimonialsCarousel
+        testimonials={
+          Array.isArray(platformSettings.testimonials) && platformSettings.testimonials.length > 0
+            ? platformSettings.testimonials
+            : serverTestimonials || []
+        }
+        isAdmin={isAdmin}
+        onOpenAdminSettings={() => onNavigate('admin', 'settings')}
+      />
 
       {/* FAQ & Contact */}
       <section id="faq" className="max-w-7xl mx-auto px-4 sm:px-6 pb-16 grid grid-cols-1 lg:grid-cols-12 gap-10">

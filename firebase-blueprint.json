@@ -587,6 +587,24 @@
             }
           }
         },
+        "testimonials": {
+          "type": "array",
+          "description": "Up to 5 customer testimonials managed via Admin Panel for the public landing page",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string", "maxLength": 64 },
+              "name": { "type": "string", "maxLength": 120 },
+              "role": { "type": "string", "maxLength": 120 },
+              "company": { "type": "string", "maxLength": 120 },
+              "quote": { "type": "string", "maxLength": 1000 },
+              "avatarUrl": { "type": "string", "maxLength": 120000 },
+              "rating": { "type": "number" },
+              "enabled": { "type": "boolean" },
+              "updatedAt": { "type": "string", "maxLength": 64 }
+            }
+          }
+        },
         "maintenanceMode": { "type": "boolean" },
         "maintenanceMessage": { "type": "string", "maxLength": 1000 },
         "maintenanceDurationMinutes": { "type": "number" },

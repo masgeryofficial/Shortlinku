@@ -31,6 +31,8 @@ import {
   FileCode2,
   History,
   RefreshCw,
+  Star,
+  MessageSquareQuote,
 } from 'lucide-react';
 import { deleteDoc, doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
 import { auth, db } from '../../lib/firebase';
@@ -64,6 +66,7 @@ import {
   AdminEmailTemplatesConfig,
   EmailTemplateType,
   SystemEmailLog,
+  PublicTestimonial,
 } from '../../types';
 
 interface AdminExtraProps {
@@ -173,6 +176,7 @@ export function AdminExtraTabs({
   const [seoPreviewTab, setSeoPreviewTab] = useState<'google' | 'social'>('google');
   const [ogPreviewBroken, setOgPreviewBroken] = useState(false);
   const [twitterPreviewBroken, setTwitterPreviewBroken] = useState(false);
+  const [savingTestimonials, setSavingTestimonials] = useState(false);
 
   // SMTP Hosting Integration & Payment Gateway API Keys state
   const [smtpConfig, setSmtpConfig] = useState<AdminSmtpIntegrationConfig>({
@@ -529,6 +533,62 @@ export function AdminExtraTabs({
       };
       reader.readAsDataURL(file);
     });
+
+  const compressTestimonialAvatarFile = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      if (!file.type.startsWith('image/')) {
+        reject(new Error('Pilih file gambar (JPG, PNG, atau WebP).'));
+        return;
+      }
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('Gagal membaca file foto profil.'));
+      reader.onload = () => {
+        const img = new window.Image();
+        img.onerror = () => reject(new Error('Gambar tidak valid atau rusak.'));
+        img.onload = () => {
+          const size = 240;
+          const canvas = document.createElement('canvas');
+          canvas.width = size;
+          canvas.height = size;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            reject(new Error('Canvas context tidak tersedia.'));
+            return;
+          }
+          const minSide = Math.min(img.width, img.height);
+          const sx = Math.max(0, (img.width - minSide) / 2);
+          const sy = Math.max(0, (img.height - minSide) / 2);
+          ctx.fillStyle = '#f8fafc';
+          ctx.fillRect(0, 0, size, size);
+          ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size);
+          let dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+          if (dataUrl.length > 60000) {
+            dataUrl = canvas.toDataURL('image/jpeg', 0.65);
+          }
+          resolve(dataUrl);
+        };
+        img.src = String(reader.result || '');
+      };
+      reader.readAsDataURL(file);
+    });
+
+  const getTestimonialSlots = (raw?: PublicTestimonial[]): PublicTestimonial[] => {
+    const existing = Array.isArray(raw) ? raw : [];
+    return Array.from({ length: 5 }, (_, idx) => {
+      const found = existing[idx];
+      return {
+        id: found?.id || `tst_slot_${idx + 1}`,
+        name: found?.name || '',
+        role: found?.role || '',
+        company: found?.company || '',
+        quote: found?.quote || '',
+        avatarUrl: found?.avatarUrl || '',
+        rating: Math.min(5, Math.max(1, Math.round(Number(found?.rating) || 5))),
+        enabled: found ? found.enabled !== false : true,
+        updatedAt: found?.updatedAt || '',
+      };
+    });
+  };
 
   // --- G. CPM & REVENUE MANAGEMENT ---
   if (tab === 'cpm') {
@@ -4555,6 +4615,230 @@ export function AdminExtraTabs({
             )}
           </div>
         </div>
+
+        {/* Public Landing Page Testimonials Management (5 Dynamic Slots) */}
+        {(() => {
+          const slots = getTestimonialSlots(formSettings.testimonials);
+          const updateSlot = (slotIdx: number, patch: Partial<PublicTestimonial>) => {
+            const nextSlots = slots.map((slot, idx) =>
+              idx === slotIdx ? { ...slot, ...patch, updatedAt: new Date().toISOString() } : slot
+            );
+            setFormSettings({ ...formSettings, testimonials: nextSlots });
+          };
+          const activeCount = slots.filter(
+            (s) => s.enabled !== false && s.name.trim().length > 0 && s.quote.trim().length > 0
+          ).length;
+
+          return (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+                <div className="flex items-start gap-2.5">
+                  <div className="w-9 h-9 rounded-lg bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-400 flex items-center justify-center shrink-0">
+                    <MessageSquareQuote className="w-4.5 h-4.5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                      Testimoni Pengguna — Halaman Beranda Publik (5 Slot)
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      Kelola hingga 5 testimoni asli Publisher/Advertiser yang tampil dalam carousel geser pada halaman depan. Slot yang kosong atau nonaktif tidak akan ditampilkan.
+                    </p>
+                  </div>
+                </div>
+                <span className="text-[11px] font-mono font-semibold text-blue-700 dark:text-blue-400 shrink-0">
+                  {activeCount} / 5 Tayang
+                </span>
+              </div>
+
+              <div className="space-y-4">
+                {slots.map((slot, idx) => {
+                  const initials = String(slot.name || '')
+                    .trim()
+                    .split(/\s+/)
+                    .filter(Boolean)
+                    .slice(0, 2)
+                    .map((w) => w[0]?.toUpperCase())
+                    .join('') || `T${idx + 1}`;
+                  return (
+                    <div
+                      key={slot.id}
+                      className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 space-y-3.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200/80 dark:border-slate-700/70">
+                        <div className="flex items-center gap-2.5">
+                          <span className="text-xs font-bold text-slate-900 dark:text-white">
+                            Slot Testimoni #{idx + 1}
+                          </span>
+                          <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={slot.enabled !== false}
+                              onChange={(e) => updateSlot(idx, { enabled: e.target.checked })}
+                            />
+                            <span>Tampilkan jika terisi</span>
+                          </label>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-0.5" title="Rating Bintang">
+                            {[1, 2, 3, 4, 5].map((starVal) => (
+                              <button
+                                key={starVal}
+                                type="button"
+                                onClick={() => updateSlot(idx, { rating: starVal })}
+                                className="p-0.5 cursor-pointer"
+                                aria-label={`Beri ${starVal} bintang`}
+                              >
+                                <Star
+                                  className={`w-4 h-4 ${
+                                    starVal <= (slot.rating || 5)
+                                      ? 'text-amber-400 fill-amber-400'
+                                      : 'text-slate-300 dark:text-slate-600'
+                                  }`}
+                                />
+                              </button>
+                            ))}
+                          </div>
+                          {(slot.name || slot.quote || slot.avatarUrl) && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateSlot(idx, {
+                                  name: '',
+                                  role: '',
+                                  company: '',
+                                  quote: '',
+                                  avatarUrl: '',
+                                  rating: 5,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 rounded border border-red-200 dark:border-red-900/50 cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>Kosongkan</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
+                        <div className="md:col-span-4 space-y-2">
+                          <div className="flex items-center gap-3">
+                            {slot.avatarUrl ? (
+                              <img
+                                src={slot.avatarUrl}
+                                alt={slot.name || `Avatar ${idx + 1}`}
+                                referrerPolicy="no-referrer"
+                                className="w-12 h-12 rounded-full object-cover border border-slate-300 dark:border-slate-700 shrink-0 bg-white"
+                              />
+                            ) : (
+                              <div className="w-12 h-12 rounded-full bg-blue-600 text-white text-xs font-bold flex items-center justify-center shrink-0">
+                                {initials}
+                              </div>
+                            )}
+                            <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+                              <Upload className="w-3 h-3" />
+                              <span>Upload Foto</span>
+                              <input
+                                type="file"
+                                accept="image/png,image/jpeg,image/webp"
+                                className="hidden"
+                                onChange={async (e) => {
+                                  const file = e.target.files?.[0];
+                                  e.target.value = '';
+                                  if (!file) return;
+                                  try {
+                                    const dataUrl = await compressTestimonialAvatarFile(file);
+                                    updateSlot(idx, { avatarUrl: dataUrl });
+                                    onNotify('info', `Foto profil slot #${idx + 1} berhasil diproses.`);
+                                  } catch (err: any) {
+                                    onNotify('error', err?.message || 'Gagal mengunggah foto profil.');
+                                  }
+                                }}
+                              />
+                            </label>
+                          </div>
+                          <input
+                            type="text"
+                            value={slot.avatarUrl ?? ''}
+                            onChange={(e) => updateSlot(idx, { avatarUrl: e.target.value })}
+                            placeholder="Atau tempel URL foto profil (opsional)"
+                            className="w-full px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-lg text-[11px] font-mono"
+                          />
+                        </div>
+
+                        <div className="md:col-span-8 space-y-2.5">
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                            <input
+                              type="text"
+                              value={slot.name}
+                              onChange={(e) => updateSlot(idx, { name: e.target.value })}
+                              placeholder="Nama Lengkap Pengguna"
+                              className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-lg text-xs"
+                            />
+                            <input
+                              type="text"
+                              value={slot.role}
+                              onChange={(e) => updateSlot(idx, { role: e.target.value })}
+                              placeholder="Jabatan / Profesi (mis: Publisher)"
+                              className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-lg text-xs"
+                            />
+                            <input
+                              type="text"
+                              value={slot.company ?? ''}
+                              onChange={(e) => updateSlot(idx, { company: e.target.value })}
+                              placeholder="Perusahaan / Media (opsional)"
+                              className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-lg text-xs"
+                            />
+                          </div>
+                          <textarea
+                            rows={2}
+                            value={slot.quote}
+                            onChange={(e) => updateSlot(idx, { quote: e.target.value })}
+                            placeholder="Isi ulasan atau pengalaman pengguna menggunakan SHORTLINKU..."
+                            className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-lg text-xs"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex justify-end pt-2 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={savingTestimonials}
+                  onClick={async () => {
+                    setSavingTestimonials(true);
+                    try {
+                      const nextSettings: PlatformSettings = {
+                        ...formSettings,
+                        testimonials: slots,
+                      };
+                      const saved = await persistSettings(
+                        nextSettings,
+                        'TESTIMONIALS_UPDATED',
+                        `active=${activeCount}/5`
+                      );
+                      if (!saved) return;
+                      await onRefresh();
+                      onNotify('success', `Testimoni pengguna (${activeCount} aktif dari 5 slot) berhasil disimpan.`);
+                    } catch (err: any) {
+                      onNotify('error', err?.message || 'Gagal menyimpan testimoni pengguna.');
+                    } finally {
+                      setSavingTestimonials(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{savingTestimonials ? 'Menyimpan...' : 'Simpan Testimoni Pengguna'}</span>
+                </button>
+              </div>
+            </div>
+          );
+        })()}
 
         {renderAutoModerationCard(false)}
 

@@ -1704,7 +1704,7 @@ async function recordClickToFirestore(params: {
       (Number(bucket[params.linkId].earnings || 0) + params.earnedAmount).toFixed(6)
     );
   }
-  scheduleSaveStore();
+  saveStoreNow();
 
   await fsCreateDoc('link_clicks', clickId, clickRecord);
 
@@ -6469,7 +6469,7 @@ async function startServer() {
       upsertIdentityVerificationItems(identityVerifications.filter((x) => x?.userId === uid));
     }
 
-    scheduleSaveStore();
+    saveStoreNow();
     return res.json({ ok: true, uid });
   });
 
@@ -8299,9 +8299,25 @@ Tugas evaluasi:
       };
       logAudit('user', payload.uid, `badge=${nextVerified ? 'granted' : 'revoked'} by=${actor.actorRole}`);
     } else if (action === 'update_settings' && payload && typeof payload === 'object') {
+      const sanitizedPayload = { ...payload };
+      if (Array.isArray(payload.testimonials)) {
+        sanitizedPayload.testimonials = payload.testimonials
+          .slice(0, 5)
+          .map((item: any, idx: number) => ({
+            id: String(item?.id || `tst_slot_${idx + 1}`).trim().slice(0, 64),
+            name: String(item?.name || '').trim().slice(0, 120),
+            role: String(item?.role || '').trim().slice(0, 120),
+            company: String(item?.company || '').trim().slice(0, 120),
+            quote: String(item?.quote || '').trim().slice(0, 1000),
+            avatarUrl: String(item?.avatarUrl || '').trim().slice(0, 120000),
+            rating: Math.min(5, Math.max(1, Math.round(Number(item?.rating) || 5))),
+            enabled: item?.enabled !== false,
+            updatedAt: String(item?.updatedAt || now),
+          }));
+      }
       platformStore.settings = {
         ...(platformStore.settings || {}),
-        ...payload,
+        ...sanitizedPayload,
         id: 'public',
         updatedAt: now,
       };
@@ -9369,69 +9385,277 @@ Tugas evaluasi:
     return res.json({ ok: true, user: platformStore.users[uid], sanction: historyEntry });
   });
 
-  // 1. Public Platform Stats & CPM Rates
+  const COUNTRY_NAME_TO_ISO: Record<string, string> = {
+    indonesia: 'ID',
+    id: 'ID',
+    idn: 'ID',
+    'united states': 'US',
+    'united states of america': 'US',
+    usa: 'US',
+    us: 'US',
+    singapore: 'SG',
+    singapura: 'SG',
+    sg: 'SG',
+    sgp: 'SG',
+    'united kingdom': 'GB',
+    'great britain': 'GB',
+    england: 'GB',
+    uk: 'GB',
+    gb: 'GB',
+    gbr: 'GB',
+    malaysia: 'MY',
+    my: 'MY',
+    mys: 'MY',
+    japan: 'JP',
+    jepang: 'JP',
+    jp: 'JP',
+    jpn: 'JP',
+    germany: 'DE',
+    jerman: 'DE',
+    de: 'DE',
+    france: 'FR',
+    prancis: 'FR',
+    fr: 'FR',
+    netherlands: 'NL',
+    belanda: 'NL',
+    nl: 'NL',
+    australia: 'AU',
+    au: 'AU',
+    canada: 'CA',
+    ca: 'CA',
+    india: 'IN',
+    in: 'IN',
+    philippines: 'PH',
+    filipina: 'PH',
+    ph: 'PH',
+    thailand: 'TH',
+    th: 'TH',
+    vietnam: 'VN',
+    vn: 'VN',
+    brazil: 'BR',
+    br: 'BR',
+    'south korea': 'KR',
+    korea: 'KR',
+    kr: 'KR',
+    taiwan: 'TW',
+    tw: 'TW',
+    china: 'CN',
+    cn: 'CN',
+  };
+
+  function normalizeCanonicalCountryCode(raw: unknown): string | null {
+    const val = String(raw || '').trim();
+    if (!val) return null;
+    const lower = val.toLowerCase();
+    if (
+      lower === 'other' ||
+      lower === 'unknown' ||
+      lower === 'tidak diketahui' ||
+      lower === 'n/a' ||
+      lower === '-' ||
+      lower === 'xx' ||
+      lower === 'zz'
+    ) {
+      return null;
+    }
+    if (COUNTRY_NAME_TO_ISO[lower]) {
+      return COUNTRY_NAME_TO_ISO[lower];
+    }
+    const upper = val.toUpperCase();
+    if (/^[A-Z]{2}$/.test(upper)) {
+      return upper;
+    }
+    return null;
+  }
+
+  function computeCanonicalPublicStats() {
+    const rawUsers = Object.values(platformStore.users || {});
+    const dedupUsersByKey = new Map<string, any>();
+    for (const u of rawUsers) {
+      if (!u || !u.uid) continue;
+      if (u.deletionStatus === 'deleted') continue;
+      const emailKey = String(u.email || '').trim().toLowerCase();
+      const dedupKey = emailKey ? `email:${emailKey}` : `uid:${String(u.uid)}`;
+      const prev = dedupUsersByKey.get(dedupKey);
+      if (!prev || String(u.updatedAt || '') > String(prev.updatedAt || '')) {
+        dedupUsersByKey.set(dedupKey, u);
+      }
+    }
+
+    const activeUsers = Array.from(dedupUsersByKey.values());
+    // Total Pengguna: registered Publisher and/or Advertiser accounts, never counting the same account twice
+    const registeredPublisherOrAdvertisers = activeUsers.filter((u) => {
+      const r = String(u.role || '').toLowerCase();
+      return r === 'publisher' || r === 'advertiser' || r === 'both';
+    });
+    const totalUsers = registeredPublisherOrAdvertisers.length;
+
+    const clicksList = Object.values(platformStore.clicks || {});
+    const shortList = Object.values(platformStore.shortLinks || {});
+    const directList = Object.values(platformStore.directLinks || {});
+    const adUnitsList = Object.values(
+      ((platformStore as Record<string, any>).publisherAdUnits ||
+        (platformStore as Record<string, any>).adUnits ||
+        {}) as Record<string, { id?: string; userId?: string; impressions?: number; validClicks?: number; clicks?: number; earnings?: number }>
+    );
+
+    const validClicksByLinkId = new Map<string, number>();
+    const validClickEarningsByOwner = new Map<string, number>();
+    const uncreditedValidEarningsByOwner = new Map<string, number>();
+    const countrySet = new Set<string>();
+
+    // Countries from registered active users (Publisher/Advertiser & any user with valid country)
+    for (const u of activeUsers) {
+      const code = normalizeCanonicalCountryCode(u.country || u.taxCountry);
+      if (code) countrySet.add(code);
+    }
+
+    // Valid clicks only (strictly exclude invalid/bot clicks)
+    for (const c of clicksList) {
+      if (!c) continue;
+      const isValidClick = c.isValid === true && c.isBot !== true;
+      if (!isValidClick) continue;
+
+      const lId = String(c.linkId || '').trim();
+      if (lId) {
+        validClicksByLinkId.set(lId, (validClicksByLinkId.get(lId) || 0) + 1);
+      }
+
+      const ownerId = String(c.ownerId || '').trim();
+      const earned = Number(c.earnedAmount || 0);
+      if (ownerId && ownerId !== 'guest' && Number.isFinite(earned) && earned > 0) {
+        validClickEarningsByOwner.set(ownerId, (validClickEarningsByOwner.get(ownerId) || 0) + earned);
+        if (c.credited === false) {
+          uncreditedValidEarningsByOwner.set(ownerId, (uncreditedValidEarningsByOwner.get(ownerId) || 0) + earned);
+        }
+      }
+
+      const cCountry = normalizeCanonicalCountryCode(c.country);
+      if (cCountry) countrySet.add(cCountry);
+    }
+
+    // Include countries from valid monetized ad events if recorded
+    const adEvents = Array.isArray(platformStore.monetizedAdEvents) ? platformStore.monetizedAdEvents : [];
+    for (const ev of adEvents) {
+      if (!ev || ev.valid === false || ev.isBot === true) continue;
+      const evCountry = normalizeCanonicalCountryCode(ev.country);
+      if (evCountry) countrySet.add(evCountry);
+    }
+
+    // Reconcile valid clicks per link without double-counting link_clicks vs shortLinks/directLinks counters
+    const accountedLinkIds = new Set<string>();
+    let totalValidClicks = 0;
+
+    for (const l of shortList) {
+      if (!l || !l.id) continue;
+      const id = String(l.id);
+      accountedLinkIds.add(id);
+      totalValidClicks += Math.max(Number(l.validClicks || 0), validClicksByLinkId.get(id) || 0);
+    }
+    for (const d of directList) {
+      if (!d || !d.id) continue;
+      const id = String(d.id);
+      accountedLinkIds.add(id);
+      totalValidClicks += Math.max(Number(d.validClicks || 0), validClicksByLinkId.get(id) || 0);
+    }
+    for (const [lId, cnt] of validClicksByLinkId.entries()) {
+      if (!accountedLinkIds.has(lId)) {
+        totalValidClicks += cnt;
+      }
+    }
+    for (const u of adUnitsList) {
+      if (!u) continue;
+      totalValidClicks += Math.max(0, Number(u.validClicks ?? u.clicks ?? 0));
+    }
+
+    const totalAdImpressions = adUnitsList.reduce((sum, u) => sum + Number(u?.impressions || 0), 0);
+
+    // Total Penghasilan: exact recorded Publisher earnings reconciled per owner (zero double-counting)
+    const linkEarningsByOwner = new Map<string, number>();
+    for (const l of shortList) {
+      if (l?.userId) {
+        const oid = String(l.userId);
+        linkEarningsByOwner.set(oid, (linkEarningsByOwner.get(oid) || 0) + Number(l.earnings || 0));
+      }
+    }
+    for (const d of directList) {
+      if (d?.userId) {
+        const oid = String(d.userId);
+        linkEarningsByOwner.set(oid, (linkEarningsByOwner.get(oid) || 0) + Number(d.earnings || 0));
+      }
+    }
+    for (const u of adUnitsList) {
+      if (u?.userId) {
+        const oid = String(u.userId);
+        linkEarningsByOwner.set(oid, (linkEarningsByOwner.get(oid) || 0) + Number(u.earnings || 0));
+      }
+    }
+
+    const allEarningOwners = new Set<string>();
+    for (const u of activeUsers) {
+      if (u?.uid) allEarningOwners.add(String(u.uid));
+    }
+    for (const oid of validClickEarningsByOwner.keys()) allEarningOwners.add(oid);
+    for (const oid of linkEarningsByOwner.keys()) allEarningOwners.add(oid);
+
+    let totalEarningsUsd = 0;
+    for (const oid of allEarningOwners) {
+      const userRec = activeUsers.find((u) => String(u.uid) === oid);
+      const userRecorded = Number(userRec?.totalEarnings || 0);
+      const uncredited = uncreditedValidEarningsByOwner.get(oid) || 0;
+      const fromClicks = validClickEarningsByOwner.get(oid) || 0;
+      const fromLinks = linkEarningsByOwner.get(oid) || 0;
+      totalEarningsUsd += Math.max(userRecorded + uncredited, fromClicks, fromLinks);
+    }
+
+    return {
+      totalClicks: totalValidClicks,
+      totalAdImpressions,
+      totalUsers,
+      totalCountries: countrySet.size,
+      totalEarningsUsd: Number(totalEarningsUsd.toFixed(4)),
+    };
+  }
+
+  // 1. Public Platform Stats & CPM Rates (Single Source of Truth)
   app.get('/api/public/stats', async (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
     try {
       const [settings, rates] = await Promise.all([
         getLivePlatformSettings(),
         getCachedCountryCpmRates(),
       ]);
-      const usersList = Object.values(platformStore.users || {});
-      const shortList = Object.values(platformStore.shortLinks || {});
-      const directList = Object.values(platformStore.directLinks || {});
-      const guestList = Array.from(guestLinks.values());
-      const clicksList = Object.values(platformStore.clicks || {});
-      const adUnitsList = Object.values(
-        ((platformStore as Record<string, any>).publisherAdUnits ||
-          (platformStore as Record<string, any>).adUnits ||
-          {}) as Record<string, { impressions?: number }>
-      );
-
-      const shortDirectClicks =
-        shortList.reduce((sum, l) => sum + Number(l?.totalClicks || 0), 0) +
-        directList.reduce((sum, d) => sum + Number(d?.totalClicks || 0), 0) +
-        guestList.reduce((sum, g) => sum + Number(g?.clicks || 0), 0);
-      const totalClicks = Math.max(clicksList.length, shortDirectClicks);
-      const totalAdImpressions = adUnitsList.reduce((sum, u) => sum + Number(u?.impressions || 0), 0);
-      const totalUsers = usersList.length;
-
-      const countrySet = new Set<string>();
-      for (const r of rates) {
-        if (r?.countryCode && String(r.countryCode).toUpperCase() !== 'OTHER') {
-          countrySet.add(String(r.countryCode).toUpperCase());
-        }
-      }
-      for (const c of clicksList) {
-        if (c?.country) countrySet.add(String(c.country).toUpperCase());
-      }
-      const totalCountries = countrySet.size;
-      const totalEarningsUsd = usersList.reduce((sum, u) => sum + Number(u?.totalEarnings || 0), 0);
+      const stats = computeCanonicalPublicStats();
 
       res.json({
         settings: settings || null,
         cpmRates: rates,
         guestLinksCount: guestLinks.size,
-        stats: {
-          totalClicks,
-          totalAdImpressions,
-          totalUsers,
-          totalCountries,
-          totalEarningsUsd: Number(totalEarningsUsd.toFixed(4)),
-        },
+        stats,
       });
     } catch {
+      const stats = computeCanonicalPublicStats();
       res.json({
         settings: platformStore.settings || null,
         cpmRates: [],
         guestLinksCount: guestLinks.size,
-        stats: {
-          totalClicks: 0,
-          totalAdImpressions: 0,
-          totalUsers: 0,
-          totalCountries: 0,
-          totalEarningsUsd: 0,
-        },
+        stats,
       });
+    }
+  });
+
+  app.get('/api/public/testimonials', async (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const settings = await getLivePlatformSettings();
+      const raw = Array.isArray(settings?.testimonials) ? settings.testimonials : [];
+      const items = raw
+        .slice(0, 5)
+        .filter((t: any) => t && t.enabled !== false && String(t.name || '').trim() && String(t.quote || '').trim());
+      res.json({ items });
+    } catch {
+      res.json({ items: [] });
     }
   });
 
@@ -9722,7 +9946,7 @@ Tugas evaluasi:
           credited: true,
           createdAt: new Date().toISOString(),
         };
-        scheduleSaveStore();
+        saveStoreNow();
         return res.json({ destinationUrl: guest.originalUrl, isValid: true, earnedAmount: 0 });
       }
 

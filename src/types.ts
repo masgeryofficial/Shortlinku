@@ -878,6 +878,18 @@ export interface BankTransferAccount {
   enabled: boolean;
 }
 
+export interface PublicTestimonial {
+  id: string;
+  name: string;
+  role: string;
+  company?: string;
+  quote: string;
+  avatarUrl?: string;
+  rating: number;
+  enabled?: boolean;
+  updatedAt?: string;
+}
+
 export interface PlatformSettings {
   id: string;
   siteName: string;
@@ -917,6 +929,7 @@ export interface PlatformSettings {
   adsenseGlobalEnabled: boolean;
   bankTransferEnabled?: boolean;
   advertiserBankAccounts?: BankTransferAccount[];
+  testimonials?: PublicTestimonial[];
   maintenanceMode: boolean;
   maintenanceMessage?: string;
   maintenanceDurationMinutes?: number;

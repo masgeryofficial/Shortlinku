@@ -85,6 +85,7 @@ export const DEFAULT_PLATFORM_SETTINGS: PlatformSettings = {
   adsenseGlobalEnabled: true,
   bankTransferEnabled: true,
   advertiserBankAccounts: DEFAULT_BANK_TRANSFER_ACCOUNTS,
+  testimonials: [],
   maintenanceMode: false,
   maintenanceMessage: 'Platform Shortlinku sedang menjalani pemeliharaan sistem terjadwal untuk peningkatan kecepatan, keamanan, dan stabilitas layanan.',
   maintenanceDurationMinutes: 30,

@@ -213,7 +213,7 @@ export async function getPlatformSettings(opts?: { force?: boolean }): Promise<P
     }
   }
   try {
-    const resp = await fetch('/api/public/stats');
+    const resp = await fetch('/api/public/stats', { cache: 'no-store' });
     if (resp.ok) {
       const data = await resp.json();
       if (data?.settings && typeof data.settings === 'object') {
