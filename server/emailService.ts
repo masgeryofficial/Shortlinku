@@ -414,6 +414,18 @@ export function createSystemEmailService(deps: {
     };
   }
 
+  function normalizeSmtpPassword(host: string, rawPass: string): string {
+    const trimmed = String(rawPass || '').trim();
+    if (!trimmed) return '';
+    if (host.toLowerCase().includes('gmail.com')) {
+      const compact = trimmed.replace(/\s+/g, '');
+      if (/^[a-zA-Z0-9]{16}$/.test(compact) && trimmed.includes(' ')) {
+        return compact;
+      }
+    }
+    return trimmed;
+  }
+
   function getCustomAdminSmtpConfig(
     draft?: Partial<AdminSmtpConfig>
   ): ResolvedSmtpTransportConfig | null {
@@ -423,7 +435,7 @@ export function createSystemEmailService(deps: {
 
     const host = String(src.host || '').trim();
     const user = String(src.user || '').trim();
-    const pass = String(src.pass || '').trim();
+    const pass = normalizeSmtpPassword(host, String(src.pass || ''));
     if (!host || !user || !pass) return null;
 
     const port = Math.max(1, Math.min(65535, Number(src.port || 587) || 587));
@@ -447,13 +459,17 @@ export function createSystemEmailService(deps: {
   function getEnvSmtpConfig(): ResolvedSmtpTransportConfig | null {
     const host = String(process.env.SMTP_HOST || '').trim();
     const user = String(process.env.SMTP_USER || '').trim();
-    const pass = String(process.env.SMTP_PASS || '').trim();
+    const pass = normalizeSmtpPassword(host, String(process.env.SMTP_PASS || ''));
     if (!host || !user || !pass) return null;
 
     const port = Math.max(1, Math.min(65535, Number(process.env.SMTP_PORT || 587) || 587));
     const secureEnv = String(process.env.SMTP_SECURE || '').toLowerCase() === 'true';
     const security = normalizeSmtpSecurity(process.env.SMTP_SECURITY, secureEnv, port);
-    const from = String(process.env.SMTP_FROM || `${deps.getSiteName()} <${user}>`).trim();
+    const fromName = String(process.env.SMTP_FROM_NAME || deps.getSiteName() || 'Shortlinku').trim();
+    const fromEmail = String(process.env.SMTP_FROM_EMAIL || user).trim();
+    const from = String(
+      process.env.SMTP_FROM || (fromEmail.includes('<') ? fromEmail : `${fromName} <${fromEmail}>`)
+    ).trim();
 
     return {
       host,
