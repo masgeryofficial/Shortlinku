@@ -11446,6 +11446,127 @@ Tugas evaluasi:
     });
   });
 
+  // Payment Gateway Webhooks (Midtrans, Xendit, PayPal)
+  app.post('/api/webhooks/midtrans', async (req: Request, res: Response) => {
+    const integ = ensureIntegrationsStore();
+    const serverKey = integ.paymentGateways.midtrans.serverKey || process.env.MIDTRANS_SERVER_KEY || '';
+    const body = req.body || {};
+    const orderId = String(body.order_id || body.invoiceId || '');
+    const statusCode = String(body.status_code || '');
+    const grossAmount = String(body.gross_amount || '');
+    const signatureKey = String(body.signature_key || req.headers['x-midtrans-signature'] || '');
+
+    if (serverKey && !isPlaceholderPaymentKey(serverKey)) {
+      const computedSig = crypto.createHash('sha512').update(`${orderId}${statusCode}${grossAmount}${serverKey}`).digest('hex');
+      try {
+        const sigBuf = Buffer.from(signatureKey);
+        const compBuf = Buffer.from(computedSig);
+        if (sigBuf.length !== compBuf.length || !crypto.timingSafeEqual(sigBuf, compBuf)) {
+          return res.status(401).json({ error: 'Signature Midtrans tidak valid.' });
+        }
+      } catch {
+        return res.status(401).json({ error: 'Validasi signature Midtrans gagal.' });
+      }
+    }
+
+    const transactionStatus = String(body.transaction_status || body.status || '').toLowerCase();
+    const isPaid = ['capture', 'settlement', 'success', 'paid'].includes(transactionStatus);
+    if (orderId && isPaid) {
+      try {
+        const topupRes = await pgQuery('SELECT * FROM advertiser_topups WHERE id = $1 LIMIT 1', [orderId]);
+        if (topupRes.rows.length > 0) {
+          const tp = mapTopupRow(topupRes.rows[0]);
+          if (tp.status !== 'paid') {
+            await txUpdateTopupStatus({
+              topupId: orderId,
+              nextStatus: 'paid',
+              adminNote: 'Verified via Midtrans Webhook',
+              actorId: 'midtrans_webhook',
+              actorRole: 'system',
+              adjustUserBalance: true,
+            });
+          }
+        }
+      } catch (err: any) {
+        console.error('[Webhook] Midtrans error:', err?.message || err);
+      }
+    }
+    return res.json({ status: 'ok' });
+  });
+
+  app.post('/api/webhooks/xendit', async (req: Request, res: Response) => {
+    const integ = ensureIntegrationsStore();
+    const webhookToken = integ.paymentGateways.xendit.webhookToken || process.env.XENDIT_WEBHOOK_TOKEN || '';
+    const incomingToken = String(req.headers['x-callback-token'] || req.body?.webhook_token || '');
+    if (webhookToken && !isPlaceholderPaymentKey(webhookToken)) {
+      try {
+        const t1 = Buffer.from(incomingToken);
+        const t2 = Buffer.from(webhookToken);
+        if (t1.length !== t2.length || !crypto.timingSafeEqual(t1, t2)) {
+          return res.status(401).json({ error: 'Xendit callback token tidak valid.' });
+        }
+      } catch {
+        return res.status(401).json({ error: 'Validasi Xendit token gagal.' });
+      }
+    }
+
+    const body = req.body || {};
+    const externalId = String(body.external_id || body.id || '');
+    const status = String(body.status || '').toUpperCase();
+    const isPaid = ['PAID', 'SETTLED'].includes(status);
+    if (externalId && isPaid) {
+      try {
+        const topupRes = await pgQuery('SELECT * FROM advertiser_topups WHERE id = $1 LIMIT 1', [externalId]);
+        if (topupRes.rows.length > 0) {
+          const tp = mapTopupRow(topupRes.rows[0]);
+          if (tp.status !== 'paid') {
+            await txUpdateTopupStatus({
+              topupId: externalId,
+              nextStatus: 'paid',
+              adminNote: 'Verified via Xendit Webhook',
+              actorId: 'xendit_webhook',
+              actorRole: 'system',
+              adjustUserBalance: true,
+            });
+          }
+        }
+      } catch (err: any) {
+        console.error('[Webhook] Xendit error:', err?.message || err);
+      }
+    }
+    return res.json({ status: 'ok' });
+  });
+
+  app.post('/api/webhooks/paypal', async (req: Request, res: Response) => {
+    const body = req.body || {};
+    const resource = body.resource || {};
+    const eventType = String(body.event_type || '');
+    const orderId = String(resource.id || resource.purchase_units?.[0]?.reference_id || '');
+    const isPaid = eventType.includes('COMPLETED') || String(resource.status || '').toUpperCase() === 'COMPLETED';
+
+    if (orderId && (isPaid || eventType)) {
+      try {
+        const topupRes = await pgQuery('SELECT * FROM advertiser_topups WHERE id = $1 LIMIT 1', [orderId]);
+        if (topupRes.rows.length > 0) {
+          const tp = mapTopupRow(topupRes.rows[0]);
+          if (tp.status !== 'paid') {
+            await txUpdateTopupStatus({
+              topupId: orderId,
+              nextStatus: 'paid',
+              adminNote: 'Verified via PayPal Webhook',
+              actorId: 'paypal_webhook',
+              actorRole: 'system',
+              adjustUserBalance: true,
+            });
+          }
+        }
+      } catch (err: any) {
+        console.error('[Webhook] PayPal error:', err?.message || err);
+      }
+    }
+    return res.json({ status: 'ok' });
+  });
+
   // 8. Developer REST API v1 (x-api-key + x-api-secret)
   const v1Auth = async (req: Request, res: Response, next: NextFunction) => {
     try {

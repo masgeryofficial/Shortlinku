@@ -346,7 +346,7 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate }: 
 
           {mode === 'register' && (
             <form onSubmit={handleRegister} className="space-y-3.5">
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Nama Lengkap</label>
                   <div className="relative">
@@ -386,7 +386,7 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate }: 
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">No. Telepon</label>
                   <div className="relative">
@@ -489,7 +489,7 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate }: 
                 </p>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Kata Sandi</label>
                   <input
