@@ -80,28 +80,85 @@ export interface EmailAttemptLogInput {
 
 export const DEFAULT_EMAIL_TEMPLATES: AdminEmailTemplatesConfig = {
   welcome: {
-    subject: 'Selamat Datang di {{siteName}} — Akun Anda Telah Siap!',
-    html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-  <div style="background: #0f172a; color: #ffffff; padding: 22px 24px;">
-    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #93c5fd;">{{siteName}} Welcome</p>
-    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Selamat Datang, {{fullName}}!</h1>
+    subject: 'Selamat Datang di {{siteName}} — Akun Publisher Anda Telah Siap!',
+    html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #0f172a; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 14px; overflow: hidden; box-shadow: 0 4px 12px rgba(15,23,42,0.05);">
+  <!-- Header with Brand Logo -->
+  <div style="background: #0f172a; color: #ffffff; padding: 22px 28px; border-bottom: 1px solid #1e293b;">
+    <table role="presentation" style="width: 100%; border-collapse: collapse;">
+      <tr>
+        <td style="vertical-align: middle;">
+          <span style="display: inline-block; width: 34px; height: 34px; line-height: 34px; text-align: center; border-radius: 9px; background: linear-gradient(135deg, #2563eb, #7c3aed); color: #ffffff; font-weight: 800; font-size: 16px;">S</span>
+          <span style="display: inline-block; vertical-align: middle; margin-left: 10px; color: #ffffff; font-weight: 800; font-size: 17px; letter-spacing: 0.05em;">{{siteName}}</span>
+        </td>
+        <td style="vertical-align: middle; text-align: right;">
+          <span style="font-size: 11px; color: #93c5fd; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em;">Publisher Network</span>
+        </td>
+      </tr>
+    </table>
   </div>
-  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
-    <p style="margin: 0 0 14px;">
-      Terima kasih telah bergabung dengan <strong>{{siteName}}</strong> sebagai <strong>{{role}}</strong>. Akun Anda dengan email <strong>{{email}}</strong> telah aktif dan siap digunakan.
+
+  <!-- Hero Banner Section -->
+  <div style="background: linear-gradient(135deg, #1e40af 0%, #2563eb 50%, #7c3aed 100%); color: #ffffff; padding: 36px 28px; text-align: center;">
+    <div style="font-size: 36px; margin-bottom: 12px;">🚀</div>
+    <h1 style="margin: 0 0 10px; font-size: 22px; font-weight: 800; letter-spacing: -0.02em;">Selamat Datang di {{siteName}}!</h1>
+    <p style="margin: 0; font-size: 14px; color: #bfdbfe; max-width: 440px; margin-left: auto; margin-right: auto; line-height: 1.5;">
+      Platform monetisasi link dan lalu lintas web terdepan dengan tarif CPM tertinggi &amp; pencairan tercepat.
     </p>
-    <div style="margin: 22px 0; text-align: center;">
-      <a href="{{loginUrl}}" style="display: inline-block; background: #1d4ed8; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 14px; padding: 12px 24px; border-radius: 8px;">
-        Masuk ke Dashboard {{siteName}}
+  </div>
+
+  <!-- Main Content -->
+  <div style="padding: 32px 28px; background: #ffffff; line-height: 1.6; font-size: 14px; color: #334155;">
+    <p style="margin: 0 0 14px; font-size: 15px; color: #0f172a;">
+      Halo <strong>{{fullName}}</strong> (@{{username}}),
+    </p>
+    <p style="margin: 0 0 18px;">
+      Terima kasih telah bergabung dengan <strong>{{siteName}}</strong> sebagai <strong>Publisher</strong>. Akun Anda dengan email <strong>{{email}}</strong> telah aktif sepenuhnya dan siap menghasilkan pendapatan setiap hari.
+    </p>
+
+    <!-- Info Card / Benefits Box -->
+    <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 20px; margin-bottom: 24px;">
+      <h3 style="margin: 0 0 12px; font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: #1e40af;">
+        Keuntungan Eksklusif Publisher {{siteName}}
+      </h3>
+      <table role="presentation" style="width: 100%; border-collapse: collapse; font-size: 13px; color: #475569;">
+        <tr>
+          <td style="padding: 6px 0; vertical-align: top; width: 24px; color: #2563eb; font-weight: 700;">✓</td>
+          <td style="padding: 6px 0; vertical-align: top;"><strong>Tarif CPM Kompetitif:</strong> Pendapatan maksimal dari setiap kunjungan trafik global.</td>
+        </tr>
+        <tr>
+          <td style="padding: 6px 0; vertical-align: top; width: 24px; color: #2563eb; font-weight: 700;">✓</td>
+          <td style="padding: 6px 0; vertical-align: top;"><strong>Statistik Real-Time:</strong> Laporan klik, impresi, dan analitik performa link akurat.</td>
+        </tr>
+        <tr>
+          <td style="padding: 6px 0; vertical-align: top; width: 24px; color: #2563eb; font-weight: 700;">✓</td>
+          <td style="padding: 6px 0; vertical-align: top;"><strong>Pencairan Cepat:</strong> Penarikan dana mudah melalui Bank Transfer, e-Wallet, atau Crypto.</td>
+        </tr>
+      </table>
+    </div>
+
+    <!-- CTA Button -->
+    <div style="margin: 28px 0; text-align: center;">
+      <a href="{{loginUrl}}" style="display: inline-block; background: #2563eb; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 14px; padding: 13px 30px; border-radius: 9px; box-shadow: 0 4px 10px rgba(37,99,235,0.25);">
+        Buka Dashboard Publisher
       </a>
     </div>
-    <p style="margin: 0; font-size: 12px; color: #64748b;">
-      Jika butuh bantuan, silakan hubungi tim kami di {{contactEmail}}.
+
+    <p style="margin: 0; font-size: 13px; color: #64748b; text-align: center;">
+      Butuh bantuan atau panduan? Hubungi tim support kami di <a href="mailto:{{contactEmail}}" style="color: #2563eb; text-decoration: underline;">{{contactEmail}}</a>.
     </p>
   </div>
-  <div style="padding: 14px 24px; background: #f8fafc; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b;">
-    Dikirim otomatis oleh layanan SMTP {{siteName}}.
+
+  <!-- Footer -->
+  <div style="padding: 20px 28px; background: #f8fafc; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b; text-align: center; line-height: 1.5;">
+    <p style="margin: 0 0 8px; font-weight: 600; color: #0f172a;">© {{siteName}} · All rights reserved.</p>
+    <p style="margin: 0;">
+      <a href="{{siteName}}/pusat-bantuan" style="color: #2563eb; text-decoration: none; margin: 0 8px;">Pusat Bantuan</a> ·
+      <a href="{{siteName}}/privacy" style="color: #2563eb; text-decoration: none; margin: 0 8px;">Kebijakan Privasi</a> ·
+      <a href="{{siteName}}/terms" style="color: #2563eb; text-decoration: none; margin: 0 8px;">Syarat &amp; Ketentuan</a>
+    </p>
+    <p style="margin: 10px 0 0; font-size: 11px; color: #94a3b8;">
+      Email ini dikirim otomatis oleh sistem notifikasi {{siteName}}. Jangan membalas email ini secara langsung.
+    </p>
   </div>
 </div>`,
   },
