@@ -365,6 +365,53 @@ export function renderEmailTemplate(
   return { subject, html, text };
 }
 
+export function wrapBrandedEmailHtml(innerHtml: string, siteName = 'SHORTLINKU'): string {
+  const raw = String(innerHtml || '');
+  if (raw.includes('data-shortlinku-email-shell="1"')) {
+    return raw;
+  }
+  const safeBrand = escapeHtmlText(siteName.toUpperCase());
+  return `<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+  <style>
+    @media only screen and (max-width: 600px) {
+      .sl-email-outer { padding: 12px 8px !important; }
+      .sl-email-card { width: 100% !important; max-width: 100% !important; border-radius: 10px !important; }
+      .sl-email-brandbar { padding: 14px 16px !important; }
+      .sl-email-card table { width: 100% !important; }
+      .sl-email-card a { max-width: 100% !important; box-sizing: border-box !important; }
+    }
+  </style>
+</head>
+<body style="margin:0;padding:0;background-color:#f1f5f9;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;">
+  <div data-shortlinku-email-shell="1" class="sl-email-outer" style="background-color:#f1f5f9;padding:24px 12px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+    <div class="sl-email-card" style="max-width:580px;margin:0 auto;background:#ffffff;border-radius:14px;overflow:hidden;border:1px solid #e2e8f0;">
+      <div class="sl-email-brandbar" style="background:#0f172a;padding:14px 22px;border-bottom:1px solid #1e293b;">
+        <table role="presentation" style="width:100%;border-collapse:collapse;">
+          <tr>
+            <td style="vertical-align:middle;">
+              <span style="display:inline-block;vertical-align:middle;width:30px;height:30px;line-height:30px;text-align:center;border-radius:8px;background:linear-gradient(135deg,#2563eb,#7c3aed);color:#ffffff;font-weight:800;font-size:15px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">S</span>
+              <span style="display:inline-block;vertical-align:middle;margin-left:9px;color:#ffffff;font-weight:800;font-size:15px;letter-spacing:0.06em;">${safeBrand}</span>
+            </td>
+            <td style="vertical-align:middle;text-align:right;">
+              <span style="font-size:11px;color:#94a3b8;font-weight:600;">Official Notification</span>
+            </td>
+          </tr>
+        </table>
+      </div>
+      <div style="padding:0;">
+        ${raw}
+      </div>
+    </div>
+  </div>
+</body>
+</html>`;
+}
+
 export function normalizeSmtpSecurity(
   security?: string,
   secureFlag?: boolean,
@@ -731,6 +778,8 @@ export function createSystemEmailService(deps: {
       });
     }
 
+    const brandedHtml = wrapBrandedEmailHtml(params.html, deps.getSiteName() || 'SHORTLINKU');
+
     const attemptSend = async (cfg: ResolvedSmtpTransportConfig) => {
       const transporter = nodemailer.createTransport(buildNodemailerTransportOptions(cfg));
       return await transporter.sendMail({
@@ -738,7 +787,7 @@ export function createSystemEmailService(deps: {
         to: params.to,
         subject: params.subject,
         text: params.text,
-        html: params.html,
+        html: brandedHtml,
       });
     };
 
@@ -1249,6 +1298,53 @@ export function createSystemEmailService(deps: {
     });
   }
 
+  async function sendPublisherLowBalanceAlertEmail(params: {
+    to: string;
+    fullName: string;
+    username: string;
+    availableBalanceUsd: string;
+    minWithdrawalUsd: string;
+    dashboardUrl: string;
+    contactEmail?: string;
+    draftSmtp?: Partial<AdminSmtpConfig>;
+  }): Promise<EmailSendResult> {
+    const siteName = deps.getSiteName() || 'Shortlinku';
+    const safeSite = escapeHtmlText(siteName);
+    const safeName = escapeHtmlText(params.fullName || params.username || 'Publisher');
+    const safeBal = escapeHtmlText(params.availableBalanceUsd);
+    const safeMin = escapeHtmlText(params.minWithdrawalUsd);
+    const safeDash = escapeHtmlText(params.dashboardUrl);
+    const safeContact = escapeHtmlText(params.contactEmail || 'support@shortlinku.app');
+    const subject = `Pemberitahuan Saldo Publisher Rendah (${safeBal}) — ${siteName}`;
+    const html = `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #0f172a;">
+      <div style="background: #1e293b; color: #ffffff; padding: 20px 24px;">
+        <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #93c5fd;">${safeSite} Publisher Wallet</p>
+        <h1 style="margin: 6px 0 0; font-size: 18px; font-weight: 700;">Info Saldo Tersedia Publisher</h1>
+      </div>
+      <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
+        <p style="margin: 0 0 12px;">Halo <strong>${safeName}</strong> (@${escapeHtmlText(params.username || 'publisher')}),</p>
+        <p style="margin: 0 0 14px;">Saldo tersedia Publisher Anda saat ini berada di bawah batas minimum penarikan (${safeMin}).</p>
+        <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13px;">
+          <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Saldo Tersedia</td><td style="padding: 9px 12px; font-weight: 700; color: #b45309; text-align: right; border-bottom: 1px solid #e2e8f0;">${safeBal}</td></tr>
+          <tr><td style="padding: 9px 12px; color: #475569;">Minimum Penarikan</td><td style="padding: 9px 12px; font-weight: 700; text-align: right;">${safeMin}</td></tr>
+        </table>
+        <div style="margin: 18px 0; text-align: center;">
+          <a href="${safeDash}" style="display: inline-block; background: #1d4ed8; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Buka Dashboard Publisher</a>
+        </div>
+        <p style="margin: 0; font-size: 12px; color: #64748b;">Butuh bantuan? Hubungi ${safeContact}.</p>
+      </div>
+    </div>`;
+    const text = `Info Saldo Publisher ${siteName}: Saldo tersedia Anda saat ini ${params.availableBalanceUsd} (Minimum penarikan ${params.minWithdrawalUsd}). Buka: ${params.dashboardUrl}`;
+    return sendEmail({
+      to: params.to,
+      subject,
+      html,
+      text,
+      draftSmtp: params.draftSmtp,
+      templateType: 'publisher_low_balance',
+    });
+  }
+
   return {
     getCustomAdminSmtpConfig,
     getEnvSmtpConfig,
@@ -1268,6 +1364,7 @@ export function createSystemEmailService(deps: {
     sendAdvertiserPaymentProofEmail,
     sendSuspiciousDeviceAlertEmail,
     sendSuspiciousLoginAlertEmail,
+    sendPublisherLowBalanceAlertEmail,
   };
 }
 

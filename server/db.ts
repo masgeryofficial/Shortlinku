@@ -1925,6 +1925,17 @@ export async function txCreateWithdrawal(
       throw new Error('Saldo tersedia tidak mencukupi untuk penarikan ini.');
     }
 
+    const recentDupRes = await client.query(
+      `SELECT id FROM withdrawals
+       WHERE user_id = $1 AND amount = $2 AND account_number = $3 AND status = 'pending'
+         AND created_at >= (NOW() - INTERVAL '15 seconds')::text
+       LIMIT 1`,
+      [uid, amount, String(payload.accountNumber)]
+    );
+    if (recentDupRes.rows.length > 0) {
+      throw new Error('Permintaan penarikan identik baru saja dikirim. Harap tunggu beberapa detik.');
+    }
+
     const wdId = String(payload.id || genId('wd'));
     const nextAvail = roundMoney(Math.max(0, user.availableBalance - amount));
     const nextPending = roundMoney(user.pendingBalance + amount);
@@ -2014,6 +2025,12 @@ export async function txUpdateWithdrawalStatus(params: {
     }
     const existingWd = mapWithdrawalRow(wdRes.rows[0]);
     const prevStatus = String(existingWd.status || 'pending');
+    if (
+      (prevStatus === 'paid' || prevStatus === 'rejected' || prevStatus === 'refunded') &&
+      params.nextStatus !== prevStatus
+    ) {
+      throw new Error(`Status penarikan sudah final (${prevStatus}) dan tidak dapat diubah ke ${params.nextStatus}.`);
+    }
     const balanceReturned = params.nextStatus === 'refunded' ? true : Boolean(params.balanceReturned);
     const wdAmount = roundMoney(toNum(existingWd.amount, 0));
 
@@ -2161,6 +2178,14 @@ export async function txCreateTopup(
     const uRes = await client.query('SELECT uid FROM users WHERE uid = $1', [uid]);
     if (uRes.rows.length === 0) throw new Error('Akun advertiser tidak ditemukan.');
     const topupId = String(payload.id || genId('top'));
+    const dupRes = await client.query('SELECT * FROM advertiser_topups WHERE id = $1 LIMIT 1', [topupId]);
+    if (dupRes.rows.length > 0) {
+      const existingTopup = mapTopupRow(dupRes.rows[0]);
+      if (String(existingTopup.userId) !== uid) {
+        throw new Error('ID invoice top-up sudah digunakan.');
+      }
+      return existingTopup;
+    }
     const res = await client.query(
       `INSERT INTO advertiser_topups (
         id, user_id, amount_idr, amount_usd, method, channel, payment_code, status, created_at, updated_at
@@ -2219,6 +2244,9 @@ export async function txUpdateTopupStatus(params: {
     if (tpRes.rows.length === 0) throw new Error('Data top-up advertiser tidak ditemukan.');
     const existingTp = mapTopupRow(tpRes.rows[0]);
     const prevStatus = String(existingTp.status || 'pending');
+    if ((prevStatus === 'paid' || prevStatus === 'rejected') && params.nextStatus !== prevStatus) {
+      throw new Error(`Status top-up sudah final (${prevStatus}) dan tidak dapat diubah ke ${params.nextStatus}.`);
+    }
     const amountUsd = roundMoney(toNum(existingTp.amountUsd, 0));
 
     let updatedUser: Record<string, any> | undefined;
@@ -2374,6 +2402,25 @@ export async function txProcessAdExchangeSettlement(params: {
     let nextAdv = advUid ? lockedUsers.get(advUid) : undefined;
     let nextPub = pubUid ? lockedUsers.get(pubUid) : undefined;
 
+    if (advCost > 0) {
+      const totalAdvFunds = nextAdv
+        ? roundMoney(toNum(nextAdv.promoCreditBalance, 0) + toNum(nextAdv.advertiserBalance, 0))
+        : 0;
+      if (!nextAdv || totalAdvFunds + 1e-9 < advCost) {
+        const pausedRes = await client.query(
+          `UPDATE ad_campaigns SET status = 'paused', updated_at = $2 WHERE id = $1 RETURNING *`,
+          [params.campaignId, now]
+        );
+        return {
+          unit: nextUnit,
+          campaign: mapCampaignRow(pausedRes.rows[0]),
+          advUser: nextAdv,
+          pubUser: nextPub,
+          ledgerEntries,
+        };
+      }
+    }
+
     const uUpd = await client.query(
       `UPDATE ad_units SET
          impressions = impressions + $2,
@@ -2483,6 +2530,24 @@ export async function txProcessMonetizedGateSpend(params: {
     if (cRes.rows.length === 0) return {};
     const cmp = mapCampaignRow(cRes.rows[0]);
     const cost = params.isValid ? roundMoney(Math.max(0, params.advertiserCost)) : 0;
+    const advId = String(cmp.advertiserId || '');
+
+    let advUser: Record<string, any> | undefined;
+    if (cost > 0 && advId) {
+      const uPreRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [advId]);
+      if (uPreRes.rows.length > 0) {
+        advUser = mapUserRow(uPreRes.rows[0]);
+        const totalAdvFunds = roundMoney(toNum(advUser.promoCreditBalance, 0) + toNum(advUser.advertiserBalance, 0));
+        if (totalAdvFunds + 1e-9 < cost) {
+          const pausedCmp = await client.query(
+            `UPDATE ad_campaigns SET status = 'paused', updated_at = $2 WHERE id = $1 RETURNING *`,
+            [params.campaignId, now]
+          );
+          return { campaign: mapCampaignRow(pausedCmp.rows[0]), advUser };
+        }
+      }
+    }
+
     const nextSpent = roundMoney(toNum(cmp.spentBudget, 0) + cost);
     const totalBudget = toNum(cmp.totalBudget, 0);
     const nextStatus = totalBudget > 0 && nextSpent >= totalBudget ? 'completed' : cmp.status;
@@ -2506,43 +2571,37 @@ export async function txProcessMonetizedGateSpend(params: {
     );
     const nextCampaign = mapCampaignRow(updCmp.rows[0]);
 
-    let advUser: Record<string, any> | undefined;
     let ledgerEntry: Record<string, any> | undefined;
-    const advId = String(nextCampaign.advertiserId || '');
-    if (cost > 0 && advId) {
-      const uRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [advId]);
-      if (uRes.rows.length > 0) {
-        const u = mapUserRow(uRes.rows[0]);
-        let rem = cost;
-        let nextPromo = toNum(u.promoCreditBalance, 0);
-        if (nextPromo > 0) {
-          const used = Math.min(nextPromo, rem);
-          nextPromo = roundMoney(nextPromo - used);
-          rem = roundMoney(rem - used);
-        }
-        const nextBal = roundMoney(Math.max(0, toNum(u.advertiserBalance, 0) - rem));
-        const uUpd = await client.query(
-          `UPDATE users SET advertiser_balance = $2, promo_credit_balance = $3, updated_at = $4 WHERE uid = $1 RETURNING *`,
-          [advId, nextBal, nextPromo, now]
-        );
-        advUser = mapUserRow(uUpd.rows[0]);
-        ledgerEntry = await pgInsertLedger(
-          {
-            id: genId('tx'),
-            userId: advId,
-            roleContext: 'advertiser',
-            type: 'ad_spend',
-            amountUsd: -cost,
-            platformFeeUsd: 0,
-            balanceAfterUsd: advUser.advertiserBalance,
-            referenceId: params.campaignId,
-            description: `${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} iklan "${nextCampaign.title || nextCampaign.name}" (${params.sourceLabel || 'monetized-gate'})`,
-            status: 'completed',
-            createdAt: now,
-          },
-          client
-        );
+    if (cost > 0 && advId && advUser) {
+      let rem = cost;
+      let nextPromo = toNum(advUser.promoCreditBalance, 0);
+      if (nextPromo > 0) {
+        const used = Math.min(nextPromo, rem);
+        nextPromo = roundMoney(nextPromo - used);
+        rem = roundMoney(rem - used);
       }
+      const nextBal = roundMoney(Math.max(0, toNum(advUser.advertiserBalance, 0) - rem));
+      const uUpd = await client.query(
+        `UPDATE users SET advertiser_balance = $2, promo_credit_balance = $3, updated_at = $4 WHERE uid = $1 RETURNING *`,
+        [advId, nextBal, nextPromo, now]
+      );
+      advUser = mapUserRow(uUpd.rows[0]);
+      ledgerEntry = await pgInsertLedger(
+        {
+          id: genId('tx'),
+          userId: advId,
+          roleContext: 'advertiser',
+          type: 'ad_spend',
+          amountUsd: -cost,
+          platformFeeUsd: 0,
+          balanceAfterUsd: advUser.advertiserBalance,
+          referenceId: params.campaignId,
+          description: `${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} iklan "${nextCampaign.title || nextCampaign.name}" (${params.sourceLabel || 'monetized-gate'})`,
+          status: 'completed',
+          createdAt: now,
+        },
+        client
+      );
     }
     return { campaign: nextCampaign, advUser, ledgerEntry };
   });
