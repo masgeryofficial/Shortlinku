@@ -11,8 +11,8 @@ import {
   QrCode,
   Wallet,
 } from 'lucide-react';
-import { doc, updateDoc } from 'firebase/firestore';
-import { auth, db } from '../../lib/firebase';
+import { auth } from '../../lib/firebase';
+import { updateUserProfileDoc } from '../../lib/dbService';
 import { formatIdr, formatUsdClean, TOPUP_PRESETS_IDR } from '../../lib/defaults';
 import {
   AdvertiserLowBalanceAlertConfig,
@@ -231,11 +231,12 @@ export function QuickTopUpWidget({
       const computedUsd = Number((numericThresholdIdr / safeRate).toFixed(2));
       const effectiveEmailTrigger = Boolean(alertEnabled && emailNotifEnabled);
 
-      await updateDoc(doc(db, 'users', userUid), {
-        lowBalanceThreshold: computedUsd,
-        lowBalanceAlertEnabled: Boolean(alertEnabled),
-        updatedAt: new Date().toISOString(),
-      });
+      if (userUid) {
+        await updateUserProfileDoc({
+          lowBalanceThreshold: computedUsd,
+          lowBalanceAlertEnabled: Boolean(alertEnabled),
+        });
+      }
 
       onDashboardAlertToggle?.(Boolean(alertEnabled && localDashNotif));
 

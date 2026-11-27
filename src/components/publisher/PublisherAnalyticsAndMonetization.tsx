@@ -14,8 +14,7 @@ import {
   ShieldAlert,
   Webhook,
 } from 'lucide-react';
-import { doc, updateDoc } from 'firebase/firestore';
-import { auth, db } from '../../lib/firebase';
+import { auth } from '../../lib/firebase';
 import {
   createApiKeyDoc,
   createSupportTicketDoc,
@@ -23,6 +22,7 @@ import {
   markAllNotificationsRead,
   markNotificationsRead,
   revokeApiKeyDoc,
+  updateUserProfileDoc,
   writeAuditLog,
 } from '../../lib/dbService';
 import { PAYMENT_METHODS, formatIdr, formatUsdClean } from '../../lib/defaults';
@@ -371,14 +371,13 @@ export function PublisherAnalyticsAndMonetization({
       }
       setSavingTaxPayout(true);
       try {
-        await updateDoc(doc(db, 'users', profile.uid), {
+        await updateUserProfileDoc({
           autoPayoutEnabled,
           autoPayoutMethod,
           autoPayoutAccountName: autoPayoutAccountName.trim(),
           autoPayoutAccountNumber: autoPayoutAccountNumber.trim(),
           taxId: taxId.trim(),
           taxCountry: taxCountry.trim(),
-          updatedAt: new Date().toISOString(),
         });
         await onRefresh({ keepInDashboard: true });
         onNotify('success', 'Pengaturan Automatic Payout & Informasi Pajak berhasil disimpan.');

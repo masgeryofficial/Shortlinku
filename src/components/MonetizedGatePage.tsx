@@ -20,8 +20,7 @@ import {
   VolumeX,
   RotateCcw,
 } from 'lucide-react';
-import { collection, getDocs, query, where } from 'firebase/firestore';
-import { auth, db } from '../lib/firebase';
+import { auth } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { BrandMark } from './BrandMark';
 import { ARTICLE_CATEGORIES, SEEDED_ARTICLES } from '../lib/articleSeeds';
@@ -29,7 +28,7 @@ import { fetchArticles } from '../lib/dbService';
 import { getArticlePath, getArticleUrlSlug, slugifyText } from '../lib/slugs';
 import { AdByShortlinkuFooter, AdFeedbackFlowModal, AdFeedbackStep } from './AdChoiceMenuModal';
 import { fetchUserBlockedAdIds, getLocalBlockedAdIds, mergeBlockedIdsIntoLocal } from '../lib/adFeedback';
-import { AdCampaign, Article, ArticleCategory } from '../types';
+import { Article, ArticleCategory } from '../types';
 
 interface MonetizedGateProps {
   mode: 'short' | 'direct';
@@ -1049,7 +1048,6 @@ export function MonetizedGatePage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [meta, setMeta] = useState<any>(null);
-  const [firestoreActiveAds, setFirestoreActiveAds] = useState<AdCampaign[]>([]);
   const [password, setPassword] = useState('');
   const [pwError, setPwError] = useState<string | null>(null);
   const [unlockToken, setUnlockToken] = useState<string | null>(null);
@@ -1158,21 +1156,17 @@ export function MonetizedGatePage({
           data: await r.json().catch(() => ({})),
         })),
         fetchArticles(false).catch(() => SEEDED_ARTICLES),
-        getDocs(query(collection(db, 'ad_campaigns'), where('status', '==', 'active')))
-          .then((snap) => snap.docs.map((d) => d.data() as AdCampaign))
-          .catch(() => [] as AdCampaign[]),
       ]);
     };
 
     void loadGate()
-      .then(([{ ok, data }, fsArticles, fsAds]) => {
+      .then(([{ ok, data }, fsArticles]) => {
         if (!active) return;
         if (!ok || !data.found) {
           setError(data.error || 'Tautan tidak ditemukan atau telah kedaluwarsa.');
           return;
         }
         setMeta(data);
-        setFirestoreActiveAds(Array.isArray(fsAds) ? fsAds : []);
         if (Array.isArray(data?.blockedCampaignIds) && data.blockedCampaignIds.length > 0) {
           const mergedIds = mergeBlockedIdsIntoLocal(data.blockedCampaignIds);
           setBlockedCampaignIds(mergedIds);
@@ -1346,9 +1340,8 @@ export function MonetizedGatePage({
   const articleIntroParagraphs = articleParagraphs.slice(0, articleSplitIdx);
   const articleRestParagraphs = articleParagraphs.slice(articleSplitIdx);
 
-  // Merge active ads from Server API + Firestore Advertiser (excluding ads blocked by this user)
+  // Active ads from PostgreSQL server resolver (excluding ads blocked by this user)
   const allActiveAds = useMemo(() => {
-    const todayIso = new Date().toISOString().slice(0, 10);
     const blockedSet = new Set(blockedCampaignIds);
     const merged = new Map<string, any>();
 
@@ -1357,35 +1350,6 @@ export function MonetizedGatePage({
       if (ad?.id && !blockedSet.has(String(ad.id))) {
         merged.set(ad.id, ad);
       }
-    }
-    for (const ad of firestoreActiveAds) {
-      if (!ad?.id || ad.status !== 'active') continue;
-      if (blockedSet.has(String(ad.id))) continue;
-      if (Number(ad.totalBudget || 0) > 0 && Number(ad.spentBudget || 0) >= Number(ad.totalBudget)) continue;
-      if (ad.startDate && String(ad.startDate).slice(0, 10) > todayIso) continue;
-      if (ad.endDate && String(ad.endDate).slice(0, 10) < todayIso) continue;
-      const existing = merged.get(ad.id);
-      merged.set(ad.id, {
-        ...existing,
-        id: ad.id,
-        advertiserId: ad.advertiserId || existing?.advertiserId,
-        advertiserName: existing?.advertiserName || ad.advertiserName,
-        advertiserUsername: existing?.advertiserUsername || ad.advertiserUsername,
-        advertiserCountry: existing?.advertiserCountry || ad.advertiserCountry,
-        advertiserVerified: existing?.advertiserVerified ?? ad.advertiserVerified,
-        title: ad.title,
-        description: ad.description || '',
-        callToAction: ad.callToAction || 'Kunjungi',
-        destinationUrl: ad.destinationUrl,
-        imageUrl: ad.imageUrl || existing?.imageUrl || '',
-        videoUrl: ad.videoUrl || existing?.videoUrl || '',
-        adType: ad.adType || 'banner',
-        bannerSize: ad.bannerSize || 'responsive',
-        geoTargetingMode: ad.geoTargetingMode,
-        geoTargetCountries: ad.geoTargetCountries,
-        targetCategories: ad.targetCategories,
-        audienceSegments: ad.audienceSegments,
-      });
     }
 
     return Array.from(merged.values()).sort((a, b) => {
@@ -1397,7 +1361,7 @@ export function MonetizedGatePage({
       if (rankA !== rankB) return rankA - rankB;
       return String(a.id).localeCompare(String(b.id));
     });
-  }, [meta?.ads, firestoreActiveAds, blockedCampaignIds]);
+  }, [meta?.ads, blockedCampaignIds]);
 
   // Strict per-format pools for the 6 requested AdSense formats:
   // Banner Ads, Video Ads, Pop-up Ads, Interstitial Ads, Text Ads, Sponsored Link

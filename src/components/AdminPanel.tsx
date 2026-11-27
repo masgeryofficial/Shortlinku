@@ -54,24 +54,17 @@ import {
   YAxis,
 } from 'recharts';
 import { signOut } from 'firebase/auth';
-import { collection, deleteDoc, doc, getDoc, onSnapshot, setDoc, updateDoc } from 'firebase/firestore';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { useRealtimeSocket } from '../lib/useRealtimeSocket';
-import { auth, db } from '../lib/firebase';
+import { auth } from '../lib/firebase';
 import {
   adminFetchAllData,
-  adminReviewIdentityVerificationDoc,
   createAdCampaignDoc,
-  deleteDirectLinkDoc,
-  deleteShortLinkDoc,
   fetchArticles,
   fetchHelpArticles,
   getCountryCpmRates,
   getPlatformSettings,
-  syncCurrentUserSnapshotToServer,
-  updateDirectLinkDoc,
-  updateShortLinkDoc,
   writeAuditLog,
 } from '../lib/dbService';
 import { SEEDED_ARTICLES } from '../lib/articleSeeds';
@@ -305,29 +298,16 @@ export function AdminPanel({
         }
       }
 
-      let fsAvatar = '';
-      let fsName = '';
-      if (firebaseUser) {
-        const snap = await getDoc(doc(db, 'admin_profile', 'default')).catch(() => null);
-        if (snap?.exists()) {
-          const d = snap.data() as { avatarUrl?: string; fullName?: string };
-          fsAvatar = d.avatarUrl || '';
-          fsName = d.fullName || '';
-        }
-      }
-
       const bestAvatar =
         (serverProfile?.avatarUrl?.startsWith('data:image/') ? serverProfile.avatarUrl : '') ||
-        (fsAvatar.startsWith('data:image/') ? fsAvatar : '') ||
         serverProfile?.avatarUrl ||
-        fsAvatar ||
         profile?.avatarUrl ||
         '';
 
       setAdminProfile((prev) => ({
         ...prev,
         ...(serverProfile || {}),
-        fullName: serverProfile?.fullName || fsName || profile?.fullName || prev.fullName,
+        fullName: serverProfile?.fullName || profile?.fullName || prev.fullName,
         avatarUrl: bestAvatar,
       }));
       setSidebarAvatarError(false);
@@ -454,9 +434,6 @@ export function AdminPanel({
         setArticles(loadedArts.length > 0 ? loadedArts : SEEDED_ARTICLES);
         setHelpArticles(loadedHelp.length > 0 ? loadedHelp : SEEDED_HELP_ARTICLES);
       } else if (adminPanelSession?.token) {
-        if (firebaseUser && profile && privateInfo) {
-          await syncCurrentUserSnapshotToServer(firebaseUser, profile, privateInfo).catch(() => {});
-        }
         const [summaryResp, rates, platSettings, loadedArts, loadedHelp] = await Promise.all([
           fetch('/api/admin/summary', { headers: { 'x-admin-token': adminPanelSession.token } }).then((r) =>
             r.ok ? r.json() : null
@@ -517,61 +494,11 @@ export function AdminPanel({
     } finally {
       setLoading(false);
     }
-  }, [isAdmin, isFirebaseAdmin, adminPanelSession, firebaseUser, profile, privateInfo, onNotify, loadAdminProfile]);
+  }, [isAdmin, isFirebaseAdmin, adminPanelSession, firebaseUser, loadAdminProfile, onNotify]);
 
   useEffect(() => {
     void loadAdminData();
   }, [loadAdminData]);
-
-  // Real-time Firestore listener for all Support Tickets when signed in as Firebase Admin
-  useEffect(() => {
-    if (!isAdmin || !isFirebaseAdmin) return;
-    const unsub = onSnapshot(
-      collection(db, 'support_tickets'),
-      (snap) => {
-        const fsTickets = snap.docs.map((d) => d.data() as SupportTicket);
-        setTickets((prev) => {
-          const map = new Map<string, SupportTicket>();
-          for (const pt of prev) {
-            if (pt?.id) map.set(pt.id, pt);
-          }
-          for (const ft of fsTickets) {
-            if (!ft?.id) continue;
-            const old = map.get(ft.id);
-            if (!old) {
-              map.set(ft.id, ft);
-            } else {
-              const fsNewer = String(ft.updatedAt || '') >= String(old.updatedAt || '');
-              map.set(ft.id, {
-                ...(fsNewer ? old : ft),
-                ...(fsNewer ? ft : old),
-                adminReply: ft.adminReply || old.adminReply,
-                lastChatMessage:
-                  String(ft.lastChatAt || '') >= String(old.lastChatAt || '')
-                    ? ft.lastChatMessage || old.lastChatMessage
-                    : old.lastChatMessage || ft.lastChatMessage,
-                lastChatRole:
-                  String(ft.lastChatAt || '') >= String(old.lastChatAt || '')
-                    ? ft.lastChatRole || old.lastChatRole
-                    : old.lastChatRole || ft.lastChatRole,
-                lastChatAt:
-                  String(ft.lastChatAt || '') >= String(old.lastChatAt || '')
-                    ? ft.lastChatAt || old.lastChatAt
-                    : old.lastChatAt || ft.lastChatAt,
-              });
-            }
-          }
-          return Array.from(map.values()).sort((a, b) =>
-            String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
-          );
-        });
-      },
-      (err) => {
-        console.warn('Admin support_tickets listener error:', err?.code || err?.message || err);
-      }
-    );
-    return () => unsub();
-  }, [isAdmin, isFirebaseAdmin]);
 
   useRealtimeSocket('admin', (evt) => {
     if (!isAdmin) return;
@@ -993,60 +920,13 @@ export function AdminPanel({
     customReason?: string
   ) => {
     setRegActionBusyUid(targetUser.uid);
-    const nowIso = new Date().toISOString();
     const isApprove = decision === 'approve';
     const rejectReason =
       (customReason || '').trim() ||
       'Pendaftaran akun Anda ditolak oleh Admin karena tidak memenuhi persyaratan verifikasi.';
 
-    const fsPayload = isApprove
-      ? {
-          status: 'active' as const,
-          suspendDays: 0,
-          suspendedAt: '',
-          suspendedUntil: '',
-          suspendedUntilMs: 0,
-          banType: '' as const,
-          bannedAt: '',
-          moderationReason: '',
-          moderationSource: '' as const,
-          updatedAt: nowIso,
-        }
-      : {
-          status: 'banned' as const,
-          banType: 'permanent' as const,
-          bannedAt: nowIso,
-          moderationReason: rejectReason,
-          moderationSource: 'admin' as const,
-          updatedAt: nowIso,
-        };
-
     try {
-      if (isFirebaseAdmin) {
-        await updateDoc(doc(db, 'users', targetUser.uid), fsPayload);
-        const notifId = generateId('ntf');
-        await setDoc(doc(db, 'notifications', notifId), {
-          id: notifId,
-          userId: targetUser.uid,
-          type: isApprove ? 'system' : 'warning',
-          title: isApprove ? 'Pendaftaran Akun Disetujui' : 'Pendaftaran Akun Ditolak',
-          message: isApprove
-            ? 'Akun Anda telah disetujui Admin dan kini aktif sepenuhnya.'
-            : rejectReason,
-          isRead: false,
-          createdAt: nowIso,
-        }).catch(() => {});
-        await writeAuditLog(
-          actorUid,
-          'admin',
-          isApprove ? 'REGISTRATION_APPROVED' : 'REGISTRATION_REJECTED',
-          'user',
-          targetUser.uid,
-          isApprove ? targetUser.email || targetUser.username : rejectReason
-        );
-      }
-
-      const srvRes = await dispatchRegistrationDecisionEmail(targetUser, decision, rejectReason).catch(() => null);
+      const srvRes = await dispatchRegistrationDecisionEmail(targetUser, decision, rejectReason);
       await loadAdminData();
       setPendingRejectTarget(null);
       setPendingRejectReason('');
@@ -1076,13 +956,7 @@ export function AdminPanel({
   const handleDeleteUserRow = async (targetUser: UserProfile) => {
     setDeleteUserBusy(true);
     try {
-      if (isFirebaseAdmin) {
-        await deleteDoc(doc(db, 'users', targetUser.uid));
-        await writeAuditLog(actorUid, 'admin', 'USER_DELETED', 'user', targetUser.uid);
-        await runServerAdminAction('delete_user', { uid: targetUser.uid }).catch(() => {});
-      } else {
-        await runServerAdminAction('delete_user', { uid: targetUser.uid });
-      }
+      await runServerAdminAction('delete_user', { uid: targetUser.uid });
       setDeleteUserConfirmTarget(null);
       await loadAdminData();
       onNotify('info', `Pengguna ${targetUser.username} berhasil dihapus.`);
@@ -1742,7 +1616,7 @@ export function AdminPanel({
           {!isFirebaseAdmin && (
             <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <p className="text-xs text-amber-900 dark:text-amber-200">
-                Anda masuk sebagai <strong>{adminPanelSession?.username || 'Admin'}</strong>. Untuk sinkronisasi penuh &amp; perubahan seluruh koleksi pengguna di Firestore, hubungkan akun Google Super Admin.
+                Anda masuk sebagai <strong>{adminPanelSession?.username || 'Admin'}</strong>. Untuk sinkronisasi penuh &amp; perubahan hak Super Admin, hubungkan akun Google Super Admin.
               </p>
               <button
                 type="button"
@@ -1750,9 +1624,9 @@ export function AdminPanel({
                   try {
                     const res = await signInWithGoogle();
                     if (res.isAdmin) {
-                      onNotify('success', 'Akses penuh Firestore Super Admin aktif.');
+                      onNotify('success', 'Akses penuh Super Admin aktif.');
                     } else {
-                      onNotify('info', 'Akun Google ini belum memiliki hak Super Admin di Firestore.');
+                      onNotify('info', 'Akun Google ini belum memiliki hak Super Admin.');
                     }
                   } catch (err: any) {
                     onNotify('error', err?.message || 'Gagal menghubungkan Google Super Admin.');
@@ -2480,12 +2354,7 @@ export function AdminPanel({
                               onClick={async () => {
                                 try {
                                   const next = l.status === 'active' ? 'blocked' : 'active';
-                                  if (isFirebaseAdmin) {
-                                    await updateShortLinkDoc(l, { status: next });
-                                    await writeAuditLog(actorUid, 'admin', `LINK_${next.toUpperCase()}`, 'short_link', l.id);
-                                  } else {
-                                    await runServerAdminAction('toggle_short_link', { id: l.id, status: next });
-                                  }
+                                  await runServerAdminAction('toggle_short_link', { id: l.id, status: next });
                                   await loadAdminData();
                                 } catch (err: any) {
                                   onNotify('error', err?.message || 'Gagal mengubah status tautan.');
@@ -2500,11 +2369,7 @@ export function AdminPanel({
                               type="button"
                               onClick={async () => {
                                 try {
-                                  if (isFirebaseAdmin) {
-                                    await deleteShortLinkDoc(l);
-                                  } else {
-                                    await runServerAdminAction('delete_short_link', { id: l.id });
-                                  }
+                                  await runServerAdminAction('delete_short_link', { id: l.id });
                                   await loadAdminData();
                                 } catch (err: any) {
                                   onNotify('error', err?.message || 'Gagal menghapus tautan.');
@@ -2549,11 +2414,7 @@ export function AdminPanel({
                                 onClick={async () => {
                                   try {
                                     const next = d.status === 'active' ? 'inactive' : 'active';
-                                    if (isFirebaseAdmin) {
-                                      await updateDirectLinkDoc(d, { status: next });
-                                    } else {
-                                      await runServerAdminAction('toggle_direct_link', { id: d.id, status: next });
-                                    }
+                                    await runServerAdminAction('toggle_direct_link', { id: d.id, status: next });
                                     await loadAdminData();
                                   } catch (err: any) {
                                     onNotify('error', err?.message || 'Gagal mengubah status direct link.');
@@ -2567,11 +2428,7 @@ export function AdminPanel({
                                 type="button"
                                 onClick={async () => {
                                   try {
-                                    if (isFirebaseAdmin) {
-                                      await deleteDirectLinkDoc(d);
-                                    } else {
-                                      await runServerAdminAction('delete_direct_link', { id: d.id });
-                                    }
+                                    await runServerAdminAction('delete_direct_link', { id: d.id });
                                     await loadAdminData();
                                   } catch (err: any) {
                                     onNotify('error', err?.message || 'Gagal menghapus direct link.');
@@ -2748,29 +2605,13 @@ export function AdminPanel({
                                 type="button"
                                 onClick={async () => {
                                   try {
-                                    if (isFirebaseAdmin) {
-                                      const safePriority = Number.isFinite(Number(weightDraft.priorityWeight))
-                                        ? Number(weightDraft.priorityWeight)
-                                        : 1;
-                                      const safeQuality = Number.isFinite(Number(weightDraft.qualityScore))
-                                        ? Number(weightDraft.qualityScore)
-                                        : 80;
-                                      await updateDoc(doc(db, 'ad_campaigns', c.id), {
-                                        status: 'active',
-                                        rejectionReason: '',
-                                        priorityWeight: safePriority,
-                                        qualityScore: safeQuality,
-                                        updatedAt: new Date().toISOString(),
-                                      });
-                                      await writeAuditLog(actorUid, 'admin', 'CAMPAIGN_APPROVED', 'ad_campaign', c.id);
-                                    }
                                     await runServerAdminAction('campaign_status', {
                                       id: c.id,
                                       status: 'active',
                                       rejectionReason: '',
                                       priorityWeight: weightDraft.priorityWeight,
                                       qualityScore: weightDraft.qualityScore,
-                                    }).catch(() => {});
+                                    });
                                     await loadAdminData();
                                     onNotify('success', 'Kampanye disetujui & aktif.');
                                   } catch (err: any) {
@@ -2787,23 +2628,10 @@ export function AdminPanel({
                                 onClick={async () => {
                                   const nextStatus = isActive ? 'paused' : 'active';
                                   try {
-                                    if (isFirebaseAdmin) {
-                                      await updateDoc(doc(db, 'ad_campaigns', c.id), {
-                                        status: nextStatus,
-                                        updatedAt: new Date().toISOString(),
-                                      });
-                                      await writeAuditLog(
-                                        actorUid,
-                                        'admin',
-                                        nextStatus === 'paused' ? 'CAMPAIGN_PAUSED' : 'CAMPAIGN_RESUMED',
-                                        'ad_campaign',
-                                        c.id
-                                      );
-                                    }
                                     await runServerAdminAction('campaign_status', {
                                       id: c.id,
                                       status: nextStatus,
-                                    }).catch(() => {});
+                                    });
                                     await loadAdminData();
                                     onNotify('info', `Kampanye sekarang ${nextStatus.toUpperCase()}.`);
                                   } catch (err: any) {
@@ -2822,19 +2650,11 @@ export function AdminPanel({
                                     rejectReasonDraft.trim() ||
                                     'Materi iklan atau URL tujuan belum sesuai kebijakan kualitas Shortlinku.';
                                   try {
-                                    if (isFirebaseAdmin) {
-                                      await updateDoc(doc(db, 'ad_campaigns', c.id), {
-                                        status: 'rejected',
-                                        rejectionReason: finalReason,
-                                        updatedAt: new Date().toISOString(),
-                                      });
-                                      await writeAuditLog(actorUid, 'admin', 'CAMPAIGN_REJECTED', 'ad_campaign', c.id, finalReason);
-                                    }
                                     await runServerAdminAction('campaign_status', {
                                       id: c.id,
                                       status: 'rejected',
                                       rejectionReason: finalReason,
-                                    }).catch(() => {});
+                                    });
                                     await loadAdminData();
                                     onNotify('info', 'Kampanye ditolak.');
                                   } catch (err: any) {
@@ -2850,11 +2670,7 @@ export function AdminPanel({
                                 type="button"
                                 onClick={async () => {
                                   try {
-                                    if (isFirebaseAdmin) {
-                                      await deleteDoc(doc(db, 'ad_campaigns', c.id));
-                                    } else {
-                                      await runServerAdminAction('delete_campaign', { id: c.id });
-                                    }
+                                    await runServerAdminAction('delete_campaign', { id: c.id });
                                     await loadAdminData();
                                   } catch (err: any) {
                                     onNotify('error', err?.message || 'Gagal menghapus kampanye.');
@@ -2910,24 +2726,11 @@ export function AdminPanel({
                                 type="button"
                                 onClick={async () => {
                                   try {
-                                    if (isFirebaseAdmin) {
-                                      const safePriority = Number.isFinite(Number(weightDraft.priorityWeight))
-                                        ? Number(weightDraft.priorityWeight)
-                                        : 1;
-                                      const safeQuality = Number.isFinite(Number(weightDraft.qualityScore))
-                                        ? Number(weightDraft.qualityScore)
-                                        : 80;
-                                      await updateDoc(doc(db, 'ad_campaigns', c.id), {
-                                        priorityWeight: safePriority,
-                                        qualityScore: safeQuality,
-                                        updatedAt: new Date().toISOString(),
-                                      });
-                                    }
                                     await runServerAdminAction('campaign_status', {
                                       id: c.id,
                                       priorityWeight: weightDraft.priorityWeight,
                                       qualityScore: weightDraft.qualityScore,
-                                    }).catch(() => {});
+                                    });
                                     await loadAdminData();
                                     onNotify('success', 'Skor kualitas & prioritas lelang kampanye disimpan.');
                                   } catch (err: any) {
@@ -3083,16 +2886,11 @@ export function AdminPanel({
                   : 'Ditolak oleh Admin. Pastikan foto e-KTP jelas dan wajah sesuai KTP.');
               setKycBusyId(v.id);
               try {
-                if (isFirebaseAdmin) {
-                  await adminReviewIdentityVerificationDoc(v, decision, actorUid, finalNote);
-                }
                 await runServerAdminAction(decision === 'approved' ? 'kyc_approve' : 'kyc_reject', {
                   id: v.id,
                   userId: v.userId,
                   note: finalNote,
                   verification: v,
-                }).catch((err) => {
-                  if (!isFirebaseAdmin) throw err;
                 });
                 await loadAdminData();
                 await refreshAccount();

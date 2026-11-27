@@ -1,5 +1,4 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { doc, onSnapshot } from 'firebase/firestore';
 import {
   GlobalWebsiteThemeState,
   ThemeDesignTokens,
@@ -9,7 +8,6 @@ import {
   BUILT_IN_WEBSITE_THEMES,
   buildThemeCssVariables,
   DEFAULT_THEME_ID,
-  getBuiltInWebsiteTheme,
   mergeThemeTokens,
   normalizeWebsiteThemesCatalog,
 } from '../lib/themePresets';
@@ -18,18 +16,14 @@ import {
   createWebsiteThemeApi,
   deleteWebsiteThemeApi,
   fetchGlobalWebsiteThemeState,
-  isFirestoreQuotaDegraded,
   saveCustomThemeOverridesApi,
   setDefaultWebsiteThemeApi,
   updateWebsiteThemeApi,
   uploadWebsiteThemeThumbnailApi,
 } from '../lib/dbService';
-import { db } from '../lib/firebase';
 import { useRealtimeSocket } from '../lib/useRealtimeSocket';
 
 export type ThemeMode = 'light' | 'dark';
-
-const ACTIVE_THEME_SNAPSHOT_KEY = 'shortlinku_active_theme_v1';
 
 interface ThemeContextValue {
   theme: ThemeMode;
@@ -99,21 +93,6 @@ function buildInitialState(): GlobalWebsiteThemeState {
   };
 }
 
-function readCachedBootstrapTheme(): {
-  activeThemeId?: string;
-  tokens?: Partial<ThemeDesignTokens>;
-} | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.localStorage.getItem(ACTIVE_THEME_SNAPSHOT_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
 function applyResolvedTokensToRoot(
   themeId: string,
   tokens: ThemeDesignTokens
@@ -138,35 +117,10 @@ function applyResolvedTokensToRoot(
     root.classList.remove('dark');
     root.style.colorScheme = 'light';
   }
-
-  try {
-    window.localStorage.setItem(
-      ACTIVE_THEME_SNAPSHOT_KEY,
-      JSON.stringify({
-        activeThemeId: themeId,
-        tokens,
-        colorMode: tokens.colorMode,
-        updatedAt: Date.now(),
-      })
-    );
-  } catch {
-    // non-fatal fast-hydration cache write
-  }
 }
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
-  const [themeState, setThemeState] = useState<GlobalWebsiteThemeState>(() => {
-    const base = buildInitialState();
-    const cached = readCachedBootstrapTheme();
-    if (cached?.activeThemeId) {
-      const matched = getBuiltInWebsiteTheme(cached.activeThemeId);
-      return {
-        ...base,
-        activeThemeId: matched.id,
-      };
-    }
-    return base;
-  });
+  const [themeState, setThemeState] = useState<GlobalWebsiteThemeState>(() => buildInitialState());
   const [localColorModeOverride, setLocalColorModeOverride] = useState<ThemeMode | null>(null);
   const [themeLoading, setThemeLoading] = useState<boolean>(true);
   const lastGlobalSignatureRef = useRef<string>('');
@@ -188,7 +142,6 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     return mergeThemeTokens(mergedGlobal, { colorMode: localColorModeOverride });
   }, [activeTheme, themeState.customOverrides, localColorModeOverride]);
 
-  // Apply CSS custom properties whenever resolvedTokens or activeTheme changes
   useEffect(() => {
     applyResolvedTokensToRoot(activeTheme.id, resolvedTokens);
   }, [activeTheme.id, resolvedTokens]);
@@ -215,41 +168,15 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     [commitServerState]
   );
 
-  // Initial fetch + periodic refresh on mount
   useEffect(() => {
     void refreshGlobalTheme();
   }, [refreshGlobalTheme]);
 
-  // Real-time WebSocket updates across all connected browsers when admin applies/customizes a theme
   useRealtimeSocket('public', (evt) => {
     if (evt?.type === 'theme:updated' && evt.data) {
       void refreshGlobalTheme();
     }
   });
-
-  // Firestore real-time config listener for instant cross-device synchronization
-  useEffect(() => {
-    if (isFirestoreQuotaDegraded()) return;
-    let unsub: (() => void) | undefined;
-    try {
-      unsub = onSnapshot(
-        doc(db, 'website_theme_config', 'global'),
-        (snap) => {
-          if (snap.exists()) {
-            void refreshGlobalTheme();
-          }
-        },
-        () => {
-          // ignore snapshot permission/quota errors gracefully
-        }
-      );
-    } catch {
-      // ignore listener errors
-    }
-    return () => {
-      if (unsub) unsub();
-    };
-  }, [refreshGlobalTheme]);
 
   const setTheme = useCallback((mode: ThemeMode) => {
     setLocalColorModeOverride(mode);

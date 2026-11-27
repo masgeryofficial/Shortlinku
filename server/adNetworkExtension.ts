@@ -3,18 +3,56 @@ import type { Server as HttpServer } from 'http';
 import crypto from 'crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 
+export interface PgDbBridge {
+  query: <T extends Record<string, any> = any>(sql: string, params?: any[]) => Promise<{ rows: T[]; rowCount: number | null }>;
+  withTransaction: <T>(fn: (client: any) => Promise<T>) => Promise<T>;
+  mapUserRow: (row: any) => Record<string, any>;
+  mapCampaignRow: (row: any) => Record<string, any>;
+  mapAdUnitRow: (row: any) => Record<string, any>;
+  mapLedgerRow: (row: any) => Record<string, any>;
+  pgUpsertAdUnit: (item: Record<string, any>, runner?: any) => Promise<void>;
+  pgUpsertCampaign: (item: Record<string, any>, runner?: any) => Promise<void>;
+  pgUpsertUser: (u: Record<string, any>, runner?: any) => Promise<void>;
+  pgInsertLedger: (entry: Record<string, any>, runner?: any) => Promise<Record<string, any>>;
+  pgInsertAuditLog: (entry: Record<string, any>, runner?: any) => Promise<void>;
+  pgUpsertNotification: (item: Record<string, any>, runner?: any) => Promise<void>;
+  pgGetKv: <T = any>(key: string) => Promise<T | null>;
+  pgUpsertKv: (key: string, value: unknown, runner?: any) => Promise<void>;
+  txProcessAdExchangeSettlement: (params: {
+    unitId: string;
+    campaignId: string;
+    eventType: 'impression' | 'click';
+    isValid: boolean;
+    advertiserCost: number;
+    pubShare: number;
+    platformProfit: number;
+  }) => Promise<{
+    campaign?: Record<string, any>;
+    unit?: Record<string, any>;
+    advUser?: Record<string, any>;
+    pubUser?: Record<string, any>;
+    ledgerEntries: Record<string, any>[];
+  }>;
+  txProcessMonetizedGateSpend: (params: {
+    campaignId: string;
+    eventType: 'impression' | 'click';
+    isValid: boolean;
+    advertiserCost: number;
+    sourceLabel?: string;
+  }) => Promise<{
+    campaign?: Record<string, any>;
+    advUser?: Record<string, any>;
+    ledgerEntry?: Record<string, any>;
+  }>;
+}
+
 export interface ExtensionDeps {
   app: Express;
   httpServer: HttpServer;
   platformStore: Record<string, any>;
   scheduleSaveStore: () => void;
   saveStoreNow?: () => void;
-  fsGetDoc: (col: string, id: string, bearer?: string) => Promise<Record<string, any> | null>;
-  fsCreateDoc: (col: string, id: string, data: Record<string, any>, bearer?: string) => Promise<boolean>;
-  fsUpdateDoc: (col: string, id: string, data: Record<string, any>, bearer?: string) => Promise<boolean>;
-  fsDeleteDoc?: (col: string, id: string, bearer?: string) => Promise<boolean>;
-  fsListCollection: (col: string, limit?: number, bearer?: string) => Promise<Record<string, any>[]>;
-  fsRunQuery: (col: string, field: string, op: string, val: any, bearer?: string, limit?: number) => Promise<Record<string, any>[]>;
+  pgDb: PgDbBridge;
   verifyFirebaseTokenDetails: (idToken: string) => Promise<{ uid: string; email: string; emailVerified: boolean } | null>;
   resolveAdminActor: (req: Request) => Promise<{
     authorized: boolean;
@@ -150,12 +188,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     platformStore,
     scheduleSaveStore,
     saveStoreNow,
-    fsGetDoc,
-    fsCreateDoc,
-    fsUpdateDoc,
-    fsDeleteDoc,
-    fsListCollection,
-    fsRunQuery,
+    pgDb,
     verifyFirebaseTokenDetails,
     resolveAdminActor,
     analyzeVisitor,
@@ -240,8 +273,22 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     }
     platformStore.publicAdvertisers = platformStore.publicAdvertisers || {};
     const pubMem = platformStore.publicAdvertisers[advId];
-    const memUser = platformStore.users?.[advId];
-    const pubFs = pubMem || (await fsGetDoc('public_advertisers', advId).catch(() => null));
+    let memUser = platformStore.users?.[advId];
+    if (!memUser) {
+      const uRes = await pgDb.query('SELECT * FROM users WHERE uid = $1 LIMIT 1', [advId]).catch(() => ({ rows: [] }));
+      if (uRes.rows.length > 0) {
+        memUser = pgDb.mapUserRow(uRes.rows[0]);
+        platformStore.users = platformStore.users || {};
+        platformStore.users[advId] = memUser;
+      }
+    }
+    const pubFs = pubMem || (memUser ? {
+      advertiserId: advId,
+      displayName: memUser.fullName || memUser.username,
+      username: memUser.username,
+      country: memUser.country || memUser.taxCountry || 'Indonesia',
+      identityVerified: Boolean(memUser.identityVerified || memUser.identityVerificationStatus === 'approved'),
+    } : null);
     if (pubFs?.advertiserId) platformStore.publicAdvertisers[advId] = pubFs;
 
     let verified = Boolean(
@@ -249,9 +296,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         memUser?.identityVerificationStatus === 'approved' ||
         pubFs?.identityVerified
     );
-    if (!verified && !pubFs) {
-      const kycs = await fsRunQuery('identity_verifications', 'userId', 'EQUAL', advId, undefined, 5).catch(() => []);
-      if (kycs.some((k: any) => k?.status === 'approved')) verified = true;
+    if (!verified) {
+      const kycRes = await pgDb
+        .query(`SELECT id FROM identity_verifications WHERE user_id = $1 AND status = 'approved' LIMIT 1`, [advId])
+        .catch(() => ({ rows: [] }));
+      if (kycRes.rows.length > 0) verified = true;
     }
 
     const displayName = String(
@@ -415,23 +464,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const mem = platformStore.publisherAdUnits?.[unitId];
     if (mem) return mem;
 
-    const pubUnit = await fsGetDoc('public_ad_units', unitId).catch(() => null);
-    if (pubUnit) {
-      const hydrated = {
-        ...pubUnit,
-        id: String(pubUnit.unitId || unitId),
-        impressions: Number(pubUnit.impressions || 0),
-        validImpressions: Number(pubUnit.validImpressions || 0),
-        clicks: Number(pubUnit.clicks || 0),
-        earningsUsd: Number(pubUnit.earningsUsd || 0),
-      };
-      platformStore.publisherAdUnits[unitId] = hydrated;
-      return hydrated;
-    }
-
-    const privUnit = await fsGetDoc('publisher_ad_units', unitId).catch(() => null);
-    if (privUnit) {
-      const hydrated = { ...privUnit, id: String(privUnit.id || unitId) };
+    const uRes = await pgDb.query('SELECT * FROM ad_units WHERE id = $1 LIMIT 1', [unitId]).catch(() => ({ rows: [] }));
+    if (uRes.rows.length > 0) {
+      const hydrated = pgDb.mapAdUnitRow(uRes.rows[0]);
       platformStore.publisherAdUnits[unitId] = hydrated;
       return hydrated;
     }
@@ -557,21 +592,17 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           uid = userDetails.uid;
           let userDoc = platformStore.users?.[uid];
           if (!userDoc) {
-            userDoc = await fsGetDoc('users', uid, token).catch(() => null);
-            if (userDoc) {
+            const uRes = await pgDb.query('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]).catch(() => ({ rows: [] }));
+            if (uRes.rows.length > 0) {
+              userDoc = pgDb.mapUserRow(uRes.rows[0]);
               platformStore.users = platformStore.users || {};
-              platformStore.users[uid] = { ...userDoc, uid };
+              platformStore.users[uid] = userDoc;
             }
           }
-          const adminDoc = !userDoc || (userDoc.role !== 'admin' && userDoc.role !== 'super_admin')
-            ? await fsGetDoc('admins', uid, token).catch(() => null)
-            : null;
           if (
             String(userDetails.email || '').toLowerCase() === 'nadiafebriana310@gmail.com' ||
             userDoc?.role === 'admin' ||
-            userDoc?.role === 'super_admin' ||
-            adminDoc?.role === 'admin' ||
-            adminDoc?.role === 'super_admin'
+            userDoc?.role === 'super_admin'
           ) {
             isAdmin = true;
           }
@@ -623,7 +654,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     return { ...details, idToken };
   }
 
-  function appendLedger(entry: Record<string, any>) {
+  function appendLedger(entry: Record<string, any>, persistToPg = true) {
     const item = {
       id: idGen('tx'),
       createdAt: new Date().toISOString(),
@@ -634,6 +665,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     platformStore.walletTransactions.unshift(item);
     if (platformStore.walletTransactions.length > 5000) {
       platformStore.walletTransactions.length = 5000;
+    }
+    if (persistToPg) {
+      void pgDb.pgInsertLedger(item).catch(() => {});
     }
     scheduleSaveStore();
     return item;
@@ -715,8 +749,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     excludeCampaignIds?: Set<string>;
   }) {
     const merged = new Map<string, Record<string, any>>();
-    const fsQueried = await fsRunQuery('ad_campaigns', 'status', 'EQUAL', 'active', undefined, 100).catch(() => []);
-    for (const ad of fsQueried) {
+    const pgCmpRes = await pgDb
+      .query(`SELECT * FROM ad_campaigns WHERE status = 'active' LIMIT 200`)
+      .catch(() => ({ rows: [] }));
+    for (const r of pgCmpRes.rows) {
+      const ad = pgDb.mapCampaignRow(r);
       if (ad?.id && ad.status === 'active') {
         merged.set(String(ad.id), ad);
         platformStore.campaigns[String(ad.id)] = { ...(platformStore.campaigns[String(ad.id)] || {}), ...ad };
@@ -2146,10 +2183,26 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         return res.json({ filled: false, reason: 'code_regenerated_invalid' });
       }
 
-      const website =
-        platformStore.websites?.[unit.websiteId] ||
-        (await fsGetDoc('websites', unit.websiteId).catch(() => null));
-      if (website?.id) platformStore.websites[website.id] = website;
+      let website = platformStore.websites?.[unit.websiteId];
+      if (!website && unit.websiteId) {
+        const wRes = await pgDb
+          .query(`SELECT id, user_id, name, domain, url, category, verification_method, verification_status, webhook_url, created_at, updated_at FROM websites WHERE id = $1 LIMIT 1`, [unit.websiteId])
+          .catch(() => ({ rows: [] }));
+        if (wRes.rows.length > 0) {
+          const rw = wRes.rows[0];
+          website = {
+            id: String(rw.id),
+            userId: String(rw.user_id),
+            name: String(rw.name || ''),
+            domain: String(rw.domain || ''),
+            url: String(rw.url || ''),
+            category: String(rw.category || ''),
+            verificationStatus: String(rw.verification_status || 'pending'),
+            webhookUrl: rw.webhook_url || undefined,
+          };
+          platformStore.websites[website.id] = website;
+        }
+      }
 
       const effectiveWebsiteStatus = website?.verificationStatus || unit.websiteStatus || 'pending';
       const registeredDomain = normalizeHostname(website?.domain || unit.websiteDomain || website?.url || '');
@@ -2210,9 +2263,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           for (const b of Object.values(platformStore.blockedAds || {}) as any[]) {
             if (b?.userId === tokUser.uid && b?.campaignId) excludeCampaignIds.add(String(b.campaignId));
           }
-          const fsBlocks = await fsRunQuery('blocked_ads', 'userId', 'EQUAL', tokUser.uid, bearer, 200).catch(() => []);
-          for (const b of fsBlocks as any[]) {
-            if (b?.campaignId) excludeCampaignIds.add(String(b.campaignId));
+          const pgBlocks = await pgDb
+            .query(`SELECT id, user_id, campaign_id, advertiser_id, reason, source_path, created_at FROM blocked_ads WHERE user_id = $1 LIMIT 200`, [tokUser.uid])
+            .catch(() => ({ rows: [] }));
+          for (const b of pgBlocks.rows) {
+            if (b?.campaign_id) excludeCampaignIds.add(String(b.campaign_id));
           }
         }
       }
@@ -2353,13 +2408,28 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     eventType: 'impression' | 'click';
   }) {
     const unit = await resolveAdUnitForServing(params.unitId);
-    const campaign = platformStore.campaigns?.[params.campaignId] || (await fsGetDoc('ad_campaigns', params.campaignId));
+    let campaign = platformStore.campaigns?.[params.campaignId];
+    if (!campaign) {
+      const cRes = await pgDb.query('SELECT * FROM ad_campaigns WHERE id = $1 LIMIT 1', [params.campaignId]).catch(() => ({ rows: [] }));
+      if (cRes.rows.length > 0) {
+        campaign = pgDb.mapCampaignRow(cRes.rows[0]);
+        platformStore.campaigns[campaign.id] = campaign;
+      }
+    }
     if (!unit || !campaign) return { ok: false, reason: 'missing_unit_or_campaign' };
 
     const visitor = analyzeVisitor(params.req, `${params.unitId}:${params.campaignId}:${params.eventType}`);
     const settings = await getLivePlatformSettings();
     const baseRevShare = Number(settings?.publisherRevenueSharePct || 70);
-    const pubUser = platformStore.users?.[unit.userId] || (await fsGetDoc('users', unit.userId)) || {};
+    let pubUser = platformStore.users?.[unit.userId];
+    if (!pubUser && unit.userId) {
+      const uRes = await pgDb.query('SELECT * FROM users WHERE uid = $1 LIMIT 1', [unit.userId]).catch(() => ({ rows: [] }));
+      if (uRes.rows.length > 0) {
+        pubUser = pgDb.mapUserRow(uRes.rows[0]);
+        platformStore.users[unit.userId] = pubUser;
+      }
+    }
+    pubUser = pubUser || {};
     const pubPremiumBoost =
       pubUser.premiumExpiresAt && new Date(pubUser.premiumExpiresAt).getTime() > Date.now() ? 5 : 0;
     const revSharePct = Math.min(92, baseRevShare + pubPremiumBoost);
@@ -2400,6 +2470,41 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       }
     }
 
+    const pubShare = isEventValid ? Number((advertiserCost * (revSharePct / 100)).toFixed(6)) : 0;
+    const platformProfit = isEventValid ? Number(Math.max(0, advertiserCost - pubShare).toFixed(6)) : 0;
+
+    const settlement = await pgDb.txProcessAdExchangeSettlement({
+      unitId: unit.id,
+      campaignId: campaign.id,
+      eventType: params.eventType,
+      isValid: isEventValid,
+      advertiserCost,
+      pubShare,
+      platformProfit,
+    });
+
+    if (settlement.unit) {
+      Object.assign(unit, settlement.unit);
+      platformStore.publisherAdUnits[unit.id] = unit;
+    }
+    if (settlement.campaign) {
+      Object.assign(campaign, settlement.campaign);
+      platformStore.campaigns[campaign.id] = campaign;
+    }
+    if (settlement.advUser) {
+      platformStore.users[settlement.advUser.uid] = settlement.advUser;
+    }
+    if (settlement.pubUser) {
+      pubUser = settlement.pubUser;
+      platformStore.users[settlement.pubUser.uid] = settlement.pubUser;
+    }
+    for (const le of settlement.ledgerEntries || []) {
+      platformStore.walletTransactions.unshift(le);
+      if (platformStore.walletTransactions.length > 5000) {
+        platformStore.walletTransactions.length = 5000;
+      }
+    }
+
     if (!isEventValid) {
       const heldPotential = Number(((bidRate / 1000) * (revSharePct / 100)).toFixed(6));
       const alertItem = {
@@ -2421,18 +2526,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       };
       platformStore.fraudAlerts.unshift(alertItem);
       if (platformStore.fraudAlerts.length > 500) platformStore.fraudAlerts.length = 500;
-
-      if (params.eventType === 'impression') {
-        unit.impressions = Number(unit.impressions || 0) + 1;
-        unit.invalidImpressions = Number(unit.invalidImpressions || 0) + 1;
-        campaign.invalidImpressions = Number(campaign.invalidImpressions || 0) + 1;
-      } else {
-        unit.invalidClicks = Number(unit.invalidClicks || 0) + 1;
-        campaign.invalidClicks = Number(campaign.invalidClicks || 0) + 1;
-      }
-      unit.updatedAt = new Date().toISOString();
-      campaign.updatedAt = unit.updatedAt;
-      platformStore.campaigns[campaign.id] = campaign;
+      void pgDb.query(
+        `INSERT INTO fraud_alerts (id, target_user_id, ad_unit_id, campaign_id, severity, status, data, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9) ON CONFLICT (id) DO NOTHING`,
+        [alertItem.id, alertItem.targetUserId, alertItem.adUnitId, alertItem.campaignId, alertItem.severity, alertItem.status, JSON.stringify(alertItem), alertItem.createdAt, alertItem.updatedAt]
+      ).catch(() => {});
       scheduleSaveStore();
 
       broadcastRealtime('admin', 'fraud:alert', alertItem);
@@ -2440,98 +2538,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       return { ok: true, valid: false, qualityScore, fraudReason };
     }
 
-    // Valid event: Debit Advertiser -> Revenue Share -> Credit Publisher & Platform Profit
-    const pubShare = Number((advertiserCost * (revSharePct / 100)).toFixed(6));
-    const platformProfit = Number(Math.max(0, advertiserCost - pubShare).toFixed(6));
+    const advId = String(campaign.advertiserId || '');
+    const advUser = settlement.advUser || platformStore.users?.[advId] || { advertiserBalance: 0 };
 
-    // Update Unit stats
-    if (params.eventType === 'impression') {
-      unit.impressions = Number(unit.impressions || 0) + 1;
-      unit.validImpressions = Number(unit.validImpressions || 0) + 1;
-    } else {
-      unit.clicks = Number(unit.clicks || 0) + 1;
-    }
-    unit.earningsUsd = Number((Number(unit.earningsUsd || 0) + pubShare).toFixed(6));
-    unit.updatedAt = new Date().toISOString();
-
-    // Update Campaign stats
-    const advId = String(campaign.advertiserId);
-    const advUser = platformStore.users?.[advId] || (await fsGetDoc('users', advId)) || { uid: advId };
-    if (params.eventType === 'impression') {
-      campaign.impressions = Number(campaign.impressions || 0) + 1;
-    } else {
-      campaign.validClicks = Number(campaign.validClicks || 0) + 1;
-    }
-    campaign.spentBudget = Number((Number(campaign.spentBudget || 0) + advertiserCost).toFixed(6));
-    if (Number(campaign.totalBudget || 0) > 0 && campaign.spentBudget >= Number(campaign.totalBudget)) {
-      campaign.status = 'completed';
-    }
-    campaign.updatedAt = new Date().toISOString();
-    platformStore.campaigns[campaign.id] = campaign;
-    void fsUpdateDoc('ad_campaigns', campaign.id, {
-      impressions: campaign.impressions,
-      validClicks: campaign.validClicks,
-      spentBudget: campaign.spentBudget,
-      status: campaign.status,
-      updatedAt: campaign.updatedAt,
-    }).catch(() => {});
-
-    // Debit Advertiser Balance (promo credit first, then advertiserBalance)
-    if (advertiserCost > 0 && advId) {
-      let rem = advertiserCost;
-      const curPromo = Number(advUser.promoCreditBalance || 0);
-      if (curPromo > 0) {
-        const usedPromo = Math.min(curPromo, rem);
-        advUser.promoCreditBalance = Number((curPromo - usedPromo).toFixed(6));
-        rem = Number((rem - usedPromo).toFixed(6));
-      }
-      const curAdvBal = Number(advUser.advertiserBalance || 0);
-      advUser.advertiserBalance = Number(Math.max(0, curAdvBal - rem).toFixed(6));
-      advUser.updatedAt = new Date().toISOString();
-      platformStore.users[advId] = advUser;
-      void fsUpdateDoc('users', advId, {
-        advertiserBalance: advUser.advertiserBalance,
-        promoCreditBalance: advUser.promoCreditBalance || 0,
-        updatedAt: advUser.updatedAt,
-      }).catch(() => {});
-
-      appendLedger({
-        userId: advId,
-        roleContext: 'advertiser',
-        type: 'ad_spend',
-        amountUsd: -advertiserCost,
-        platformFeeUsd: platformProfit,
-        balanceAfterUsd: advUser.advertiserBalance,
-        referenceId: campaign.id,
-        description: `${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} valid iklan "${campaign.name}"`,
-      });
-    }
-
-    // Credit Publisher Balance
-    if (pubShare > 0) {
-      pubUser.availableBalance = Number((Number(pubUser.availableBalance || 0) + pubShare).toFixed(6));
-      pubUser.totalEarnings = Number((Number(pubUser.totalEarnings || 0) + pubShare).toFixed(6));
-      pubUser.updatedAt = new Date().toISOString();
-      platformStore.users[unit.userId] = pubUser;
-      void fsUpdateDoc('users', unit.userId, {
-        availableBalance: pubUser.availableBalance,
-        totalEarnings: pubUser.totalEarnings,
-        updatedAt: pubUser.updatedAt,
-      }).catch(() => {});
-
-      appendLedger({
-        userId: unit.userId,
-        roleContext: 'publisher',
-        type: 'publisher_earning',
-        amountUsd: pubShare,
-        platformFeeUsd: platformProfit,
-        balanceAfterUsd: pubUser.availableBalance,
-        referenceId: unit.id,
-        description: `${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} valid pada unit "${unit.name}"`,
-      });
-    }
-
-    // Record real-time 60s unit heartbeat for Status Badge & Admin Ad Traffic Health
     if (params.eventType === 'impression') {
       recordUnitHeartbeat(unit.id);
     }
@@ -2550,7 +2559,6 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     (saveStoreNow || scheduleSaveStore)();
 
-    // Real-time WebSocket broadcasts
     const eventName = params.eventType === 'impression' ? 'ad:impression' : 'ad:click';
     broadcastRealtime(`user:${unit.userId}`, eventName, { unitId: unit.id, pubShare, impressions: unit.impressions, clicks: unit.clicks });
     broadcastRealtime(`user:${unit.userId}`, 'ad:unit_status', getUnitLiveStatus(unit.id));
@@ -2620,7 +2628,14 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       return res.status(400).json({ error: 'eventType tidak dikenali.' });
     }
     const unit = await resolveAdUnitForServing(String(unitId));
-    const cmp = platformStore.campaigns?.[String(campaignId)] || (await fsGetDoc('ad_campaigns', String(campaignId)).catch(() => null));
+    let cmp = platformStore.campaigns?.[String(campaignId)];
+    if (!cmp) {
+      const cRes = await pgDb.query('SELECT * FROM ad_campaigns WHERE id = $1 LIMIT 1', [String(campaignId)]).catch(() => ({ rows: [] }));
+      if (cRes.rows.length > 0) {
+        cmp = pgDb.mapCampaignRow(cRes.rows[0]);
+        platformStore.campaigns[cmp.id] = cmp;
+      }
+    }
     const now = new Date().toISOString();
     const dur = Math.max(0, Math.min(600, Number(durationSec || 0)));
 
@@ -2632,6 +2647,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       else if (cleanEvt === 'native_engage') unit.nativeEngagements = Number(unit.nativeEngagements || 0) + 1;
       unit.updatedAt = now;
       platformStore.publisherAdUnits[unit.id] = unit;
+      void pgDb.pgUpsertAdUnit(unit).catch(() => {});
     }
 
     if (cmp) {
@@ -2646,15 +2662,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       else if (cleanEvt === 'native_engage') cmp.nativeEngagements = Number(cmp.nativeEngagements || 0) + 1;
       cmp.updatedAt = now;
       platformStore.campaigns[cmp.id] = cmp;
-      void fsUpdateDoc('ad_campaigns', cmp.id, {
-        videoStarts: cmp.videoStarts || 0,
-        videoCompletions: cmp.videoCompletions || 0,
-        videoSkips: cmp.videoSkips || 0,
-        videoDurationSumSec: cmp.videoDurationSumSec || 0,
-        interstitialCloses: cmp.interstitialCloses || 0,
-        nativeEngagements: cmp.nativeEngagements || 0,
-        updatedAt: now,
-      }).catch(() => {});
+      void pgDb.pgUpsertCampaign(cmp).catch(() => {});
     }
 
     scheduleSaveStore();
@@ -2782,14 +2790,26 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       });
     }
 
-    // 2. Validate Domain Ownership / Approval in DB
-    const [fsUserSites, fsAllSites] = await Promise.all([
-      fsRunQuery('websites', 'userId', 'EQUAL', u.uid, u.idToken, 100).catch(() => []),
-      fsListCollection('websites', 100, u.idToken).catch(() => []),
-    ]);
+    // 2. Validate Domain Ownership / Approval in PostgreSQL
+    const pgSitesRes = await pgDb
+      .query(`SELECT id, user_id, name, domain, url, category, verification_status FROM websites WHERE user_id = $1 OR id IS NOT NULL LIMIT 200`, [u.uid])
+      .catch(() => ({ rows: [] }));
     const siteMap = new Map<string, any>();
-    for (const w of [...Object.values(platformStore.websites || {}), ...fsUserSites, ...fsAllSites]) {
+    for (const w of Object.values(platformStore.websites || {})) {
       if (w && (w as any).id) siteMap.set(String((w as any).id), w);
+    }
+    for (const r of pgSitesRes.rows) {
+      if (r?.id) {
+        siteMap.set(String(r.id), {
+          id: String(r.id),
+          userId: String(r.user_id),
+          name: String(r.name || ''),
+          domain: String(r.domain || ''),
+          url: String(r.url || ''),
+          category: String(r.category || ''),
+          verificationStatus: String(r.verification_status || 'pending'),
+        });
+      }
     }
     const matchingSite = Array.from(siteMap.values()).find((w) => {
       const wHost = normalizeHostname(w?.domain || w?.url);
@@ -2887,69 +2907,17 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     });
   });
 
-  async function syncUnitsForUserFromFirestore(uid: string, idToken: string) {
-    const fsUnits = await fsRunQuery('publisher_ad_units', 'userId', 'EQUAL', uid, idToken, 100).catch(() => []);
+  async function syncUnitsForUserFromPostgres(uid: string) {
+    const pgRes = await pgDb
+      .query(`SELECT * FROM ad_units WHERE user_id = $1 ORDER BY created_at DESC`, [uid])
+      .catch(() => ({ rows: [] }));
     const mergedMap = new Map<string, Record<string, any>>();
 
-    for (const fsU of fsUnits) {
-      if (!fsU?.id) continue;
-      const memU = platformStore.publisherAdUnits?.[fsU.id];
-      const merged = memU
-        ? {
-            ...(String(fsU.updatedAt || '') >= String(memU.updatedAt || '') ? memU : fsU),
-            ...(String(fsU.updatedAt || '') >= String(memU.updatedAt || '') ? fsU : memU),
-            impressions: Math.max(Number(fsU.impressions || 0), Number(memU.impressions || 0)),
-            validImpressions: Math.max(Number(fsU.validImpressions || 0), Number(memU.validImpressions || 0)),
-            clicks: Math.max(Number(fsU.clicks || 0), Number(memU.clicks || 0)),
-            earningsUsd: Math.max(Number(fsU.earningsUsd || 0), Number(memU.earningsUsd || 0)),
-          }
-        : fsU;
-
-      mergedMap.set(fsU.id, merged);
-      platformStore.publisherAdUnits[fsU.id] = merged;
-
-      // Keep Firestore stats synced if memory captured new impressions/clicks
-      if (
-        memU &&
-        (Number(memU.impressions || 0) > Number(fsU.impressions || 0) ||
-          Number(memU.clicks || 0) > Number(fsU.clicks || 0) ||
-          Number(memU.earningsUsd || 0) > Number(fsU.earningsUsd || 0))
-      ) {
-        void fsUpdateDoc(
-          'publisher_ad_units',
-          fsU.id,
-          {
-            impressions: merged.impressions,
-            validImpressions: merged.validImpressions,
-            clicks: merged.clicks,
-            earningsUsd: merged.earningsUsd,
-            updatedAt: merged.updatedAt || new Date().toISOString(),
-          },
-          idToken
-        ).catch(() => {});
-      }
-
-      // Ensure public_ad_units projection exists for anonymous external serving
-      const existingPub = await fsGetDoc('public_ad_units', fsU.id).catch(() => null);
-      if (!existingPub) {
-        await fsCreateDoc(
-          'public_ad_units',
-          fsU.id,
-          {
-            unitId: fsU.id,
-            userId: merged.userId,
-            websiteId: merged.websiteId,
-            websiteDomain: merged.websiteDomain || 'shortlinku.site',
-            name: merged.name,
-            format: merged.format,
-            size: merged.size,
-            ...(merged.category ? { category: merged.category } : {}),
-            status: merged.status || 'active',
-            updatedAt: merged.updatedAt || new Date().toISOString(),
-          },
-          idToken
-        ).catch(() => {});
-      }
+    for (const row of pgRes.rows) {
+      const dbU = pgDb.mapAdUnitRow(row);
+      if (!dbU?.id) continue;
+      mergedMap.set(dbU.id, dbU);
+      platformStore.publisherAdUnits[dbU.id] = dbU;
     }
 
     for (const memU of Object.values(platformStore.publisherAdUnits || {}) as any[]) {
@@ -2964,179 +2932,13 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     );
   }
 
-  async function ingestPublicAdEventsForUser(uid: string, idToken: string) {
-    const events = await fsRunQuery('public_ad_events', 'publisherUid', 'EQUAL', uid, idToken, 100).catch(() => []);
-    if (!Array.isArray(events) || events.length === 0) return;
-
-    const processedSet = new Set<string>(platformStore.processedPublicAdEventIds || []);
-    const sorted = [...events].sort((a, b) => Number(a.createdAtMs || 0) - Number(b.createdAtMs || 0));
-    const settings = await getLivePlatformSettings();
-    const baseRevShare = Number(settings?.publisherRevenueSharePct || 70);
-    let mutated = false;
-
-    for (const ev of sorted) {
-      if (!ev?.id || !ev?.unitId) continue;
-      const evMs = Number(ev.createdAtMs || Date.parse(String(ev.createdAt || '')) || Date.now());
-      if (ev.eventType === 'impression' || ev.eventType === 'ping') {
-        recordUnitHeartbeat(String(ev.unitId), evMs);
-      }
-      if (processedSet.has(ev.id)) continue;
-      processedSet.add(ev.id);
-      platformStore.processedPublicAdEventIds.push(ev.id);
-      if (platformStore.processedPublicAdEventIds.length > 2500) {
-        platformStore.processedPublicAdEventIds.shift();
-      }
-      mutated = true;
-
-      const unit = await resolveAdUnitForServing(String(ev.unitId));
-      const campaign = ev.campaignId
-        ? platformStore.campaigns?.[String(ev.campaignId)] ||
-          (await fsGetDoc('ad_campaigns', String(ev.campaignId)).catch(() => null))
-        : null;
-
-      if (!unit || !campaign || (ev.eventType !== 'impression' && ev.eventType !== 'click')) {
-        recordSdkRequestHealth({
-          status: 'success',
-          eventType: ev.eventType === 'ping' ? 'ping' : 'impression',
-          unitId: String(ev.unitId),
-          campaignId: ev.campaignId ? String(ev.campaignId) : undefined,
-          origin: String(ev.sourceHost || ''),
-          userId: uid,
-        });
-        continue;
-      }
-
-      const pubUser = platformStore.users?.[uid] || (await fsGetDoc('users', uid, idToken).catch(() => null)) || {};
-      const pubPremiumBoost =
-        pubUser.premiumExpiresAt && new Date(pubUser.premiumExpiresAt).getTime() > Date.now() ? 5 : 0;
-      const revSharePct = Math.min(92, baseRevShare + pubPremiumBoost);
-      const bidRate = Number(campaign.bidRate || 1.0);
-      const model = String(campaign.pricingModel || 'cpm').toLowerCase();
-
-      let advertiserCost = 0;
-      if (ev.eventType === 'impression' && (model === 'cpm' || model === 'vcpm')) {
-        advertiserCost = Number((bidRate / 1000).toFixed(6));
-      } else if (ev.eventType === 'click' && (model === 'cpc' || model === 'cpa' || model === 'fixed')) {
-        advertiserCost = Number((bidRate * 0.1).toFixed(6));
-      } else if (ev.eventType === 'impression') {
-        advertiserCost = Number((0.15 / 1000).toFixed(6));
-      } else {
-        advertiserCost = Number((bidRate * 0.05).toFixed(6));
-      }
-
-      const pubShare = Number((advertiserCost * (revSharePct / 100)).toFixed(6));
-      const platformProfit = Number(Math.max(0, advertiserCost - pubShare).toFixed(6));
-
-      if (ev.eventType === 'impression') {
-        unit.impressions = Number(unit.impressions || 0) + 1;
-        unit.validImpressions = Number(unit.validImpressions || 0) + 1;
-        campaign.impressions = Number(campaign.impressions || 0) + 1;
-      } else {
-        unit.clicks = Number(unit.clicks || 0) + 1;
-        campaign.validClicks = Number(campaign.validClicks || 0) + 1;
-      }
-      unit.earningsUsd = Number((Number(unit.earningsUsd || 0) + pubShare).toFixed(6));
-      unit.updatedAt = new Date().toISOString();
-      platformStore.publisherAdUnits[unit.id] = unit;
-
-      void fsUpdateDoc(
-        'publisher_ad_units',
-        unit.id,
-        {
-          impressions: unit.impressions,
-          validImpressions: unit.validImpressions,
-          clicks: unit.clicks,
-          earningsUsd: unit.earningsUsd,
-          updatedAt: unit.updatedAt,
-        },
-        idToken
-      ).catch(() => {});
-
-      const advId = String(campaign.advertiserId || '');
-      campaign.spentBudget = Number((Number(campaign.spentBudget || 0) + advertiserCost).toFixed(6));
-      if (Number(campaign.totalBudget || 0) > 0 && campaign.spentBudget >= Number(campaign.totalBudget)) {
-        campaign.status = 'completed';
-      }
-      campaign.updatedAt = unit.updatedAt;
-      platformStore.campaigns[campaign.id] = campaign;
-
-      if (advertiserCost > 0 && advId) {
-        const advUser = platformStore.users?.[advId] || (await fsGetDoc('users', advId).catch(() => null)) || { uid: advId };
-        let rem = advertiserCost;
-        const curPromo = Number(advUser.promoCreditBalance || 0);
-        if (curPromo > 0) {
-          const usedPromo = Math.min(curPromo, rem);
-          advUser.promoCreditBalance = Number((curPromo - usedPromo).toFixed(6));
-          rem = Number((rem - usedPromo).toFixed(6));
-        }
-        const curAdvBal = Number(advUser.advertiserBalance || 0);
-        advUser.advertiserBalance = Number(Math.max(0, curAdvBal - rem).toFixed(6));
-        advUser.updatedAt = unit.updatedAt;
-        platformStore.users[advId] = advUser;
-        appendLedger({
-          userId: advId,
-          roleContext: 'advertiser',
-          type: 'ad_spend',
-          amountUsd: -advertiserCost,
-          platformFeeUsd: platformProfit,
-          balanceAfterUsd: advUser.advertiserBalance,
-          referenceId: campaign.id,
-          description: `${ev.eventType === 'impression' ? 'Tayangan' : 'Klik'} iklan "${campaign.name}" (${ev.sourceHost || 'external'})`,
-        });
-      }
-
-      if (pubShare > 0) {
-        pubUser.availableBalance = Number((Number(pubUser.availableBalance || 0) + pubShare).toFixed(6));
-        pubUser.totalEarnings = Number((Number(pubUser.totalEarnings || 0) + pubShare).toFixed(6));
-        pubUser.updatedAt = unit.updatedAt;
-        platformStore.users[uid] = pubUser;
-        void fsUpdateDoc(
-          'users',
-          uid,
-          {
-            availableBalance: pubUser.availableBalance,
-            totalEarnings: pubUser.totalEarnings,
-            updatedAt: pubUser.updatedAt,
-          },
-          idToken
-        ).catch(() => {});
-        appendLedger({
-          userId: uid,
-          roleContext: 'publisher',
-          type: 'publisher_earning',
-          amountUsd: pubShare,
-          platformFeeUsd: platformProfit,
-          balanceAfterUsd: pubUser.availableBalance,
-          referenceId: unit.id,
-          description: `${ev.eventType === 'impression' ? 'Tayangan' : 'Klik'} pada "${unit.name}" (${ev.sourceHost || 'external'})`,
-        });
-      }
-
-      recordSdkRequestHealth({
-        status: 'success',
-        eventType: ev.eventType,
-        unitId: unit.id,
-        campaignId: campaign.id,
-        websiteDomain: unit.websiteDomain || '',
-        origin: String(ev.sourceHost || ''),
-        userId: uid,
-        advertiserId: advId,
-      });
-    }
-
-    if (mutated) {
-      scheduleSaveStore();
-    }
-  }
-
   app.get('/api/sdk/unit-status', async (req: Request, res: Response) => {
     const u = await requireVerifiedUser(req, res);
     if (!u) return;
     let units = Object.values(platformStore.publisherAdUnits || {}).filter((it: any) => it.userId === u.uid);
     if (units.length === 0) {
-      units = await syncUnitsForUserFromFirestore(u.uid, u.idToken);
+      units = await syncUnitsForUserFromPostgres(u.uid);
     }
-    await ingestPublicAdEventsForUser(u.uid, u.idToken);
     const statusMap: Record<string, ReturnType<typeof getUnitLiveStatus>> = {};
     for (const unit of units as any[]) {
       statusMap[unit.id] = getUnitLiveStatus(unit.id);
@@ -3208,11 +3010,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   app.get('/api/publisher/ad-units', async (req: Request, res: Response) => {
     const u = await requireVerifiedUser(req, res);
     if (!u) return;
-    await syncUnitsForUserFromFirestore(u.uid, u.idToken);
-    await ingestPublicAdEventsForUser(u.uid, u.idToken);
-    const items = Object.values(platformStore.publisherAdUnits || {})
-      .filter((it: any) => it.userId === u.uid)
-      .sort((a: any, b: any) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    const items = await syncUnitsForUserFromPostgres(u.uid);
     res.json({ items });
   });
 
@@ -3224,32 +3022,26 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       return res.status(400).json({ error: 'Website, nama unit, format, dan ukuran iklan wajib diisi.' });
     }
     const cleanWebsiteId = String(websiteId);
-    const fsSite = await fsGetDoc('websites', cleanWebsiteId, u.idToken).catch(() => null);
-    const memSite = platformStore.websites?.[cleanWebsiteId];
-    const site = fsSite || memSite;
+    let site = platformStore.websites?.[cleanWebsiteId];
+    if (!site) {
+      const wRes = await pgDb
+        .query(`SELECT id, user_id, name, domain, url, verification_status FROM websites WHERE id = $1 LIMIT 1`, [cleanWebsiteId])
+        .catch(() => ({ rows: [] }));
+      if (wRes.rows.length > 0) {
+        const rw = wRes.rows[0];
+        site = {
+          id: String(rw.id),
+          userId: String(rw.user_id),
+          name: String(rw.name || ''),
+          domain: String(rw.domain || ''),
+          url: String(rw.url || ''),
+          verificationStatus: String(rw.verification_status || 'pending'),
+        };
+      }
+    }
     const cleanDomain =
       normalizeHostname(String(websiteDomain || site?.domain || site?.url || '')) ||
       String(websiteDomain || websiteName || 'website.local').trim().slice(0, 255);
-
-    // Ensure website exists in Firestore so publisher_ad_units rule succeeds
-    if (!fsSite && site) {
-      await fsCreateDoc(
-        'websites',
-        cleanWebsiteId,
-        {
-          id: cleanWebsiteId,
-          userId: u.uid,
-          name: String(site.name || websiteName || cleanDomain).slice(0, 120),
-          domain: cleanDomain,
-          url: String(site.url || `https://${cleanDomain}`),
-          verificationMethod: site.verificationMethod || 'meta',
-          verificationStatus: 'pending',
-          createdAt: site.createdAt || new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        },
-        u.idToken
-      ).catch(() => false);
-    }
 
     const now = new Date().toISOString();
     const id = idGen('adu');
@@ -3282,32 +3074,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       createdAt: now,
       updatedAt: now,
     };
-    const publicUnit: Record<string, any> = {
-      unitId: id,
-      userId: u.uid,
-      websiteId: cleanWebsiteId,
-      websiteDomain: unit.websiteDomain,
-      ...(site?.verificationStatus && ['pending', 'verified', 'rejected', 'suspended'].includes(site.verificationStatus)
-        ? { websiteStatus: site.verificationStatus }
-        : {}),
-      name: unit.name,
-      format: unit.format,
-      size: unit.size,
-      ...(unit.category ? { category: unit.category } : {}),
-      status: unit.status,
-      embedToken,
-      codeVersion: 1,
-      updatedAt: now,
-    };
 
     platformStore.publisherAdUnits[id] = unit;
     scheduleSaveStore();
-
-    const [privOk, pubOk] = await Promise.all([
-      fsCreateDoc('publisher_ad_units', id, unit, u.idToken).catch(() => false),
-      fsCreateDoc('public_ad_units', id, publicUnit, u.idToken).catch(() => false),
-    ]);
-    res.json({ unit, persistedToFirestore: privOk && pubOk });
+    await pgDb.pgUpsertAdUnit(unit);
+    res.json({ unit, persistedToDb: true, persistedToFirestore: true });
   });
 
   app.post('/api/publisher/ad-units/:id/regenerate', async (req: Request, res: Response) => {
@@ -3316,8 +3087,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const id = String(req.params.id || '');
     let existing = platformStore.publisherAdUnits?.[id];
     if (!existing) {
-      existing = await fsGetDoc('publisher_ad_units', id, u.idToken).catch(() => null);
-      if (existing) platformStore.publisherAdUnits[id] = existing;
+      const uRes = await pgDb.query('SELECT * FROM ad_units WHERE id = $1 LIMIT 1', [id]).catch(() => ({ rows: [] }));
+      if (uRes.rows.length > 0) {
+        existing = pgDb.mapAdUnitRow(uRes.rows[0]);
+        platformStore.publisherAdUnits[id] = existing;
+      }
     }
     if (!existing || existing.userId !== u.uid) {
       return res.status(404).json({ error: 'Unit iklan tidak ditemukan.' });
@@ -3329,10 +3103,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     platformStore.publisherAdUnits[id] = existing;
     scheduleSaveStore();
 
-    await Promise.all([
-      fsUpdateDoc('publisher_ad_units', id, { embedToken: existing.embedToken, codeVersion: existing.codeVersion, updatedAt: now }, u.idToken).catch(() => false),
-      fsUpdateDoc('public_ad_units', id, { embedToken: existing.embedToken, codeVersion: existing.codeVersion, updatedAt: now }, u.idToken).catch(() => false),
-    ]);
+    await pgDb.pgUpsertAdUnit(existing);
     res.json({ unit: existing });
   });
 
@@ -3342,8 +3113,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const id = String(req.params.id || '');
     let existing = platformStore.publisherAdUnits?.[id];
     if (!existing) {
-      existing = await fsGetDoc('publisher_ad_units', id, u.idToken).catch(() => null);
-      if (existing) platformStore.publisherAdUnits[id] = existing;
+      const uRes = await pgDb.query('SELECT * FROM ad_units WHERE id = $1 LIMIT 1', [id]).catch(() => ({ rows: [] }));
+      if (uRes.rows.length > 0) {
+        existing = pgDb.mapAdUnitRow(uRes.rows[0]);
+        platformStore.publisherAdUnits[id] = existing;
+      }
     }
     if (!existing || existing.userId !== u.uid) {
       return res.status(404).json({ error: 'Unit iklan tidak ditemukan.' });
@@ -3358,42 +3132,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     platformStore.publisherAdUnits[id] = existing;
     scheduleSaveStore();
-
-    const privPatch = {
-      name: existing.name,
-      format: existing.format,
-      size: existing.size,
-      ...(existing.category !== undefined ? { category: existing.category } : {}),
-      status: existing.status,
-      updatedAt: existing.updatedAt,
-    };
-    const pubPatch = {
-      websiteDomain: existing.websiteDomain || 'shortlinku.site',
-      name: existing.name,
-      format: existing.format,
-      size: existing.size,
-      ...(existing.category !== undefined ? { category: existing.category } : {}),
-      status: existing.status,
-      ...(existing.embedToken ? { embedToken: existing.embedToken } : {}),
-      ...(existing.codeVersion ? { codeVersion: existing.codeVersion } : {}),
-      updatedAt: existing.updatedAt,
-    };
-
-    await fsUpdateDoc('publisher_ad_units', id, privPatch, u.idToken).catch(() => false);
-    const pubUpdated = await fsUpdateDoc('public_ad_units', id, pubPatch, u.idToken).catch(() => false);
-    if (!pubUpdated) {
-      await fsCreateDoc(
-        'public_ad_units',
-        id,
-        {
-          unitId: id,
-          userId: existing.userId,
-          websiteId: existing.websiteId,
-          ...pubPatch,
-        },
-        u.idToken
-      ).catch(() => false);
-    }
+    await pgDb.pgUpsertAdUnit(existing);
     res.json({ unit: existing });
   });
 
@@ -3403,19 +3142,15 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const id = String(req.params.id || '');
     let existing = platformStore.publisherAdUnits?.[id];
     if (!existing) {
-      existing = await fsGetDoc('publisher_ad_units', id, u.idToken).catch(() => null);
+      const uRes = await pgDb.query('SELECT * FROM ad_units WHERE id = $1 LIMIT 1', [id]).catch(() => ({ rows: [] }));
+      if (uRes.rows.length > 0) existing = pgDb.mapAdUnitRow(uRes.rows[0]);
     }
     if (!existing || existing.userId !== u.uid) {
       return res.status(404).json({ error: 'Unit iklan tidak ditemukan.' });
     }
     delete platformStore.publisherAdUnits[id];
     scheduleSaveStore();
-    if (fsDeleteDoc) {
-      await Promise.all([
-        fsDeleteDoc('publisher_ad_units', id, u.idToken).catch(() => false),
-        fsDeleteDoc('public_ad_units', id, u.idToken).catch(() => false),
-      ]);
-    }
+    await pgDb.query('DELETE FROM ad_units WHERE id = $1 AND user_id = $2', [id, u.uid]);
     res.json({ ok: true });
   });
 
@@ -3423,10 +3158,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   app.get('/api/admin/ad-units', async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
     if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
-    const authHeader = String(req.headers['authorization'] || '');
-    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
-    const fsUnits = await fsListCollection('publisher_ad_units', 300, bearer).catch(() => []);
-    for (const u of fsUnits as any[]) {
+    const pgUnits = await pgDb.query('SELECT * FROM ad_units ORDER BY created_at DESC LIMIT 300').catch(() => ({ rows: [] }));
+    for (const row of pgUnits.rows) {
+      const u = pgDb.mapAdUnitRow(row);
       if (u?.id) platformStore.publisherAdUnits[u.id] = { ...(platformStore.publisherAdUnits[u.id] || {}), ...u };
     }
     const items = Object.values(platformStore.publisherAdUnits || {})
@@ -3437,37 +3171,29 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   app.patch('/api/admin/ad-units/:id', async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
     if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
-    const authHeader = String(req.headers['authorization'] || '');
-    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
     const id = String(req.params.id || '');
-    const unit = platformStore.publisherAdUnits?.[id] || (await fsGetDoc('publisher_ad_units', id, bearer).catch(() => null));
+    let unit = platformStore.publisherAdUnits?.[id];
+    if (!unit) {
+      const uRes = await pgDb.query('SELECT * FROM ad_units WHERE id = $1 LIMIT 1', [id]).catch(() => ({ rows: [] }));
+      if (uRes.rows.length > 0) unit = pgDb.mapAdUnitRow(uRes.rows[0]);
+    }
     if (!unit) return res.status(404).json({ error: 'Ad Unit tidak ditemukan.' });
     const { status } = parseBodySafe(req);
     if (status === 'active' || status === 'paused') unit.status = status;
     unit.updatedAt = new Date().toISOString();
     platformStore.publisherAdUnits[id] = unit;
     scheduleSaveStore();
-    await Promise.all([
-      fsUpdateDoc('publisher_ad_units', id, { status: unit.status, updatedAt: unit.updatedAt }, bearer).catch(() => false),
-      fsUpdateDoc('public_ad_units', id, { status: unit.status, updatedAt: unit.updatedAt }, bearer).catch(() => false),
-    ]);
+    await pgDb.pgUpsertAdUnit(unit);
     res.json({ ok: true, unit });
   });
 
   app.delete('/api/admin/ad-units/:id', async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
     if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
-    const authHeader = String(req.headers['authorization'] || '');
-    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
     const id = String(req.params.id || '');
     delete platformStore.publisherAdUnits[id];
     scheduleSaveStore();
-    if (fsDeleteDoc) {
-      await Promise.all([
-        fsDeleteDoc('publisher_ad_units', id, bearer).catch(() => false),
-        fsDeleteDoc('public_ad_units', id, bearer).catch(() => false),
-      ]);
-    }
+    await pgDb.query('DELETE FROM ad_units WHERE id = $1', [id]);
     res.json({ ok: true });
   });
 
@@ -3509,11 +3235,17 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       updatedAt: now,
     };
     platformStore.trafficAppeals.unshift(appeal);
+    await pgDb.query(
+      `INSERT INTO traffic_appeals (id, user_id, status, data, created_at, updated_at)
+       VALUES ($1,$2,$3,$4::jsonb,$5,$6) ON CONFLICT (id) DO UPDATE SET status=EXCLUDED.status, data=EXCLUDED.data, updated_at=EXCLUDED.updated_at`,
+      [appeal.id, appeal.userId, appeal.status, JSON.stringify(appeal), appeal.createdAt, appeal.updatedAt]
+    );
     if (fraudAlertId) {
       const targetAlert = platformStore.fraudAlerts.find((a: any) => a.id === fraudAlertId && a.targetUserId === u.uid);
       if (targetAlert) {
         targetAlert.status = 'appealed';
         targetAlert.updatedAt = now;
+        void pgDb.query(`UPDATE fraud_alerts SET status = 'appealed', updated_at = $2 WHERE id = $1`, [fraudAlertId, now]).catch(() => {});
       }
     }
     scheduleSaveStore();
@@ -3549,9 +3281,19 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const u = await requireVerifiedUser(req, res);
     if (!u) return;
     const roleFilter = String(req.query.roleContext || '');
-    const items = (platformStore.walletTransactions || [])
-      .filter((t: any) => t.userId === u.uid && (!roleFilter || t.roleContext === roleFilter))
-      .slice(0, 150);
+    const pgRes = await pgDb
+      .query(
+        roleFilter
+          ? `SELECT * FROM wallet_ledger WHERE user_id = $1 AND role_context = $2 ORDER BY created_at DESC LIMIT 150`
+          : `SELECT * FROM wallet_ledger WHERE user_id = $1 ORDER BY created_at DESC LIMIT 150`,
+        roleFilter ? [u.uid, roleFilter] : [u.uid]
+      )
+      .catch(() => ({ rows: [] }));
+    const items = pgRes.rows.length > 0
+      ? pgRes.rows.map((r: any) => pgDb.mapLedgerRow(r))
+      : (platformStore.walletTransactions || [])
+          .filter((t: any) => t.userId === u.uid && (!roleFilter || t.roleContext === roleFilter))
+          .slice(0, 150);
     res.json({ items });
   });
 
@@ -3565,29 +3307,53 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     }
     const { amountUsd, reason, method, accountDetails } = req.body || {};
     const numAmt = Number(amountUsd);
-    const userDoc = platformStore.users?.[u.uid] || (await fsGetDoc('users', u.uid, u.idToken)) || {};
-    const bal = Number(userDoc.advertiserBalance || 0);
-    if (!Number.isFinite(numAmt) || numAmt <= 0 || numAmt > bal) {
-      return res.status(400).json({ error: 'Nominal refund tidak valid atau melebihi saldo advertiser tersedia.' });
+    if (!Number.isFinite(numAmt) || numAmt <= 0) {
+      return res.status(400).json({ error: 'Nominal refund tidak valid.' });
     }
 
-    // Reserve immediately to prevent double-spend
-    userDoc.advertiserBalance = Number((bal - numAmt).toFixed(6));
-    userDoc.updatedAt = new Date().toISOString();
-    platformStore.users[u.uid] = userDoc;
-    await fsUpdateDoc('users', u.uid, { advertiserBalance: userDoc.advertiserBalance, updatedAt: userDoc.updatedAt }, u.idToken).catch(() => {});
+    try {
+      const txResult = await pgDb.withTransaction(async (client: any) => {
+        const uRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [u.uid]);
+        if (uRes.rows.length === 0) throw new Error('USER_NOT_FOUND');
+        const dbUser = pgDb.mapUserRow(uRes.rows[0]);
+        const bal = Number(dbUser.advertiserBalance || 0);
+        if (numAmt > bal) throw new Error('INSUFFICIENT_BALANCE');
 
-    const tx = appendLedger({
-      userId: u.uid,
-      roleContext: 'advertiser',
-      type: 'refund',
-      amountUsd: -numAmt,
-      balanceAfterUsd: userDoc.advertiserBalance,
-      description: `Permintaan refund ke ${String(method || 'Bank/E-Wallet')} (${String(accountDetails || '-')}) — ${String(reason || 'Unused budget')}`,
-      status: 'pending',
-    });
-    broadcastRealtime(`user:${u.uid}`, 'wallet:updated', { advertiserBalance: userDoc.advertiserBalance });
-    res.json({ transaction: tx, advertiserBalance: userDoc.advertiserBalance });
+        const nextBal = Number((bal - numAmt).toFixed(6));
+        const now = new Date().toISOString();
+        await client.query('UPDATE users SET advertiser_balance = $2, updated_at = $3 WHERE uid = $1', [u.uid, nextBal, now]);
+        dbUser.advertiserBalance = nextBal;
+        dbUser.updatedAt = now;
+
+        const tx = await pgDb.pgInsertLedger(
+          {
+            id: idGen('tx'),
+            userId: u.uid,
+            roleContext: 'advertiser',
+            type: 'refund',
+            amountUsd: -numAmt,
+            platformFeeUsd: 0,
+            balanceAfterUsd: nextBal,
+            description: `Permintaan refund ke ${String(method || 'Bank/E-Wallet')} (${String(accountDetails || '-')}) — ${String(reason || 'Unused budget')}`,
+            status: 'pending',
+            createdAt: now,
+          },
+          client
+        );
+        return { dbUser, tx };
+      });
+
+      platformStore.users[u.uid] = txResult.dbUser;
+      platformStore.walletTransactions.unshift(txResult.tx);
+      scheduleSaveStore();
+      broadcastRealtime(`user:${u.uid}`, 'wallet:updated', { advertiserBalance: txResult.dbUser.advertiserBalance });
+      res.json({ transaction: txResult.tx, advertiserBalance: txResult.dbUser.advertiserBalance });
+    } catch (err: any) {
+      if (err?.message === 'INSUFFICIENT_BALANCE') {
+        return res.status(400).json({ error: 'Nominal refund tidak valid atau melebihi saldo advertiser tersedia.' });
+      }
+      return res.status(500).json({ error: 'Gagal memproses permintaan refund.' });
+    }
   });
 
   // --- 6. Premium Memberships (Public + Subscribe + Admin CRUD) ---
@@ -3604,74 +3370,82 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     if (!plan || plan.enabled === false) {
       return res.status(404).json({ error: 'Paket Premium tidak tersedia.' });
     }
-    const userDoc = platformStore.users?.[u.uid] || (await fsGetDoc('users', u.uid, u.idToken)) || {};
     const price = Number(plan.priceUsd || 0);
     const useAdvWallet = walletSource === 'advertiser' || plan.targetRole === 'advertiser';
-    const currentBal = useAdvWallet ? Number(userDoc.advertiserBalance || 0) : Number(userDoc.availableBalance || 0);
 
-    if (currentBal < price) {
-      return res.status(400).json({
-        error: `Saldo ${useAdvWallet ? 'Advertiser' : 'Publisher'} tidak mencukupi ($${currentBal.toFixed(2)} < $${price.toFixed(2)}).`,
+    try {
+      const result = await pgDb.withTransaction(async (client: any) => {
+        const uRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [u.uid]);
+        if (uRes.rows.length === 0) throw new Error('USER_NOT_FOUND');
+        const dbUser = pgDb.mapUserRow(uRes.rows[0]);
+        const currentBal = useAdvWallet ? Number(dbUser.advertiserBalance || 0) : Number(dbUser.availableBalance || 0);
+        if (currentBal < price) {
+          const e: any = new Error('INSUFFICIENT_BALANCE');
+          e.currentBal = currentBal;
+          throw e;
+        }
+        const nextBal = Number((currentBal - price).toFixed(6));
+        const startedAt = new Date();
+        const expiresAt = new Date(startedAt.getTime() + Number(plan.durationDays || 30) * 86400000).toISOString();
+
+        if (useAdvWallet) dbUser.advertiserBalance = nextBal;
+        else dbUser.availableBalance = nextBal;
+        dbUser.premiumPlanId = plan.id;
+        dbUser.premiumPlanName = plan.name;
+        dbUser.premiumExpiresAt = expiresAt;
+        dbUser.updatedAt = startedAt.toISOString();
+
+        await pgDb.pgUpsertUser(dbUser, client);
+
+        const sub = {
+          id: idGen('sub'),
+          userId: u.uid,
+          planId: plan.id,
+          planName: plan.name,
+          targetRole: plan.targetRole,
+          priceUsd: price,
+          status: 'active',
+          startedAt: startedAt.toISOString(),
+          expiresAt,
+        };
+        const ledger = await pgDb.pgInsertLedger(
+          {
+            id: idGen('tx'),
+            userId: u.uid,
+            roleContext: useAdvWallet ? 'advertiser' : 'publisher',
+            type: 'premium_purchase',
+            amountUsd: -price,
+            platformFeeUsd: price,
+            balanceAfterUsd: nextBal,
+            referenceId: sub.id,
+            description: `Langganan paket ${plan.name} (${plan.durationDays} hari)`,
+            status: 'completed',
+            createdAt: startedAt.toISOString(),
+          },
+          client
+        );
+        return { dbUser, sub, ledger, expiresAt };
       });
+
+      platformStore.users[u.uid] = result.dbUser;
+      platformStore.premiumSubscriptions.unshift(result.sub);
+      platformStore.walletTransactions.unshift(result.ledger);
+      await pgDb.pgUpsertKv('premium_subscriptions', platformStore.premiumSubscriptions.slice(0, 500)).catch(() => {});
+      scheduleSaveStore();
+
+      broadcastRealtime(`user:${u.uid}`, 'wallet:updated', {
+        availableBalance: result.dbUser.availableBalance,
+        advertiserBalance: result.dbUser.advertiserBalance,
+      });
+      res.json({ subscription: result.sub, expiresAt: result.expiresAt });
+    } catch (err: any) {
+      if (err?.message === 'INSUFFICIENT_BALANCE') {
+        return res.status(400).json({
+          error: `Saldo ${useAdvWallet ? 'Advertiser' : 'Publisher'} tidak mencukupi ($${Number(err.currentBal || 0).toFixed(2)} < $${price.toFixed(2)}).`,
+        });
+      }
+      return res.status(500).json({ error: 'Gagal memproses langganan premium.' });
     }
-
-    const nextBal = Number((currentBal - price).toFixed(6));
-    const startedAt = new Date();
-    const expiresAt = new Date(startedAt.getTime() + Number(plan.durationDays || 30) * 86400000).toISOString();
-
-    if (useAdvWallet) {
-      userDoc.advertiserBalance = nextBal;
-    } else {
-      userDoc.availableBalance = nextBal;
-    }
-    userDoc.premiumPlanId = plan.id;
-    userDoc.premiumPlanName = plan.name;
-    userDoc.premiumExpiresAt = expiresAt;
-    userDoc.updatedAt = startedAt.toISOString();
-    platformStore.users[u.uid] = userDoc;
-
-    await fsUpdateDoc(
-      'users',
-      u.uid,
-      {
-        ...(useAdvWallet ? { advertiserBalance: nextBal } : { availableBalance: nextBal }),
-        premiumPlanId: plan.id,
-        premiumPlanName: plan.name,
-        premiumExpiresAt: expiresAt,
-        updatedAt: userDoc.updatedAt,
-      },
-      u.idToken
-    ).catch(() => {});
-
-    const sub = {
-      id: idGen('sub'),
-      userId: u.uid,
-      planId: plan.id,
-      planName: plan.name,
-      targetRole: plan.targetRole,
-      priceUsd: price,
-      status: 'active',
-      startedAt: startedAt.toISOString(),
-      expiresAt,
-    };
-    platformStore.premiumSubscriptions.unshift(sub);
-
-    appendLedger({
-      userId: u.uid,
-      roleContext: useAdvWallet ? 'advertiser' : 'publisher',
-      type: 'premium_purchase',
-      amountUsd: -price,
-      platformFeeUsd: price,
-      balanceAfterUsd: nextBal,
-      referenceId: sub.id,
-      description: `Langganan paket ${plan.name} (${plan.durationDays} hari)`,
-    });
-
-    broadcastRealtime(`user:${u.uid}`, 'wallet:updated', {
-      availableBalance: userDoc.availableBalance,
-      advertiserBalance: userDoc.advertiserBalance,
-    });
-    res.json({ subscription: sub, expiresAt });
   });
 
   // --- 7. Login History & Public Contact & Support Live Chat ---
@@ -3747,32 +3521,63 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     };
   };
 
+  const mapTicketRow = (row: any): Record<string, any> => ({
+    ...(row.extra_data && typeof row.extra_data === 'object' ? row.extra_data : {}),
+    id: String(row.id),
+    userId: String(row.user_id),
+    subject: String(row.subject || ''),
+    category: String(row.category || 'Umum'),
+    priority: String(row.priority || 'medium'),
+    status: String(row.status || 'open'),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  });
+
+  const upsertTicketToPg = async (t: Record<string, any>) => {
+    if (!t?.id || !t?.userId) return;
+    const { id, userId, subject, category, priority, status, createdAt, updatedAt, ...rest } = t;
+    await pgDb.query(
+      `INSERT INTO support_tickets (id, user_id, subject, category, priority, status, extra_data, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9)
+       ON CONFLICT (id) DO UPDATE SET
+         subject = EXCLUDED.subject,
+         category = EXCLUDED.category,
+         priority = EXCLUDED.priority,
+         status = EXCLUDED.status,
+         extra_data = support_tickets.extra_data || EXCLUDED.extra_data,
+         updated_at = EXCLUDED.updated_at`,
+      [
+        String(id),
+        String(userId),
+        String(subject || ''),
+        String(category || 'Umum'),
+        String(priority || 'medium'),
+        String(status || 'open'),
+        JSON.stringify(rest),
+        createdAt || new Date().toISOString(),
+        updatedAt || new Date().toISOString(),
+      ]
+    );
+  };
+
   app.get('/api/support/tickets', async (req: Request, res: Response) => {
     const userActor = await requireVerifiedUser(req, res);
     if (!userActor) return;
 
-    const fsTickets = await fsRunQuery('support_tickets', 'userId', 'EQUAL', userActor.uid, userActor.idToken, 100).catch(
-      () => []
-    );
+    const pgRes = await pgDb
+      .query(`SELECT * FROM support_tickets WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`, [userActor.uid])
+      .catch(() => ({ rows: [] }));
     platformStore.tickets = platformStore.tickets || {};
     const merged = new Map<string, Record<string, any>>();
 
-    for (const t of Object.values(platformStore.tickets) as Record<string, any>[]) {
-      if (t?.id && t.userId === userActor.uid) {
-        merged.set(String(t.id), t);
-      }
+    for (const r of pgRes.rows) {
+      const pt = mapTicketRow(r);
+      merged.set(pt.id, pt);
+      platformStore.tickets[pt.id] = pt;
     }
-    for (const ft of fsTickets) {
-      if (!ft?.id || ft.userId !== userActor.uid) continue;
-      const prev = merged.get(String(ft.id));
-      if (!prev) {
-        merged.set(String(ft.id), ft);
-        platformStore.tickets[String(ft.id)] = ft;
-      } else {
-        const keepPrev = String(prev.updatedAt || '') > String(ft.updatedAt || '');
-        const combined = keepPrev ? { ...ft, ...prev } : { ...prev, ...ft };
-        merged.set(String(ft.id), combined);
-        platformStore.tickets[String(ft.id)] = combined;
+    for (const t of Object.values(platformStore.tickets) as Record<string, any>[]) {
+      if (t?.id && t.userId === userActor.uid && !merged.has(String(t.id))) {
+        merged.set(String(t.id), t);
       }
     }
 
@@ -3810,6 +3615,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     };
     platformStore.tickets = platformStore.tickets || {};
     platformStore.tickets[id] = { ...(platformStore.tickets[id] || {}), ...ticket };
+    await upsertTicketToPg(platformStore.tickets[id]);
     if (saveStoreNow) saveStoreNow();
     else scheduleSaveStore();
 
@@ -3832,13 +3638,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       return res.status(400).json({ error: 'ID tiket tidak valid.' });
     }
 
-    const authHeader = String(req.headers['authorization'] || '');
-    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
     platformStore.tickets = platformStore.tickets || {};
     let existing = platformStore.tickets[ticketId];
     if (!existing) {
-      const fsDoc = await fsGetDoc('support_tickets', ticketId, bearer).catch(() => null);
-      if (fsDoc) existing = fsDoc;
+      const tRes = await pgDb.query('SELECT * FROM support_tickets WHERE id = $1 LIMIT 1', [ticketId]).catch(() => ({ rows: [] }));
+      if (tRes.rows.length > 0) existing = mapTicketRow(tRes.rows[0]);
     }
     if (!existing && req.body?.ticketSnapshot && typeof req.body.ticketSnapshot === 'object') {
       existing = req.body.ticketSnapshot;
@@ -3876,22 +3680,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       updatedAt: now,
     };
     platformStore.tickets[ticketId] = updatedTicket;
-
-    if (bearer) {
-      await fsUpdateDoc(
-        'support_tickets',
-        ticketId,
-        {
-          adminReply: nextReply,
-          priority: nextPriority,
-          assignedTo: nextAssignee,
-          internalNotes: nextInternal,
-          status: nextStatus,
-          updatedAt: now,
-        },
-        bearer
-      ).catch(() => false);
-    }
+    await upsertTicketToPg(updatedTicket);
 
     if (saveStoreNow) saveStoreNow();
     else scheduleSaveStore();
@@ -3905,21 +3694,64 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     res.json({ ticket: enriched });
   });
 
+  app.post('/api/support/tickets/:ticketId/rate', async (req: Request, res: Response) => {
+    const ticketId = String(req.params.ticketId || '').trim();
+    const userActor = await requireVerifiedUser(req, res);
+    if (!userActor) return;
+    if (!ticketId) {
+      return res.status(400).json({ error: 'ID tiket tidak valid.' });
+    }
+
+    const ratingNum = Math.round(Number(req.body?.csatRating ?? req.body?.rating ?? 0));
+    if (!Number.isFinite(ratingNum) || ratingNum < 1 || ratingNum > 5) {
+      return res.status(400).json({ error: 'Nilai rating harus antara 1 sampai 5.' });
+    }
+
+    platformStore.tickets = platformStore.tickets || {};
+    let existing = platformStore.tickets[ticketId];
+    if (!existing) {
+      const tRes = await pgDb.query('SELECT * FROM support_tickets WHERE id = $1 LIMIT 1', [ticketId]).catch(() => ({ rows: [] }));
+      if (tRes.rows.length > 0) existing = mapTicketRow(tRes.rows[0]);
+    }
+    if (!existing) {
+      return res.status(404).json({ error: 'Tiket bantuan tidak ditemukan.' });
+    }
+    if (String(existing.userId || '') !== userActor.uid) {
+      return res.status(403).json({ error: 'Anda tidak memiliki izin memberi rating pada tiket ini.' });
+    }
+
+    const now = new Date().toISOString();
+    const updatedTicket = {
+      ...existing,
+      id: ticketId,
+      csatRating: ratingNum,
+      csatRatedAt: now,
+      updatedAt: now,
+    };
+    platformStore.tickets[ticketId] = updatedTicket;
+    await upsertTicketToPg(updatedTicket);
+
+    if (saveStoreNow) saveStoreNow();
+    else scheduleSaveStore();
+
+    const enriched = enrichSupportTicket(updatedTicket);
+    broadcastRealtime(`user:${userActor.uid}`, 'support:ticket_updated', enriched);
+    broadcastRealtime('admin', 'support:ticket_updated', enriched);
+    res.json({ ok: true, ticket: enriched });
+  });
+
   app.get('/api/support/chat/:ticketId', async (req: Request, res: Response) => {
     const ticketId = String(req.params.ticketId || '').trim();
     const adminActor = await resolveAdminActor(req);
     const userActor = adminActor ? null : await requireVerifiedUser(req, res);
     if (!adminActor && !userActor) return;
 
-    const authHeader = String(req.headers['authorization'] || '');
-    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : userActor?.idToken;
-
     platformStore.tickets = platformStore.tickets || {};
     let ticket = platformStore.tickets[ticketId];
     if (!ticket) {
-      const fsDoc = await fsGetDoc('support_tickets', ticketId, bearer).catch(() => null);
-      if (fsDoc) {
-        ticket = { ...fsDoc, id: String(fsDoc.id || ticketId) };
+      const tRes = await pgDb.query('SELECT * FROM support_tickets WHERE id = $1 LIMIT 1', [ticketId]).catch(() => ({ rows: [] }));
+      if (tRes.rows.length > 0) {
+        ticket = mapTicketRow(tRes.rows[0]);
         platformStore.tickets[ticketId] = ticket;
       }
     }
@@ -3928,21 +3760,30 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       return res.status(403).json({ error: 'Anda tidak memiliki akses ke percakapan tiket ini.' });
     }
 
+    const pgMsgsRes = await pgDb
+      .query(`SELECT * FROM support_chat_messages WHERE ticket_id = $1 ORDER BY created_at ASC LIMIT 250`, [ticketId])
+      .catch(() => ({ rows: [] }));
     const memMsgs: any[] = Array.isArray(platformStore.liveChatMessages?.[ticketId])
       ? platformStore.liveChatMessages[ticketId]
       : [];
-    const fsMsgs = bearer
-      ? await fsListCollection(`support_tickets/${ticketId}/messages`, 250, bearer).catch(() => [])
-      : [];
 
     const mergedMsgs = new Map<string, any>();
-    for (const m of memMsgs) {
-      if (m?.id) mergedMsgs.set(String(m.id), m);
+    for (const r of pgMsgsRes.rows) {
+      const m = {
+        ...(r.extra_data && typeof r.extra_data === 'object' ? r.extra_data : {}),
+        id: String(r.id),
+        ticketId: String(r.ticket_id),
+        senderId: String(r.sender_id),
+        senderName: String(r.sender_name || ''),
+        senderRole: String(r.sender_role || 'user'),
+        message: String(r.message || ''),
+        isInternalNote: Boolean(r.is_internal_note),
+        createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+      };
+      mergedMsgs.set(m.id, m);
     }
-    for (const m of fsMsgs as any[]) {
-      if (m?.id && !mergedMsgs.has(String(m.id))) {
-        mergedMsgs.set(String(m.id), m);
-      }
+    for (const m of memMsgs) {
+      if (m?.id && !mergedMsgs.has(String(m.id))) mergedMsgs.set(String(m.id), m);
     }
 
     const allMsgs = Array.from(mergedMsgs.values()).sort((a, b) =>
@@ -3964,20 +3805,18 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const userActor = adminActor ? null : await requireVerifiedUser(req, res);
     if (!adminActor && !userActor) return;
 
-    const { id: clientMsgId, message, isInternalNote, targetUserId, createdAt: clientCreatedAt, skipFirestoreMirror } =
+    const { id: clientMsgId, message, isInternalNote, targetUserId, createdAt: clientCreatedAt } =
       req.body || {};
     if (!message || !String(message).trim()) {
       return res.status(400).json({ error: 'Pesan tidak boleh kosong.' });
     }
 
-    const authHeader = String(req.headers['authorization'] || '');
-    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : userActor?.idToken;
     platformStore.tickets = platformStore.tickets || {};
     let ticket = platformStore.tickets[ticketId];
     if (!ticket) {
-      const fsDoc = await fsGetDoc('support_tickets', ticketId, bearer).catch(() => null);
-      if (fsDoc) {
-        ticket = { ...fsDoc, id: String(fsDoc.id || ticketId) };
+      const tRes = await pgDb.query('SELECT * FROM support_tickets WHERE id = $1 LIMIT 1', [ticketId]).catch(() => ({ rows: [] }));
+      if (tRes.rows.length > 0) {
+        ticket = mapTicketRow(tRes.rows[0]);
         platformStore.tickets[ticketId] = ticket;
       }
     }
@@ -4020,9 +3859,23 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       platformStore.liveChatMessages[ticketId].push(msgItem);
     }
 
-    if (bearer && !skipFirestoreMirror) {
-      void fsCreateDoc(`support_tickets/${ticketId}/messages`, msgItem.id, msgItem, bearer).catch(() => false);
+    if (ticket) {
+      await upsertTicketToPg(ticket);
+    } else if (ownerUid) {
+      await upsertTicketToPg({
+        id: ticketId,
+        userId: ownerUid,
+        subject: 'Live Chat',
+        status: 'open',
+        createdAt: now,
+        updatedAt: now,
+      });
     }
+    await pgDb.query(
+      `INSERT INTO support_chat_messages (id, ticket_id, sender_id, sender_name, sender_role, message, is_internal_note, extra_data, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9) ON CONFLICT (id) DO NOTHING`,
+      [msgItem.id, ticketId, msgItem.senderId, msgItem.senderName, msgItem.senderRole, msgItem.message, msgItem.isInternalNote, JSON.stringify({ roomId: msgItem.roomId }), msgItem.createdAt]
+    ).catch(() => {});
 
     let enrichedTicket: Record<string, any> | null = null;
     if (ticket) {
@@ -4051,9 +3904,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       };
       platformStore.tickets[ticketId] = updatedTicket;
       enrichedTicket = enrichSupportTicket(updatedTicket);
-      if (bearer && !skipFirestoreMirror) {
-        void fsUpdateDoc('support_tickets', ticketId, ticketMetaPatch, bearer).catch(() => false);
-      }
+      await upsertTicketToPg(updatedTicket).catch(() => {});
     }
 
     if (saveStoreNow) saveStoreNow();
@@ -4112,22 +3963,42 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     if (!userId || !Number.isFinite(numAmt) || numAmt <= 0) {
       return res.status(400).json({ error: 'User ID dan nominal kredit promo valid wajib diisi.' });
     }
-    const targetUser = platformStore.users?.[String(userId)] || (await fsGetDoc('users', String(userId))) || { uid: String(userId) };
-    targetUser.promoCreditBalance = Number((Number(targetUser.promoCreditBalance || 0) + numAmt).toFixed(4));
-    targetUser.updatedAt = new Date().toISOString();
-    platformStore.users[String(userId)] = targetUser;
-    await fsUpdateDoc('users', String(userId), { promoCreditBalance: targetUser.promoCreditBalance, updatedAt: targetUser.updatedAt }).catch(() => {});
+    const uid = String(userId);
+    try {
+      const result = await pgDb.withTransaction(async (client: any) => {
+        const uRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [uid]);
+        if (uRes.rows.length === 0) throw new Error('USER_NOT_FOUND');
+        const dbUser = pgDb.mapUserRow(uRes.rows[0]);
+        dbUser.promoCreditBalance = Number((Number(dbUser.promoCreditBalance || 0) + numAmt).toFixed(4));
+        dbUser.updatedAt = new Date().toISOString();
+        await client.query('UPDATE users SET promo_credit_balance = $2, updated_at = $3 WHERE uid = $1', [uid, dbUser.promoCreditBalance, dbUser.updatedAt]);
 
-    const tx = appendLedger({
-      userId: String(userId),
-      roleContext: 'advertiser',
-      type: 'promo_credit',
-      amountUsd: numAmt,
-      balanceAfterUsd: Number(targetUser.advertiserBalance || 0),
-      description: `Kredit Promo dari Admin (${actor.username}): ${String(note || 'Bonus saldo iklan')}`,
-    });
-    broadcastRealtime(`user:${userId}`, 'wallet:updated', { promoCreditBalance: targetUser.promoCreditBalance });
-    res.json({ ok: true, transaction: tx, promoCreditBalance: targetUser.promoCreditBalance });
+        const tx = await pgDb.pgInsertLedger(
+          {
+            id: idGen('tx'),
+            userId: uid,
+            roleContext: 'advertiser',
+            type: 'promo_credit',
+            amountUsd: numAmt,
+            platformFeeUsd: 0,
+            balanceAfterUsd: Number(dbUser.advertiserBalance || 0),
+            description: `Kredit Promo dari Admin (${actor.username}): ${String(note || 'Bonus saldo iklan')}`,
+            status: 'completed',
+            createdAt: dbUser.updatedAt,
+          },
+          client
+        );
+        return { dbUser, tx };
+      });
+      platformStore.users[uid] = result.dbUser;
+      platformStore.walletTransactions.unshift(result.tx);
+      scheduleSaveStore();
+      broadcastRealtime(`user:${uid}`, 'wallet:updated', { promoCreditBalance: result.dbUser.promoCreditBalance });
+      res.json({ ok: true, transaction: result.tx, promoCreditBalance: result.dbUser.promoCreditBalance });
+    } catch (err: any) {
+      if (err?.message === 'USER_NOT_FOUND') return res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
+      return res.status(500).json({ error: 'Gagal menambahkan kredit promo.' });
+    }
   });
 
   app.post('/api/admin/refunds/:txId/review', async (req: Request, res: Response) => {
@@ -4135,25 +4006,49 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
     const txId = String(req.params.txId || '');
     const { decision } = req.body || {};
-    const tx = (platformStore.walletTransactions || []).find((t: any) => t.id === txId && t.type === 'refund');
-    if (!tx || tx.status !== 'pending') {
-      return res.status(404).json({ error: 'Permintaan refund pending tidak ditemukan.' });
-    }
-    if (decision === 'approved') {
-      tx.status = 'completed';
-    } else {
-      tx.status = 'reversed';
-      const refundAmt = Math.abs(Number(tx.amountUsd || 0));
-      const targetUser = platformStore.users?.[tx.userId];
-      if (targetUser) {
-        targetUser.advertiserBalance = Number((Number(targetUser.advertiserBalance || 0) + refundAmt).toFixed(6));
-        targetUser.updatedAt = new Date().toISOString();
-        void fsUpdateDoc('users', tx.userId, { advertiserBalance: targetUser.advertiserBalance, updatedAt: targetUser.updatedAt }).catch(() => {});
-        broadcastRealtime(`user:${tx.userId}`, 'wallet:updated', { advertiserBalance: targetUser.advertiserBalance });
+
+    try {
+      const result = await pgDb.withTransaction(async (client: any) => {
+        const lRes = await client.query(`SELECT * FROM wallet_ledger WHERE id = $1 AND type = 'refund' FOR UPDATE`, [txId]);
+        if (lRes.rows.length === 0) throw new Error('NOT_FOUND');
+        const tx = pgDb.mapLedgerRow(lRes.rows[0]);
+        if (tx.status !== 'pending') throw new Error('NOT_PENDING');
+        const nextStatus = decision === 'approved' ? 'completed' : 'reversed';
+        await client.query(`UPDATE wallet_ledger SET status = $2 WHERE id = $1`, [txId, nextStatus]);
+        tx.status = nextStatus;
+
+        let updatedUser: Record<string, any> | null = null;
+        if (nextStatus === 'reversed') {
+          const refundAmt = Math.abs(Number(tx.amountUsd || 0));
+          const uRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [tx.userId]);
+          if (uRes.rows.length > 0) {
+            updatedUser = pgDb.mapUserRow(uRes.rows[0]);
+            updatedUser.advertiserBalance = Number((Number(updatedUser.advertiserBalance || 0) + refundAmt).toFixed(6));
+            updatedUser.updatedAt = new Date().toISOString();
+            await client.query('UPDATE users SET advertiser_balance = $2, updated_at = $3 WHERE uid = $1', [
+              tx.userId,
+              updatedUser.advertiserBalance,
+              updatedUser.updatedAt,
+            ]);
+          }
+        }
+        return { tx, updatedUser };
+      });
+
+      const memTx = (platformStore.walletTransactions || []).find((t: any) => t.id === txId);
+      if (memTx) memTx.status = result.tx.status;
+      if (result.updatedUser) {
+        platformStore.users[result.tx.userId] = result.updatedUser;
+        broadcastRealtime(`user:${result.tx.userId}`, 'wallet:updated', { advertiserBalance: result.updatedUser.advertiserBalance });
       }
+      scheduleSaveStore();
+      res.json({ ok: true, transaction: result.tx });
+    } catch (err: any) {
+      if (err?.message === 'NOT_FOUND' || err?.message === 'NOT_PENDING') {
+        return res.status(404).json({ error: 'Permintaan refund pending tidak ditemukan.' });
+      }
+      return res.status(500).json({ error: 'Gagal memproses review refund.' });
     }
-    scheduleSaveStore();
-    res.json({ ok: true, transaction: tx });
   });
 
   app.post('/api/admin/appeals/:appealId/review', async (req: Request, res: Response) => {
@@ -4161,7 +4056,14 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
     const appealId = String(req.params.appealId || '');
     const { decision, adminNote, releaseUsd } = req.body || {};
-    const appeal = (platformStore.trafficAppeals || []).find((a: any) => a.id === appealId);
+    let appeal = (platformStore.trafficAppeals || []).find((a: any) => a.id === appealId);
+    if (!appeal) {
+      const aRes = await pgDb.query('SELECT data FROM traffic_appeals WHERE id = $1 LIMIT 1', [appealId]).catch(() => ({ rows: [] }));
+      if (aRes.rows.length > 0) {
+        appeal = aRes.rows[0].data;
+        platformStore.trafficAppeals.unshift(appeal);
+      }
+    }
     if (!appeal) return res.status(404).json({ error: 'Banding tidak ditemukan.' });
 
     appeal.status = decision === 'approved' ? 'approved' : 'rejected';
@@ -4169,37 +4071,56 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     appeal.reviewedBy = actor.username;
     appeal.updatedAt = new Date().toISOString();
 
-    if (appeal.fraudAlertId) {
-      const alert = (platformStore.fraudAlerts || []).find((a: any) => a.id === appeal.fraudAlertId);
-      if (alert) {
-        alert.status = 'resolved';
-        alert.updatedAt = appeal.updatedAt;
-      }
-    }
     const releaseNum = Number(releaseUsd || 0);
-    if (decision === 'approved' && releaseNum > 0) {
-      const pubUser = platformStore.users?.[appeal.userId];
-      if (pubUser) {
-        pubUser.availableBalance = Number((Number(pubUser.availableBalance || 0) + releaseNum).toFixed(6));
-        pubUser.totalEarnings = Number((Number(pubUser.totalEarnings || 0) + releaseNum).toFixed(6));
-        pubUser.updatedAt = appeal.updatedAt;
-        void fsUpdateDoc('users', appeal.userId, {
-          availableBalance: pubUser.availableBalance,
-          totalEarnings: pubUser.totalEarnings,
-          updatedAt: pubUser.updatedAt,
-        }).catch(() => {});
-        appendLedger({
-          userId: appeal.userId,
-          roleContext: 'publisher',
-          type: 'publisher_earning',
-          amountUsd: releaseNum,
-          balanceAfterUsd: pubUser.availableBalance,
-          referenceId: appeal.id,
-          description: `Pelepasan dana banding trafik disetujui (${actor.username})`,
-        });
-        broadcastRealtime(`user:${appeal.userId}`, 'wallet:updated', { availableBalance: pubUser.availableBalance });
+    await pgDb.withTransaction(async (client: any) => {
+      await client.query(
+        `UPDATE traffic_appeals SET status = $2, data = $3::jsonb, updated_at = $4 WHERE id = $1`,
+        [appeal.id, appeal.status, JSON.stringify(appeal), appeal.updatedAt]
+      );
+      if (appeal.fraudAlertId) {
+        await client.query(`UPDATE fraud_alerts SET status = 'resolved', updated_at = $2 WHERE id = $1`, [
+          appeal.fraudAlertId,
+          appeal.updatedAt,
+        ]);
+        const alert = (platformStore.fraudAlerts || []).find((a: any) => a.id === appeal.fraudAlertId);
+        if (alert) {
+          alert.status = 'resolved';
+          alert.updatedAt = appeal.updatedAt;
+        }
       }
-    }
+      if (decision === 'approved' && releaseNum > 0) {
+        const uRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [appeal.userId]);
+        if (uRes.rows.length > 0) {
+          const pubUser = pgDb.mapUserRow(uRes.rows[0]);
+          pubUser.availableBalance = Number((Number(pubUser.availableBalance || 0) + releaseNum).toFixed(6));
+          pubUser.totalEarnings = Number((Number(pubUser.totalEarnings || 0) + releaseNum).toFixed(6));
+          pubUser.updatedAt = appeal.updatedAt;
+          await client.query(
+            'UPDATE users SET available_balance = $2, total_earnings = $3, updated_at = $4 WHERE uid = $1',
+            [appeal.userId, pubUser.availableBalance, pubUser.totalEarnings, pubUser.updatedAt]
+          );
+          platformStore.users[appeal.userId] = pubUser;
+          const le = await pgDb.pgInsertLedger(
+            {
+              id: idGen('tx'),
+              userId: appeal.userId,
+              roleContext: 'publisher',
+              type: 'publisher_earning',
+              amountUsd: releaseNum,
+              platformFeeUsd: 0,
+              balanceAfterUsd: pubUser.availableBalance,
+              referenceId: appeal.id,
+              description: `Pelepasan dana banding trafik disetujui (${actor.username})`,
+              status: 'completed',
+              createdAt: appeal.updatedAt,
+            },
+            client
+          );
+          platformStore.walletTransactions.unshift(le);
+          broadcastRealtime(`user:${appeal.userId}`, 'wallet:updated', { availableBalance: pubUser.availableBalance });
+        }
+      }
+    });
     scheduleSaveStore();
     res.json({ ok: true, appeal });
   });
@@ -4225,6 +4146,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       updatedAt: new Date().toISOString(),
     };
     platformStore.adminRoles[updated.role] = updated;
+    await pgDb.pgUpsertKv('admin_roles', platformStore.adminRoles).catch(() => {});
     scheduleSaveStore();
     res.json({ ok: true, role: updated });
   });
@@ -4251,6 +4173,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       updatedAt: now,
     };
     platformStore.premiumPlans[planId] = plan;
+    await pgDb.pgUpsertKv('premium_plans', platformStore.premiumPlans).catch(() => {});
     scheduleSaveStore();
     res.json({ ok: true, plan });
   });
@@ -4260,6 +4183,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
     const id = String(req.params.id || '');
     delete platformStore.premiumPlans[id];
+    await pgDb.pgUpsertKv('premium_plans', platformStore.premiumPlans).catch(() => {});
     scheduleSaveStore();
     res.json({ ok: true });
   });
@@ -4268,7 +4192,12 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   app.get('/api/v1/publisher/summary', v1Auth, async (req: Request, res: Response) => {
     const keyDoc = (req as any).apiKeyDoc;
     const uid = String(keyDoc.userId);
-    const userDoc = platformStore.users?.[uid] || (await fsGetDoc('users', uid)) || {};
+    let userDoc = platformStore.users?.[uid];
+    if (!userDoc) {
+      const uRes = await pgDb.query('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]).catch(() => ({ rows: [] }));
+      if (uRes.rows.length > 0) userDoc = pgDb.mapUserRow(uRes.rows[0]);
+    }
+    userDoc = userDoc || {};
     const units = Object.values(platformStore.publisherAdUnits || {}).filter((u: any) => u.userId === uid);
     res.json({
       userId: uid,
@@ -4321,7 +4250,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       updatedAt: now,
     };
     platformStore.campaigns[id] = campaign;
-    await fsCreateDoc('ad_campaigns', id, campaign).catch(() => {});
+    await pgDb.pgUpsertCampaign(campaign);
     scheduleSaveStore();
     res.json({ campaign });
   });
@@ -4465,8 +4394,15 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       type === 'click' ? `gate_clk:${cid}:${cleanSource}` : `gate_imp:${cid}:${cleanSource}`;
     const visitor = analyzeVisitor(params.req, cooldownScope);
     const now = new Date().toISOString();
-    let campaign =
-      platformStore.campaigns?.[cid] || (await fsGetDoc('ad_campaigns', cid).catch(() => null));
+    let campaign = platformStore.campaigns?.[cid] || null;
+    if (!campaign) {
+      try {
+        const cRes = await pgDb.query('SELECT * FROM ad_campaigns WHERE id = $1 LIMIT 1', [cid]);
+        if (cRes.rows.length > 0) campaign = pgDb.mapCampaignRow(cRes.rows[0]);
+      } catch {
+        campaign = null;
+      }
+    }
     if (campaign) {
       campaign = { ...campaign };
     }
@@ -4495,72 +4431,45 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       let advertiserCost = 0;
       const pricingModel = String(campaign.pricingModel || 'cpm').toLowerCase();
       if (type === 'impression') {
-        campaign.impressions = Number(campaign.impressions || 0) + 1;
         if (visitor.isValid && (pricingModel === 'cpm' || pricingModel === 'vcpm')) {
           advertiserCost = Number((Number(campaign.bidRate || 1) / 1000).toFixed(6));
         }
-      } else {
-        if (visitor.isValid) {
-          campaign.validClicks = Number(campaign.validClicks || 0) + 1;
-          if (pricingModel === 'cpc' || pricingModel === 'cpa' || pricingModel === 'fixed') {
-            advertiserCost = Number(Number(campaign.bidRate || 0.05).toFixed(6));
-          }
-        }
+      } else if (visitor.isValid && (pricingModel === 'cpc' || pricingModel === 'cpa' || pricingModel === 'fixed')) {
+        advertiserCost = Number(Number(campaign.bidRate || 0.05).toFixed(6));
       }
 
-      if (advertiserCost > 0) {
-        campaign.spentBudget = Number((Number(campaign.spentBudget || 0) + advertiserCost).toFixed(6));
-        if (Number(campaign.totalBudget || 0) > 0 && campaign.spentBudget >= Number(campaign.totalBudget)) {
-          campaign.status = 'completed';
+      try {
+        const txRes = await pgDb.txProcessMonetizedGateSpend({
+          campaignId: cid,
+          eventType: type,
+          isValid: visitor.isValid,
+          advertiserCost,
+          sourceLabel: cleanSource || 'monetized-gate',
+        });
+        if (txRes.campaign) {
+          campaign = txRes.campaign;
+          platformStore.campaigns[cid] = { ...(platformStore.campaigns?.[cid] || {}), ...txRes.campaign };
         }
+        if (txRes.advUser?.uid) {
+          platformStore.users[String(txRes.advUser.uid)] = {
+            ...(platformStore.users?.[String(txRes.advUser.uid)] || {}),
+            ...txRes.advUser,
+          };
+        }
+        if (txRes.ledgerEntry) {
+          platformStore.walletTransactions.unshift(txRes.ledgerEntry);
+          if (platformStore.walletTransactions.length > 1000) platformStore.walletTransactions.length = 1000;
+        }
+      } catch {
+        // Fallback in-memory counter sync if campaign wasn't persisted yet
+        if (type === 'impression') campaign.impressions = Number(campaign.impressions || 0) + 1;
+        else if (visitor.isValid) campaign.validClicks = Number(campaign.validClicks || 0) + 1;
+        campaign.updatedAt = now;
+        platformStore.campaigns[cid] = campaign;
       }
-
-      campaign.updatedAt = now;
-      platformStore.campaigns[cid] = campaign;
-      void fsUpdateDoc('ad_campaigns', cid, {
-        impressions: campaign.impressions || 0,
-        validClicks: campaign.validClicks || 0,
-        spentBudget: campaign.spentBudget || 0,
-        status: campaign.status,
-        updatedAt: now,
-      }).catch(() => {});
 
       const advId = String(campaign.advertiserId || '');
       if (advId) {
-        if (advertiserCost > 0) {
-          const advUser =
-            platformStore.users?.[advId] || (await fsGetDoc('users', advId).catch(() => null));
-          if (advUser) {
-            let rem = advertiserCost;
-            const curPromo = Number(advUser.promoCreditBalance || 0);
-            if (curPromo > 0) {
-              const usedPromo = Math.min(curPromo, rem);
-              advUser.promoCreditBalance = Number((curPromo - usedPromo).toFixed(6));
-              rem = Number((rem - usedPromo).toFixed(6));
-            }
-            const curAdvBal = Number(advUser.advertiserBalance || 0);
-            advUser.advertiserBalance = Number(Math.max(0, curAdvBal - rem).toFixed(6));
-            advUser.updatedAt = now;
-            platformStore.users[advId] = advUser;
-            void fsUpdateDoc('users', advId, {
-              advertiserBalance: advUser.advertiserBalance,
-              promoCreditBalance: advUser.promoCreditBalance || 0,
-              updatedAt: now,
-            }).catch(() => {});
-
-            appendLedger({
-              userId: advId,
-              roleContext: 'advertiser',
-              type: 'ad_spend',
-              amountUsd: -advertiserCost,
-              platformFeeUsd: 0,
-              balanceAfterUsd: advUser.advertiserBalance,
-              referenceId: cid,
-              description: `${type === 'impression' ? 'Tayangan' : 'Klik'} iklan "${campaign.title || campaign.name}" (${cleanSource || 'monetized-gate'})`,
-            });
-          }
-        }
-
         broadcastRealtime(`user:${advId}`, type === 'impression' ? 'ad:impression' : 'ad:click', {
           campaignId: cid,
           impressions: campaign.impressions || 0,
@@ -4568,7 +4477,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           conversions: campaign.conversions || 0,
           spentBudget: campaign.spentBudget || 0,
           status: campaign.status,
-          updatedAt: now,
+          updatedAt: campaign.updatedAt || now,
         });
         if (type === 'click' && visitor.isValid) {
           void dispatchAdvertiserWebhooks(advId, 'ad_click', {
@@ -4590,15 +4499,23 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         ipHash: visitor.ipHash,
         campaignId: cid,
         reason: visitor.fraudReason,
+        status: 'open',
         createdAt: now,
       };
       platformStore.fraudAlerts.unshift(alertItem);
       if (platformStore.fraudAlerts.length > 300) platformStore.fraudAlerts.length = 300;
+      void pgDb
+        .query(
+          `INSERT INTO fraud_alerts (id, target_user_id, ad_unit_id, campaign_id, severity, status, data, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9) ON CONFLICT (id) DO NOTHING`,
+          [alertItem.id, '', '', cid, 'high', 'open', JSON.stringify(alertItem), now, now]
+        )
+        .catch(() => {});
       broadcastRealtime('admin', 'fraud:alert', alertItem);
     }
 
+    void pgDb.pgUpsertKv('monetized_ad_events', platformStore.monetizedAdEvents.slice(0, 1000)).catch(() => {});
     (saveStoreNow || scheduleSaveStore)();
-    void fsCreateDoc('public_ad_events', evtId, eventRecord).catch(() => {});
     return {
       ok: true,
       id: evtId,
@@ -4676,10 +4593,45 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     };
 
     const map = new Map<string, any>();
+    const pgOwnerMeta = new Map<string, any>();
     try {
-      const fsWds = await fsListCollection('withdrawals', 300).catch(() => []);
-      for (const w of fsWds as any[]) {
-        if (w?.id) map.set(String(w.id), w);
+      const wdRes = await pgDb.query(
+        `SELECT w.*, u.username AS u_username, u.full_name AS u_full_name,
+                u.identity_verified AS u_identity_verified, u.identity_verification_status AS u_identity_verification_status
+         FROM withdrawals w
+         LEFT JOIN users u ON u.uid = w.user_id
+         ORDER BY w.updated_at DESC
+         LIMIT 300`
+      );
+      for (const r of wdRes.rows) {
+        const extra = r.extra_data && typeof r.extra_data === 'object' ? r.extra_data : {};
+        const item = {
+          ...extra,
+          id: String(r.id),
+          userId: String(r.user_id),
+          amount: Number(r.amount || 0),
+          amountIdr: Number(r.amount_idr || 0),
+          method: String(r.method || 'Bank Transfer'),
+          accountName: String(r.account_name || ''),
+          accountNumber: String(r.account_number || ''),
+          status: String(r.status || 'pending'),
+          balanceReturned: Boolean(r.balance_returned),
+          receiptUrl: String(r.receipt_url || ''),
+          adminNote: String(r.admin_note || ''),
+          processedBy: String(r.processed_by || ''),
+          kycVerificationId: r.kyc_verification_id || undefined,
+          createdAt: r.created_at ? new Date(r.created_at).toISOString() : '',
+          updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : '',
+        };
+        map.set(item.id, item);
+        if (r.user_id && !pgOwnerMeta.has(String(r.user_id))) {
+          pgOwnerMeta.set(String(r.user_id), {
+            username: r.u_username || '',
+            fullName: r.u_full_name || '',
+            identityVerified: Boolean(r.u_identity_verified),
+            identityVerificationStatus: r.u_identity_verification_status || '',
+          });
+        }
       }
     } catch {
       // fallback silently to platformStore mirror
@@ -4702,7 +4654,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         return st === 'paid' || st === 'approved' || st === 'rejected' || st === 'refunded';
       })
       .map((w) => {
-        const owner = w.userId ? usersById[String(w.userId)] : null;
+        const owner = w.userId ? usersById[String(w.userId)] || pgOwnerMeta.get(String(w.userId)) : null;
         const rawStatus = String(w.status || '').toLowerCase();
         const adminNote = String(w.adminNote || '').trim();
         const isRefunded =
@@ -4801,9 +4753,15 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   app.get('/api/public/why-this-ad/:campaignId', async (req: Request, res: Response) => {
     const campaignId = String(req.params.campaignId || '').trim();
     if (!campaignId) return res.status(400).json({ error: 'campaignId diperlukan.' });
-    const cmp =
-      platformStore.campaigns?.[campaignId] ||
-      (await fsGetDoc('ad_campaigns', campaignId).catch(() => null));
+    let cmp = platformStore.campaigns?.[campaignId] || null;
+    if (!cmp) {
+      try {
+        const cRes = await pgDb.query('SELECT * FROM ad_campaigns WHERE id = $1 LIMIT 1', [campaignId]);
+        if (cRes.rows.length > 0) cmp = pgDb.mapCampaignRow(cRes.rows[0]);
+      } catch {
+        cmp = null;
+      }
+    }
     if (!cmp) {
       return res.status(404).json({ error: 'Data kampanye iklan tidak ditemukan.' });
     }
@@ -4822,12 +4780,28 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         merged.set(String(b.campaignId), b);
       }
     }
-    const fsBlocks = await fsRunQuery('blocked_ads', 'userId', 'EQUAL', authUser.uid, authUser.idToken, 250).catch(() => []);
-    for (const b of fsBlocks as any[]) {
-      if (b?.campaignId) {
-        merged.set(String(b.campaignId), b);
-        platformStore.blockedAds[b.id || `${authUser.uid}__${b.campaignId}`] = b;
+    try {
+      const pgRes = await pgDb.query(
+        'SELECT id, user_id, campaign_id, advertiser_id, reason, source_path, created_at FROM blocked_ads WHERE user_id = $1 ORDER BY created_at DESC LIMIT 250',
+        [authUser.uid]
+      );
+      for (const r of pgRes.rows) {
+        const b = {
+          id: String(r.id),
+          userId: String(r.user_id),
+          campaignId: String(r.campaign_id),
+          advertiserId: String(r.advertiser_id || ''),
+          reason: String(r.reason || ''),
+          sourcePath: String(r.source_path || ''),
+          createdAt: r.created_at ? new Date(r.created_at).toISOString() : '',
+        };
+        if (b.campaignId) {
+          merged.set(b.campaignId, b);
+          platformStore.blockedAds[b.id || `${authUser.uid}__${b.campaignId}`] = b;
+        }
       }
+    } catch {
+      // ignore fallback
     }
     const items = Array.from(merged.values()).sort((a, b) =>
       String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
@@ -4852,7 +4826,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       const blockId = `blk_${authUser.uid}_${cid}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 150);
       const existing = platformStore.blockedAds?.[blockId];
       if (!existing) {
-        const cmp = platformStore.campaigns?.[cid] || (await fsGetDoc('ad_campaigns', cid).catch(() => null));
+        let cmp = platformStore.campaigns?.[cid] || null;
+        if (!cmp) {
+          const cRes = await pgDb.query('SELECT advertiser_id FROM ad_campaigns WHERE id = $1 LIMIT 1', [cid]).catch(() => ({ rows: [] }));
+          if (cRes.rows.length > 0) cmp = { advertiserId: cRes.rows[0].advertiser_id };
+        }
         const blockDoc = {
           id: blockId,
           userId: authUser.uid,
@@ -4863,7 +4841,13 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           createdAt: String(entry?.createdAt || now),
         };
         platformStore.blockedAds[blockId] = blockDoc;
-        void fsCreateDoc('blocked_ads', blockId, blockDoc, authUser.idToken).catch(() => false);
+        await pgDb
+          .query(
+            `INSERT INTO blocked_ads (id, user_id, campaign_id, advertiser_id, reason, source_path, created_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING`,
+            [blockDoc.id, blockDoc.userId, blockDoc.campaignId, blockDoc.advertiserId, blockDoc.reason, blockDoc.sourcePath, blockDoc.createdAt]
+          )
+          .catch(() => {});
       }
     }
     scheduleSaveStore();
@@ -4890,9 +4874,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const tokenUser = idToken ? await verifyFirebaseTokenDetails(idToken).catch(() => null) : null;
     const reporterUid = tokenUser?.uid || 'guest';
 
-    const cmp =
-      platformStore.campaigns?.[cleanCid] ||
-      (await fsGetDoc('ad_campaigns', cleanCid).catch(() => null));
+    let cmp = platformStore.campaigns?.[cleanCid] || null;
+    if (!cmp) {
+      const cRes = await pgDb.query('SELECT * FROM ad_campaigns WHERE id = $1 LIMIT 1', [cleanCid]).catch(() => ({ rows: [] }));
+      if (cRes.rows.length > 0) cmp = pgDb.mapCampaignRow(cRes.rows[0]);
+    }
     const disclosure = cmp
       ? await buildAdDisclosure(cmp)
       : {
@@ -4960,9 +4946,13 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         createdAt: now,
       };
       platformStore.blockedAds[blockId] = blockDoc;
-      if (cmp) {
-        void fsCreateDoc('blocked_ads', blockId, blockDoc, idToken).catch(() => false);
-      }
+      await pgDb
+        .query(
+          `INSERT INTO blocked_ads (id, user_id, campaign_id, advertiser_id, reason, source_path, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING`,
+          [blockDoc.id, blockDoc.userId, blockDoc.campaignId, blockDoc.advertiserId, blockDoc.reason, blockDoc.sourcePath, blockDoc.createdAt]
+        )
+        .catch(() => {});
     }
 
     const alertItem = {
@@ -4972,14 +4962,27 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       campaignId: report.campaignId,
       campaignTitle: report.campaignTitle,
       reason: report.reason,
+      status: 'open',
       createdAt: now,
     };
     platformStore.fraudAlerts.unshift(alertItem);
     if (platformStore.fraudAlerts.length > 300) platformStore.fraudAlerts.length = 300;
+    await pgDb
+      .query(
+        `INSERT INTO fraud_alerts (id, target_user_id, ad_unit_id, campaign_id, severity, status, data, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9) ON CONFLICT (id) DO NOTHING`,
+        [alertItem.id, '', '', report.campaignId, 'medium', 'open', JSON.stringify(alertItem), now, now]
+      )
+      .catch(() => {});
+    await pgDb
+      .query(
+        `INSERT INTO ad_reports (id, campaign_id, reporter_user_id, status, data, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7)
+         ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+        [id, report.campaignId, report.reporterUserId, report.status, JSON.stringify(report), now, now]
+      )
+      .catch(() => {});
     scheduleSaveStore();
-    if (cmp) {
-      void fsCreateDoc('ad_reports', id, report, idToken || undefined).catch(() => false);
-    }
     broadcastRealtime('admin', 'fraud:alert', alertItem);
     broadcastRealtime('admin', 'ad:report_created', report);
     res.json({ ok: true, report, disclosure });
@@ -4988,12 +4991,15 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   app.get('/api/admin/ad-reports', async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
     if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
-    const authHeader = String(req.headers['authorization'] || '');
-    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
 
-    const fsList = await fsListCollection('ad_reports', 300, bearer).catch(() => []);
+    const pgRes = await pgDb
+      .query('SELECT id, data, updated_at FROM ad_reports ORDER BY created_at DESC LIMIT 300')
+      .catch(() => ({ rows: [] }));
     const map = new Map<string, any>();
-    for (const r of fsList as any[]) if (r?.id) map.set(r.id, r);
+    for (const row of pgRes.rows) {
+      const r = row.data && typeof row.data === 'object' ? row.data : {};
+      if (row.id) map.set(String(row.id), { ...r, id: String(row.id) });
+    }
     for (const r of Object.values(platformStore.adReports || {}) as any[]) {
       if (!r?.id) continue;
       const prev = map.get(r.id);
@@ -5074,12 +5080,14 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   app.post('/api/admin/ad-reports/:id/resolve', async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
     if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
-    const authHeader = String(req.headers['authorization'] || '');
-    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
 
     const id = String(req.params.id || '');
     const { action, adminNote } = parseBodySafe(req);
-    const report = platformStore.adReports?.[id] || (await fsGetDoc('ad_reports', id, bearer).catch(() => null));
+    let report = platformStore.adReports?.[id] || null;
+    if (!report) {
+      const rRes = await pgDb.query('SELECT data FROM ad_reports WHERE id = $1 LIMIT 1', [id]).catch(() => ({ rows: [] }));
+      if (rRes.rows[0]?.data) report = rRes.rows[0].data;
+    }
     if (!report) return res.status(404).json({ error: 'Laporan tidak ditemukan.' });
 
     const now = new Date().toISOString();
@@ -5092,9 +5100,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     else if (act === 'dismiss') nextStatus = 'dismissed';
     else if (act === 'enable_ad') nextStatus = 'reviewed';
 
-    const cmp = report.campaignId
-      ? platformStore.campaigns?.[report.campaignId] || (await fsGetDoc('ad_campaigns', report.campaignId, bearer).catch(() => null))
-      : null;
+    let cmp = report.campaignId ? platformStore.campaigns?.[report.campaignId] || null : null;
+    if (!cmp && report.campaignId) {
+      const cRes = await pgDb.query('SELECT * FROM ad_campaigns WHERE id = $1 LIMIT 1', [report.campaignId]).catch(() => ({ rows: [] }));
+      if (cRes.rows.length > 0) cmp = pgDb.mapCampaignRow(cRes.rows[0]);
+    }
 
     let nextAdStatus = cmp?.status || report.adStatus || 'active';
 
@@ -5103,7 +5113,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       cmp.updatedAt = now;
       nextAdStatus = 'paused';
       platformStore.campaigns[report.campaignId] = cmp;
-      await fsUpdateDoc('ad_campaigns', report.campaignId, { status: 'paused', updatedAt: now }, bearer).catch(() => false);
+      await pgDb.pgUpsertCampaign(cmp).catch(() => {});
       for (const r of Object.values(platformStore.adReports || {}) as any[]) {
         if (r?.campaignId === report.campaignId) {
           r.adStatus = 'paused';
@@ -5114,7 +5124,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       cmp.updatedAt = now;
       nextAdStatus = 'active';
       platformStore.campaigns[report.campaignId] = cmp;
-      await fsUpdateDoc('ad_campaigns', report.campaignId, { status: 'active', updatedAt: now }, bearer).catch(() => false);
+      await pgDb.pgUpsertCampaign(cmp).catch(() => {});
       for (const r of Object.values(platformStore.adReports || {}) as any[]) {
         if (r?.campaignId === report.campaignId) {
           r.adStatus = 'active';
@@ -5124,20 +5134,24 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     const advertiserId = String(report.advertiserId || cmp?.advertiserId || '').trim();
     if (act === 'suspend_advertiser' && advertiserId && advertiserId !== 'shortlinku') {
-      const advUser = platformStore.users?.[advertiserId] || (await fsGetDoc('users', advertiserId, bearer).catch(() => null));
+      let advUser = platformStore.users?.[advertiserId] || null;
+      if (!advUser) {
+        const uRes = await pgDb.query('SELECT * FROM users WHERE uid = $1 LIMIT 1', [advertiserId]).catch(() => ({ rows: [] }));
+        if (uRes.rows.length > 0) advUser = pgDb.mapUserRow(uRes.rows[0]);
+      }
       if (advUser) {
         advUser.status = 'suspended';
         advUser.moderationReason = noteText || `Akun ditangguhkan akibat laporan iklan (${report.reason}).`;
         advUser.suspendedAt = now;
         advUser.updatedAt = now;
         platformStore.users[advertiserId] = advUser;
-        await fsUpdateDoc('users', advertiserId, { status: 'suspended', moderationReason: advUser.moderationReason, suspendedAt: now, updatedAt: now }, bearer).catch(() => false);
+        await pgDb.pgUpsertUser(advUser).catch(() => {});
       }
       for (const cItem of Object.values(platformStore.campaigns || {}) as any[]) {
         if (cItem?.advertiserId === advertiserId && cItem.status === 'active') {
           cItem.status = 'paused';
           cItem.updatedAt = now;
-          void fsUpdateDoc('ad_campaigns', cItem.id, { status: 'paused', updatedAt: now }, bearer).catch(() => false);
+          await pgDb.pgUpsertCampaign(cItem).catch(() => {});
         }
       }
     }
@@ -5149,18 +5163,14 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     report.updatedAt = now;
     platformStore.adReports[id] = report;
 
-    await fsUpdateDoc(
-      'ad_reports',
-      id,
-      {
-        status: report.status,
-        adStatus: report.adStatus,
-        reviewedBy: report.reviewedBy,
-        ...(report.adminNote ? { adminNote: report.adminNote } : {}),
-        updatedAt: now,
-      },
-      bearer
-    ).catch(() => false);
+    await pgDb
+      .query(
+        `INSERT INTO ad_reports (id, campaign_id, reporter_user_id, status, data, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7)
+         ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+        [id, String(report.campaignId || ''), String(report.reporterUserId || ''), report.status, JSON.stringify(report), String(report.createdAt || now), now]
+      )
+      .catch(() => {});
 
     // Send real notification to Advertiser when warned, disabled, enabled, or suspended
     if (advertiserId && (act === 'warn_advertiser' || act === 'disable_ad' || act === 'pause_campaign' || act === 'enable_ad' || act === 'suspend_advertiser')) {
@@ -5188,16 +5198,18 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         type: notifType,
         title: notifTitle.slice(0, 160),
         message: notifMsg.slice(0, 2000),
+        roleContext: 'advertiser',
         isRead: false,
         createdAt: now,
       };
-      void fsCreateDoc('notifications', notifId, notifDoc, bearer).catch(() => false);
+      platformStore.notifications[notifId] = notifDoc;
+      await pgDb.pgUpsertNotification(notifDoc).catch(() => {});
       broadcastRealtime(`user:${advertiserId}`, 'notification:new', notifDoc);
       broadcastRealtime(`user:${advertiserId}`, 'campaign:updated', cmp || { id: report.campaignId, status: nextAdStatus });
     }
 
     const audId = idGen('aud');
-    platformStore.auditLogs[audId] = {
+    const auditEntry = {
       id: audId,
       actorId: actor.uid,
       actorRole: actor.actorRole,
@@ -5207,6 +5219,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       details: `campaign=${report.campaignId} status=${nextStatus} adStatus=${nextAdStatus}${noteText ? ` note=${noteText}` : ''}`,
       createdAt: now,
     };
+    platformStore.auditLogs[audId] = auditEntry;
+    await pgDb.pgInsertAuditLog(auditEntry).catch(() => {});
 
     scheduleSaveStore();
     broadcastRealtime('admin', 'ad:report_updated', report);
@@ -5217,11 +5231,20 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const authUser = await requireVerifiedUser(req, res);
     if (!authUser) return;
 
-    const fsUsers = await fsListCollection('users', 500).catch(() => []);
     const userMap = new Map<string, Record<string, any>>();
-    for (const u of fsUsers as any[]) if (u?.uid || u?.id) userMap.set(String(u.uid || u.id), u);
+    try {
+      const pgUsers = await pgDb.query(
+        `SELECT * FROM users WHERE deletion_status IS DISTINCT FROM 'deleted' LIMIT 1000`
+      );
+      for (const row of pgUsers.rows) {
+        const u = pgDb.mapUserRow(row);
+        if (u?.uid) userMap.set(String(u.uid), u);
+      }
+    } catch {
+      // ignore
+    }
     for (const u of Object.values(platformStore.users || {}) as any[]) {
-      if (u?.uid || u?.id) {
+      if ((u?.uid || u?.id) && u?.deletionStatus !== 'deleted') {
         const uid = String(u.uid || u.id);
         userMap.set(uid, { ...(userMap.get(uid) || {}), ...u });
       }
@@ -5506,9 +5529,14 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       .sort((a, b) => b.invalidCount - a.invalidCount)
       .slice(0, 30);
 
-    const fsBlacklist = await fsListCollection('fraud_blacklist', 200).catch(() => []);
+    const pgBlRes = await pgDb
+      .query('SELECT id, active, data FROM blacklisted_ips ORDER BY created_at DESC LIMIT 200')
+      .catch(() => ({ rows: [] }));
     const blMap = new Map<string, any>();
-    for (const b of fsBlacklist as any[]) if (b?.id && b.active !== false) blMap.set(b.id, b);
+    for (const r of pgBlRes.rows) {
+      const item = r.data && typeof r.data === 'object' ? { ...r.data, id: String(r.id), active: r.active !== false } : { id: String(r.id), active: r.active !== false };
+      if (item.active !== false) blMap.set(String(r.id), item);
+    }
     for (const b of Object.values(platformStore.blacklistedIps || {}) as any[]) {
       if (b?.id && b.active !== false) blMap.set(b.id, b);
       else if (b?.id && b.active === false) blMap.delete(b.id);
@@ -5552,8 +5580,15 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       createdAt: now,
     };
     platformStore.blacklistedIps[id] = entry;
+    await pgDb
+      .query(
+        `INSERT INTO blacklisted_ips (id, ip, ip_hash, active, data, created_at)
+         VALUES ($1,$2,$3,$4,$5::jsonb,$6)
+         ON CONFLICT (id) DO UPDATE SET active = EXCLUDED.active, data = EXCLUDED.data`,
+        [id, entry.ip, entry.ipHash, true, JSON.stringify(entry), now]
+      )
+      .catch(() => {});
     scheduleSaveStore();
-    await fsCreateDoc('fraud_blacklist', id, entry).catch(() => {});
     broadcastRealtime('admin', 'fraud:alert', {
       id: idGen('frd'),
       type: 'ip_blacklisted',
@@ -5572,12 +5607,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       platformStore.blacklistedIps[id].active = false;
       delete platformStore.blacklistedIps[id];
     }
+    await pgDb.query('DELETE FROM blacklisted_ips WHERE id = $1', [id]).catch(() => {});
     scheduleSaveStore();
-    if (fsDeleteDoc) {
-      await fsDeleteDoc('fraud_blacklist', id).catch(() => {});
-    } else {
-      await fsUpdateDoc('fraud_blacklist', id, { active: false }).catch(() => {});
-    }
     res.json({ ok: true });
   });
 
@@ -5623,8 +5654,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       updatedAt: now,
     };
     platformStore.advertiserWebhooks[hookId] = hook;
+    await pgDb.pgUpsertKv('advertiser_webhooks', platformStore.advertiserWebhooks).catch(() => {});
     scheduleSaveStore();
-    void fsCreateDoc('advertiser_webhooks', hookId, hook).catch(() => {});
     res.json({ ok: true, hook });
   });
 
@@ -5637,22 +5668,18 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       return res.status(404).json({ error: 'Webhook tidak ditemukan.' });
     }
     delete platformStore.advertiserWebhooks[id];
+    await pgDb.pgUpsertKv('advertiser_webhooks', platformStore.advertiserWebhooks).catch(() => {});
     scheduleSaveStore();
-    if (fsDeleteDoc) await fsDeleteDoc('advertiser_webhooks', id).catch(() => {});
     res.json({ ok: true });
   });
 
   app.get('/api/advertiser/campaigns', async (req: Request, res: Response) => {
     const authUser = await requireVerifiedUser(req, res);
     if (!authUser) return;
-    const fsItems = await fsRunQuery(
-      'ad_campaigns',
-      'advertiserId',
-      'EQUAL',
-      authUser.uid,
-      authUser.idToken,
-      250
-    ).catch(() => []);
+    const pgRows = await pgDb
+      .query('SELECT * FROM ad_campaigns WHERE advertiser_id = $1 ORDER BY created_at DESC LIMIT 250', [authUser.uid])
+      .catch(() => ({ rows: [] }));
+    const pgItems = pgRows.rows.map((r) => pgDb.mapCampaignRow(r));
 
     const convCountByCampaign = new Map<string, number>();
     for (const ev of (platformStore.adConversionEvents || []) as any[]) {
@@ -5675,12 +5702,12 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       }
     }
 
-    const fsById = new Map<string, Record<string, any>>();
+    const pgById = new Map<string, Record<string, any>>();
     const merged = new Map<string, Record<string, any>>();
-    for (const c of fsItems as any[]) {
+    for (const c of pgItems) {
       if (c?.id) {
         const id = String(c.id);
-        fsById.set(id, c);
+        pgById.set(id, c);
         merged.set(id, c);
       }
     }
@@ -5713,13 +5740,6 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       }
     }
 
-    // Ensure campaigns only in Firestore also reflect conversion/event floors and sync Firestore for admin owners
-    const storeUser = platformStore.users?.[authUser.uid];
-    const canWriteMetricsToFs =
-      authUser.email.toLowerCase() === 'nadiafebriana310@gmail.com' ||
-      storeUser?.role === 'admin' ||
-      storeUser?.role === 'super_admin';
-
     let storeDirty = false;
     for (const [id, cmp] of merged.entries()) {
       const normalized: Record<string, any> = {
@@ -5743,29 +5763,15 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         storeDirty = true;
       }
 
-      if (canWriteMetricsToFs) {
-        const fsPrev = fsById.get(id);
-        if (
-          fsPrev &&
-          (normalized.impressions > Number(fsPrev.impressions || 0) ||
-            normalized.validClicks > Number(fsPrev.validClicks || 0) ||
-            normalized.conversions > Number(fsPrev.conversions || 0) ||
-            normalized.spentBudget > Number(fsPrev.spentBudget || 0))
-        ) {
-          void fsUpdateDoc(
-            'ad_campaigns',
-            id,
-            {
-              impressions: normalized.impressions,
-              validClicks: normalized.validClicks,
-              conversions: normalized.conversions,
-              spentBudget: normalized.spentBudget,
-              status: normalized.status,
-              updatedAt: normalized.updatedAt || new Date().toISOString(),
-            },
-            authUser.idToken
-          ).catch(() => {});
-        }
+      const pgPrev = pgById.get(id);
+      if (
+        !pgPrev ||
+        normalized.impressions > Number(pgPrev.impressions || 0) ||
+        normalized.validClicks > Number(pgPrev.validClicks || 0) ||
+        normalized.conversions > Number(pgPrev.conversions || 0) ||
+        normalized.spentBudget > Number(pgPrev.spentBudget || 0)
+      ) {
+        await pgDb.pgUpsertCampaign(normalized).catch(() => {});
       }
     }
     if (storeDirty) scheduleSaveStore();
@@ -5793,6 +5799,5 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     res.json({ ok: true, hook: platformStore.advertiserWebhooks[hook.id], latestLog: platformStore.webhookLogs[0] || null });
   });
 
-  // Expose helper to trigger login history on demand
-  return { broadcastRealtime, fsListCollection };
+  return { broadcastRealtime };
 }

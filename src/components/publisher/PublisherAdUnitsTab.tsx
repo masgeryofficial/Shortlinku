@@ -23,8 +23,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { collection, doc, getDoc, getDocs, query, setDoc, updateDoc, where } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { auth } from '../../lib/firebase';
 import { useCurrency } from '../../context/CurrencyContext';
 import { useRealtimeSocket } from '../../lib/useRealtimeSocket';
 import {
@@ -136,56 +135,6 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
   const liveSigRef = useRef<string>('');
   const fetchingUnitsRef = useRef(false);
 
-  const ensurePublicAdUnitDoc = useCallback(
-    async (unit: PublisherAdUnit, forceSync = false) => {
-      if (!auth.currentUser || !unit?.id) return;
-      try {
-        const site = websites.find((w) => w.id === unit.websiteId);
-        const pubRef = doc(db, 'public_ad_units', unit.id);
-        const snap = await getDoc(pubRef).catch(() => null);
-        const now = new Date().toISOString();
-        if (!snap || !snap.exists()) {
-          await setDoc(pubRef, {
-            unitId: unit.id,
-            userId: unit.userId,
-            websiteId: unit.websiteId,
-            websiteDomain: unit.websiteDomain || site?.domain || '',
-            websiteStatus: site?.verificationStatus || 'pending',
-            name: unit.name,
-            format: unit.format,
-            size: unit.size,
-            ...(unit.category ? { category: unit.category } : {}),
-            status: unit.status,
-            updatedAt: now,
-          });
-        } else if (forceSync) {
-          const cur = snap.data() || {};
-          if (
-            cur.status !== unit.status ||
-            cur.name !== unit.name ||
-            cur.format !== unit.format ||
-            cur.size !== unit.size ||
-            (site?.verificationStatus && cur.websiteStatus !== site.verificationStatus)
-          ) {
-            await updateDoc(pubRef, {
-              websiteDomain: unit.websiteDomain || site?.domain || cur.websiteDomain || '',
-              websiteStatus: site?.verificationStatus || cur.websiteStatus || 'pending',
-              name: unit.name,
-              format: unit.format,
-              size: unit.size,
-              ...(unit.category ? { category: unit.category } : {}),
-              status: unit.status,
-              updatedAt: now,
-            });
-          }
-        }
-      } catch {
-        // ignore if website ownership check prevents sync
-      }
-    },
-    [websites]
-  );
-
   const fetchUnits = useCallback(async (opts?: { silent?: boolean }) => {
     const currentUser = auth.currentUser;
     if (!currentUser || fetchingUnitsRef.current) return;
@@ -194,55 +143,24 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
     if (!isSilent) setLoading(true);
     try {
       const idToken = await currentUser.getIdToken();
-      const [apiResult, fsSnap] = await Promise.all([
-        fetch('/api/publisher/ad-units', {
-          headers: { Authorization: `Bearer ${idToken}` },
-        })
-          .then((r) => (r.ok ? r.json() : null))
-          .catch(() => null),
-        getDocs(query(collection(db, 'publisher_ad_units'), where('userId', '==', currentUser.uid))).catch(() => null),
-      ]);
+      const apiResult = await fetch('/api/publisher/ad-units', {
+        headers: { Authorization: `Bearer ${idToken}` },
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
 
-      const merged = new Map<string, PublisherAdUnit>();
-      if (fsSnap) {
-        for (const d of fsSnap.docs) {
-          const item = d.data() as PublisherAdUnit;
-          if (item?.id) merged.set(item.id, item);
-        }
-      }
       const apiItems: PublisherAdUnit[] = Array.isArray(apiResult?.items) ? apiResult.items : [];
-      for (const item of apiItems) {
-        if (!item?.id) continue;
-        const prev = merged.get(item.id);
-        if (!prev) {
-          merged.set(item.id, item);
-        } else {
-          merged.set(item.id, {
-            ...prev,
-            ...item,
-            impressions: Math.max(Number(prev.impressions || 0), Number(item.impressions || 0)),
-            validImpressions: Math.max(Number(prev.validImpressions || 0), Number(item.validImpressions || 0)),
-            clicks: Math.max(Number(prev.clicks || 0), Number(item.clicks || 0)),
-            earningsUsd: Math.max(Number(prev.earningsUsd || 0), Number(item.earningsUsd || 0)),
-          });
-        }
-      }
-
-      const sorted = Array.from(merged.values()).sort((a, b) =>
+      const sorted = [...apiItems].sort((a, b) =>
         String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
       );
       setUnits(sorted);
-      if (!isSilent) {
-        // Ensure public_ad_units projections exist for previously created units
-        void Promise.all(sorted.slice(0, 20).map((u) => ensurePublicAdUnitDoc(u, false)));
-      }
     } catch {
       // ignore transient errors
     } finally {
       fetchingUnitsRef.current = false;
       if (!isSilent) setLoading(false);
     }
-  }, [ensurePublicAdUnitDoc]);
+  }, []);
 
   const fetchUnitLiveStatuses = useCallback(async () => {
     if (!auth.currentUser) return;
@@ -328,28 +246,6 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
       const data = await resp.json();
       if (!resp.ok) throw new Error(data?.error || 'Gagal membuat unit iklan.');
 
-      if (data?.unit && !data?.persistedToFirestore && auth.currentUser) {
-        const createdUnit = data.unit as PublisherAdUnit;
-        try {
-          await setDoc(doc(db, 'publisher_ad_units', createdUnit.id), createdUnit);
-          await setDoc(doc(db, 'public_ad_units', createdUnit.id), {
-            unitId: createdUnit.id,
-            userId: createdUnit.userId,
-            websiteId: createdUnit.websiteId,
-            websiteDomain: createdUnit.websiteDomain,
-            websiteStatus: site.verificationStatus,
-            name: createdUnit.name,
-            format: createdUnit.format,
-            size: createdUnit.size,
-            ...(createdUnit.category ? { category: createdUnit.category } : {}),
-            status: createdUnit.status,
-            updatedAt: createdUnit.updatedAt,
-          });
-        } catch (fsErr) {
-          console.warn('Firestore client sync for newly created ad unit deferred (server persistence active):', fsErr);
-        }
-      }
-
       setName('');
       await fetchUnits();
       if (data?.unit) setCodeModalUnit(data.unit);
@@ -375,7 +271,6 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
         body: JSON.stringify({ status: nextStatus }),
       });
       if (!resp.ok) throw new Error('Gagal mengubah status unit iklan.');
-      await ensurePublicAdUnitDoc({ ...unit, status: nextStatus }, true);
       await fetchUnits({ silent: true });
       onNotify('info', `Unit "${unit.name}" sekarang ${nextStatus.toUpperCase()}.`);
     } catch (err: any) {
@@ -401,9 +296,7 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
         }),
       });
       if (!resp.ok) throw new Error('Gagal memperbarui unit iklan.');
-      const updatedUnit = editModalUnit;
       setEditModalUnit(null);
-      await ensurePublicAdUnitDoc(updatedUnit, true);
       await fetchUnits({ silent: true });
       onNotify('success', 'Konfigurasi unit iklan berhasil diperbarui.');
     } catch (err: any) {
@@ -523,7 +416,6 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
 
   const openCodeModal = (unit: PublisherAdUnit) => {
     setCodeModalUnit(unit);
-    void ensurePublicAdUnitDoc(unit, true);
   };
 
   const copySnippet = async (text: string, key: string) => {

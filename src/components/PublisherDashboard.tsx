@@ -66,12 +66,10 @@ import {
   Tooltip,
 } from 'recharts';
 import { QRCodeSVG } from 'qrcode.react';
-import { collection, doc, onSnapshot, query, updateDoc, where } from 'firebase/firestore';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { useCurrency } from '../context/CurrencyContext';
 import { HelpCenterPortal } from './HelpCenterPortal';
-import { db } from '../lib/firebase';
 import { useRealtimeSocket } from '../lib/useRealtimeSocket';
 import {
   cancelAccountDeletion,
@@ -100,6 +98,7 @@ import {
   toggleAdSenseStatus,
   updateDirectLinkDoc,
   updateShortLinkDoc,
+  updateUserProfileDoc,
   updateWebsiteDoc,
   upsertClientNotification,
   writeAuditLog,
@@ -509,57 +508,6 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
     void loadAll();
   }, [loadAll]);
 
-  // Real-time Firestore listener for Publisher Support Tickets so Admin replies appear instantly
-  useEffect(() => {
-    if (!firebaseUser?.uid) return;
-    const q = query(collection(db, 'support_tickets'), where('userId', '==', firebaseUser.uid));
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        const fsTickets = snap.docs.map((d) => d.data() as SupportTicket);
-        setTickets((prev) => {
-          const map = new Map<string, SupportTicket>();
-          for (const pt of prev) {
-            if (pt?.id) map.set(pt.id, pt);
-          }
-          for (const ft of fsTickets) {
-            if (!ft?.id) continue;
-            const old = map.get(ft.id);
-            if (!old) {
-              map.set(ft.id, ft);
-            } else {
-              const fsNewer = String(ft.updatedAt || '') >= String(old.updatedAt || '');
-              map.set(ft.id, {
-                ...(fsNewer ? old : ft),
-                ...(fsNewer ? ft : old),
-                adminReply: ft.adminReply || old.adminReply,
-                lastChatMessage:
-                  String(ft.lastChatAt || '') >= String(old.lastChatAt || '')
-                    ? ft.lastChatMessage || old.lastChatMessage
-                    : old.lastChatMessage || ft.lastChatMessage,
-                lastChatRole:
-                  String(ft.lastChatAt || '') >= String(old.lastChatAt || '')
-                    ? ft.lastChatRole || old.lastChatRole
-                    : old.lastChatRole || ft.lastChatRole,
-                lastChatAt:
-                  String(ft.lastChatAt || '') >= String(old.lastChatAt || '')
-                    ? ft.lastChatAt || old.lastChatAt
-                    : old.lastChatAt || ft.lastChatAt,
-              });
-            }
-          }
-          return Array.from(map.values()).sort((a, b) =>
-            String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
-          );
-        });
-      },
-      (err) => {
-        console.warn('Publisher support_tickets listener error:', err?.code || err?.message || err);
-      }
-    );
-    return () => unsub();
-  }, [firebaseUser?.uid]);
-
   useRealtimeSocket('user', (evt) => {
     if (evt.type === 'support:ticket_updated' && evt.data?.id) {
       setTickets((prev) => {
@@ -647,58 +595,6 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
     }
   });
 
-  // Real-time Firestore listener for Publisher Notifications (personal + global 'all')
-  useEffect(() => {
-    if (!firebaseUser?.uid) return;
-    const mergeIncomingFsNotifs = (fsItems: NotificationItem[]) => {
-      setNotifications((prev) => {
-        const map = new Map<string, NotificationItem>();
-        for (const p of prev) {
-          if (p?.id) map.set(p.id, p);
-        }
-        for (const f of fsItems) {
-          if (!f?.id) continue;
-          if (f.roleContext && f.roleContext !== 'publisher' && f.roleContext !== 'both') {
-            continue;
-          }
-          const existing = map.get(f.id);
-          const isShared = f.userId === 'all' || !f.roleContext || f.roleContext === 'both';
-          const isRead = isShared
-            ? Boolean(existing?.isRead || readNotifMapRef.current[f.id] || optimisticReadIdsRef.current[f.id])
-            : Boolean(f.isRead || existing?.isRead || readNotifMapRef.current[f.id] || optimisticReadIdsRef.current[f.id]);
-          if (isRead) readNotifMapRef.current[f.id] = true;
-          const readAt = isRead
-            ? existing?.readAt || f.readAt || optimisticReadIdsRef.current[f.id]
-            : undefined;
-          map.set(f.id, {
-            ...(existing || {}),
-            ...f,
-            isRead,
-            ...(readAt ? { readAt } : {}),
-          });
-        }
-        return Array.from(map.values()).sort((a, b) =>
-          String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
-        );
-      });
-    };
-
-    const unsubPersonal = onSnapshot(
-      query(collection(db, 'notifications'), where('userId', '==', firebaseUser.uid)),
-      (snap) => mergeIncomingFsNotifs(snap.docs.map((d) => d.data() as NotificationItem)),
-      () => {}
-    );
-    const unsubGlobal = onSnapshot(
-      query(collection(db, 'notifications'), where('userId', '==', 'all')),
-      (snap) => mergeIncomingFsNotifs(snap.docs.map((d) => d.data() as NotificationItem)),
-      () => {}
-    );
-    return () => {
-      unsubPersonal();
-      unsubGlobal();
-    };
-  }, [firebaseUser?.uid]);
-
   // Deterministic Publisher Earnings & Traffic Milestone Notifications
   useEffect(() => {
     if (!firebaseUser?.uid || !profile || loadingData || !notificationsLoadedRef.current) return;
@@ -780,9 +676,8 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
       return;
     }
     try {
-      await updateDoc(doc(db, 'users', profile.uid), {
+      await updateUserProfileDoc({
         activeWorkspace: 'advertiser',
-        updatedAt: new Date().toISOString(),
       }).catch(() => {});
     } catch {
       // non-fatal
@@ -805,10 +700,8 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
       if (!resp.ok) {
         throw new Error(data?.error || 'Gagal mengaktifkan akses akun Advertiser.');
       }
-      await updateDoc(doc(db, 'users', profile.uid), {
-        role: data.role || 'both',
+      await updateUserProfileDoc({
         activeWorkspace: 'advertiser',
-        updatedAt: new Date().toISOString(),
       }).catch(() => {});
       await refreshAccount({ keepInDashboard: false });
       setAdvertiserActivationModalOpen(false);
@@ -3694,10 +3587,6 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                     // Non-fatal
                   }
                 }
-                await updateDoc(doc(db, 'users', profile.uid), {
-                  sessionEpoch: (profile.sessionEpoch || 1) + 1,
-                  updatedAt: new Date().toISOString(),
-                });
                 await logout();
                 onNavigate('login');
               }}

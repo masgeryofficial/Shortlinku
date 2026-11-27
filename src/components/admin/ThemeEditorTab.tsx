@@ -22,8 +22,6 @@ import {
   Sun,
   Trash2,
 } from 'lucide-react';
-import { doc, setDoc } from 'firebase/firestore';
-import { db } from '../../lib/firebase';
 import { writeAuditLog } from '../../lib/dbService';
 import { DEFAULT_PLATFORM_SETTINGS } from '../../lib/defaults';
 import {
@@ -417,22 +415,24 @@ export function ThemeEditorTab({
         updatedAt: new Date().toISOString(),
       };
 
-      if (isFirebaseAdmin) {
-        await setDoc(doc(db, 'admin_settings', 'public'), nextSettings);
-        await writeAuditLog(
-          adminUid,
-          'admin',
-          'THEME_SETTINGS_UPDATED',
-          'admin_settings',
-          'public',
-          `theme=${activeThemeId} hasFront=${Boolean(themeFrontHtml)} hasFooter=${Boolean(themeFooterHtml)} hasFavicon=${Boolean(faviconUrl)}`
-        );
-      }
       const ok = await onSaveSettingsServer(nextSettings);
-      if (!isFirebaseAdmin && !ok) {
-        onNotify('error', 'Hubungkan Google Super Admin atau gunakan sesi Admin valid untuk menyimpan perubahan.');
+      if (!ok) {
+        onNotify(
+          'error',
+          isFirebaseAdmin
+            ? 'Gagal menyimpan pengaturan tema ke database server.'
+            : 'Hubungkan Google Super Admin atau gunakan sesi Admin valid untuk menyimpan perubahan.'
+        );
         return;
       }
+      await writeAuditLog(
+        adminUid,
+        'admin',
+        'THEME_SETTINGS_UPDATED',
+        'admin_settings',
+        'public',
+        `theme=${activeThemeId} hasFront=${Boolean(themeFrontHtml)} hasFooter=${Boolean(themeFooterHtml)} hasFavicon=${Boolean(faviconUrl)}`
+      ).catch(() => {});
       await onRefresh();
       onNotify('success', 'HTML Front/Footer & Ikon Favicon website berhasil disimpan.');
     } catch (err: any) {

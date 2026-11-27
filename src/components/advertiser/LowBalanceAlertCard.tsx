@@ -11,8 +11,8 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react';
-import { doc, updateDoc } from 'firebase/firestore';
-import { auth, db } from '../../lib/firebase';
+import { auth } from '../../lib/firebase';
+import { updateUserProfileDoc } from '../../lib/dbService';
 import { formatUsdClean } from '../../lib/defaults';
 import {
   AdvertiserLowBalanceAlertConfig,
@@ -143,10 +143,9 @@ export function LowBalanceAlertCard({
 
       const targetUid = userUid || auth.currentUser?.uid;
       if (targetUid) {
-        await updateDoc(doc(db, 'users', targetUid), {
+        await updateUserProfileDoc({
           lowBalanceThreshold: Number(numericThreshold.toFixed(2)),
           lowBalanceAlertEnabled: Boolean(enabled),
-          updatedAt: new Date().toISOString(),
         }).catch(() => {});
         await onProfileSaved?.();
       }

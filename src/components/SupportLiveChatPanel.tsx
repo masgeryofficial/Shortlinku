@@ -1,8 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { MessageSquare, RefreshCw, Send, Star } from 'lucide-react';
 import { onAuthStateChanged } from 'firebase/auth';
-import { collection, doc, onSnapshot, query, setDoc, updateDoc, where } from 'firebase/firestore';
-import { auth, db } from '../lib/firebase';
+import { auth } from '../lib/firebase';
 import { generateId } from '../lib/defaults';
 import { LiveChatMessage, SupportTicket } from '../types';
 import { useRealtimeSocket } from '../lib/useRealtimeSocket';
@@ -20,9 +19,7 @@ interface SupportLiveChatPanelProps {
 
 function readStoredAdminToken(): string {
   try {
-    const raw =
-      sessionStorage.getItem('shortlinku_admin_session') ||
-      localStorage.getItem('shortlinku_admin_session');
+    const raw = sessionStorage.getItem('shortlinku_admin_session');
     if (!raw) return '';
     const parsed = JSON.parse(raw);
     return typeof parsed?.token === 'string' ? parsed.token : '';
@@ -121,42 +118,6 @@ export function SupportLiveChatPanel({
     void loadMessages();
   }, [loadMessages]);
 
-  // Real-time Firestore onSnapshot listener on support_tickets/{ticketId}/messages
-  useEffect(() => {
-    if (!ticket.id || !authReadyUid) return;
-    if (isAdmin && !isFirebaseAdmin) return;
-
-    const msgCol = collection(db, 'support_tickets', ticket.id, 'messages');
-    const q = isAdmin ? msgCol : query(msgCol, where('isInternalNote', '==', false));
-
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        const fsMessages = snap.docs.map((d) => d.data() as LiveChatMessage);
-        if (fsMessages.length === 0) return;
-        hasLoadedRef.current = true;
-        setInitialLoading(false);
-        setMessages((prev) => {
-          const map = new Map<string, LiveChatMessage>();
-          for (const m of prev) {
-            if (m?.id) map.set(m.id, m);
-          }
-          for (const m of fsMessages) {
-            if (m?.id) map.set(m.id, m);
-          }
-          return Array.from(map.values()).sort((a, b) =>
-            String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
-          );
-        });
-      },
-      (err) => {
-        console.warn('Firestore live chat listener fallback:', err?.code || err?.message || err);
-      }
-    );
-
-    return () => unsub();
-  }, [ticket.id, authReadyUid, isAdmin, isFirebaseAdmin]);
-
   // Background polling every 8s while visible to guarantee delivery even if a WebSocket event is missed
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -201,9 +162,6 @@ export function SupportLiveChatPanel({
     }
     const msgId = generateId('cht');
     const createdAt = new Date().toISOString();
-    const canMirrorFirestore = Boolean(
-      auth.currentUser?.emailVerified && (!isAdmin || isFirebaseAdmin)
-    );
     const effectiveInternalNote = isAdmin ? isInternalNote : false;
 
     setSending(true);
@@ -220,7 +178,6 @@ export function SupportLiveChatPanel({
           message: cleanText,
           targetUserId,
           isInternalNote: effectiveInternalNote,
-          skipFirestoreMirror: canMirrorFirestore,
         }),
       });
       const data = await resp.json();
@@ -238,42 +195,6 @@ export function SupportLiveChatPanel({
         onTicketUpdated?.(data.ticket);
       }
 
-      if (canMirrorFirestore && auth.currentUser) {
-        const senderDisplay = String(
-          data?.message?.senderName ||
-            auth.currentUser.displayName ||
-            auth.currentUser.email?.split('@')[0] ||
-            (isAdmin ? 'Admin Support' : 'Pengguna')
-        ).slice(0, 120);
-        const fsMsg: LiveChatMessage = {
-          id: data?.message?.id || msgId,
-          ticketId: ticket.id,
-          roomId: String(data?.message?.roomId || `ticket:${ticket.id}`).slice(0, 160),
-          senderId: auth.currentUser.uid,
-          senderName: senderDisplay || (isAdmin ? 'Admin Support' : 'Pengguna'),
-          senderRole: isAdmin ? 'admin' : 'user',
-          message: cleanText.slice(0, 2000),
-          isInternalNote: effectiveInternalNote,
-          createdAt: data?.message?.createdAt || createdAt,
-        };
-        void setDoc(doc(db, 'support_tickets', ticket.id, 'messages', fsMsg.id), fsMsg).catch(
-          () => {}
-        );
-        if (!effectiveInternalNote) {
-          const ticketPatch: Record<string, any> = {
-            lastChatMessage: cleanText.slice(0, 200),
-            lastChatRole: isAdmin ? 'admin' : 'user',
-            lastChatAt: fsMsg.createdAt,
-            hasUnreadUserReply: !isAdmin,
-            updatedAt: fsMsg.createdAt,
-          };
-          if (isAdmin && ticket.status === 'open') {
-            ticketPatch.status = 'answered';
-          }
-          void updateDoc(doc(db, 'support_tickets', ticket.id), ticketPatch).catch(() => {});
-        }
-      }
-
       setText('');
       if (isAdmin && isInternalNote) setIsInternalNote(false);
     } catch (err: any) {
@@ -286,14 +207,26 @@ export function SupportLiveChatPanel({
   const handleRateTicket = async (rating: number) => {
     setRatingBusy(true);
     try {
-      await updateDoc(doc(db, 'support_tickets', ticket.id), {
-        csatRating: rating,
-        updatedAt: new Date().toISOString(),
+      const headers = await buildAuthHeaders();
+      const resp = await fetch(`/api/support/tickets/${encodeURIComponent(ticket.id)}/rate`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...headers,
+        },
+        body: JSON.stringify({ csatRating: rating }),
       });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        throw new Error(data?.error || 'Gagal menyimpan penilaian.');
+      }
+      if (data?.ticket) {
+        onTicketUpdated?.(data.ticket);
+      }
       onNotify('success', `Terima kasih atas penilaian ${rating}/5 bintang!`);
       await onRefresh?.();
-    } catch {
-      onNotify('error', 'Gagal menyimpan penilaian.');
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal menyimpan penilaian.');
     } finally {
       setRatingBusy(false);
     }

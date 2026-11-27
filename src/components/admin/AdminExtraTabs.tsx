@@ -34,9 +34,8 @@ import {
   Star,
   MessageSquareQuote,
 } from 'lucide-react';
-import { deleteDoc, doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
-import { auth, db } from '../../lib/firebase';
-import { writeAuditLog } from '../../lib/dbService';
+import { auth } from '../../lib/firebase';
+import { getAdminAuthHeaders, writeAuditLog } from '../../lib/dbService';
 import {
   DEFAULT_BANK_TRANSFER_ACCOUNTS,
   DEFAULT_OG_IMAGE_URL,
@@ -113,10 +112,10 @@ export function AdminExtraTabs({
   onNotify,
 }: AdminExtraProps) {
   const requireFirebaseAdmin = () => {
-    if (!isFirebaseAdmin) {
+    if (!isFirebaseAdmin && !adminToken && !onRunServerAction) {
       onNotify(
         'error',
-        'Klik tombol "Hubungkan Google Super Admin" di atas untuk menyimpan perubahan ke database Firestore.'
+        'Sesi Admin tidak ditemukan. Masuk ulang ke Admin Panel atau hubungkan Google Super Admin.'
       );
       return false;
     }
@@ -645,8 +644,16 @@ export function AdminExtraTabs({
                   desktopMultiplier: 1.1,
                   updatedAt: new Date().toISOString(),
                 };
-                await setDoc(doc(db, 'country_cpm_rates', code), rateObj);
-                await writeAuditLog(adminUid, 'admin', 'CPM_RATE_UPSERT', 'country_cpm_rate', code, `$${rateObj.cpmRate}`);
+                const headers = await getAdminAuthHeaders();
+                if (adminToken && !headers['x-admin-token']) headers['x-admin-token'] = adminToken;
+                const resp = await fetch('/api/admin/cpm-rates', {
+                  method: 'PUT',
+                  headers,
+                  body: JSON.stringify({ rates: [rateObj] }),
+                });
+                const json = await resp.json().catch(() => null);
+                if (!resp.ok) throw new Error(json?.error || 'Gagal menyimpan tarif CPM.');
+                await writeAuditLog(adminUid, 'admin', 'CPM_RATE_UPSERT', 'country_cpm_rate', code, `$${rateObj.cpmRate}`).catch(() => {});
                 setNewCode('');
                 setNewName('');
                 await onRefresh();
@@ -717,11 +724,20 @@ export function AdminExtraTabs({
                 e.preventDefault();
                 if (!requireFirebaseAdmin()) return;
                 try {
-                  await setDoc(doc(db, 'country_cpm_rates', editingRate.countryCode), {
+                  const rateObj: CountryCpmRate = {
                     ...editingRate,
                     updatedAt: new Date().toISOString(),
+                  };
+                  const headers = await getAdminAuthHeaders();
+                  if (adminToken && !headers['x-admin-token']) headers['x-admin-token'] = adminToken;
+                  const resp = await fetch('/api/admin/cpm-rates', {
+                    method: 'PUT',
+                    headers,
+                    body: JSON.stringify({ rates: [rateObj] }),
                   });
-                  await writeAuditLog(adminUid, 'admin', 'CPM_RATE_UPDATED', 'country_cpm_rate', editingRate.countryCode, `$${editingRate.cpmRate}`);
+                  const json = await resp.json().catch(() => null);
+                  if (!resp.ok) throw new Error(json?.error || 'Gagal memperbarui tarif CPM.');
+                  await writeAuditLog(adminUid, 'admin', 'CPM_RATE_UPDATED', 'country_cpm_rate', editingRate.countryCode, `$${editingRate.cpmRate}`).catch(() => {});
                   setEditingRate(null);
                   await onRefresh();
                   onNotify('success', 'Tarif CPM diperbarui.');
@@ -769,76 +785,27 @@ export function AdminExtraTabs({
       rUrl = '',
       note = ''
     ) => {
-      if (!isFirebaseAdmin && !adminToken && !onRunServerAction) {
-        requireFirebaseAdmin();
-        return;
-      }
+      if (!requireFirebaseAdmin()) return;
       try {
         const now = new Date().toISOString();
-        const targetUser = users.find((u) => u.uid === wd.userId);
-        const fsStatus: 'approved' | 'paid' | 'rejected' =
-          nextStatus === 'refunded' ? 'rejected' : nextStatus;
         const cleanNote = note.trim();
-        const fsNote =
-          nextStatus === 'refunded'
-            ? `[DIKEMBALIKAN] ${cleanNote || 'Dana dikembalikan ke saldo tersedia Publisher oleh Admin.'}`
-            : cleanNote;
-
-        if (isFirebaseAdmin) {
-          await updateDoc(doc(db, 'withdrawals', wd.id), {
-            status: fsStatus,
-            ...(rUrl ? { receiptUrl: rUrl } : {}),
-            ...(fsNote ? { adminNote: fsNote } : {}),
-            updatedAt: now,
-          });
-
-          if (targetUser) {
-            if (nextStatus === 'paid') {
-              await updateDoc(doc(db, 'users', targetUser.uid), {
-                pendingBalance: Math.max(0, Number(((targetUser.pendingBalance || 0) - wd.amount).toFixed(6))),
-                totalPaid: Number(((targetUser.totalPaid || 0) + wd.amount).toFixed(6)),
-                updatedAt: now,
-              });
-            } else if (nextStatus === 'refunded') {
-              await updateDoc(doc(db, 'users', targetUser.uid), {
-                pendingBalance: Math.max(0, Number(((targetUser.pendingBalance || 0) - wd.amount).toFixed(6))),
-                availableBalance: Number(((targetUser.availableBalance || 0) + wd.amount).toFixed(6)),
-                updatedAt: now,
-              });
-            } else if (nextStatus === 'rejected') {
-              await updateDoc(doc(db, 'users', targetUser.uid), {
-                pendingBalance: Math.max(0, Number(((targetUser.pendingBalance || 0) - wd.amount).toFixed(6))),
-                updatedAt: now,
-              });
-            }
-          }
-
-          await writeAuditLog(
-            adminUid,
-            'admin',
-            `WITHDRAWAL_${nextStatus.toUpperCase()}`,
-            'withdrawal',
-            wd.id,
-            `${wd.method} ${formatUsdClean(wd.amount)} ${cleanNote}`
-          );
-        }
-
-        if (onRunServerAction) {
-          await onRunServerAction('withdrawal_status', {
-            id: wd.id,
-            withdrawal: {
-              ...wd,
-              status: nextStatus,
-              ...(rUrl ? { receiptUrl: rUrl } : {}),
-              ...(cleanNote ? { adminNote: cleanNote } : {}),
-              balanceReturned: nextStatus === 'refunded',
-              updatedAt: now,
-            },
+        const ok = await onRunServerAction?.('withdrawal_status', {
+          id: wd.id,
+          withdrawal: {
+            ...wd,
             status: nextStatus,
-            receiptUrl: rUrl,
-            adminNote: cleanNote,
+            ...(rUrl ? { receiptUrl: rUrl } : {}),
+            ...(cleanNote ? { adminNote: cleanNote } : {}),
             balanceReturned: nextStatus === 'refunded',
-          }).catch(() => false);
+            updatedAt: now,
+          },
+          status: nextStatus,
+          receiptUrl: rUrl,
+          adminNote: cleanNote,
+          balanceReturned: nextStatus === 'refunded',
+        });
+        if (ok === false) {
+          throw new Error('Gagal memperbarui status penarikan di server.');
         }
 
         await onRefresh();
@@ -864,49 +831,23 @@ export function AdminExtraTabs({
           nextStatus === 'paid'
             ? 'Pembayaran terverifikasi & saldo iklan dikreditkan.'
             : 'Pembayaran top-up ditolak oleh Admin.';
-        await updateDoc(doc(db, 'advertiser_topups', tp.id), {
+        const ownerUser = users.find((u) => u.uid === tp.userId);
+        const ok = await onRunServerAction?.('topup_status', {
+          id: tp.id,
           status: nextStatus,
           adminNote: adminNoteVal,
-          updatedAt: now,
-        });
-
-        if (nextStatus === 'paid') {
-          const uRef = doc(db, 'users', tp.userId);
-          const uSnap = await getDoc(uRef);
-          const currentAdvBal = uSnap.exists()
-            ? Number((uSnap.data() as UserProfile).advertiserBalance || 0)
-            : Number(users.find((u) => u.uid === tp.userId)?.advertiserBalance || 0);
-          await updateDoc(uRef, {
-            advertiserBalance: Number((currentAdvBal + tp.amountUsd).toFixed(4)),
-            updatedAt: now,
-          });
-        }
-
-        await writeAuditLog(
-          adminUid,
-          'admin',
-          nextStatus === 'paid' ? 'ADVERTISER_TOPUP_APPROVED' : 'ADVERTISER_TOPUP_REJECTED',
-          'advertiser_topup',
-          tp.id,
-          `${tp.method} ${formatIdr(tp.amountIdr)} (${formatUsdClean(tp.amountUsd)})`
-        );
-
-        if (onRunServerAction) {
-          const ownerUser = users.find((u) => u.uid === tp.userId);
-          await onRunServerAction('topup_status', {
-            id: tp.id,
+          topup: {
+            ...tp,
             status: nextStatus,
             adminNote: adminNoteVal,
-            topup: {
-              ...tp,
-              status: nextStatus,
-              adminNote: adminNoteVal,
-              email: (tp as any).email || ownerUser?.email || '',
-              fullName: (tp as any).fullName || ownerUser?.fullName || '',
-              username: (tp as any).username || ownerUser?.username || '',
-              updatedAt: now,
-            },
-          }).catch(() => false);
+            email: (tp as any).email || ownerUser?.email || '',
+            fullName: (tp as any).fullName || ownerUser?.fullName || '',
+            username: (tp as any).username || ownerUser?.username || '',
+            updatedAt: now,
+          },
+        });
+        if (ok === false) {
+          throw new Error('Gagal memperbarui top-up advertiser di server.');
         }
 
         await onRefresh();
@@ -1234,17 +1175,11 @@ export function AdminExtraTabs({
                       onClick={async () => {
                         if (!requireFirebaseAdmin()) return;
                         try {
-                          await updateDoc(doc(db, 'websites', w.id), {
-                            verificationStatus: 'verified',
-                            rejectionReason: '',
-                            updatedAt: new Date().toISOString(),
-                          });
                           await onRunServerAction?.('website_status', {
                             id: w.id,
                             verificationStatus: 'verified',
                             rejectionReason: '',
-                          }).catch(() => false);
-                          await writeAuditLog(adminUid, 'admin', 'WEBSITE_VERIFIED', 'website', w.id, w.domain);
+                          });
                           await onRefresh();
                           onNotify('success', `Domain ${w.domain} disetujui (Approved).`);
                         } catch (err: any) {
@@ -1264,17 +1199,11 @@ export function AdminExtraTabs({
                           (siteRejectReasons[w.id] ?? w.rejectionReason ?? '').trim() ||
                           'Konten atau verifikasi kepemilikan domain belum memenuhi ketentuan jaringan.';
                         try {
-                          await updateDoc(doc(db, 'websites', w.id), {
-                            verificationStatus: 'rejected',
-                            rejectionReason: reason,
-                            updatedAt: new Date().toISOString(),
-                          });
                           await onRunServerAction?.('website_status', {
                             id: w.id,
                             verificationStatus: 'rejected',
                             rejectionReason: reason,
-                          }).catch(() => false);
-                          await writeAuditLog(adminUid, 'admin', 'WEBSITE_REJECTED', 'website', w.id, `${w.domain}: ${reason}`);
+                          });
                           await onRefresh();
                           onNotify('info', `Domain ${w.domain} ditolak.`);
                         } catch (err: any) {
@@ -1294,17 +1223,11 @@ export function AdminExtraTabs({
                           (siteRejectReasons[w.id] ?? w.rejectionReason ?? '').trim() ||
                           'Domain ditangguhkan sementara oleh Admin karena pelanggaran kebijakan.';
                         try {
-                          await updateDoc(doc(db, 'websites', w.id), {
-                            verificationStatus: 'suspended',
-                            rejectionReason: reason,
-                            updatedAt: new Date().toISOString(),
-                          });
                           await onRunServerAction?.('website_status', {
                             id: w.id,
                             verificationStatus: 'suspended',
                             rejectionReason: reason,
-                          }).catch(() => false);
-                          await writeAuditLog(adminUid, 'admin', 'WEBSITE_SUSPENDED', 'website', w.id, `${w.domain}: ${reason}`);
+                          });
                           await onRefresh();
                           onNotify('info', `Domain ${w.domain} ditangguhkan (Suspended).`);
                         } catch (err: any) {
@@ -1321,7 +1244,7 @@ export function AdminExtraTabs({
                       onClick={async () => {
                         if (!requireFirebaseAdmin()) return;
                         try {
-                          await deleteDoc(doc(db, 'websites', w.id));
+                          await onRunServerAction?.('delete_website', { id: w.id });
                           await onRefresh();
                         } catch (err: any) {
                           onNotify('error', err?.message || 'Gagal menghapus domain.');
@@ -1390,9 +1313,7 @@ export function AdminExtraTabs({
           const getEffectiveAdminToken = () => {
             if (adminToken) return adminToken;
             try {
-              const raw =
-                sessionStorage.getItem('shortlinku_admin_session') ||
-                localStorage.getItem('shortlinku_admin_session');
+              const raw = sessionStorage.getItem('shortlinku_admin_session');
               return raw ? String(JSON.parse(raw)?.token || '') : '';
             } catch {
               return '';
@@ -1428,21 +1349,10 @@ export function AdminExtraTabs({
                     ticketSnapshot: t,
                   }),
                 });
-                if (!resp.ok) {
+              if (!resp.ok) {
                   const errData = await resp.json().catch(() => null);
                   throw new Error(errData?.error || 'Gagal menyimpan balasan tiket ke server.');
                 }
-              }
-
-              if (isFirebaseAdmin) {
-                await updateDoc(doc(db, 'support_tickets', t.id), {
-                  ...(nextStatus === 'answered' ? { adminReply: nextReply } : {}),
-                  priority: draftPriority,
-                  assignedTo: draftAssignee.trim(),
-                  internalNotes: draftInternal.trim(),
-                  status: nextStatus,
-                  updatedAt: new Date().toISOString(),
-                });
               }
 
               await onRefresh();
@@ -1670,19 +1580,6 @@ export function AdminExtraTabs({
               const cleanTitle = notifTitle.trim();
               const cleanMessage = notifMessage.trim();
 
-              if (isFirebaseAdmin) {
-                await setDoc(doc(db, 'notifications', id), {
-                  id,
-                  userId: targetUid,
-                  type: notifType,
-                  title: cleanTitle,
-                  message: cleanMessage,
-                  isRead: false,
-                  createdAt,
-                });
-                await writeAuditLog(adminUid, 'admin', 'NOTIFICATION_SENT', 'notification', id, `${notifType} -> ${targetUid}`);
-              }
-
               const serverOk = await onRunServerAction?.('send_notification', {
                 id,
                 userId: targetUid,
@@ -1692,7 +1589,7 @@ export function AdminExtraTabs({
                 createdAt,
               });
 
-              if (!isFirebaseAdmin && !serverOk) {
+              if (!serverOk) {
                 requireFirebaseAdmin();
                 return;
               }
@@ -1743,17 +1640,12 @@ export function AdminExtraTabs({
   // --- L & M: WEBSITE SETTINGS & SYSTEM SETTINGS ---
   const persistSettings = async (next: PlatformSettings, auditAction = 'PLATFORM_SETTINGS_UPDATED', details = 'Updated global settings') => {
     const updated: PlatformSettings = { ...next, id: 'public', updatedAt: new Date().toISOString() };
-    if (isFirebaseAdmin) {
-      await setDoc(doc(db, 'admin_settings', 'public'), updated);
-      await writeAuditLog(adminUid, 'admin', auditAction, 'admin_settings', 'public', details);
-      if (onSaveSettingsServer) {
-        await onSaveSettingsServer(updated).catch(() => false);
-      }
-      return true;
-    }
     if (onSaveSettingsServer) {
       const ok = await onSaveSettingsServer(updated);
-      if (ok) return true;
+      if (ok) {
+        await writeAuditLog(adminUid, 'admin', auditAction, 'admin_settings', 'public', details).catch(() => {});
+        return true;
+      }
     }
     requireFirebaseAdmin();
     return false;
@@ -4968,9 +4860,9 @@ export function AdminExtraTabs({
                     `active=${active} duration=${mins}m`
                   );
                   if (!saved) return;
-                  if (isFirebaseAdmin && active) {
+                  if (active) {
                     const nId = generateId('ntf');
-                    await setDoc(doc(db, 'notifications', nId), {
+                    await onRunServerAction?.('send_notification', {
                       id: nId,
                       userId: 'all',
                       type: 'maintenance',
@@ -4978,9 +4870,8 @@ export function AdminExtraTabs({
                       message:
                         next.maintenanceMessage ||
                         `Situs dalam perbaikan selama ${mins} menit. Publisher & Advertiser dikeluarkan sementara.`,
-                      isRead: false,
                       createdAt: new Date(nowMs).toISOString(),
-                    }).catch(() => {});
+                    }).catch(() => false);
                   }
                   await onRefresh();
                   onNotify(

@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "audit:users": "tsx scripts/audit-user-registration-sync.ts"
+    "audit:users": "tsx scripts/audit-user-registration-sync.ts",
+    "db:migrate": "tsx scripts/migrate-postgres.ts"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
@@ -19,6 +20,7 @@
     "@types/bcryptjs": "^2.4.6",
     "@types/d3": "^7.4.3",
     "@types/nodemailer": "^8.0.2",
+    "@types/pg": "^8.23.1",
     "@types/topojson-client": "^3.1.5",
     "@types/ua-parser-js": "^0.7.39",
     "@types/ws": "^8.18.2",
@@ -35,6 +37,7 @@
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "nodemailer": "^10.5.0",
+    "pg": "^8.23.1",
     "qrcode.react": "^4.2.0",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",

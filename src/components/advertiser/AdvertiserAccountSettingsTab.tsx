@@ -33,11 +33,11 @@ import {
   updateProfile,
   verifyBeforeUpdateEmail,
 } from 'firebase/auth';
-import { doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
-import { auth, db, googleAuthProvider } from '../../lib/firebase';
+import { auth, googleAuthProvider } from '../../lib/firebase';
 import {
   cancelAccountDeletion,
   requestAccountDeletion,
+  updateUserProfileDoc,
   writeAuditLog,
 } from '../../lib/dbService';
 import { compressImageFileToDataUrl } from '../../lib/imageUtils';
@@ -246,9 +246,8 @@ export function AdvertiserAccountSettingsTab({
       setAvatarUrl(persistentAvatarUrl);
       setAvatarImgError(false);
 
-      await updateDoc(doc(db, 'users', profile.uid), {
+      await updateUserProfileDoc({
         avatarUrl: persistentAvatarUrl,
-        updatedAt: new Date().toISOString(),
       });
       await onRefresh();
       setAvatarPreviewOpen(false);
@@ -265,9 +264,8 @@ export function AdvertiserAccountSettingsTab({
     try {
       setAvatarUrl('');
       setAvatarImgError(false);
-      await updateDoc(doc(db, 'users', profile.uid), {
+      await updateUserProfileDoc({
         avatarUrl: '',
-        updatedAt: new Date().toISOString(),
       });
       await onRefresh();
       setAvatarPreviewOpen(false);
@@ -278,27 +276,7 @@ export function AdvertiserAccountSettingsTab({
   };
 
   const upsertPrivateFields = async (patch: Record<string, any>) => {
-    const now = new Date().toISOString();
-    const privRef = doc(db, 'users', profile.uid, 'private', 'info');
-    const snap = await getDoc(privRef).catch(() => null);
-    if (snap && snap.exists()) {
-      await updateDoc(privRef, { ...patch, updatedAt: now });
-    } else {
-      await setDoc(privRef, {
-        uid: profile.uid,
-        email: displayEmail || `${profile.uid.slice(0, 12)}@users.shortlinku`,
-        phone: phone.trim(),
-        country,
-        language: 'id',
-        timezone: 'Asia/Jakarta',
-        twoFactorEnabled: twoFa,
-        emailNotifications: true,
-        privacyPublicProfile: false,
-        emailVerified: Boolean(auth.currentUser?.emailVerified),
-        ...patch,
-        updatedAt: now,
-      });
-    }
+    await updateUserProfileDoc(patch);
   };
 
   const handleSaveGeneral = async (e: React.FormEvent) => {
@@ -309,13 +287,9 @@ export function AdvertiserAccountSettingsTab({
     }
     setSavingGeneral(true);
     try {
-      const now = new Date().toISOString();
-      await updateDoc(doc(db, 'users', profile.uid), {
+      await updateUserProfileDoc({
         fullName: fullName.trim(),
         avatarUrl: avatarUrl.trim(),
-        updatedAt: now,
-      });
-      await upsertPrivateFields({
         phone: phone.trim(),
         country,
       });
@@ -1129,9 +1103,8 @@ export function AdvertiserAccountSettingsTab({
                 onClick={async () => {
                   setSavingNotifPrefs(true);
                   try {
-                    await updateDoc(doc(db, 'users', profile.uid), {
+                    await updateUserProfileDoc({
                       notificationPrefs: notifPrefs,
-                      updatedAt: new Date().toISOString(),
                     });
                     await onRefresh({ keepInDashboard: true });
                     onNotify('success', 'Preferensi notifikasi berhasil diperbarui.');

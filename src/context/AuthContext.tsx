@@ -10,8 +10,7 @@ import {
   signOut,
   updateProfile,
 } from 'firebase/auth';
-import { doc, onSnapshot } from 'firebase/firestore';
-import { auth, db, googleAuthProvider } from '../lib/firebase';
+import { auth, googleAuthProvider } from '../lib/firebase';
 import {
   cancelAccountDeletion,
   checkAndSyncUserModerationStatus,
@@ -19,15 +18,13 @@ import {
   ensureUserDocuments,
   getPlatformSettings,
   getUserProfileDoc,
-  isFirestoreQuotaDegraded,
-  onFirestoreQuotaDegraded,
-  syncCurrentUserSnapshotToServer,
   syncPublisherClicksAndEarnings,
   UserSyncDiagnostics,
 } from '../lib/dbService';
 import { ADMIN_EMAIL, DEFAULT_PLATFORM_SETTINGS } from '../lib/defaults';
 import { getCurrentDeviceSessionId, getOrCreateDeviceSessionId, rotateDeviceSessionId } from '../lib/deviceSession';
 import { syncBlockedAdsForUser } from '../lib/adFeedback';
+import { useRealtimeSocket } from '../lib/useRealtimeSocket';
 import { BanType, PlatformSettings, UserPrivate, UserProfile } from '../types';
 
 export interface AccountRestrictionInfo {
@@ -147,7 +144,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [detectedGeo, setDetectedGeo] = useState<DetectedGeoInfo | null>(null);
   const [restrictedAccountNotice, setRestrictedAccountNotice] = useState<AccountRestrictionInfo | null>(null);
   const [maintenanceKickNotice, setMaintenanceKickNotice] = useState<string | null>(null);
-  const [firestoreQuotaExceeded, setFirestoreQuotaExceeded] = useState<boolean>(() => isFirestoreQuotaDegraded());
+  const firestoreQuotaExceeded = false;
   const [emailVerificationDelivery, setEmailVerificationDelivery] = useState<EmailVerificationDeliveryInfo | null>(null);
   const [userSyncDiagnostics, setUserSyncDiagnostics] = useState<UserSyncDiagnostics | null>(null);
   const [verificationSyncError, setVerificationSyncError] = useState<string | null>(null);
@@ -242,7 +239,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       ]);
       setPlatformSettings(settings);
 
-      // Diagnostic routine: verify Firestore `users` existence & sync `emailVerified` with Firebase Auth
       const diag = await diagnoseAndRepairUserFirestoreDoc(user, effectiveOpts);
       setUserSyncDiagnostics(diag);
       if (!diag.ok && diag.error && settings.requireEmailSmtpVerification && !user.emailVerified) {
@@ -251,15 +247,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setVerificationSyncError(null);
       }
 
-      let resolvedProfile = p;
-      if (diag.repaired) {
-        const refreshedDoc = await getUserProfileDoc(user.uid).catch(() => null);
-        if (refreshedDoc) {
-          resolvedProfile = refreshedDoc;
-        }
-      }
-
-      let finalProfile = await checkAndSyncUserModerationStatus(user, resolvedProfile);
+      let finalProfile = await checkAndSyncUserModerationStatus(user, p);
 
       const isProtectedSuperAdmin = user.email === ADMIN_EMAIL && user.emailVerified;
       const isPrivilegedAccount =
@@ -444,7 +432,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       setRestrictedAccountNotice(null);
 
-      if (user.emailVerified && !isFirestoreQuotaDegraded()) {
+      if (user.emailVerified) {
         try {
           const syncRes = await syncPublisherClicksAndEarnings(user.uid);
           if (syncRes.addedEarnings > 0) {
@@ -452,11 +440,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             if (fresh) finalProfile = fresh;
           }
         } catch {
-          // Non-fatal if Firestore quota is temporarily exceeded
+          // Non-fatal
         }
       }
 
-      // Verify & register active device/browser session with backend
       const shouldForceNew = Boolean(effectiveOpts?.forceNewSession || forceNewSessionRef.current);
       forceNewSessionRef.current = false;
       try {
@@ -480,7 +467,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           }
         }
       } catch {
-        // Non-fatal if offline or temporary network hiccup
+        // Non-fatal
       }
 
       const syncedProfile: UserProfile = {
@@ -496,7 +483,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       };
       setProfile(syncedProfile);
       setPrivateInfo(syncedPrivate);
-      void syncCurrentUserSnapshotToServer(user, syncedProfile, syncedPrivate);
       void syncBlockedAdsForUser(user.uid).catch(() => {});
 
       const userIsAdmin = Boolean(
@@ -525,31 +511,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  useEffect(() => {
-    const unsubQuota = onFirestoreQuotaDegraded((degraded) => {
-      setFirestoreQuotaExceeded(degraded);
-    });
+  useRealtimeSocket('public', (evt) => {
+    if (evt?.type === 'settings:updated' || evt?.type === 'theme:updated') {
+      void getPlatformSettings({ force: true }).then(setPlatformSettings).catch(() => {});
+    }
+  });
 
+  useEffect(() => {
     getPlatformSettings().then(setPlatformSettings).catch(() => {});
 
-    // Realtime listener for global settings (maintenance mode, theme, favicon)
-    const unsubSettings = onSnapshot(
-      doc(db, 'admin_settings', 'public'),
-      (snap) => {
-        if (snap.exists()) {
-          const fsData = snap.data() as Partial<PlatformSettings>;
-          setPlatformSettings((prev) => {
-            if (prev.updatedAt && fsData.updatedAt && String(prev.updatedAt) > String(fsData.updatedAt)) {
-              return prev;
-            }
-            return { ...DEFAULT_PLATFORM_SETTINGS, ...fsData };
-          });
-        }
-      },
-      () => {
-        // Fallback already populated by initial getPlatformSettings()
-      }
-    );
+    const onWindowFocus = () => {
+      void getPlatformSettings({ force: true }).then(setPlatformSettings).catch(() => {});
+    };
+    window.addEventListener('focus', onWindowFocus);
 
     try {
       const raw = sessionStorage.getItem(ADMIN_SESSION_STORAGE_KEY);
@@ -598,12 +572,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     });
     return () => {
       unsub();
-      unsubSettings();
-      unsubQuota();
+      window.removeEventListener('focus', onWindowFocus);
     };
   }, [loadAccountData]);
 
-  // Auto-logout active Publishers & Advertisers immediately when Maintenance Mode turns ON
   useEffect(() => {
     if (!platformSettings.maintenanceMode) return;
     if (adminPanelSession) return;
@@ -651,6 +623,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setAdminPanelSession(sess);
     try {
       sessionStorage.setItem(ADMIN_SESSION_STORAGE_KEY, JSON.stringify(sess));
+      window.dispatchEvent(new Event('shortlinku:admin-session-changed'));
     } catch {
       // ignore
     }
@@ -661,6 +634,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setAdminPanelSession(null);
     try {
       sessionStorage.removeItem(ADMIN_SESSION_STORAGE_KEY);
+      window.dispatchEvent(new Event('shortlinku:admin-session-changed'));
     } catch {
       // ignore
     }
@@ -727,8 +701,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const cred = await createUserWithEmailAndPassword(auth, data.email, data.password);
       await updateProfile(cred.user, { displayName: data.fullName });
 
-      // Always invoke backend SMTP activation flow so user receives Shortlinku SMTP activation email
-      // and gets recorded in platformStore & Email Logs before account activation.
       try {
         const idToken = await cred.user.getIdToken(true);
         const actResp = await fetch('/api/registration/send-activation', {
@@ -793,7 +765,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         try {
           await sendEmailVerification(cred.user);
         } catch {
-          // Non-fatal if Firebase Auth rate-limits; Shortlinku SMTP activation already triggered above
+          // Non-fatal
         }
       }
 
@@ -825,7 +797,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await auth.currentUser.reload().catch(() => {});
     const idToken = await auth.currentUser.getIdToken(true);
 
-    // 1. Always trigger Shortlinku SMTP activation email via backend so configured SMTP sends & logs it
     const resp = await fetch('/api/registration/send-activation', {
       method: 'POST',
       headers: {
@@ -841,7 +812,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     });
     const data = await resp.json().catch(() => null);
 
-    // 2. Also attempt Firebase native verification email when Firebase user is still unverified
     let firebaseFallbackError = '';
     if (!auth.currentUser.emailVerified) {
       try {
@@ -950,7 +920,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (auth.currentUser) {
       try {
         await auth.currentUser.reload();
-        // Force refresh ID token so request.auth.token.email_verified in Firestore rules updates immediately
         await auth.currentUser.getIdToken(true);
         emailVerified = Boolean(auth.currentUser.emailVerified);
         await loadAccountData(auth.currentUser, opts);

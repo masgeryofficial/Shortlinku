@@ -40,11 +40,11 @@ import {
   updateProfile,
   verifyBeforeUpdateEmail,
 } from 'firebase/auth';
-import { doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
-import { auth, db, googleAuthProvider } from '../../lib/firebase';
+import { auth, googleAuthProvider } from '../../lib/firebase';
 import {
   cancelAccountDeletion,
   requestAccountDeletion,
+  updateUserProfileDoc,
   writeAuditLog,
 } from '../../lib/dbService';
 import { compressImageFileToDataUrl } from '../../lib/imageUtils';
@@ -262,27 +262,7 @@ export function PublisherAccountSettingsTab({
   }, [timezone]);
 
   const upsertPrivateFields = async (patch: Record<string, any>) => {
-    const now = new Date().toISOString();
-    const privRef = doc(db, 'users', profile.uid, 'private', 'info');
-    const snap = await getDoc(privRef).catch(() => null);
-    if (snap && snap.exists()) {
-      await updateDoc(privRef, { ...patch, updatedAt: now });
-    } else {
-      await setDoc(privRef, {
-        uid: profile.uid,
-        email: displayEmail || `${profile.uid.slice(0, 12)}@users.shortlinku`,
-        phone: phone.trim(),
-        country,
-        language,
-        timezone,
-        twoFactorEnabled: twoFa,
-        emailNotifications: emailNotif,
-        privacyPublicProfile: false,
-        emailVerified: Boolean(auth.currentUser?.emailVerified),
-        ...patch,
-        updatedAt: now,
-      });
-    }
+    await updateUserProfileDoc(patch);
   };
 
   const fetchSecurityData = useCallback(async () => {
@@ -405,9 +385,8 @@ export function PublisherAccountSettingsTab({
       setAvatarUrl(persistentAvatarUrl);
       setAvatarImgError(false);
 
-      await updateDoc(doc(db, 'users', profile.uid), {
+      await updateUserProfileDoc({
         avatarUrl: persistentAvatarUrl,
-        updatedAt: new Date().toISOString(),
       });
       await onRefresh();
       setAvatarPreviewOpen(false);
@@ -424,9 +403,8 @@ export function PublisherAccountSettingsTab({
     try {
       setAvatarUrl('');
       setAvatarImgError(false);
-      await updateDoc(doc(db, 'users', profile.uid), {
+      await updateUserProfileDoc({
         avatarUrl: '',
-        updatedAt: new Date().toISOString(),
       });
       await onRefresh();
       setAvatarPreviewOpen(false);
@@ -445,16 +423,10 @@ export function PublisherAccountSettingsTab({
     }
     setSavingProfile(true);
     try {
-      const now = new Date().toISOString();
-      await updateDoc(doc(db, 'users', profile.uid), {
+      await updateUserProfileDoc({
         fullName: fullName.trim(),
         username: username.trim(),
         avatarUrl: avatarUrl.trim(),
-        phone: phone.trim(),
-        country,
-        updatedAt: now,
-      });
-      await upsertPrivateFields({
         phone: phone.trim(),
         country,
       });
@@ -483,18 +455,10 @@ export function PublisherAccountSettingsTab({
     e.preventDefault();
     setSavingPrefs(true);
     try {
-      const now = new Date().toISOString();
-      await updateDoc(doc(db, 'users', profile.uid), {
+      await updateUserProfileDoc({
         language,
         timezone,
         preferredCurrency,
-        preferredDateFormat: dateFormat,
-        preferredTimeFormat: timeFormat,
-        updatedAt: now,
-      });
-      await upsertPrivateFields({
-        language,
-        timezone,
         preferredDateFormat: dateFormat,
         preferredTimeFormat: timeFormat,
       });
@@ -1971,9 +1935,8 @@ export function PublisherAccountSettingsTab({
                 onClick={async () => {
                   setSavingNotifPrefs(true);
                   try {
-                    await updateDoc(doc(db, 'users', profile.uid), {
+                    await updateUserProfileDoc({
                       notificationPrefs: notifPrefs,
-                      updatedAt: new Date().toISOString(),
                     });
                     await onRefresh({ keepInDashboard: true });
                     onNotify('success', 'Preferensi privasi & notifikasi berhasil diperbarui.');

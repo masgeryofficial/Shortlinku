@@ -88,26 +88,7 @@ export function LandingPage({ onNavigate, onNotify }: LandingPageProps) {
     totalUsers: number;
     totalCountries: number;
     totalEarningsUsd: number;
-  } | null>(() => {
-    try {
-      const raw = sessionStorage.getItem('shortlinku_public_stats_v1');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (
-          parsed &&
-          typeof parsed.totalClicks === 'number' &&
-          typeof parsed.totalUsers === 'number' &&
-          typeof parsed.totalCountries === 'number' &&
-          typeof parsed.totalEarningsUsd === 'number'
-        ) {
-          return parsed;
-        }
-      }
-    } catch {
-      // ignore storage errors
-    }
-    return null;
-  });
+  } | null>(null);
   const [serverTestimonials, setServerTestimonials] = useState<PublicTestimonial[] | null>(null);
 
   const [activeNav, setActiveNav] = useState<'home' | 'features' | 'publisher' | 'advertiser' | 'pricing' | 'articles' | 'api' | 'faq' | 'payment-proofs' | 'help'>('home');
@@ -147,11 +128,6 @@ export function LandingPage({ onNavigate, onNotify }: LandingPageProps) {
             totalEarningsUsd: Number(data.stats.totalEarningsUsd || 0),
           };
           setPublicStats(nextStats);
-          try {
-            sessionStorage.setItem('shortlinku_public_stats_v1', JSON.stringify(nextStats));
-          } catch {
-            // ignore storage errors
-          }
         }
         if (Array.isArray(data?.settings?.testimonials)) {
           setServerTestimonials(data.settings.testimonials);

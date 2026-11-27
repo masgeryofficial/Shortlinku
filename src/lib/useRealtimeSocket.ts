@@ -46,9 +46,7 @@ export function useRealtimeSocket(
         if (token) params.set('token', token);
         if (channel === 'admin') {
           try {
-            const rawSession =
-              sessionStorage.getItem('shortlinku_admin_session') ||
-              localStorage.getItem('shortlinku_admin_session');
+            const rawSession = sessionStorage.getItem('shortlinku_admin_session');
             if (rawSession) {
               const parsedSession = JSON.parse(rawSession);
               if (parsedSession?.token) {

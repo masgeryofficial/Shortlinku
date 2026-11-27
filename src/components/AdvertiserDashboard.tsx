@@ -55,16 +55,17 @@ import {
   Pause,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
-import { collection, deleteDoc, doc, getDoc, onSnapshot, query, setDoc, updateDoc, where } from 'firebase/firestore';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { useCurrency } from '../context/CurrencyContext';
-import { auth, db } from '../lib/firebase';
+import { auth } from '../lib/firebase';
 import { useRealtimeSocket } from '../lib/useRealtimeSocket';
 import {
   confirmAdvertiserTopupPaymentDoc,
   createAdCampaignDoc,
   createAdvertiserTopupDoc,
+  createSupportTicketDoc,
+  deleteAdCampaignDoc,
   fetchUserCampaigns,
   fetchUserNotifications,
   fetchUserTickets,
@@ -74,6 +75,7 @@ import {
   reportUserViolation,
   stripUndefined,
   updateAdCampaignDoc,
+  updateUserProfileDoc,
   upsertClientNotification,
   writeAuditLog,
 } from '../lib/dbService';
@@ -153,10 +155,6 @@ import {
   getAdvertiserTabFullPath,
   resolveAdvertiserTabFromSubPath,
 } from '../lib/advertiserRoutes';
-import {
-  buildSuperAdmin20Campaigns,
-  SUPER_ADMIN_EMAIL,
-} from '../lib/superAdminCampaignSeeds';
 
 const ADV_MENU_ITEMS: {
   id: AdvertiserTab;
@@ -273,29 +271,8 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     notified80CampaignIdsRef.current = new Set();
     notifiedHealthCampaignIdsRef.current = new Set();
     lastEvaluatedBalanceRef.current = null;
-    if (!firebaseUser?.uid) {
-      setReadNotifIds({});
-      setLowBalanceNotifRead(false);
-      return;
-    }
-    try {
-      const saved = localStorage.getItem(`shortlinku_adv_dash_alert_${firebaseUser.uid}`);
-      if (saved === 'false') setDashboardAlertEnabled(false);
-      else if (saved === 'true') setDashboardAlertEnabled(true);
-
-      const savedReadNotifs = localStorage.getItem(`shortlinku_adv_read_notifs_${firebaseUser.uid}`);
-      if (savedReadNotifs) {
-        const parsed = JSON.parse(savedReadNotifs);
-        setReadNotifIds(parsed && typeof parsed === 'object' ? parsed : {});
-      } else {
-        setReadNotifIds({});
-      }
-      const savedLbaRead = localStorage.getItem(`shortlinku_adv_lba_read_${firebaseUser.uid}`);
-      setLowBalanceNotifRead(savedLbaRead === 'true');
-    } catch {
-      setReadNotifIds({});
-      setLowBalanceNotifRead(false);
-    }
+    setReadNotifIds({});
+    setLowBalanceNotifRead(false);
   }, [firebaseUser?.uid]);
 
   useEffect(() => {
@@ -436,145 +413,12 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
 
   const isSuperAdminAccount = Boolean(
     profile?.role === 'super_admin' ||
-      firebaseUser?.email?.trim().toLowerCase() === SUPER_ADMIN_EMAIL
-  );
-  const autoSeededSuperAdminUidRef = useRef<string | null>(null);
-  const [seedingSuperAdmin, setSeedingSuperAdmin] = useState(false);
-
-  const seedSuperAdmin20Campaigns = useCallback(
-    async (opts?: { manual?: boolean; currentList?: AdCampaign[] }) => {
-      if (!firebaseUser || !profile || !isSuperAdminAccount) return;
-      const STORAGE_KEY = 'shortlinku_sa_deleted_seeds';
-      let deletedIds: string[] = [];
-      try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (opts?.manual) {
-          localStorage.removeItem(STORAGE_KEY);
-          deletedIds = [];
-        } else if (raw) {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed)) deletedIds = parsed.map(String);
-        }
-      } catch {
-        deletedIds = [];
-      }
-
-      const existingIds = new Set(
-        (opts?.currentList || campaigns).map((c) => c.id)
-      );
-      const templates = buildSuperAdmin20Campaigns(profile.uid);
-      const deletedSet = new Set(deletedIds);
-      const missing = templates.filter(
-        (t) =>
-          (opts?.manual || !deletedSet.has(t.id)) &&
-          !existingIds.has(t.id)
-      );
-
-      if (missing.length === 0 && !opts?.manual) return;
-
-      setSeedingSuperAdmin(true);
-      try {
-        const idToken = await auth.currentUser?.getIdToken().catch(() => '');
-        if (idToken) {
-          await fetch('/api/advertiser/seed-super-admin-campaigns', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
-            body: JSON.stringify({ forceAll: Boolean(opts?.manual) }),
-          }).catch(() => {});
-        }
-
-        let createdCount = 0;
-        const targets = missing;
-        for (const cmp of targets) {
-          try {
-            await setDoc(doc(db, 'ad_campaigns', cmp.id), cmp);
-            createdCount += 1;
-          } catch {
-            // keep going if single write fails
-          }
-        }
-        if (createdCount > 0 || opts?.manual) {
-          await loadCampaigns({ silent: true });
-          if (opts?.manual) {
-            onNotify(
-              'success',
-              createdCount > 0
-                ? `${createdCount} kampanye promo Super Admin baru ditambahkan (total 20 kampanye promo siap tayang).`
-                : 'Semua 20 kampanye promo Super Admin sudah sinkron dan aktif.'
-            );
-          }
-        }
-      } finally {
-        setSeedingSuperAdmin(false);
-      }
-    },
-    [firebaseUser, profile, isSuperAdminAccount, campaigns, loadCampaigns, onNotify]
+      firebaseUser?.email?.trim().toLowerCase() === 'nadiafebriana310@gmail.com'
   );
 
   useEffect(() => {
     void loadCampaigns();
   }, [loadCampaigns]);
-
-  useEffect(() => {
-    if (!firebaseUser || !profile || !isSuperAdminAccount || loading) return;
-    if (autoSeededSuperAdminUidRef.current === profile.uid) return;
-    autoSeededSuperAdminUidRef.current = profile.uid;
-    void seedSuperAdmin20Campaigns({ manual: false, currentList: campaigns });
-  }, [firebaseUser, profile, isSuperAdminAccount, loading, campaigns, seedSuperAdmin20Campaigns]);
-
-  // Real-time Firestore listener for Advertiser Support Tickets
-  useEffect(() => {
-    if (!firebaseUser?.uid) return;
-    const q = query(collection(db, 'support_tickets'), where('userId', '==', firebaseUser.uid));
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        const fsTickets = snap.docs.map((d) => d.data() as SupportTicket);
-        setTickets((prev) => {
-          const map = new Map<string, SupportTicket>();
-          for (const pt of prev) {
-            if (pt?.id) map.set(pt.id, pt);
-          }
-          for (const ft of fsTickets) {
-            if (!ft?.id) continue;
-            const old = map.get(ft.id);
-            if (!old) {
-              map.set(ft.id, ft);
-            } else {
-              const fsNewer = String(ft.updatedAt || '') >= String(old.updatedAt || '');
-              map.set(ft.id, {
-                ...(fsNewer ? old : ft),
-                ...(fsNewer ? ft : old),
-                adminReply: ft.adminReply || old.adminReply,
-                lastChatMessage:
-                  String(ft.lastChatAt || '') >= String(old.lastChatAt || '')
-                    ? ft.lastChatMessage || old.lastChatMessage
-                    : old.lastChatMessage || ft.lastChatMessage,
-                lastChatRole:
-                  String(ft.lastChatAt || '') >= String(old.lastChatAt || '')
-                    ? ft.lastChatRole || old.lastChatRole
-                    : old.lastChatRole || ft.lastChatRole,
-                lastChatAt:
-                  String(ft.lastChatAt || '') >= String(old.lastChatAt || '')
-                    ? ft.lastChatAt || old.lastChatAt
-                    : old.lastChatAt || ft.lastChatAt,
-              });
-            }
-          }
-          return Array.from(map.values()).sort((a, b) =>
-            String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
-          );
-        });
-      },
-      (err) => {
-        console.warn('Advertiser support_tickets listener error:', err?.code || err?.message || err);
-      }
-    );
-    return () => unsub();
-  }, [firebaseUser?.uid]);
 
   useRealtimeSocket('user', (evt) => {
     if (evt.type === 'ad:impression' || evt.type === 'ad:click') {
@@ -717,18 +561,8 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
           setLowBalanceAlertConfig(data.config || null);
           if (data.config?.alertReadWhileBelow === true) {
             setLowBalanceNotifRead(true);
-            try {
-              localStorage.setItem(`shortlinku_adv_lba_read_${firebaseUser.uid}`, 'true');
-            } catch {
-              // ignore storage errors
-            }
           } else if (data.config?.alertReadWhileBelow === false) {
             setLowBalanceNotifRead(false);
-            try {
-              localStorage.removeItem(`shortlinku_adv_lba_read_${firebaseUser.uid}`);
-            } catch {
-              // ignore storage errors
-            }
           }
           setSmtpConfigured(Boolean(data.smtpConfigured));
           if (data.smtpStatus) setSmtpStatus(data.smtpStatus);
@@ -772,11 +606,6 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
               setLowBalanceNotifRead(true);
             } else if (data.triggered) {
               setLowBalanceNotifRead(false);
-              try {
-                localStorage.removeItem(`shortlinku_adv_lba_read_${profile.uid}`);
-              } catch {
-                // ignore
-              }
             }
           }
           setSmtpConfigured(Boolean(data.smtpConfigured));
@@ -871,11 +700,6 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
           continue;
         }
 
-        const existingDoc = await getDoc(doc(db, 'notifications', notifId)).catch(() => null);
-        if (existingDoc?.exists()) {
-          continue;
-        }
-
         void upsertClientNotification({
           id: notifId,
           userId: profile.uid,
@@ -960,69 +784,6 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       }
     }
   }, [firebaseUser, profile?.uid, loading, campaigns, notifications, onNotify]);
-
-  // Real-time Firestore listener for Advertiser Notifications (personal + global 'all')
-  useEffect(() => {
-    if (!firebaseUser?.uid) return;
-    const mergeIncomingFsNotifs = (fsItems: NotificationItem[]) => {
-      setNotifications((prev) => {
-        const map = new Map<string, NotificationItem>();
-        for (const p of prev) {
-          if (p?.id) map.set(p.id, p);
-        }
-        for (const f of fsItems) {
-          if (!f?.id) continue;
-          if (f.roleContext && f.roleContext !== 'advertiser' && f.roleContext !== 'both') {
-            continue;
-          }
-          const existing = map.get(f.id);
-          const isShared = f.userId === 'all' || !f.roleContext || f.roleContext === 'both';
-          const isRead = isShared
-            ? Boolean(
-                existing?.isRead ||
-                  readNotifMapRef.current[f.id] ||
-                  optimisticReadIdsRef.current[f.id] ||
-                  readNotifIds[f.id]
-              )
-            : Boolean(
-                f.isRead ||
-                  existing?.isRead ||
-                  readNotifMapRef.current[f.id] ||
-                  optimisticReadIdsRef.current[f.id] ||
-                  readNotifIds[f.id]
-              );
-          if (isRead) readNotifMapRef.current[f.id] = true;
-          const readAt = isRead
-            ? existing?.readAt || f.readAt || optimisticReadIdsRef.current[f.id]
-            : undefined;
-          map.set(f.id, {
-            ...(existing || {}),
-            ...f,
-            isRead,
-            ...(readAt ? { readAt } : {}),
-          });
-        }
-        return Array.from(map.values()).sort((a, b) =>
-          String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
-        );
-      });
-    };
-
-    const unsubPersonal = onSnapshot(
-      query(collection(db, 'notifications'), where('userId', '==', firebaseUser.uid)),
-      (snap) => mergeIncomingFsNotifs(snap.docs.map((d) => d.data() as NotificationItem)),
-      () => {}
-    );
-    const unsubGlobal = onSnapshot(
-      query(collection(db, 'notifications'), where('userId', '==', 'all')),
-      (snap) => mergeIncomingFsNotifs(snap.docs.map((d) => d.data() as NotificationItem)),
-      () => {}
-    );
-    return () => {
-      unsubPersonal();
-      unsubGlobal();
-    };
-  }, [firebaseUser?.uid, readNotifIds]);
 
   const configuredBankAccounts: BankTransferAccount[] = (
     Array.isArray(platformSettings.advertiserBankAccounts)
@@ -2125,11 +1886,6 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
   useEffect(() => {
     if (!profile?.uid || isLowBalanceWarningActive) return;
     setLowBalanceNotifRead(false);
-    try {
-      localStorage.removeItem(`shortlinku_adv_lba_read_${profile.uid}`);
-    } catch {
-      // ignore storage errors
-    }
   }, [isLowBalanceWarningActive, profile?.uid]);
 
   const advertiserBaseNotifications = notifications
@@ -2208,22 +1964,12 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     setReadNotifIds((prev) => {
       const next = { ...prev };
       for (const id of ids) next[id] = true;
-      try {
-        localStorage.setItem(`shortlinku_adv_read_notifs_${profile.uid}`, JSON.stringify(next));
-      } catch {
-        // ignore storage errors
-      }
       return next;
     });
   };
 
   const handleDashboardAlertToggle = (enabled: boolean) => {
     setDashboardAlertEnabled(enabled);
-    try {
-      localStorage.setItem(`shortlinku_adv_dash_alert_${profile.uid}`, String(enabled));
-    } catch {
-      // ignore storage errors
-    }
   };
 
   const handleMarkLowBalanceNotifRead = async () => {
@@ -2240,11 +1986,6 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
         return { ...item, isRead: true, readAt: item.readAt || nowIso };
       })
     );
-    try {
-      localStorage.setItem(`shortlinku_adv_lba_read_${profile.uid}`, 'true');
-    } catch {
-      // ignore storage errors
-    }
     try {
       const idToken = await auth.currentUser?.getIdToken().catch(() => '');
       if (idToken) {
@@ -2354,9 +2095,8 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
 
   const handleSwitchWorkspaceToPublisher = async () => {
     try {
-      await updateDoc(doc(db, 'users', profile.uid), {
+      await updateUserProfileDoc({
         activeWorkspace: 'publisher',
-        updatedAt: new Date().toISOString(),
       });
     } catch {
       // non-fatal workspace preference update
@@ -3028,17 +2768,6 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                         <Download className="w-3.5 h-3.5" />
                         <span>{downloadingSdkErrors ? 'Mengunduh...' : 'Error Logs (.json)'}</span>
                       </button>
-                      {isSuperAdminAccount && (
-                        <button
-                          type="button"
-                          disabled={seedingSuperAdmin}
-                          onClick={() => void seedSuperAdmin20Campaigns({ manual: true })}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 bg-amber-400/20 hover:bg-amber-400/30 border border-amber-300/40 text-amber-100 text-xs font-semibold rounded-xl cursor-pointer disabled:opacity-60 transition-colors"
-                        >
-                          <Crown className="w-3.5 h-3.5 text-amber-300" />
-                          <span>{seedingSuperAdmin ? 'Menyinkronkan...' : '20 Promo Super Admin'}</span>
-                        </button>
-                      )}
                     </div>
                   </div>
 
@@ -4032,37 +3761,20 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                                 <button
                                   type="button"
                                   onClick={async () => {
-                                    await deleteDoc(doc(db, 'ad_campaigns', c.id));
-                                    if (c.id.startsWith('cmp_sa_promo_')) {
-                                      try {
-                                        const STORAGE_KEY = 'shortlinku_sa_deleted_seeds';
-                                        const prev = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
-                                        const next = Array.from(new Set([...(Array.isArray(prev) ? prev : []), c.id]));
-                                        localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-                                        const idToken = await auth.currentUser?.getIdToken().catch(() => '');
-                                        if (idToken) {
-                                          await fetch('/api/advertiser/dismiss-super-admin-seed', {
-                                            method: 'POST',
-                                            headers: {
-                                              'Content-Type': 'application/json',
-                                              Authorization: `Bearer ${idToken}`,
-                                            },
-                                            body: JSON.stringify({ campaignId: c.id }),
-                                          }).catch(() => {});
-                                        }
-                                      } catch {
-                                        // ignore storage errors
-                                      }
+                                    try {
+                                      await deleteAdCampaignDoc(c.id);
+                                      void recordActivityLog({
+                                        type: 'campaign_status',
+                                        title: `Kampanye Dihapus: ${c.name}`,
+                                        description: `Kampanye "${c.name}" dihapus oleh advertiser.`,
+                                        status: 'deleted',
+                                        relatedId: c.id,
+                                      });
+                                      await loadCampaigns();
+                                      onNotify('info', 'Kampanye dihapus.');
+                                    } catch (err: any) {
+                                      onNotify('error', err?.message || 'Gagal menghapus kampanye.');
                                     }
-                                    void recordActivityLog({
-                                      type: 'campaign_status',
-                                      title: `Kampanye Dihapus: ${c.name}`,
-                                      description: `Kampanye "${c.name}" dihapus oleh advertiser.`,
-                                      status: 'deleted',
-                                      relatedId: c.id,
-                                    });
-                                    await loadCampaigns();
-                                    onNotify('info', 'Kampanye dihapus.');
                                   }}
                                   title="Hapus"
                                   className="p-1.5 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 text-[#EF4444] cursor-pointer"
@@ -5478,35 +5190,12 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                 if (!ticketSubject.trim() || !ticketMessage.trim()) return;
                 setSubmittingTicket(true);
                 try {
-                  const id = `tkt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-                  const now = new Date().toISOString();
-                  const ticketPayload = {
-                    id,
-                    userId: profile.uid,
+                  await createSupportTicketDoc(profile.uid, {
                     subject: ticketSubject.trim(),
                     category: ticketCategory,
                     priority: ticketPriority,
                     message: ticketMessage.trim(),
-                    status: 'open' as const,
-                    createdAt: now,
-                    updatedAt: now,
-                  };
-                  await setDoc(doc(db, 'support_tickets', id), ticketPayload);
-                  try {
-                    const idToken = await auth.currentUser?.getIdToken().catch(() => '');
-                    if (idToken) {
-                      await fetch('/api/support/tickets', {
-                        method: 'POST',
-                        headers: {
-                          'Content-Type': 'application/json',
-                          Authorization: `Bearer ${idToken}`,
-                        },
-                        body: JSON.stringify(ticketPayload),
-                      });
-                    }
-                  } catch {
-                    // non-fatal mirror sync
-                  }
+                  });
                   setTicketSubject('');
                   setTicketMessage('');
                   setTicketPriority('medium');
@@ -5644,10 +5333,21 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
             }}
             onNotify={onNotify}
             onLogoutAll={async () => {
-              await updateDoc(doc(db, 'users', profile.uid), {
-                sessionEpoch: (profile.sessionEpoch || 1) + 1,
-                updatedAt: new Date().toISOString(),
-              });
+              if (auth.currentUser) {
+                try {
+                  const idToken = await auth.currentUser.getIdToken();
+                  await fetch('/api/user/sessions/revoke', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${idToken}`,
+                    },
+                    body: JSON.stringify({ revokeAll: true }),
+                  });
+                } catch {
+                  // Non-fatal
+                }
+              }
               await logout();
               onNavigate('landing');
             }}

@@ -39,9 +39,7 @@ function getAdminHeaders(idToken?: string): Record<string, string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (idToken) headers.Authorization = `Bearer ${idToken}`;
   try {
-    const raw =
-      window.sessionStorage.getItem('shortlinku_admin_session') ||
-      window.localStorage.getItem('shortlinku_admin_session');
+    const raw = window.sessionStorage.getItem('shortlinku_admin_session');
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed?.token) headers['x-admin-token'] = String(parsed.token);

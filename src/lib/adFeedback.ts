@@ -1,5 +1,4 @@
-import { collection, doc, getDoc, getDocs, query, setDoc, where } from 'firebase/firestore';
-import { auth, db } from './firebase';
+import { auth } from './firebase';
 import { AdCampaign, AdPublicDisclosure } from '../types';
 
 export const HELP_AD_URL =
@@ -14,10 +13,6 @@ export const STOP_AD_REASONS = [
 
 export type StopAdReason = (typeof STOP_AD_REASONS)[number];
 
-const BLOCKED_IDS_STORAGE_KEY = 'shortlinku_blocked_ads_v1';
-const BLOCKED_META_STORAGE_KEY = 'shortlinku_blocked_ads_meta_v1';
-const WHY_CONTEXT_STORAGE_KEY = 'shortlinku_why_this_ad_ctx_v1';
-
 export interface LocalBlockedAdRecord {
   campaignId: string;
   advertiserId?: string;
@@ -26,79 +21,40 @@ export interface LocalBlockedAdRecord {
   createdAt: string;
 }
 
+let memoryBlockedAdIds: string[] = [];
+let memoryBlockedAdMeta: LocalBlockedAdRecord[] = [];
+let memoryWhyThisAdContext: WhyThisAdContext | null = null;
+
 export function getLocalBlockedAdIds(): string[] {
-  try {
-    if (typeof window === 'undefined') return [];
-    const raw = window.localStorage.getItem(BLOCKED_IDS_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed)
-      ? Array.from(new Set(parsed.map((x) => String(x || '').trim()).filter(Boolean)))
-      : [];
-  } catch {
-    return [];
-  }
+  return [...memoryBlockedAdIds];
 }
 
 export function getLocalBlockedAdMeta(): LocalBlockedAdRecord[] {
-  try {
-    if (typeof window === 'undefined') return [];
-    const raw = window.localStorage.getItem(BLOCKED_META_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((x) => x?.campaignId) : [];
-  } catch {
-    return [];
-  }
+  return [...memoryBlockedAdMeta];
 }
 
 export function addLocalBlockedAd(record: LocalBlockedAdRecord): string[] {
   const cleanId = String(record.campaignId || '').trim();
   if (!cleanId) return getLocalBlockedAdIds();
-  const nextIds = Array.from(new Set([...getLocalBlockedAdIds(), cleanId]));
-  try {
-    if (typeof window !== 'undefined') {
-      window.localStorage.setItem(BLOCKED_IDS_STORAGE_KEY, JSON.stringify(nextIds));
-      const meta = getLocalBlockedAdMeta().filter((m) => m.campaignId !== cleanId);
-      meta.unshift({ ...record, campaignId: cleanId });
-      window.localStorage.setItem(BLOCKED_META_STORAGE_KEY, JSON.stringify(meta.slice(0, 200)));
-    }
-  } catch {
-    // ignore storage quota errors
-  }
-  return nextIds;
+  memoryBlockedAdIds = Array.from(new Set([...memoryBlockedAdIds, cleanId]));
+  memoryBlockedAdMeta = [
+    { ...record, campaignId: cleanId },
+    ...memoryBlockedAdMeta.filter((m) => m.campaignId !== cleanId),
+  ].slice(0, 200);
+  return getLocalBlockedAdIds();
 }
 
 export function mergeBlockedIdsIntoLocal(ids: string[]): string[] {
-  const merged = Array.from(
-    new Set([...getLocalBlockedAdIds(), ...ids.map((x) => String(x || '').trim()).filter(Boolean)])
+  memoryBlockedAdIds = Array.from(
+    new Set([...memoryBlockedAdIds, ...ids.map((x) => String(x || '').trim()).filter(Boolean)])
   );
-  try {
-    if (typeof window !== 'undefined') {
-      window.localStorage.setItem(BLOCKED_IDS_STORAGE_KEY, JSON.stringify(merged));
-    }
-  } catch {
-    // ignore storage quota errors
-  }
-  return merged;
+  return getLocalBlockedAdIds();
 }
 
 export async function fetchUserBlockedAdIds(uid?: string): Promise<string[]> {
-  const merged = new Set<string>(getLocalBlockedAdIds());
+  const merged = new Set<string>(memoryBlockedAdIds);
   const targetUid = uid || auth.currentUser?.uid;
   if (!targetUid) return Array.from(merged);
-
-  try {
-    const snap = await getDocs(
-      query(collection(db, 'blocked_ads'), where('userId', '==', targetUid))
-    );
-    snap.docs.forEach((d) => {
-      const data = d.data() as { campaignId?: string };
-      if (data?.campaignId) merged.add(String(data.campaignId));
-    });
-  } catch {
-    // fallback to API
-  }
 
   try {
     const idToken = await auth.currentUser?.getIdToken().catch(() => '');
@@ -120,10 +76,8 @@ export async function fetchUserBlockedAdIds(uid?: string): Promise<string[]> {
 }
 
 export async function syncBlockedAdsForUser(uid: string): Promise<string[]> {
-  const localIds = getLocalBlockedAdIds();
-  const localMeta = getLocalBlockedAdMeta();
-  const payloadItems: LocalBlockedAdRecord[] = localIds.map((cid) => {
-    const meta = localMeta.find((m) => m.campaignId === cid);
+  const payloadItems: LocalBlockedAdRecord[] = memoryBlockedAdIds.map((cid) => {
+    const meta = memoryBlockedAdMeta.find((m) => m.campaignId === cid);
     return (
       meta || {
         campaignId: cid,
@@ -151,7 +105,7 @@ export async function syncBlockedAdsForUser(uid: string): Promise<string[]> {
       }
     }
   } catch {
-    // fallback to Firestore query
+    // fall back to server GET below
   }
 
   return fetchUserBlockedAdIds(uid);
@@ -203,22 +157,7 @@ export async function submitAdReportAndBlock(params: {
       serverRes = await resp.json();
     }
   } catch {
-    // non-fatal, continue with Firestore persistence fallback
-  }
-
-  if (currentUser?.uid && cleanCid) {
-    const blockId = `blk_${currentUser.uid}_${cleanCid}`
-      .replace(/[^a-zA-Z0-9_-]/g, '_')
-      .slice(0, 150);
-    void setDoc(doc(db, 'blocked_ads', blockId), {
-      id: blockId,
-      userId: currentUser.uid,
-      campaignId: cleanCid,
-      ...(params.advertiserId ? { advertiserId: params.advertiserId } : {}),
-      reason: params.reason.slice(0, 300),
-      sourcePath: cleanSource.slice(0, 300),
-      createdAt: now,
-    }).catch(() => {});
+    // non-fatal
   }
 
   return serverRes;
@@ -290,37 +229,10 @@ export async function fetchWhyThisAdDisclosure(
       if (data?.disclosure) return data.disclosure as AdPublicDisclosure;
     }
   } catch {
-    // fallback to Firestore directly
+    // ignore network error
   }
 
-  try {
-    const cmpSnap = await getDoc(doc(db, 'ad_campaigns', cleanId));
-    if (!cmpSnap.exists()) return null;
-    const cmp = cmpSnap.data() as AdCampaign;
-    let advPatch: Partial<AdCampaign> = {};
-    if (cmp.advertiserId) {
-      const pubSnap = await getDoc(doc(db, 'public_advertisers', cmp.advertiserId)).catch(
-        () => null
-      );
-      if (pubSnap?.exists()) {
-        const p = pubSnap.data() as {
-          displayName?: string;
-          username?: string;
-          country?: string;
-          identityVerified?: boolean;
-        };
-        advPatch = {
-          advertiserName: p.displayName,
-          advertiserUsername: p.username,
-          advertiserCountry: p.country,
-          advertiserVerified: Boolean(p.identityVerified),
-        };
-      }
-    }
-    return buildDisclosureFromCampaign({ ...cmp, ...advPatch });
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 export interface WhyThisAdContext {
@@ -330,25 +242,13 @@ export interface WhyThisAdContext {
 }
 
 export function saveWhyThisAdContext(ctx: WhyThisAdContext): void {
-  try {
-    if (typeof window === 'undefined') return;
-    window.sessionStorage.setItem(WHY_CONTEXT_STORAGE_KEY, JSON.stringify(ctx));
-  } catch {
-    // ignore storage errors
-  }
+  memoryWhyThisAdContext = ctx;
 }
 
 export function getWhyThisAdContext(campaignId?: string): WhyThisAdContext | null {
-  try {
-    if (typeof window === 'undefined') return null;
-    const raw = window.sessionStorage.getItem(WHY_CONTEXT_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as WhyThisAdContext;
-    if (campaignId && parsed.campaignId !== campaignId) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
+  if (!memoryWhyThisAdContext) return null;
+  if (campaignId && memoryWhyThisAdContext.campaignId !== campaignId) return null;
+  return memoryWhyThisAdContext;
 }
 
 export function buildWhyThisAdPath(campaignId: string, returnTo?: string): string {

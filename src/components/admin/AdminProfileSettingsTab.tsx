@@ -13,8 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { User, sendPasswordResetEmail, unlink, updatePassword } from 'firebase/auth';
-import { doc, setDoc, updateDoc } from 'firebase/firestore';
-import { auth, db } from '../../lib/firebase';
+import { auth } from '../../lib/firebase';
 import { compressImageFileToDataUrl } from '../../lib/imageUtils';
 import { UserProfile } from '../../types';
 import { VerificationBadge } from '../VerificationBadge';
@@ -186,7 +185,6 @@ export function AdminProfileSettingsTab({
 
       const compactDataUrl = await compressImageFileToDataUrl(file, 384, 180000).catch(() => '');
       const persistentAvatarUrl = compactDataUrl || uploadedUrl;
-      const nowIso = new Date().toISOString();
 
       const patchHeaders = await getAuthHeaders(true);
       await fetch('/api/admin/profile', {
@@ -201,25 +199,6 @@ export function AdminProfileSettingsTab({
       setAvatarUrl(persistentAvatarUrl);
       setAvatarImgError(false);
 
-      if (firebaseUser) {
-        if (userProfile) {
-          await updateDoc(doc(db, 'users', userProfile.uid), {
-            avatarUrl: persistentAvatarUrl,
-            updatedAt: nowIso,
-          }).catch(() => {});
-        }
-        await setDoc(
-          doc(db, 'admin_profile', 'default'),
-          {
-            id: 'default',
-            fullName: fullName.trim() || adminProfile.fullName || 'Administrator Shortlinku',
-            avatarUrl: persistentAvatarUrl,
-            updatedAt: nowIso,
-          },
-          { merge: true }
-        ).catch(() => {});
-      }
-
       await onRefreshProfile();
       onCloseAvatarModal();
       onNotify('success', 'Foto profil Admin berhasil diunggah dan tersimpan permanen.');
@@ -233,7 +212,6 @@ export function AdminProfileSettingsTab({
 
   const handleRemoveAvatar = async () => {
     try {
-      const nowIso = new Date().toISOString();
       const headers = await getAuthHeaders(true);
       const resp = await fetch('/api/admin/profile', {
         method: 'PATCH',
@@ -243,24 +221,6 @@ export function AdminProfileSettingsTab({
       if (!resp.ok) {
         const err = await resp.json().catch(() => null);
         throw new Error(err?.error || 'Gagal menghapus foto profil Admin.');
-      }
-      if (firebaseUser) {
-        if (userProfile) {
-          await updateDoc(doc(db, 'users', userProfile.uid), {
-            avatarUrl: '',
-            updatedAt: nowIso,
-          }).catch(() => {});
-        }
-        await setDoc(
-          doc(db, 'admin_profile', 'default'),
-          {
-            id: 'default',
-            fullName: fullName.trim() || adminProfile.fullName || 'Administrator Shortlinku',
-            avatarUrl: '',
-            updatedAt: nowIso,
-          },
-          { merge: true }
-        ).catch(() => {});
       }
       setAvatarUrl('');
       setAvatarImgError(false);
@@ -276,7 +236,6 @@ export function AdminProfileSettingsTab({
     e.preventDefault();
     setSavingProfile(true);
     try {
-      const nowIso = new Date().toISOString();
       const headers = await getAuthHeaders(true);
       const resp = await fetch('/api/admin/profile', {
         method: 'PATCH',
@@ -289,25 +248,6 @@ export function AdminProfileSettingsTab({
       const json = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(json.error || 'Gagal menyimpan profil Admin.');
 
-      if (firebaseUser) {
-        if (userProfile) {
-          await updateDoc(doc(db, 'users', userProfile.uid), {
-            fullName: fullName.trim(),
-            avatarUrl,
-            updatedAt: nowIso,
-          }).catch(() => {});
-        }
-        await setDoc(
-          doc(db, 'admin_profile', 'default'),
-          {
-            id: 'default',
-            fullName: fullName.trim(),
-            avatarUrl,
-            updatedAt: nowIso,
-          },
-          { merge: true }
-        ).catch(() => {});
-      }
       await onRefreshProfile();
       onNotify('success', 'Profil Admin berhasil diperbarui.');
     } catch (err: any) {
@@ -446,13 +386,6 @@ export function AdminProfileSettingsTab({
       const json = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(json.error || 'Kode verifikasi 2FA tidak valid.');
 
-      if (firebaseUser && userProfile) {
-        await updateDoc(doc(db, 'users', userProfile.uid, 'private', 'info'), {
-          twoFactorEnabled: true,
-          updatedAt: new Date().toISOString(),
-        }).catch(() => {});
-      }
-
       setBackupCodes(json.backupCodes || []);
       setTwoFaSetup(null);
       setTwoFaCodeInput('');
@@ -472,13 +405,6 @@ export function AdminProfileSettingsTab({
       const resp = await fetch('/api/admin/profile/2fa/disable', { method: 'POST', headers });
       const json = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(json.error || 'Gagal menonaktifkan 2FA.');
-
-      if (firebaseUser && userProfile) {
-        await updateDoc(doc(db, 'users', userProfile.uid, 'private', 'info'), {
-          twoFactorEnabled: false,
-          updatedAt: new Date().toISOString(),
-        }).catch(() => {});
-      }
 
       setTwoFaSetup(null);
       setBackupCodes([]);

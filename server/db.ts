@@ -1,0 +1,3708 @@
+import fs from 'fs';
+import crypto from 'crypto';
+import { Pool, type PoolClient, type QueryResultRow } from 'pg';
+
+export interface DbHealthInfo {
+  connected: boolean;
+  database: string;
+  now: string;
+  sslEnabled: boolean;
+}
+
+let pool: Pool | null = null;
+let schemaInitialized = false;
+
+function buildPoolConfig() {
+  const connectionString = String(process.env.DATABASE_URL || '').trim();
+  if (!connectionString) {
+    throw new Error('DATABASE_URL belum dikonfigurasi pada environment server.');
+  }
+  const isLocalHost =
+    connectionString.includes('localhost') ||
+    connectionString.includes('127.0.0.1') ||
+    connectionString.includes('sslmode=disable');
+
+  return {
+    connectionString,
+    ssl: isLocalHost ? undefined : { rejectUnauthorized: true },
+    max: 15,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 15_000,
+  };
+}
+
+export function getPool(): Pool {
+  if (!pool) {
+    pool = new Pool(buildPoolConfig());
+    pool.on('error', (err) => {
+      console.error('[pg] Unexpected idle client error:', err?.message || 'unknown');
+    });
+  }
+  return pool;
+}
+
+export function hasDatabaseUrl(): boolean {
+  return Boolean(String(process.env.DATABASE_URL || '').trim());
+}
+
+export async function query<T extends QueryResultRow = any>(
+  sql: string,
+  params: unknown[] = []
+): Promise<{ rows: T[]; rowCount: number }> {
+  const res = await getPool().query<T>(sql, params);
+  return { rows: res.rows, rowCount: res.rowCount || 0 };
+}
+
+export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      // ignore rollback failure
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function testPostgresConnection(): Promise<DbHealthInfo> {
+  const res = await query<{ now: string; current_database: string }>(
+    'SELECT NOW()::text AS now, current_database() AS current_database'
+  );
+  const row = res.rows[0] || { now: new Date().toISOString(), current_database: 'unknown' };
+  const connStr = String(process.env.DATABASE_URL || '');
+  const sslEnabled = !(connStr.includes('localhost') || connStr.includes('127.0.0.1') || connStr.includes('sslmode=disable'));
+  return {
+    connected: true,
+    database: row.current_database,
+    now: row.now,
+    sslEnabled,
+  };
+}
+
+function toTimestampOrNull(val: unknown): string | null {
+  if (val === undefined || val === null || val === '') return null;
+  const d = new Date(String(val));
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toISOString();
+}
+
+function toNum(val: unknown, fallback = 0): number {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function toInt(val: unknown, fallback = 0): number {
+  const n = Math.trunc(Number(val));
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function roundMoney(n: number, decimals = 6): number {
+  const factor = Math.pow(10, decimals);
+  return Math.round((Number(n) || 0) * factor) / factor;
+}
+
+function genId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+}
+
+// --- Idempotent Schema Migration (All 14 Core Tables + Supporting Operational Tables) ---
+const MIGRATION_STATEMENTS: string[] = [
+  // 1. users
+  `CREATE TABLE IF NOT EXISTS users (
+    uid TEXT PRIMARY KEY,
+    username TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL DEFAULT '',
+    full_name TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT 'publisher',
+    admin_sub_role TEXT,
+    active_workspace TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    available_balance NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    pending_balance NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    total_paid NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    total_earnings NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    advertiser_balance NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    promo_credit_balance NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    referral_code TEXT NOT NULL DEFAULT '',
+    referred_by TEXT,
+    country TEXT DEFAULT 'Indonesia',
+    phone TEXT DEFAULT '',
+    avatar_url TEXT DEFAULT '',
+    avatar_data_url TEXT,
+    custom_cpm_override NUMERIC(10, 4) DEFAULT 0,
+    identity_verified BOOLEAN NOT NULL DEFAULT false,
+    identity_verification_status TEXT DEFAULT 'unverified',
+    identity_verified_at TIMESTAMPTZ,
+    identity_verification_id TEXT,
+    identity_reviewed_by_type TEXT,
+    identity_rejection_reason TEXT,
+    email_verified BOOLEAN NOT NULL DEFAULT false,
+    deletion_status TEXT DEFAULT 'none',
+    violation_count INTEGER NOT NULL DEFAULT 0,
+    suspend_days INTEGER NOT NULL DEFAULT 0,
+    suspended_until_ms BIGINT NOT NULL DEFAULT 0,
+    ban_type TEXT DEFAULT '',
+    moderation_reason TEXT DEFAULT '',
+    session_epoch INTEGER NOT NULL DEFAULT 1,
+    low_balance_threshold NUMERIC(18, 2) DEFAULT 10,
+    low_balance_alert_enabled BOOLEAN DEFAULT false,
+    premium_plan_id TEXT,
+    premium_expires_at TIMESTAMPTZ,
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email)) WHERE email <> ''`,
+  `CREATE INDEX IF NOT EXISTS idx_users_role ON users (role)`,
+  `CREATE INDEX IF NOT EXISTS idx_users_status ON users (status)`,
+  `CREATE INDEX IF NOT EXISTS idx_users_referral_code ON users (referral_code) WHERE referral_code <> ''`,
+
+  // 2. short_links
+  `CREATE TABLE IF NOT EXISTS short_links (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
+    slug TEXT NOT NULL UNIQUE,
+    original_url TEXT NOT NULL,
+    title TEXT DEFAULT '',
+    redirect_mode TEXT NOT NULL DEFAULT 'monetized',
+    status TEXT NOT NULL DEFAULT 'active',
+    security_status TEXT NOT NULL DEFAULT 'safe',
+    has_password BOOLEAN NOT NULL DEFAULT false,
+    password_hash TEXT,
+    total_clicks INTEGER NOT NULL DEFAULT 0,
+    valid_clicks INTEGER NOT NULL DEFAULT 0,
+    unique_visitors INTEGER NOT NULL DEFAULT 0,
+    earnings NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    expires_at TIMESTAMPTZ,
+    country_rules TEXT,
+    device_rules TEXT,
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_short_links_user_id ON short_links (user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_short_links_status ON short_links (status)`,
+  `CREATE INDEX IF NOT EXISTS idx_short_links_created_at ON short_links (created_at DESC)`,
+
+  // 3. direct_links
+  `CREATE TABLE IF NOT EXISTS direct_links (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
+    code TEXT NOT NULL UNIQUE,
+    website_id TEXT,
+    website_name TEXT DEFAULT '',
+    destination_url TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'monetized',
+    status TEXT NOT NULL DEFAULT 'active',
+    total_clicks INTEGER NOT NULL DEFAULT 0,
+    valid_clicks INTEGER NOT NULL DEFAULT 0,
+    earnings NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    expires_at TIMESTAMPTZ,
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_direct_links_user_id ON direct_links (user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_direct_links_website_id ON direct_links (website_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_direct_links_status ON direct_links (status)`,
+
+  // 4. link_clicks (link_id is polymorphic across short_links/direct_links/guest/ad_unit and retains deleted link/owner history)
+  `CREATE TABLE IF NOT EXISTS link_clicks (
+    id TEXT PRIMARY KEY,
+    link_id TEXT NOT NULL,
+    link_type TEXT NOT NULL DEFAULT 'short',
+    owner_id TEXT NOT NULL,
+    ip_hash TEXT DEFAULT '',
+    country TEXT NOT NULL DEFAULT 'ID',
+    device TEXT NOT NULL DEFAULT 'desktop',
+    browser TEXT DEFAULT 'Other',
+    os TEXT DEFAULT 'Other',
+    referrer TEXT DEFAULT 'Direct',
+    is_valid BOOLEAN NOT NULL DEFAULT true,
+    is_bot BOOLEAN NOT NULL DEFAULT false,
+    fraud_reason TEXT DEFAULT '',
+    cpm_rate NUMERIC(12, 6) NOT NULL DEFAULT 0,
+    earned_amount NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    credited BOOLEAN NOT NULL DEFAULT false,
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_link_clicks_link_id ON link_clicks (link_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_link_clicks_owner_id ON link_clicks (owner_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_link_clicks_valid_country ON link_clicks (is_valid, is_bot, country)`,
+  `CREATE INDEX IF NOT EXISTS idx_link_clicks_credited ON link_clicks (owner_id, credited) WHERE is_valid = true`,
+  `CREATE INDEX IF NOT EXISTS idx_link_clicks_created_at ON link_clicks (created_at DESC)`,
+
+  // 5. websites
+  `CREATE TABLE IF NOT EXISTS websites (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
+    name TEXT NOT NULL DEFAULT '',
+    domain TEXT NOT NULL,
+    url TEXT NOT NULL,
+    category TEXT DEFAULT '',
+    verification_method TEXT NOT NULL DEFAULT 'meta',
+    verification_token TEXT DEFAULT '',
+    verification_status TEXT NOT NULL DEFAULT 'pending',
+    rejection_reason TEXT DEFAULT '',
+    tracking_enabled BOOLEAN NOT NULL DEFAULT true,
+    webhook_url TEXT DEFAULT '',
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_websites_user_id ON websites (user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_websites_domain ON websites (LOWER(domain))`,
+  `CREATE INDEX IF NOT EXISTS idx_websites_status ON websites (verification_status)`,
+
+  // 6. ad_units
+  `CREATE TABLE IF NOT EXISTS ad_units (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
+    website_id TEXT REFERENCES websites(id) ON DELETE SET NULL,
+    website_name TEXT DEFAULT '',
+    website_domain TEXT DEFAULT '',
+    name TEXT NOT NULL,
+    format TEXT NOT NULL DEFAULT 'display_banner',
+    size TEXT NOT NULL DEFAULT 'responsive',
+    category TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    embed_token TEXT UNIQUE,
+    code_version INTEGER NOT NULL DEFAULT 1,
+    impressions BIGINT NOT NULL DEFAULT 0,
+    valid_impressions BIGINT NOT NULL DEFAULT 0,
+    invalid_impressions BIGINT NOT NULL DEFAULT 0,
+    clicks BIGINT NOT NULL DEFAULT 0,
+    valid_clicks BIGINT NOT NULL DEFAULT 0,
+    invalid_clicks BIGINT NOT NULL DEFAULT 0,
+    fill_rate_pct NUMERIC(6, 2) NOT NULL DEFAULT 100,
+    earnings_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_units_user_id ON ad_units (user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_units_website_id ON ad_units (website_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_units_status ON ad_units (status)`,
+
+  // 7. ad_campaigns
+  `CREATE TABLE IF NOT EXISTS ad_campaigns (
+    id TEXT PRIMARY KEY,
+    advertiser_id TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    campaign_objective TEXT DEFAULT 'traffic',
+    ad_type TEXT NOT NULL DEFAULT 'banner',
+    banner_size TEXT DEFAULT 'responsive',
+    pricing_model TEXT NOT NULL DEFAULT 'cpm',
+    title TEXT NOT NULL DEFAULT '',
+    description TEXT DEFAULT '',
+    call_to_action TEXT DEFAULT '',
+    destination_url TEXT NOT NULL DEFAULT '',
+    image_url TEXT DEFAULT '',
+    video_url TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending_review',
+    rejection_reason TEXT DEFAULT '',
+    bid_rate NUMERIC(18, 6) NOT NULL DEFAULT 1,
+    max_bid_cap NUMERIC(18, 6),
+    daily_budget NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    total_budget NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    spent_budget NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    impressions BIGINT NOT NULL DEFAULT 0,
+    valid_clicks BIGINT NOT NULL DEFAULT 0,
+    invalid_impressions BIGINT NOT NULL DEFAULT 0,
+    invalid_clicks BIGINT NOT NULL DEFAULT 0,
+    conversions BIGINT NOT NULL DEFAULT 0,
+    priority_weight NUMERIC(10, 2) NOT NULL DEFAULT 1,
+    quality_score NUMERIC(10, 2) NOT NULL DEFAULT 80,
+    geo_targeting_mode TEXT DEFAULT 'all',
+    geo_target_countries JSONB NOT NULL DEFAULT '[]'::jsonb,
+    start_date TEXT,
+    end_date TEXT,
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_campaigns_advertiser_id ON ad_campaigns (advertiser_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_campaigns_status ON ad_campaigns (status)`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_campaigns_ad_type ON ad_campaigns (ad_type)`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_campaigns_created_at ON ad_campaigns (created_at DESC)`,
+
+  // 8. withdrawals
+  `CREATE TABLE IF NOT EXISTS withdrawals (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
+    amount NUMERIC(18, 6) NOT NULL CHECK (amount > 0),
+    amount_idr NUMERIC(18, 2) NOT NULL DEFAULT 0,
+    method TEXT NOT NULL,
+    account_name TEXT NOT NULL,
+    account_number TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    balance_returned BOOLEAN NOT NULL DEFAULT false,
+    receipt_url TEXT DEFAULT '',
+    admin_note TEXT DEFAULT '',
+    processed_by TEXT DEFAULT '',
+    kyc_verification_id TEXT,
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_withdrawals_user_id ON withdrawals (user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_withdrawals_status ON withdrawals (status)`,
+  `CREATE INDEX IF NOT EXISTS idx_withdrawals_created_at ON withdrawals (created_at DESC)`,
+
+  // 9. advertiser_topups
+  `CREATE TABLE IF NOT EXISTS advertiser_topups (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
+    amount_idr NUMERIC(18, 2) NOT NULL CHECK (amount_idr > 0),
+    amount_usd NUMERIC(18, 6) NOT NULL CHECK (amount_usd > 0),
+    method TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    payment_code TEXT DEFAULT '',
+    reference_code TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    admin_note TEXT DEFAULT '',
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_advertiser_topups_user_id ON advertiser_topups (user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_advertiser_topups_status ON advertiser_topups (status)`,
+  `CREATE INDEX IF NOT EXISTS idx_advertiser_topups_created_at ON advertiser_topups (created_at DESC)`,
+
+  // 10. wallet_ledger (retains immutable financial history across account deletions)
+  `CREATE TABLE IF NOT EXISTS wallet_ledger (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    role_context TEXT NOT NULL DEFAULT 'publisher',
+    type TEXT NOT NULL,
+    amount_usd NUMERIC(18, 6) NOT NULL,
+    platform_fee_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    balance_after_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    reference_id TEXT DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'completed',
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_wallet_ledger_user_id ON wallet_ledger (user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_wallet_ledger_role_type ON wallet_ledger (role_context, type)`,
+  `CREATE INDEX IF NOT EXISTS idx_wallet_ledger_reference_id ON wallet_ledger (reference_id) WHERE reference_id <> ''`,
+  `CREATE INDEX IF NOT EXISTS idx_wallet_ledger_created_at ON wallet_ledger (created_at DESC)`,
+
+  // 11. identity_verifications
+  `CREATE TABLE IF NOT EXISTS identity_verifications (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
+    username TEXT DEFAULT '',
+    email TEXT DEFAULT '',
+    nik TEXT NOT NULL DEFAULT '',
+    full_name TEXT NOT NULL DEFAULT '',
+    birth_date TEXT DEFAULT '',
+    address TEXT DEFAULT '',
+    ktp_image_url TEXT DEFAULT '',
+    selfie_image_url TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    reviewed_by_type TEXT DEFAULT 'system',
+    reviewed_by_id TEXT DEFAULT '',
+    review_note TEXT DEFAULT '',
+    system_score NUMERIC(6, 2),
+    system_detected_summary TEXT DEFAULT '',
+    face_matched BOOLEAN DEFAULT false,
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_identity_verifications_user_id ON identity_verifications (user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_identity_verifications_status ON identity_verifications (status)`,
+  `CREATE INDEX IF NOT EXISTS idx_identity_verifications_created_at ON identity_verifications (created_at DESC)`,
+
+  // 12. notifications
+  `CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL DEFAULT 'all',
+    type TEXT NOT NULL DEFAULT 'system',
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    role_context TEXT DEFAULT 'both',
+    category TEXT DEFAULT 'system',
+    target_tab TEXT DEFAULT '',
+    related_id TEXT DEFAULT '',
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON notifications (user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON notifications (created_at DESC)`,
+
+  // 13. audit_logs
+  `CREATE TABLE IF NOT EXISTS audit_logs (
+    id TEXT PRIMARY KEY,
+    actor_id TEXT NOT NULL,
+    actor_role TEXT NOT NULL DEFAULT 'admin',
+    action TEXT NOT NULL,
+    target_type TEXT NOT NULL DEFAULT '',
+    target_id TEXT NOT NULL DEFAULT '',
+    details TEXT DEFAULT '',
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_id ON audit_logs (actor_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs (action)`,
+  `CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs (created_at DESC)`,
+
+  // 14. settings
+  `CREATE TABLE IF NOT EXISTS settings (
+    id TEXT PRIMARY KEY,
+    site_name TEXT NOT NULL DEFAULT 'SHORTLINKU',
+    maintenance_mode BOOLEAN NOT NULL DEFAULT false,
+    publisher_revenue_share_pct NUMERIC(6, 2) NOT NULL DEFAULT 70,
+    min_withdrawal_idr NUMERIC(18, 2) NOT NULL DEFAULT 50000,
+    usd_to_idr_rate NUMERIC(14, 2) NOT NULL DEFAULT 16000,
+    data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+
+  // --- Supporting Operational Tables (Zero JSON/Firestore dependencies) ---
+  `CREATE TABLE IF NOT EXISTS adsense_integrations (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
+    website_id TEXT DEFAULT '',
+    website_url TEXT DEFAULT '',
+    publisher_id TEXT NOT NULL DEFAULT '',
+    client_id TEXT DEFAULT '',
+    ad_unit_name TEXT NOT NULL DEFAULT '',
+    ad_slot_id TEXT DEFAULT '',
+    ad_placement TEXT DEFAULT 'display',
+    status TEXT NOT NULL DEFAULT 'active',
+    auto_ads BOOLEAN NOT NULL DEFAULT false,
+    ad_code TEXT DEFAULT '',
+    ads_txt_content TEXT DEFAULT '',
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_adsense_user_id ON adsense_integrations (user_id)`,
+
+  `CREATE TABLE IF NOT EXISTS api_keys (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    key_prefix TEXT NOT NULL,
+    key_hash TEXT NOT NULL,
+    secret_hash TEXT NOT NULL,
+    rate_limit_per_min INTEGER NOT NULL DEFAULT 60,
+    requests_count BIGINT NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_api_keys_user_id ON api_keys (user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_api_keys_status ON api_keys (status)`,
+
+  `CREATE TABLE IF NOT EXISTS country_cpm_rates (
+    country_code TEXT PRIMARY KEY,
+    country_name TEXT NOT NULL,
+    cpm_rate NUMERIC(12, 4) NOT NULL DEFAULT 0.5,
+    cpc_rate NUMERIC(12, 4) NOT NULL DEFAULT 0.01,
+    mobile_multiplier NUMERIC(8, 4) NOT NULL DEFAULT 1,
+    desktop_multiplier NUMERIC(8, 4) NOT NULL DEFAULT 1.05,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS support_tickets (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    subject TEXT NOT NULL DEFAULT '',
+    category TEXT DEFAULT 'general',
+    priority TEXT DEFAULT 'medium',
+    status TEXT NOT NULL DEFAULT 'open',
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_support_tickets_user_id ON support_tickets (user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets (status)`,
+
+  `CREATE TABLE IF NOT EXISTS support_chat_messages (
+    id TEXT PRIMARY KEY,
+    ticket_id TEXT NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,
+    sender_id TEXT NOT NULL,
+    sender_name TEXT DEFAULT '',
+    sender_role TEXT NOT NULL DEFAULT 'user',
+    message TEXT NOT NULL DEFAULT '',
+    is_internal_note BOOLEAN NOT NULL DEFAULT false,
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_support_chat_ticket_id ON support_chat_messages (ticket_id, created_at ASC)`,
+
+  `CREATE TABLE IF NOT EXISTS articles (
+    id TEXT PRIMARY KEY,
+    slug TEXT DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    category TEXT DEFAULT 'Berita',
+    status TEXT NOT NULL DEFAULT 'published',
+    data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_articles_status ON articles (status)`,
+
+  `CREATE TABLE IF NOT EXISTS help_articles (
+    id TEXT PRIMARY KEY,
+    slug TEXT DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    category TEXT DEFAULT 'Tutorial',
+    status TEXT NOT NULL DEFAULT 'published',
+    data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_help_articles_status ON help_articles (status)`,
+
+  `CREATE TABLE IF NOT EXISTS website_themes (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    category TEXT DEFAULT 'Minimalist',
+    is_default BOOLEAN NOT NULL DEFAULT false,
+    data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS guest_links (
+    slug TEXT PRIMARY KEY,
+    original_url TEXT NOT NULL,
+    redirect_mode TEXT NOT NULL DEFAULT 'direct',
+    clicks INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS blocked_ads (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    campaign_id TEXT NOT NULL,
+    advertiser_id TEXT DEFAULT '',
+    reason TEXT DEFAULT '',
+    source_path TEXT DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_blocked_ads_user_id ON blocked_ads (user_id)`,
+
+  `CREATE TABLE IF NOT EXISTS ad_reports (
+    id TEXT PRIMARY KEY,
+    campaign_id TEXT NOT NULL,
+    reporter_user_id TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_reports_status ON ad_reports (status)`,
+
+  `CREATE TABLE IF NOT EXISTS fraud_alerts (
+    id TEXT PRIMARY KEY,
+    target_user_id TEXT DEFAULT '',
+    ad_unit_id TEXT DEFAULT '',
+    campaign_id TEXT DEFAULT '',
+    severity TEXT DEFAULT 'medium',
+    status TEXT NOT NULL DEFAULT 'open',
+    data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_fraud_alerts_target_user ON fraud_alerts (target_user_id)`,
+
+  `CREATE TABLE IF NOT EXISTS traffic_appeals (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_traffic_appeals_user_id ON traffic_appeals (user_id)`,
+
+  `CREATE TABLE IF NOT EXISTS blacklisted_ips (
+    id TEXT PRIMARY KEY,
+    ip TEXT DEFAULT '',
+    ip_hash TEXT DEFAULT '',
+    active BOOLEAN NOT NULL DEFAULT true,
+    data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS user_sessions (
+    session_id TEXT PRIMARY KEY,
+    uid TEXT NOT NULL,
+    revoked BOOLEAN NOT NULL DEFAULT false,
+    data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_active_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_user_sessions_uid ON user_sessions (uid)`,
+
+  `CREATE TABLE IF NOT EXISTS email_activations (
+    uid TEXT PRIMARY KEY,
+    email TEXT DEFAULT '',
+    token_hash TEXT DEFAULT '',
+    expires_at_ms BIGINT NOT NULL DEFAULT 0,
+    data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS email_logs (
+    id TEXT PRIMARY KEY,
+    template_type TEXT DEFAULT 'system',
+    recipient TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'success',
+    data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_email_logs_timestamp ON email_logs (timestamp DESC)`,
+
+  `CREATE TABLE IF NOT EXISTS notification_reads (
+    user_id TEXT NOT NULL,
+    notification_id TEXT NOT NULL,
+    role_context TEXT NOT NULL DEFAULT 'both',
+    read_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_id, notification_id, role_context)
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS platform_state_kv (
+    key TEXT PRIMARY KEY,
+    value JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+];
+
+export async function runPostgresMigrations(): Promise<void> {
+  if (!hasDatabaseUrl()) {
+    throw new Error('DATABASE_URL tidak ditemukan. Tidak dapat menjalankan migrasi PostgreSQL.');
+  }
+  const client = await getPool().connect();
+  try {
+    for (const stmt of MIGRATION_STATEMENTS) {
+      await client.query(stmt);
+    }
+    schemaInitialized = true;
+  } finally {
+    client.release();
+  }
+}
+
+export function isSchemaReady(): boolean {
+  return schemaInitialized;
+}
+
+// --- Entity Row Mappers (SQL <-> App Objects) ---
+function mergeExtra(row: QueryResultRow, mapped: Record<string, any>): Record<string, any> {
+  const extra = row?.extra_data && typeof row.extra_data === 'object' ? row.extra_data : {};
+  const merged = { ...extra, ...mapped };
+  for (const k of Object.keys(merged)) {
+    if (merged[k] === undefined) delete merged[k];
+  }
+  return merged;
+}
+
+export function mapUserRow(row: QueryResultRow): Record<string, any> {
+  return mergeExtra(row, {
+    uid: String(row.uid),
+    username: String(row.username || ''),
+    email: String(row.email || ''),
+    fullName: String(row.full_name || ''),
+    role: String(row.role || 'publisher'),
+    ...(row.admin_sub_role ? { adminSubRole: String(row.admin_sub_role) } : {}),
+    ...(row.active_workspace ? { activeWorkspace: String(row.active_workspace) } : {}),
+    status: String(row.status || 'active'),
+    availableBalance: toNum(row.available_balance, 0),
+    pendingBalance: toNum(row.pending_balance, 0),
+    totalPaid: toNum(row.total_paid, 0),
+    totalEarnings: toNum(row.total_earnings, 0),
+    advertiserBalance: toNum(row.advertiser_balance, 0),
+    promoCreditBalance: toNum(row.promo_credit_balance, 0),
+    referralCode: String(row.referral_code || ''),
+    ...(row.referred_by ? { referredBy: String(row.referred_by) } : {}),
+    country: String(row.country || 'Indonesia'),
+    phone: String(row.phone || ''),
+    avatarUrl: String(row.avatar_url || ''),
+    ...(row.avatar_data_url ? { avatarDataUrl: String(row.avatar_data_url) } : {}),
+    customCpmOverride: toNum(row.custom_cpm_override, 0),
+    identityVerified: Boolean(row.identity_verified),
+    identityVerificationStatus: String(row.identity_verification_status || 'unverified'),
+    ...(row.identity_verified_at ? { identityVerifiedAt: new Date(row.identity_verified_at).toISOString() } : {}),
+    ...(row.identity_verification_id ? { identityVerificationId: String(row.identity_verification_id) } : {}),
+    ...(row.identity_reviewed_by_type ? { identityReviewedByType: String(row.identity_reviewed_by_type) } : {}),
+    ...(row.identity_rejection_reason ? { identityRejectionReason: String(row.identity_rejection_reason) } : {}),
+    emailVerified: Boolean(row.email_verified),
+    deletionStatus: String(row.deletion_status || 'none'),
+    violationCount: toInt(row.violation_count, 0),
+    suspendDays: toInt(row.suspend_days, 0),
+    suspendedUntilMs: Number(row.suspended_until_ms || 0),
+    banType: String(row.ban_type || ''),
+    moderationReason: String(row.moderation_reason || ''),
+    sessionEpoch: toInt(row.session_epoch, 1),
+    lowBalanceThreshold: toNum(row.low_balance_threshold, 10),
+    lowBalanceAlertEnabled: Boolean(row.low_balance_alert_enabled),
+    ...(row.premium_plan_id ? { premiumPlanId: String(row.premium_plan_id) } : {}),
+    ...(row.premium_expires_at ? { premiumExpiresAt: new Date(row.premium_expires_at).toISOString() } : {}),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  });
+}
+
+export function mapShortLinkRow(row: QueryResultRow): Record<string, any> {
+  return mergeExtra(row, {
+    id: String(row.id),
+    userId: String(row.user_id),
+    slug: String(row.slug),
+    originalUrl: String(row.original_url),
+    title: String(row.title || ''),
+    redirectMode: String(row.redirect_mode || 'monetized'),
+    status: String(row.status || 'active'),
+    securityStatus: String(row.security_status || 'safe'),
+    hasPassword: Boolean(row.has_password),
+    ...(row.password_hash ? { passwordHash: String(row.password_hash) } : {}),
+    totalClicks: toInt(row.total_clicks, 0),
+    validClicks: toInt(row.valid_clicks, 0),
+    uniqueVisitors: toInt(row.unique_visitors, 0),
+    earnings: toNum(row.earnings, 0),
+    ...(row.expires_at ? { expiresAt: new Date(row.expires_at).toISOString() } : {}),
+    ...(row.country_rules ? { countryRules: String(row.country_rules) } : {}),
+    ...(row.device_rules ? { deviceRules: String(row.device_rules) } : {}),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  });
+}
+
+export function mapDirectLinkRow(row: QueryResultRow): Record<string, any> {
+  return mergeExtra(row, {
+    id: String(row.id),
+    userId: String(row.user_id),
+    code: String(row.code),
+    ...(row.website_id ? { websiteId: String(row.website_id) } : {}),
+    websiteName: String(row.website_name || ''),
+    destinationUrl: String(row.destination_url),
+    mode: String(row.mode || 'monetized'),
+    status: String(row.status || 'active'),
+    totalClicks: toInt(row.total_clicks, 0),
+    validClicks: toInt(row.valid_clicks, 0),
+    earnings: toNum(row.earnings, 0),
+    ...(row.expires_at ? { expiresAt: new Date(row.expires_at).toISOString() } : {}),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  });
+}
+
+export function mapClickRow(row: QueryResultRow): Record<string, any> {
+  return mergeExtra(row, {
+    id: String(row.id),
+    linkId: String(row.link_id),
+    linkType: String(row.link_type || 'short'),
+    ownerId: String(row.owner_id),
+    ipHash: String(row.ip_hash || ''),
+    country: String(row.country || 'ID'),
+    device: String(row.device || 'desktop'),
+    browser: String(row.browser || 'Other'),
+    os: String(row.os || 'Other'),
+    referrer: String(row.referrer || 'Direct'),
+    isValid: Boolean(row.is_valid),
+    isBot: Boolean(row.is_bot),
+    fraudReason: String(row.fraud_reason || ''),
+    cpmRate: toNum(row.cpm_rate, 0),
+    earnedAmount: toNum(row.earned_amount, 0),
+    credited: Boolean(row.credited),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+  });
+}
+
+export function mapWebsiteRow(row: QueryResultRow): Record<string, any> {
+  return mergeExtra(row, {
+    id: String(row.id),
+    userId: String(row.user_id),
+    name: String(row.name || ''),
+    domain: String(row.domain),
+    url: String(row.url),
+    category: String(row.category || ''),
+    verificationMethod: String(row.verification_method || 'meta'),
+    verificationToken: String(row.verification_token || ''),
+    verificationStatus: String(row.verification_status || 'pending'),
+    rejectionReason: String(row.rejection_reason || ''),
+    trackingEnabled: Boolean(row.tracking_enabled),
+    ...(row.webhook_url ? { webhookUrl: String(row.webhook_url) } : {}),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  });
+}
+
+export function mapAdUnitRow(row: QueryResultRow): Record<string, any> {
+  return mergeExtra(row, {
+    id: String(row.id),
+    userId: String(row.user_id),
+    websiteId: String(row.website_id || ''),
+    websiteName: String(row.website_name || ''),
+    websiteDomain: String(row.website_domain || ''),
+    name: String(row.name || ''),
+    format: String(row.format || 'display_banner'),
+    size: String(row.size || 'responsive'),
+    category: String(row.category || ''),
+    status: String(row.status || 'active'),
+    embedToken: String(row.embed_token || ''),
+    codeVersion: toInt(row.code_version, 1),
+    impressions: toInt(row.impressions, 0),
+    validImpressions: toInt(row.valid_impressions, 0),
+    invalidImpressions: toInt(row.invalid_impressions, 0),
+    clicks: toInt(row.clicks, 0),
+    validClicks: toInt(row.valid_clicks, 0),
+    invalidClicks: toInt(row.invalid_clicks, 0),
+    fillRatePct: toNum(row.fill_rate_pct, 100),
+    earningsUsd: toNum(row.earnings_usd, 0),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  });
+}
+
+export function mapCampaignRow(row: QueryResultRow): Record<string, any> {
+  return mergeExtra(row, {
+    id: String(row.id),
+    advertiserId: String(row.advertiser_id),
+    name: String(row.name || ''),
+    campaignObjective: String(row.campaign_objective || 'traffic'),
+    adType: String(row.ad_type || 'banner'),
+    bannerSize: String(row.banner_size || 'responsive'),
+    pricingModel: String(row.pricing_model || 'cpm'),
+    title: String(row.title || ''),
+    description: String(row.description || ''),
+    callToAction: String(row.call_to_action || ''),
+    destinationUrl: String(row.destination_url || ''),
+    imageUrl: String(row.image_url || ''),
+    videoUrl: String(row.video_url || ''),
+    status: String(row.status || 'pending_review'),
+    rejectionReason: String(row.rejection_reason || ''),
+    bidRate: toNum(row.bid_rate, 1),
+    ...(row.max_bid_cap !== null && row.max_bid_cap !== undefined ? { maxBidCap: toNum(row.max_bid_cap) } : {}),
+    dailyBudget: toNum(row.daily_budget, 0),
+    totalBudget: toNum(row.total_budget, 0),
+    spentBudget: toNum(row.spent_budget, 0),
+    impressions: toInt(row.impressions, 0),
+    validClicks: toInt(row.valid_clicks, 0),
+    invalidImpressions: toInt(row.invalid_impressions, 0),
+    invalidClicks: toInt(row.invalid_clicks, 0),
+    conversions: toInt(row.conversions, 0),
+    priorityWeight: toNum(row.priority_weight, 1),
+    qualityScore: toNum(row.quality_score, 80),
+    geoTargetingMode: String(row.geo_targeting_mode || 'all'),
+    geoTargetCountries: Array.isArray(row.geo_target_countries) ? row.geo_target_countries : [],
+    ...(row.start_date ? { startDate: String(row.start_date) } : {}),
+    ...(row.end_date ? { endDate: String(row.end_date) } : {}),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  });
+}
+
+export function mapWithdrawalRow(row: QueryResultRow): Record<string, any> {
+  return mergeExtra(row, {
+    id: String(row.id),
+    userId: String(row.user_id),
+    amount: toNum(row.amount, 0),
+    amountIdr: toNum(row.amount_idr, 0),
+    method: String(row.method || ''),
+    accountName: String(row.account_name || ''),
+    accountNumber: String(row.account_number || ''),
+    status: String(row.status || 'pending'),
+    balanceReturned: Boolean(row.balance_returned),
+    receiptUrl: String(row.receipt_url || ''),
+    adminNote: String(row.admin_note || ''),
+    processedBy: String(row.processed_by || ''),
+    ...(row.kyc_verification_id ? { kycVerificationId: String(row.kyc_verification_id) } : {}),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  });
+}
+
+export function mapTopupRow(row: QueryResultRow): Record<string, any> {
+  return mergeExtra(row, {
+    id: String(row.id),
+    userId: String(row.user_id),
+    amountIdr: toNum(row.amount_idr, 0),
+    amountUsd: toNum(row.amount_usd, 0),
+    method: String(row.method || 'bank_transfer'),
+    channel: String(row.channel || ''),
+    paymentCode: String(row.payment_code || ''),
+    referenceCode: String(row.reference_code || ''),
+    status: String(row.status || 'pending'),
+    adminNote: String(row.admin_note || ''),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  });
+}
+
+export function mapLedgerRow(row: QueryResultRow): Record<string, any> {
+  return mergeExtra(row, {
+    id: String(row.id),
+    userId: String(row.user_id),
+    roleContext: String(row.role_context || 'publisher'),
+    type: String(row.type),
+    amountUsd: toNum(row.amount_usd, 0),
+    platformFeeUsd: toNum(row.platform_fee_usd, 0),
+    balanceAfterUsd: toNum(row.balance_after_usd, 0),
+    referenceId: String(row.reference_id || ''),
+    description: String(row.description || ''),
+    status: String(row.status || 'completed'),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+  });
+}
+
+export function mapKycRow(row: QueryResultRow): Record<string, any> {
+  return mergeExtra(row, {
+    id: String(row.id),
+    userId: String(row.user_id),
+    username: String(row.username || ''),
+    email: String(row.email || ''),
+    nik: String(row.nik || ''),
+    fullName: String(row.full_name || ''),
+    birthDate: String(row.birth_date || ''),
+    address: String(row.address || ''),
+    ktpImageUrl: String(row.ktp_image_url || ''),
+    selfieImageUrl: String(row.selfie_image_url || ''),
+    status: String(row.status || 'pending'),
+    reviewedByType: String(row.reviewed_by_type || 'system'),
+    reviewedById: String(row.reviewed_by_id || ''),
+    reviewNote: String(row.review_note || ''),
+    ...(row.system_score !== null && row.system_score !== undefined ? { systemScore: toNum(row.system_score) } : {}),
+    systemDetectedSummary: String(row.system_detected_summary || ''),
+    faceMatched: Boolean(row.face_matched),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  });
+}
+
+export function mapNotificationRow(row: QueryResultRow): Record<string, any> {
+  return mergeExtra(row, {
+    id: String(row.id),
+    userId: String(row.user_id || 'all'),
+    type: String(row.type || 'system'),
+    title: String(row.title || ''),
+    message: String(row.message || ''),
+    roleContext: String(row.role_context || 'both'),
+    category: String(row.category || 'system'),
+    targetTab: String(row.target_tab || ''),
+    relatedId: String(row.related_id || ''),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+  });
+}
+
+export function mapAuditLogRow(row: QueryResultRow): Record<string, any> {
+  return mergeExtra(row, {
+    id: String(row.id),
+    actorId: String(row.actor_id || 'admin'),
+    actorRole: String(row.actor_role || 'admin'),
+    action: String(row.action || ''),
+    targetType: String(row.target_type || ''),
+    targetId: String(row.target_id || ''),
+    details: String(row.details || ''),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+  });
+}
+
+// --- Upsert Helpers (Accept optional PoolClient for transactions) ---
+type SqlRunner = { query: (sql: string, params?: unknown[]) => Promise<{ rows: any[]; rowCount: number | null }> };
+
+function extractExtra(obj: Record<string, any>, excludedKeys: string[]): Record<string, any> {
+  const skip = new Set(excludedKeys);
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(obj || {})) {
+    if (!skip.has(k) && v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
+export async function pgUpsertUser(u: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+  if (!u?.uid) return;
+  const uid = String(u.uid);
+  const createdAt = toTimestampOrNull(u.createdAt) || new Date().toISOString();
+  const updatedAt = toTimestampOrNull(u.updatedAt) || new Date().toISOString();
+  const extra = extractExtra(u, [
+    'uid', 'username', 'email', 'fullName', 'role', 'adminSubRole', 'activeWorkspace', 'status',
+    'availableBalance', 'pendingBalance', 'totalPaid', 'totalEarnings', 'advertiserBalance',
+    'promoCreditBalance', 'referralCode', 'referredBy', 'country', 'phone', 'avatarUrl', 'avatarDataUrl',
+    'customCpmOverride', 'identityVerified', 'identityVerificationStatus', 'identityVerifiedAt',
+    'identityVerificationId', 'identityReviewedByType', 'identityRejectionReason', 'emailVerified',
+    'deletionStatus', 'violationCount', 'suspendDays', 'suspendedUntilMs', 'banType',
+    'moderationReason', 'sessionEpoch', 'lowBalanceThreshold', 'lowBalanceAlertEnabled',
+    'premiumPlanId', 'premiumExpiresAt', 'createdAt', 'updatedAt',
+  ]);
+  await runner.query(
+    `INSERT INTO users (
+      uid, username, email, full_name, role, admin_sub_role, active_workspace, status,
+      available_balance, pending_balance, total_paid, total_earnings, advertiser_balance, promo_credit_balance,
+      referral_code, referred_by, country, phone, avatar_url, avatar_data_url, custom_cpm_override,
+      identity_verified, identity_verification_status, identity_verified_at, identity_verification_id,
+      identity_reviewed_by_type, identity_rejection_reason, email_verified, deletion_status,
+      violation_count, suspend_days, suspended_until_ms, ban_type, moderation_reason, session_epoch,
+      low_balance_threshold, low_balance_alert_enabled, premium_plan_id, premium_expires_at,
+      extra_data, created_at, updated_at
+    ) VALUES (
+      $1,$2,$3,$4,$5,$6,$7,$8,
+      $9,$10,$11,$12,$13,$14,
+      $15,$16,$17,$18,$19,$20,$21,
+      $22,$23,$24,$25,
+      $26,$27,$28,$29,
+      $30,$31,$32,$33,$34,$35,
+      $36,$37,$38,$39,
+      $40::jsonb,$41,$42
+    )
+    ON CONFLICT (uid) DO UPDATE SET
+      username = EXCLUDED.username,
+      email = CASE WHEN EXCLUDED.email <> '' THEN EXCLUDED.email ELSE users.email END,
+      full_name = EXCLUDED.full_name,
+      role = EXCLUDED.role,
+      admin_sub_role = EXCLUDED.admin_sub_role,
+      active_workspace = EXCLUDED.active_workspace,
+      status = EXCLUDED.status,
+      available_balance = EXCLUDED.available_balance,
+      pending_balance = EXCLUDED.pending_balance,
+      total_paid = EXCLUDED.total_paid,
+      total_earnings = EXCLUDED.total_earnings,
+      advertiser_balance = EXCLUDED.advertiser_balance,
+      promo_credit_balance = EXCLUDED.promo_credit_balance,
+      referral_code = CASE WHEN EXCLUDED.referral_code <> '' THEN EXCLUDED.referral_code ELSE users.referral_code END,
+      referred_by = COALESCE(EXCLUDED.referred_by, users.referred_by),
+      country = EXCLUDED.country,
+      phone = EXCLUDED.phone,
+      avatar_url = EXCLUDED.avatar_url,
+      avatar_data_url = COALESCE(EXCLUDED.avatar_data_url, users.avatar_data_url),
+      custom_cpm_override = EXCLUDED.custom_cpm_override,
+      identity_verified = EXCLUDED.identity_verified,
+      identity_verification_status = EXCLUDED.identity_verification_status,
+      identity_verified_at = EXCLUDED.identity_verified_at,
+      identity_verification_id = EXCLUDED.identity_verification_id,
+      identity_reviewed_by_type = EXCLUDED.identity_reviewed_by_type,
+      identity_rejection_reason = EXCLUDED.identity_rejection_reason,
+      email_verified = EXCLUDED.email_verified,
+      deletion_status = EXCLUDED.deletion_status,
+      violation_count = EXCLUDED.violation_count,
+      suspend_days = EXCLUDED.suspend_days,
+      suspended_until_ms = EXCLUDED.suspended_until_ms,
+      ban_type = EXCLUDED.ban_type,
+      moderation_reason = EXCLUDED.moderation_reason,
+      session_epoch = EXCLUDED.session_epoch,
+      low_balance_threshold = EXCLUDED.low_balance_threshold,
+      low_balance_alert_enabled = EXCLUDED.low_balance_alert_enabled,
+      premium_plan_id = EXCLUDED.premium_plan_id,
+      premium_expires_at = EXCLUDED.premium_expires_at,
+      extra_data = users.extra_data || EXCLUDED.extra_data,
+      updated_at = EXCLUDED.updated_at`,
+    [
+      uid,
+      String(u.username || ''),
+      String(u.email || ''),
+      String(u.fullName || ''),
+      String(u.role || 'publisher'),
+      u.adminSubRole ? String(u.adminSubRole) : null,
+      u.activeWorkspace ? String(u.activeWorkspace) : null,
+      String(u.status || 'active'),
+      roundMoney(toNum(u.availableBalance, 0)),
+      roundMoney(toNum(u.pendingBalance, 0)),
+      roundMoney(toNum(u.totalPaid, 0)),
+      roundMoney(toNum(u.totalEarnings, 0)),
+      roundMoney(toNum(u.advertiserBalance, 0)),
+      roundMoney(toNum(u.promoCreditBalance, 0)),
+      String(u.referralCode || ''),
+      u.referredBy ? String(u.referredBy) : null,
+      String(u.country || 'Indonesia'),
+      String(u.phone || ''),
+      String(u.avatarUrl || ''),
+      u.avatarDataUrl ? String(u.avatarDataUrl) : null,
+      toNum(u.customCpmOverride, 0),
+      Boolean(u.identityVerified),
+      String(u.identityVerificationStatus || 'unverified'),
+      toTimestampOrNull(u.identityVerifiedAt),
+      u.identityVerificationId ? String(u.identityVerificationId) : null,
+      u.identityReviewedByType ? String(u.identityReviewedByType) : null,
+      u.identityRejectionReason ? String(u.identityRejectionReason) : null,
+      Boolean(u.emailVerified),
+      String(u.deletionStatus || 'none'),
+      toInt(u.violationCount, 0),
+      toInt(u.suspendDays, 0),
+      toInt(u.suspendedUntilMs, 0),
+      String(u.banType || ''),
+      String(u.moderationReason || ''),
+      toInt(u.sessionEpoch, 1),
+      roundMoney(toNum(u.lowBalanceThreshold, 10), 2),
+      Boolean(u.lowBalanceAlertEnabled),
+      u.premiumPlanId ? String(u.premiumPlanId) : null,
+      toTimestampOrNull(u.premiumExpiresAt),
+      JSON.stringify(extra),
+      createdAt,
+      updatedAt,
+    ]
+  );
+}
+
+/**
+ * Updates only non-financial profile/preference fields for an authenticated user.
+ * Never overwrites server-authoritative balances, roles, badges, or moderation states!
+ */
+export async function pgUpsertUserProfileSafe(
+  uid: string,
+  profilePatch: Record<string, any>,
+  opts: { email?: string; emailVerified?: boolean; defaultRole?: string } = {}
+): Promise<Record<string, any>> {
+  return withTransaction(async (client) => {
+    const existingRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [uid]);
+    const now = new Date().toISOString();
+    if (existingRes.rows.length === 0) {
+      const requestedRole = String(profilePatch.role || opts.defaultRole || 'publisher').toLowerCase();
+      const safeInitialRole = ['publisher', 'advertiser', 'both'].includes(requestedRole) ? requestedRole : 'publisher';
+      const newUser: Record<string, any> = {
+        uid,
+        username: String(profilePatch.username || `user_${uid.slice(0, 6)}`),
+        email: String(opts.email || profilePatch.email || ''),
+        fullName: String(profilePatch.fullName || 'Pengguna Shortlinku'),
+        avatarUrl: String(profilePatch.avatarUrl || ''),
+        role: safeInitialRole,
+        status: String(profilePatch.status === 'pending' ? 'pending' : 'active'),
+        referralCode: String(profilePatch.referralCode || uid.slice(0, 8).toUpperCase()),
+        referredBy: profilePatch.referredBy ? String(profilePatch.referredBy) : undefined,
+        availableBalance: 0,
+        pendingBalance: 0,
+        totalPaid: 0,
+        totalEarnings: 0,
+        advertiserBalance: 0,
+        promoCreditBalance: 0,
+        country: String(profilePatch.country || 'Indonesia'),
+        phone: String(profilePatch.phone || ''),
+        emailVerified: Boolean(opts.emailVerified ?? profilePatch.emailVerified),
+        identityVerified: false,
+        identityVerificationStatus: 'unverified',
+        sessionEpoch: 1,
+        createdAt: now,
+        updatedAt: now,
+      };
+      // Pass safe preferences
+      for (const k of [
+        'language', 'timezone', 'preferredDateFormat', 'preferredTimeFormat',
+        'preferredCurrency', 'taxId', 'taxCountry', 'autoPayoutEnabled',
+        'autoPayoutMethod', 'autoPayoutAccountName', 'autoPayoutAccountNumber',
+        'notificationPrefs', 'activeWorkspace', 'lowBalanceThreshold', 'lowBalanceAlertEnabled',
+        'emailNotifications', 'privacyPublicProfile', 'twoFactorEnabled',
+      ]) {
+        if (profilePatch[k] !== undefined) newUser[k] = profilePatch[k];
+      }
+      await pgUpsertUser(newUser, client);
+      const fresh = await client.query('SELECT * FROM users WHERE uid = $1', [uid]);
+      return mapUserRow(fresh.rows[0]);
+    }
+
+    const existing = mapUserRow(existingRes.rows[0]);
+    const allowedKeys = [
+      'username', 'fullName', 'avatarUrl', 'phone', 'country', 'language',
+      'timezone', 'preferredDateFormat', 'preferredTimeFormat', 'preferredCurrency',
+      'taxId', 'taxCountry', 'autoPayoutEnabled', 'autoPayoutMethod',
+      'autoPayoutAccountName', 'autoPayoutAccountNumber', 'notificationPrefs',
+      'activeWorkspace', 'lowBalanceThreshold', 'lowBalanceAlertEnabled',
+      'emailNotifications', 'privacyPublicProfile', 'twoFactorEnabled',
+      'smtpEmailVerified', 'emailVerifiedAt',
+    ];
+    const next: Record<string, any> = { ...existing, updatedAt: now };
+    for (const k of allowedKeys) {
+      if (profilePatch[k] !== undefined) {
+        next[k] = profilePatch[k];
+      }
+    }
+    if (opts.email) next.email = opts.email;
+    if (opts.emailVerified !== undefined) next.emailVerified = opts.emailVerified;
+    await pgUpsertUser(next, client);
+    const fresh = await client.query('SELECT * FROM users WHERE uid = $1', [uid]);
+    return mapUserRow(fresh.rows[0]);
+  });
+}
+
+export async function pgUpsertShortLink(item: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+  if (!item?.id || !item?.userId || !item?.slug) return;
+  const extra = extractExtra(item, [
+    'id', 'userId', 'slug', 'originalUrl', 'title', 'redirectMode', 'status', 'securityStatus',
+    'hasPassword', 'passwordHash', 'totalClicks', 'validClicks', 'uniqueVisitors', 'earnings',
+    'expiresAt', 'countryRules', 'deviceRules', 'createdAt', 'updatedAt',
+  ]);
+  await runner.query(
+    `INSERT INTO short_links (
+      id, user_id, slug, original_url, title, redirect_mode, status, security_status,
+      has_password, password_hash, total_clicks, valid_clicks, unique_visitors, earnings,
+      expires_at, country_rules, device_rules, extra_data, created_at, updated_at
+    ) VALUES (
+      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19,$20
+    )
+    ON CONFLICT (id) DO UPDATE SET
+      slug = EXCLUDED.slug,
+      original_url = EXCLUDED.original_url,
+      title = EXCLUDED.title,
+      redirect_mode = EXCLUDED.redirect_mode,
+      status = EXCLUDED.status,
+      security_status = EXCLUDED.security_status,
+      has_password = EXCLUDED.has_password,
+      password_hash = COALESCE(EXCLUDED.password_hash, short_links.password_hash),
+      expires_at = EXCLUDED.expires_at,
+      country_rules = EXCLUDED.country_rules,
+      device_rules = EXCLUDED.device_rules,
+      extra_data = short_links.extra_data || EXCLUDED.extra_data,
+      updated_at = EXCLUDED.updated_at`,
+    [
+      String(item.id),
+      String(item.userId),
+      String(item.slug),
+      String(item.originalUrl || ''),
+      String(item.title || ''),
+      String(item.redirectMode || 'monetized'),
+      String(item.status || 'active'),
+      String(item.securityStatus || 'safe'),
+      Boolean(item.hasPassword),
+      item.passwordHash ? String(item.passwordHash) : null,
+      toInt(item.totalClicks, 0),
+      toInt(item.validClicks, 0),
+      toInt(item.uniqueVisitors, 0),
+      roundMoney(toNum(item.earnings, 0)),
+      toTimestampOrNull(item.expiresAt),
+      item.countryRules ? String(item.countryRules) : null,
+      item.deviceRules ? String(item.deviceRules) : null,
+      JSON.stringify(extra),
+      toTimestampOrNull(item.createdAt) || new Date().toISOString(),
+      toTimestampOrNull(item.updatedAt) || new Date().toISOString(),
+    ]
+  );
+}
+
+export async function pgUpsertDirectLink(item: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+  if (!item?.id || !item?.userId || !item?.code) return;
+  const extra = extractExtra(item, [
+    'id', 'userId', 'code', 'websiteId', 'websiteName', 'destinationUrl', 'mode', 'status',
+    'totalClicks', 'validClicks', 'earnings', 'expiresAt', 'createdAt', 'updatedAt',
+  ]);
+  await runner.query(
+    `INSERT INTO direct_links (
+      id, user_id, code, website_id, website_name, destination_url, mode, status,
+      total_clicks, valid_clicks, earnings, expires_at, extra_data, created_at, updated_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15)
+    ON CONFLICT (id) DO UPDATE SET
+      code = EXCLUDED.code,
+      website_id = EXCLUDED.website_id,
+      website_name = EXCLUDED.website_name,
+      destination_url = EXCLUDED.destination_url,
+      mode = EXCLUDED.mode,
+      status = EXCLUDED.status,
+      expires_at = EXCLUDED.expires_at,
+      extra_data = direct_links.extra_data || EXCLUDED.extra_data,
+      updated_at = EXCLUDED.updated_at`,
+    [
+      String(item.id),
+      String(item.userId),
+      String(item.code),
+      item.websiteId ? String(item.websiteId) : null,
+      String(item.websiteName || ''),
+      String(item.destinationUrl || ''),
+      String(item.mode || 'monetized'),
+      String(item.status || 'active'),
+      toInt(item.totalClicks, 0),
+      toInt(item.validClicks, 0),
+      roundMoney(toNum(item.earnings, 0)),
+      toTimestampOrNull(item.expiresAt),
+      JSON.stringify(extra),
+      toTimestampOrNull(item.createdAt) || new Date().toISOString(),
+      toTimestampOrNull(item.updatedAt) || new Date().toISOString(),
+    ]
+  );
+}
+
+export async function pgUpsertWebsite(item: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+  if (!item?.id || !item?.userId) return;
+  const extra = extractExtra(item, [
+    'id', 'userId', 'name', 'domain', 'url', 'category', 'verificationMethod',
+    'verificationToken', 'verificationStatus', 'rejectionReason', 'trackingEnabled',
+    'webhookUrl', 'createdAt', 'updatedAt',
+  ]);
+  await runner.query(
+    `INSERT INTO websites (
+      id, user_id, name, domain, url, category, verification_method, verification_token,
+      verification_status, rejection_reason, tracking_enabled, webhook_url, extra_data, created_at, updated_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15)
+    ON CONFLICT (id) DO UPDATE SET
+      name = EXCLUDED.name,
+      domain = EXCLUDED.domain,
+      url = EXCLUDED.url,
+      category = EXCLUDED.category,
+      verification_method = EXCLUDED.verification_method,
+      verification_token = EXCLUDED.verification_token,
+      verification_status = EXCLUDED.verification_status,
+      rejection_reason = EXCLUDED.rejection_reason,
+      tracking_enabled = EXCLUDED.tracking_enabled,
+      webhook_url = EXCLUDED.webhook_url,
+      extra_data = websites.extra_data || EXCLUDED.extra_data,
+      updated_at = EXCLUDED.updated_at`,
+    [
+      String(item.id),
+      String(item.userId),
+      String(item.name || item.domain || ''),
+      String(item.domain || ''),
+      String(item.url || ''),
+      String(item.category || ''),
+      String(item.verificationMethod || 'meta'),
+      String(item.verificationToken || ''),
+      String(item.verificationStatus || 'pending'),
+      String(item.rejectionReason || ''),
+      item.trackingEnabled !== false,
+      String(item.webhookUrl || ''),
+      JSON.stringify(extra),
+      toTimestampOrNull(item.createdAt) || new Date().toISOString(),
+      toTimestampOrNull(item.updatedAt) || new Date().toISOString(),
+    ]
+  );
+}
+
+export async function pgUpsertAdUnit(item: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+  if (!item?.id || !item?.userId) return;
+  const extra = extractExtra(item, [
+    'id', 'userId', 'websiteId', 'websiteName', 'websiteDomain', 'name', 'format', 'size',
+    'category', 'status', 'embedToken', 'codeVersion', 'impressions', 'validImpressions',
+    'invalidImpressions', 'clicks', 'validClicks', 'invalidClicks', 'fillRatePct', 'earningsUsd',
+    'createdAt', 'updatedAt',
+  ]);
+  let websiteIdParam: string | null = item.websiteId ? String(item.websiteId) : null;
+  if (websiteIdParam) {
+    const wCheck = await runner.query('SELECT id FROM websites WHERE id = $1', [websiteIdParam]);
+    if (wCheck.rows.length === 0) websiteIdParam = null;
+  }
+  await runner.query(
+    `INSERT INTO ad_units (
+      id, user_id, website_id, website_name, website_domain, name, format, size,
+      category, status, embed_token, code_version, impressions, valid_impressions,
+      invalid_impressions, clicks, valid_clicks, invalid_clicks, fill_rate_pct, earnings_usd,
+      extra_data, created_at, updated_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21::jsonb,$22,$23)
+    ON CONFLICT (id) DO UPDATE SET
+      website_id = COALESCE(EXCLUDED.website_id, ad_units.website_id),
+      website_name = EXCLUDED.website_name,
+      website_domain = EXCLUDED.website_domain,
+      name = EXCLUDED.name,
+      format = EXCLUDED.format,
+      size = EXCLUDED.size,
+      category = EXCLUDED.category,
+      status = EXCLUDED.status,
+      embed_token = COALESCE(EXCLUDED.embed_token, ad_units.embed_token),
+      code_version = EXCLUDED.code_version,
+      extra_data = ad_units.extra_data || EXCLUDED.extra_data,
+      updated_at = EXCLUDED.updated_at`,
+    [
+      String(item.id),
+      String(item.userId),
+      websiteIdParam,
+      String(item.websiteName || ''),
+      String(item.websiteDomain || ''),
+      String(item.name || 'Ad Unit'),
+      String(item.format || 'display_banner'),
+      String(item.size || 'responsive'),
+      String(item.category || ''),
+      String(item.status || 'active'),
+      item.embedToken ? String(item.embedToken) : null,
+      toInt(item.codeVersion, 1),
+      toInt(item.impressions, 0),
+      toInt(item.validImpressions, 0),
+      toInt(item.invalidImpressions, 0),
+      toInt(item.clicks, 0),
+      toInt(item.validClicks, 0),
+      toInt(item.invalidClicks, 0),
+      toNum(item.fillRatePct, 100),
+      roundMoney(toNum(item.earningsUsd, 0)),
+      JSON.stringify(extra),
+      toTimestampOrNull(item.createdAt) || new Date().toISOString(),
+      toTimestampOrNull(item.updatedAt) || new Date().toISOString(),
+    ]
+  );
+}
+
+export async function pgUpsertCampaign(item: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+  if (!item?.id || !item?.advertiserId) return;
+  const extra = extractExtra(item, [
+    'id', 'advertiserId', 'name', 'campaignObjective', 'adType', 'bannerSize', 'pricingModel',
+    'title', 'description', 'callToAction', 'destinationUrl', 'imageUrl', 'videoUrl',
+    'status', 'rejectionReason', 'bidRate', 'maxBidCap', 'dailyBudget', 'totalBudget', 'spentBudget',
+    'impressions', 'validClicks', 'invalidImpressions', 'invalidClicks', 'conversions',
+    'priorityWeight', 'qualityScore', 'geoTargetingMode', 'geoTargetCountries', 'startDate', 'endDate',
+    'createdAt', 'updatedAt',
+  ]);
+  await runner.query(
+    `INSERT INTO ad_campaigns (
+      id, advertiser_id, name, campaign_objective, ad_type, banner_size, pricing_model,
+      title, description, call_to_action, destination_url, image_url, video_url,
+      status, rejection_reason, bid_rate, max_bid_cap, daily_budget, total_budget, spent_budget,
+      impressions, valid_clicks, invalid_impressions, invalid_clicks, conversions,
+      priority_weight, quality_score, geo_targeting_mode, geo_target_countries, start_date, end_date,
+      extra_data, created_at, updated_at
+    ) VALUES (
+      $1,$2,$3,$4,$5,$6,$7,
+      $8,$9,$10,$11,$12,$13,
+      $14,$15,$16,$17,$18,$19,$20,
+      $21,$22,$23,$24,$25,
+      $26,$27,$28,$29::jsonb,$30,$31,
+      $32::jsonb,$33,$34
+    )
+    ON CONFLICT (id) DO UPDATE SET
+      name = EXCLUDED.name,
+      campaign_objective = EXCLUDED.campaign_objective,
+      ad_type = EXCLUDED.ad_type,
+      banner_size = EXCLUDED.banner_size,
+      pricing_model = EXCLUDED.pricing_model,
+      title = EXCLUDED.title,
+      description = EXCLUDED.description,
+      call_to_action = EXCLUDED.call_to_action,
+      destination_url = EXCLUDED.destination_url,
+      image_url = EXCLUDED.image_url,
+      video_url = EXCLUDED.video_url,
+      status = EXCLUDED.status,
+      rejection_reason = EXCLUDED.rejection_reason,
+      bid_rate = EXCLUDED.bid_rate,
+      max_bid_cap = EXCLUDED.max_bid_cap,
+      daily_budget = EXCLUDED.daily_budget,
+      total_budget = EXCLUDED.total_budget,
+      priority_weight = EXCLUDED.priority_weight,
+      quality_score = EXCLUDED.quality_score,
+      geo_targeting_mode = EXCLUDED.geo_targeting_mode,
+      geo_target_countries = EXCLUDED.geo_target_countries,
+      start_date = EXCLUDED.start_date,
+      end_date = EXCLUDED.end_date,
+      extra_data = ad_campaigns.extra_data || EXCLUDED.extra_data,
+      updated_at = EXCLUDED.updated_at`,
+    [
+      String(item.id),
+      String(item.advertiserId),
+      String(item.name || item.title || 'Campaign'),
+      String(item.campaignObjective || 'traffic'),
+      String(item.adType || 'banner'),
+      String(item.bannerSize || 'responsive'),
+      String(item.pricingModel || 'cpm'),
+      String(item.title || item.name || ''),
+      String(item.description || ''),
+      String(item.callToAction || ''),
+      String(item.destinationUrl || ''),
+      String(item.imageUrl || ''),
+      String(item.videoUrl || ''),
+      String(item.status || 'pending_review'),
+      String(item.rejectionReason || ''),
+      roundMoney(toNum(item.bidRate, 1)),
+      item.maxBidCap !== undefined && item.maxBidCap !== null ? roundMoney(toNum(item.maxBidCap)) : null,
+      roundMoney(toNum(item.dailyBudget, 0)),
+      roundMoney(toNum(item.totalBudget, 0)),
+      roundMoney(toNum(item.spentBudget, 0)),
+      toInt(item.impressions, 0),
+      toInt(item.validClicks, 0),
+      toInt(item.invalidImpressions, 0),
+      toInt(item.invalidClicks, 0),
+      toInt(item.conversions, 0),
+      toNum(item.priorityWeight, 1),
+      toNum(item.qualityScore, 80),
+      String(item.geoTargetingMode || 'all'),
+      JSON.stringify(Array.isArray(item.geoTargetCountries) ? item.geoTargetCountries : []),
+      item.startDate ? String(item.startDate) : null,
+      item.endDate ? String(item.endDate) : null,
+      JSON.stringify(extra),
+      toTimestampOrNull(item.createdAt) || new Date().toISOString(),
+      toTimestampOrNull(item.updatedAt) || new Date().toISOString(),
+    ]
+  );
+}
+
+export async function pgInsertLedger(entry: Record<string, any>, runner: SqlRunner = getPool()): Promise<Record<string, any>> {
+  const id = String(entry.id || genId('tx'));
+  const createdAt = toTimestampOrNull(entry.createdAt) || new Date().toISOString();
+  const extra = extractExtra(entry, [
+    'id', 'userId', 'roleContext', 'type', 'amountUsd', 'platformFeeUsd',
+    'balanceAfterUsd', 'referenceId', 'description', 'status', 'createdAt',
+  ]);
+  await runner.query(
+    `INSERT INTO wallet_ledger (
+      id, user_id, role_context, type, amount_usd, platform_fee_usd,
+      balance_after_usd, reference_id, description, status, extra_data, created_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12)
+    ON CONFLICT (id) DO NOTHING`,
+    [
+      id,
+      String(entry.userId),
+      String(entry.roleContext || 'publisher'),
+      String(entry.type),
+      roundMoney(toNum(entry.amountUsd, 0)),
+      roundMoney(toNum(entry.platformFeeUsd, 0)),
+      roundMoney(toNum(entry.balanceAfterUsd, 0)),
+      String(entry.referenceId || ''),
+      String(entry.description || ''),
+      String(entry.status || 'completed'),
+      JSON.stringify(extra),
+      createdAt,
+    ]
+  );
+  return { ...entry, id, createdAt };
+}
+
+export async function pgUpsertNotification(item: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+  if (!item?.id || !item?.title) return;
+  const extra = extractExtra(item, [
+    'id', 'userId', 'type', 'title', 'message', 'roleContext', 'category', 'targetTab', 'relatedId', 'createdAt',
+  ]);
+  await runner.query(
+    `INSERT INTO notifications (
+      id, user_id, type, title, message, role_context, category, target_tab, related_id, extra_data, created_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11)
+    ON CONFLICT (id) DO UPDATE SET
+      title = EXCLUDED.title,
+      message = EXCLUDED.message,
+      type = EXCLUDED.type,
+      role_context = EXCLUDED.role_context,
+      category = EXCLUDED.category,
+      target_tab = EXCLUDED.target_tab,
+      related_id = EXCLUDED.related_id,
+      extra_data = notifications.extra_data || EXCLUDED.extra_data`,
+    [
+      String(item.id),
+      String(item.userId || 'all'),
+      String(item.type || 'system'),
+      String(item.title),
+      String(item.message || ''),
+      String(item.roleContext || 'both'),
+      String(item.category || 'system'),
+      String(item.targetTab || ''),
+      String(item.relatedId || ''),
+      JSON.stringify(extra),
+      toTimestampOrNull(item.createdAt) || new Date().toISOString(),
+    ]
+  );
+}
+
+export async function pgInsertAuditLog(entry: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+  if (!entry?.id || !entry?.action) return;
+  const extra = extractExtra(entry, ['id', 'actorId', 'actorRole', 'action', 'targetType', 'targetId', 'details', 'createdAt']);
+  await runner.query(
+    `INSERT INTO audit_logs (
+      id, actor_id, actor_role, action, target_type, target_id, details, extra_data, created_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9)
+    ON CONFLICT (id) DO NOTHING`,
+    [
+      String(entry.id),
+      String(entry.actorId || 'system'),
+      String(entry.actorRole || 'admin'),
+      String(entry.action),
+      String(entry.targetType || ''),
+      String(entry.targetId || ''),
+      String(entry.details || ''),
+      JSON.stringify(extra),
+      toTimestampOrNull(entry.createdAt) || new Date().toISOString(),
+    ]
+  );
+}
+
+export async function pgUpsertIdentityVerification(rec: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+  if (!rec?.id || !rec?.userId) return;
+  const extra = extractExtra(rec, [
+    'id', 'userId', 'username', 'email', 'nik', 'fullName', 'birthDate', 'address',
+    'ktpImageUrl', 'selfieImageUrl', 'status', 'reviewedByType', 'reviewedById',
+    'reviewNote', 'systemScore', 'systemDetectedSummary', 'faceMatched', 'createdAt', 'updatedAt',
+  ]);
+  await runner.query(
+    `INSERT INTO identity_verifications (
+      id, user_id, username, email, nik, full_name, birth_date, address,
+      ktp_image_url, selfie_image_url, status, reviewed_by_type, reviewed_by_id,
+      review_note, system_score, system_detected_summary, face_matched, extra_data, created_at, updated_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19,$20)
+    ON CONFLICT (id) DO UPDATE SET
+      status = EXCLUDED.status,
+      reviewed_by_type = EXCLUDED.reviewed_by_type,
+      reviewed_by_id = EXCLUDED.reviewed_by_id,
+      review_note = EXCLUDED.review_note,
+      system_score = COALESCE(EXCLUDED.system_score, identity_verifications.system_score),
+      system_detected_summary = CASE WHEN EXCLUDED.system_detected_summary <> '' THEN EXCLUDED.system_detected_summary ELSE identity_verifications.system_detected_summary END,
+      face_matched = EXCLUDED.face_matched,
+      ktp_image_url = CASE WHEN EXCLUDED.ktp_image_url <> '' THEN EXCLUDED.ktp_image_url ELSE identity_verifications.ktp_image_url END,
+      selfie_image_url = CASE WHEN EXCLUDED.selfie_image_url <> '' THEN EXCLUDED.selfie_image_url ELSE identity_verifications.selfie_image_url END,
+      extra_data = identity_verifications.extra_data || EXCLUDED.extra_data,
+      updated_at = EXCLUDED.updated_at`,
+    [
+      String(rec.id),
+      String(rec.userId),
+      String(rec.username || ''),
+      String(rec.email || ''),
+      String(rec.nik || ''),
+      String(rec.fullName || ''),
+      String(rec.birthDate || ''),
+      String(rec.address || ''),
+      String(rec.ktpImageUrl || ''),
+      String(rec.selfieImageUrl || ''),
+      String(rec.status || 'pending'),
+      String(rec.reviewedByType || 'system'),
+      String(rec.reviewedById || ''),
+      String(rec.reviewNote || ''),
+      rec.systemScore !== undefined && rec.systemScore !== null ? toNum(rec.systemScore) : null,
+      String(rec.systemDetectedSummary || ''),
+      Boolean(rec.faceMatched),
+      JSON.stringify(extra),
+      toTimestampOrNull(rec.createdAt) || new Date().toISOString(),
+      toTimestampOrNull(rec.updatedAt) || new Date().toISOString(),
+    ]
+  );
+}
+
+export async function pgUpsertSettings(settingsObj: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+  if (!settingsObj || typeof settingsObj !== 'object') return;
+  const updatedAt = toTimestampOrNull(settingsObj.updatedAt) || new Date().toISOString();
+  await runner.query(
+    `INSERT INTO settings (id, site_name, maintenance_mode, publisher_revenue_share_pct, min_withdrawal_idr, usd_to_idr_rate, data, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8)
+     ON CONFLICT (id) DO UPDATE SET
+       site_name = EXCLUDED.site_name,
+       maintenance_mode = EXCLUDED.maintenance_mode,
+       publisher_revenue_share_pct = EXCLUDED.publisher_revenue_share_pct,
+       min_withdrawal_idr = EXCLUDED.min_withdrawal_idr,
+       usd_to_idr_rate = EXCLUDED.usd_to_idr_rate,
+       data = EXCLUDED.data,
+       updated_at = EXCLUDED.updated_at`,
+    [
+      'public',
+      String(settingsObj.siteName || 'SHORTLINKU'),
+      Boolean(settingsObj.maintenanceMode),
+      toNum(settingsObj.publisherRevenueSharePct, 70),
+      toNum(settingsObj.minWithdrawalIdr, 50000),
+      toNum(settingsObj.usdToIdrRate, 16000),
+      JSON.stringify({ ...settingsObj, id: 'public', updatedAt }),
+      updatedAt,
+    ]
+  );
+}
+
+export async function pgUpsertKv(key: string, value: unknown, runner: SqlRunner = getPool()): Promise<void> {
+  await runner.query(
+    `INSERT INTO platform_state_kv (key, value, updated_at)
+     VALUES ($1, $2::jsonb, NOW())
+     ON CONFLICT (key) DO UPDATE SET
+       value = EXCLUDED.value,
+       updated_at = NOW()`,
+    [key, JSON.stringify(value ?? null)]
+  );
+}
+
+export async function pgGetKv<T = any>(key: string): Promise<T | null> {
+  const res = await query<{ value: T }>('SELECT value FROM platform_state_kv WHERE key = $1', [key]);
+  return res.rows.length > 0 ? res.rows[0].value : null;
+}
+
+// --- Atomic SQL Financial & Operational Transactions ---
+export async function txRecordClickAndCredit(params: {
+  linkId: string;
+  linkType: 'short' | 'direct';
+  ownerId: string;
+  visitor: {
+    ipHash: string;
+    country: string;
+    device: string;
+    browser: string;
+    os: string;
+    referrer: string;
+    isValid: boolean;
+    isBot: boolean;
+    fraudReason: string;
+  };
+  cpmRate: number;
+  earnedAmount: number;
+  linkTitleOrCode?: string;
+}): Promise<{
+  clickRecord: Record<string, any>;
+  updatedOwner?: Record<string, any>;
+}> {
+  return withTransaction(async (client) => {
+    const now = new Date().toISOString();
+    const clickId = genId('clk');
+    const isRealOwner = Boolean(params.ownerId && params.ownerId !== 'guest');
+    const earned = params.visitor.isValid && isRealOwner ? roundMoney(toNum(params.earnedAmount, 0)) : 0;
+    let credited = false;
+    let updatedOwner: Record<string, any> | undefined;
+
+    if (params.linkType === 'short') {
+      await client.query(
+        `UPDATE short_links SET
+           total_clicks = total_clicks + 1,
+           valid_clicks = valid_clicks + $2,
+           earnings = ROUND((earnings + $3)::numeric, 6),
+           updated_at = $4
+         WHERE id = $1`,
+        [params.linkId, params.visitor.isValid ? 1 : 0, earned, now]
+      );
+    } else if (params.linkType === 'direct') {
+      await client.query(
+        `UPDATE direct_links SET
+           total_clicks = total_clicks + 1,
+           valid_clicks = valid_clicks + $2,
+           earnings = ROUND((earnings + $3)::numeric, 6),
+           updated_at = $4
+         WHERE id = $1`,
+        [params.linkId, params.visitor.isValid ? 1 : 0, earned, now]
+      );
+    }
+
+    if (params.visitor.isValid && isRealOwner && earned > 0) {
+      const userRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [params.ownerId]);
+      if (userRes.rows.length > 0) {
+        const uRes = await client.query(
+          `UPDATE users SET
+             available_balance = ROUND((available_balance + $2)::numeric, 6),
+             total_earnings = ROUND((total_earnings + $2)::numeric, 6),
+             updated_at = $3
+           WHERE uid = $1
+           RETURNING *`,
+          [params.ownerId, earned, now]
+        );
+        updatedOwner = mapUserRow(uRes.rows[0]);
+        credited = true;
+
+        await pgInsertLedger(
+          {
+            id: genId('tx'),
+            userId: params.ownerId,
+            roleContext: 'publisher',
+            type: 'publisher_earning',
+            amountUsd: earned,
+            platformFeeUsd: 0,
+            balanceAfterUsd: updatedOwner.availableBalance,
+            referenceId: params.linkId,
+            description: `Klik valid ${params.linkType === 'direct' ? 'Direct Link' : 'Shortlink'} (${params.visitor.country}/${params.visitor.device})`,
+            status: 'completed',
+            createdAt: now,
+          },
+          client
+        );
+      }
+    }
+
+    const clickRecord = {
+      id: clickId,
+      linkId: params.linkId,
+      linkType: params.linkType,
+      ownerId: params.ownerId,
+      ipHash: params.visitor.ipHash,
+      country: params.visitor.country,
+      device: params.visitor.device,
+      browser: params.visitor.browser,
+      os: params.visitor.os,
+      referrer: params.visitor.referrer,
+      isValid: params.visitor.isValid,
+      isBot: params.visitor.isBot,
+      fraudReason: params.visitor.fraudReason,
+      cpmRate: toNum(params.cpmRate, 0),
+      earnedAmount: earned,
+      credited,
+      createdAt: now,
+    };
+
+    await client.query(
+      `INSERT INTO link_clicks (
+        id, link_id, link_type, owner_id, ip_hash, country, device, browser, os,
+        referrer, is_valid, is_bot, fraud_reason, cpm_rate, earned_amount, credited, created_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+      [
+        clickRecord.id,
+        clickRecord.linkId,
+        clickRecord.linkType,
+        clickRecord.ownerId,
+        clickRecord.ipHash,
+        clickRecord.country,
+        clickRecord.device,
+        clickRecord.browser,
+        clickRecord.os,
+        clickRecord.referrer,
+        clickRecord.isValid,
+        clickRecord.isBot,
+        clickRecord.fraudReason,
+        clickRecord.cpmRate,
+        clickRecord.earnedAmount,
+        clickRecord.credited,
+        clickRecord.createdAt,
+      ]
+    );
+
+    return { clickRecord, updatedOwner };
+  });
+}
+
+export async function txReconcileUncreditedClicks(uid: string): Promise<{ creditedCount: number; creditedUsd: number; user?: Record<string, any> }> {
+  return withTransaction(async (client) => {
+    const pendingRes = await client.query(
+      `SELECT id, earned_amount
+       FROM link_clicks
+       WHERE owner_id = $1 AND is_valid = true AND credited = false AND earned_amount > 0
+       FOR UPDATE SKIP LOCKED`,
+      [uid]
+    );
+    if (pendingRes.rows.length === 0) {
+      return { creditedCount: 0, creditedUsd: 0 };
+    }
+    const ids = pendingRes.rows.map((r) => String(r.id));
+    const totalToCredit = roundMoney(pendingRes.rows.reduce((sum, r) => sum + toNum(r.earned_amount, 0), 0));
+    const now = new Date().toISOString();
+
+    const userRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [uid]);
+    if (userRes.rows.length === 0 || totalToCredit <= 0) {
+      return { creditedCount: 0, creditedUsd: 0 };
+    }
+
+    const updatedUserRes = await client.query(
+      `UPDATE users SET
+         available_balance = ROUND((available_balance + $2)::numeric, 6),
+         total_earnings = ROUND((total_earnings + $2)::numeric, 6),
+         updated_at = $3
+       WHERE uid = $1
+       RETURNING *`,
+      [uid, totalToCredit, now]
+    );
+    await client.query(`UPDATE link_clicks SET credited = true WHERE id = ANY($1::text[])`, [ids]);
+
+    const updatedUser = mapUserRow(updatedUserRes.rows[0]);
+    await pgInsertLedger(
+      {
+        id: genId('tx'),
+        userId: uid,
+        roleContext: 'publisher',
+        type: 'publisher_earning',
+        amountUsd: totalToCredit,
+        platformFeeUsd: 0,
+        balanceAfterUsd: updatedUser.availableBalance,
+        referenceId: ids[0],
+        description: `Rekonsiliasi ${ids.length} klik valid`,
+        status: 'completed',
+        createdAt: now,
+      },
+      client
+    );
+
+    return { creditedCount: ids.length, creditedUsd: totalToCredit, user: updatedUser };
+  });
+}
+
+export async function txCreateWithdrawal(
+  uid: string,
+  payload: {
+    id?: string;
+    amount: number;
+    amountIdr: number;
+    method: string;
+    accountName: string;
+    accountNumber: string;
+    kycVerificationId?: string;
+    requireKyc?: boolean;
+  }
+): Promise<{ withdrawal: Record<string, any>; user: Record<string, any>; notification: Record<string, any> }> {
+  return withTransaction(async (client) => {
+    const now = new Date().toISOString();
+    const userRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [uid]);
+    if (userRes.rows.length === 0) {
+      throw new Error('Akun pengguna tidak ditemukan.');
+    }
+    const user = mapUserRow(userRes.rows[0]);
+    if (user.status === 'banned' || user.status === 'suspended' || user.deletionStatus === 'deleted') {
+      throw new Error('Akun Anda sedang dibatasi dan tidak dapat mengajukan penarikan dana.');
+    }
+    if (payload.requireKyc && !user.identityVerified && user.role !== 'admin' && user.role !== 'super_admin') {
+      throw new Error('Verifikasi identitas (KTP) harus disetujui terlebih dahulu sebelum mengajukan penarikan dana.');
+    }
+    const amount = roundMoney(toNum(payload.amount, 0));
+    if (amount <= 0) {
+      throw new Error('Nominal penarikan harus lebih besar dari 0.');
+    }
+    if (user.availableBalance + 1e-9 < amount) {
+      throw new Error('Saldo tersedia tidak mencukupi untuk penarikan ini.');
+    }
+
+    const wdId = String(payload.id || genId('wd'));
+    const nextAvail = roundMoney(Math.max(0, user.availableBalance - amount));
+    const nextPending = roundMoney(user.pendingBalance + amount);
+    const updatedUserRes = await client.query(
+      `UPDATE users SET
+         available_balance = $2,
+         pending_balance = $3,
+         updated_at = $4
+       WHERE uid = $1
+       RETURNING *`,
+      [uid, nextAvail, nextPending, now]
+    );
+    const updatedUser = mapUserRow(updatedUserRes.rows[0]);
+
+    const amountIdr = Math.round(toNum(payload.amountIdr, 0));
+    const wdRes = await client.query(
+      `INSERT INTO withdrawals (
+        id, user_id, amount, amount_idr, method, account_name, account_number,
+        status, balance_returned, kyc_verification_id, created_at, updated_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',false,$8,$9,$9)
+      RETURNING *`,
+      [
+        wdId,
+        uid,
+        amount,
+        amountIdr,
+        String(payload.method),
+        String(payload.accountName),
+        String(payload.accountNumber),
+        payload.kycVerificationId ? String(payload.kycVerificationId) : null,
+        now,
+      ]
+    );
+    const withdrawal = mapWithdrawalRow(wdRes.rows[0]);
+
+    await pgInsertLedger(
+      {
+        id: genId('tx'),
+        userId: uid,
+        roleContext: 'publisher',
+        type: 'payout',
+        amountUsd: -amount,
+        platformFeeUsd: 0,
+        balanceAfterUsd: updatedUser.availableBalance,
+        referenceId: wdId,
+        description: `Pengajuan penarikan dana via ${payload.method} ($${amount.toFixed(2)})`,
+        status: 'pending',
+        createdAt: now,
+      },
+      client
+    );
+
+    const notif = {
+      id: `ntf_wd_${wdId}_pending`,
+      userId: uid,
+      type: 'withdrawal',
+      title: `Pengajuan Penarikan Dana ($${amount.toFixed(2)})`,
+      message: `Permintaan penarikan dana sebesar $${amount.toFixed(2)} via ${payload.method} sedang menunggu verifikasi Admin.`,
+      roleContext: 'publisher',
+      category: 'withdrawal',
+      targetTab: 'withdrawals',
+      relatedId: wdId,
+      createdAt: now,
+    };
+    await pgUpsertNotification(notif, client);
+
+    return { withdrawal, user: updatedUser, notification: notif };
+  });
+}
+
+export async function txUpdateWithdrawalStatus(params: {
+  withdrawalId: string;
+  nextStatus: 'pending' | 'approved' | 'paid' | 'rejected' | 'refunded';
+  balanceReturned?: boolean;
+  receiptUrl?: string;
+  adminNote?: string;
+  processedBy?: string;
+  actorId: string;
+  actorRole: string;
+  adjustUserBalance?: boolean;
+}): Promise<{ withdrawal: Record<string, any>; updatedUser?: Record<string, any>; notification?: Record<string, any>; auditLog: Record<string, any> }> {
+  return withTransaction(async (client) => {
+    const now = new Date().toISOString();
+    const wdRes = await client.query('SELECT * FROM withdrawals WHERE id = $1 FOR UPDATE', [params.withdrawalId]);
+    if (wdRes.rows.length === 0) {
+      throw new Error('Data penarikan dana tidak ditemukan.');
+    }
+    const existingWd = mapWithdrawalRow(wdRes.rows[0]);
+    const prevStatus = String(existingWd.status || 'pending');
+    const balanceReturned = params.nextStatus === 'refunded' ? true : Boolean(params.balanceReturned);
+    const wdAmount = roundMoney(toNum(existingWd.amount, 0));
+
+    let updatedUser: Record<string, any> | undefined;
+    const targetUid = String(existingWd.userId || '');
+    if (targetUid && params.adjustUserBalance !== false) {
+      const uRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [targetUid]);
+      if (uRes.rows.length > 0 && prevStatus !== 'paid' && prevStatus !== 'rejected' && prevStatus !== 'refunded') {
+        const u = mapUserRow(uRes.rows[0]);
+        let nextPending = u.pendingBalance;
+        let nextAvail = u.availableBalance;
+        let nextPaid = u.totalPaid;
+        let ledgerType: string | null = null;
+        let ledgerAmt = 0;
+
+        if (params.nextStatus === 'paid') {
+          nextPending = roundMoney(Math.max(0, nextPending - wdAmount));
+          nextPaid = roundMoney(nextPaid + wdAmount);
+          ledgerType = 'payout';
+          ledgerAmt = 0;
+        } else if (params.nextStatus === 'refunded' || (params.nextStatus === 'rejected' && balanceReturned)) {
+          nextPending = roundMoney(Math.max(0, nextPending - wdAmount));
+          nextAvail = roundMoney(nextAvail + wdAmount);
+          ledgerType = 'refund';
+          ledgerAmt = wdAmount;
+        } else if (params.nextStatus === 'rejected') {
+          nextPending = roundMoney(Math.max(0, nextPending - wdAmount));
+        }
+
+        const updatedRes = await client.query(
+          `UPDATE users SET
+             pending_balance = $2,
+             available_balance = $3,
+             total_paid = $4,
+             updated_at = $5
+           WHERE uid = $1
+           RETURNING *`,
+          [targetUid, nextPending, nextAvail, nextPaid, now]
+        );
+        updatedUser = mapUserRow(updatedRes.rows[0]);
+
+        if (ledgerType) {
+          await pgInsertLedger(
+            {
+              id: genId('tx'),
+              userId: targetUid,
+              roleContext: 'publisher',
+              type: ledgerType,
+              amountUsd: ledgerAmt,
+              platformFeeUsd: 0,
+              balanceAfterUsd: updatedUser.availableBalance,
+              referenceId: params.withdrawalId,
+              description:
+                params.nextStatus === 'paid'
+                  ? `Payout disetujui & dibayarkan ($${wdAmount.toFixed(2)})`
+                  : `Dana penarikan dikembalikan ke saldo tersedia ($${wdAmount.toFixed(2)})`,
+              status: 'completed',
+              createdAt: now,
+            },
+            client
+          );
+        }
+      }
+    }
+
+    const nextReceipt = params.receiptUrl !== undefined ? String(params.receiptUrl).trim().slice(0, 1024) : existingWd.receiptUrl;
+    const nextNote = params.adminNote !== undefined ? String(params.adminNote).trim().slice(0, 500) : existingWd.adminNote;
+    const nextProcessedBy = params.processedBy || params.actorRole;
+
+    const updatedWdRes = await client.query(
+      `UPDATE withdrawals SET
+         status = $2,
+         balance_returned = $3,
+         receipt_url = $4,
+         admin_note = $5,
+         processed_by = $6,
+         updated_at = $7
+       WHERE id = $1
+       RETURNING *`,
+      [params.withdrawalId, params.nextStatus, balanceReturned, nextReceipt, nextNote, nextProcessedBy, now]
+    );
+    const withdrawal = mapWithdrawalRow(updatedWdRes.rows[0]);
+
+    let notification: Record<string, any> | undefined;
+    if (targetUid) {
+      const amtLabel = `$${wdAmount.toFixed(2)}`;
+      notification = {
+        id: `ntf_wd_${params.withdrawalId}_${params.nextStatus}`,
+        userId: targetUid,
+        type: params.nextStatus === 'rejected' ? 'warning' : 'withdrawal',
+        title:
+          params.nextStatus === 'paid'
+            ? `Penarikan Dana Dibayarkan (${amtLabel})`
+            : params.nextStatus === 'approved'
+            ? `Penarikan Dana Disetujui (${amtLabel})`
+            : params.nextStatus === 'refunded'
+            ? `Dana Penarikan Dikembalikan ke Saldo (${amtLabel})`
+            : params.nextStatus === 'rejected'
+            ? `Penarikan Dana Ditolak (${amtLabel})`
+            : `Status Penarikan Diperbarui (${amtLabel})`,
+        message:
+          params.nextStatus === 'paid'
+            ? `Penarikan dana via ${withdrawal.method || 'Rekening'} sebesar ${amtLabel} telah dibayarkan.${nextNote ? ` Catatan: ${nextNote}` : ''}`
+            : params.nextStatus === 'refunded'
+            ? `Dana sebesar ${amtLabel} dikembalikan ke Saldo Tersedia Anda.${nextNote ? ` Catatan: ${nextNote}` : ''}`
+            : nextNote || `Status penarikan dana ${amtLabel} (${withdrawal.method || '-'}) kini ${params.nextStatus.toUpperCase()}.`,
+        roleContext: 'publisher',
+        category: 'withdrawal',
+        targetTab: 'withdrawals',
+        relatedId: params.withdrawalId,
+        createdAt: now,
+      };
+      await pgUpsertNotification(notification, client);
+    }
+
+    const auditLog = {
+      id: genId('aud'),
+      actorId: params.actorId,
+      actorRole: params.actorRole,
+      action: 'WITHDRAWAL_STATUS',
+      targetType: 'withdrawal',
+      targetId: params.withdrawalId,
+      details: `status=${params.nextStatus}${balanceReturned ? ' (saldo_dikembalikan)' : ''} amount=$${wdAmount.toFixed(2)}`,
+      createdAt: now,
+    };
+    await pgInsertAuditLog(auditLog, client);
+
+    return { withdrawal, updatedUser, notification, auditLog };
+  });
+}
+
+export async function txCreateTopup(
+  uid: string,
+  payload: {
+    id?: string;
+    amountIdr: number;
+    amountUsd: number;
+    method: string;
+    channel: string;
+    paymentCode?: string;
+  }
+): Promise<Record<string, any>> {
+  return withTransaction(async (client) => {
+    const now = new Date().toISOString();
+    const uRes = await client.query('SELECT uid FROM users WHERE uid = $1', [uid]);
+    if (uRes.rows.length === 0) throw new Error('Akun advertiser tidak ditemukan.');
+    const topupId = String(payload.id || genId('top'));
+    const res = await client.query(
+      `INSERT INTO advertiser_topups (
+        id, user_id, amount_idr, amount_usd, method, channel, payment_code, status, created_at, updated_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8,$8)
+      RETURNING *`,
+      [
+        topupId,
+        uid,
+        Math.round(toNum(payload.amountIdr, 0)),
+        roundMoney(toNum(payload.amountUsd, 0)),
+        String(payload.method),
+        String(payload.channel),
+        String(payload.paymentCode || ''),
+        now,
+      ]
+    );
+    return mapTopupRow(res.rows[0]);
+  });
+}
+
+export async function txConfirmTopupPayment(
+  uid: string,
+  topupId: string,
+  referenceCode: string
+): Promise<Record<string, any>> {
+  return withTransaction(async (client) => {
+    const now = new Date().toISOString();
+    const res = await client.query('SELECT * FROM advertiser_topups WHERE id = $1 AND user_id = $2 FOR UPDATE', [topupId, uid]);
+    if (res.rows.length === 0) throw new Error('Invoice top-up tidak ditemukan.');
+    const existing = mapTopupRow(res.rows[0]);
+    if (existing.status === 'paid') return existing;
+    const upd = await client.query(
+      `UPDATE advertiser_topups SET
+         reference_code = $2,
+         status = 'awaiting_verification',
+         updated_at = $3
+       WHERE id = $1
+       RETURNING *`,
+      [topupId, String(referenceCode || '').trim(), now]
+    );
+    return mapTopupRow(upd.rows[0]);
+  });
+}
+
+export async function txUpdateTopupStatus(params: {
+  topupId: string;
+  nextStatus: 'pending' | 'awaiting_verification' | 'paid' | 'rejected';
+  adminNote?: string;
+  actorId: string;
+  actorRole: string;
+  adjustUserBalance?: boolean;
+}): Promise<{ topup: Record<string, any>; updatedUser?: Record<string, any>; notification?: Record<string, any>; auditLog: Record<string, any> }> {
+  return withTransaction(async (client) => {
+    const now = new Date().toISOString();
+    const tpRes = await client.query('SELECT * FROM advertiser_topups WHERE id = $1 FOR UPDATE', [params.topupId]);
+    if (tpRes.rows.length === 0) throw new Error('Data top-up advertiser tidak ditemukan.');
+    const existingTp = mapTopupRow(tpRes.rows[0]);
+    const prevStatus = String(existingTp.status || 'pending');
+    const amountUsd = roundMoney(toNum(existingTp.amountUsd, 0));
+
+    let updatedUser: Record<string, any> | undefined;
+    const targetUid = String(existingTp.userId || '');
+    if (targetUid && prevStatus !== 'paid' && params.nextStatus === 'paid' && params.adjustUserBalance !== false) {
+      const uRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [targetUid]);
+      if (uRes.rows.length > 0) {
+        const updatedRes = await client.query(
+          `UPDATE users SET
+             advertiser_balance = ROUND((advertiser_balance + $2)::numeric, 6),
+             updated_at = $3
+           WHERE uid = $1
+           RETURNING *`,
+          [targetUid, amountUsd, now]
+        );
+        updatedUser = mapUserRow(updatedRes.rows[0]);
+
+        await pgInsertLedger(
+          {
+            id: genId('tx'),
+            userId: targetUid,
+            roleContext: 'advertiser',
+            type: 'deposit',
+            amountUsd: amountUsd,
+            platformFeeUsd: 0,
+            balanceAfterUsd: updatedUser.advertiserBalance,
+            referenceId: params.topupId,
+            description: `Top-up saldo advertiser (${String(existingTp.method || '').toUpperCase()})`,
+            status: 'completed',
+            createdAt: now,
+          },
+          client
+        );
+      }
+    }
+
+    const nextNote = params.adminNote !== undefined ? String(params.adminNote).trim().slice(0, 500) : existingTp.adminNote;
+    const updTp = await client.query(
+      `UPDATE advertiser_topups SET status = $2, admin_note = $3, updated_at = $4 WHERE id = $1 RETURNING *`,
+      [params.topupId, params.nextStatus, nextNote, now]
+    );
+    const topup = mapTopupRow(updTp.rows[0]);
+
+    let notification: Record<string, any> | undefined;
+    if (targetUid) {
+      const usdAmt = amountUsd.toFixed(2);
+      notification = {
+        id: `ntf_topup_${params.topupId}_${params.nextStatus}`,
+        userId: targetUid,
+        type: params.nextStatus === 'rejected' ? 'warning' : 'payment',
+        title:
+          params.nextStatus === 'paid'
+            ? `Top-Up Saldo Disetujui (+$${usdAmt})`
+            : params.nextStatus === 'rejected'
+            ? `Top-Up Saldo Ditolak ($${usdAmt})`
+            : `Status Top-Up Diperbarui ($${usdAmt})`,
+        message:
+          params.nextStatus === 'paid'
+            ? `Pembayaran top-up ${String(topup.method || '').toUpperCase()} senilai $${usdAmt} terverifikasi dan telah ditambahkan ke Saldo Iklan Anda.`
+            : nextNote || `Status top-up $${usdAmt} diperbarui menjadi ${params.nextStatus.toUpperCase()}.`,
+        roleContext: 'advertiser',
+        category: 'payment',
+        targetTab: 'billing',
+        relatedId: params.topupId,
+        createdAt: now,
+      };
+      await pgUpsertNotification(notification, client);
+    }
+
+    const auditLog = {
+      id: genId('aud'),
+      actorId: params.actorId,
+      actorRole: params.actorRole,
+      action: 'TOPUP_STATUS',
+      targetType: 'advertiser_topup',
+      targetId: params.topupId,
+      details: `status=${params.nextStatus} amountUsd=$${amountUsd.toFixed(2)}`,
+      createdAt: now,
+    };
+    await pgInsertAuditLog(auditLog, client);
+
+    return { topup, updatedUser, notification, auditLog };
+  });
+}
+
+export async function txProcessAdExchangeSettlement(params: {
+  unitId: string;
+  campaignId: string;
+  eventType: 'impression' | 'click';
+  isValid: boolean;
+  advertiserCost: number;
+  pubShare: number;
+  platformProfit: number;
+}): Promise<{
+  campaign?: Record<string, any>;
+  unit?: Record<string, any>;
+  advUser?: Record<string, any>;
+  pubUser?: Record<string, any>;
+  ledgerEntries: Record<string, any>[];
+}> {
+  return withTransaction(async (client) => {
+    const now = new Date().toISOString();
+    const uRes = await client.query('SELECT * FROM ad_units WHERE id = $1 FOR UPDATE', [params.unitId]);
+    const cRes = await client.query('SELECT * FROM ad_campaigns WHERE id = $1 FOR UPDATE', [params.campaignId]);
+    if (uRes.rows.length === 0 || cRes.rows.length === 0) {
+      return { ledgerEntries: [] };
+    }
+    const unit = mapAdUnitRow(uRes.rows[0]);
+    const campaign = mapCampaignRow(cRes.rows[0]);
+    const pubUid = String(unit.userId);
+    const advUid = String(campaign.advertiserId);
+    const ledgerEntries: Record<string, any>[] = [];
+
+    if (!params.isValid) {
+      const updUnitRes = await client.query(
+        `UPDATE ad_units SET
+           impressions = impressions + $2,
+           invalid_impressions = invalid_impressions + $2,
+           invalid_clicks = invalid_clicks + $3,
+           updated_at = $4
+         WHERE id = $1 RETURNING *`,
+        [params.unitId, params.eventType === 'impression' ? 1 : 0, params.eventType === 'click' ? 1 : 0, now]
+      );
+      const updCmpRes = await client.query(
+        `UPDATE ad_campaigns SET
+           invalid_impressions = invalid_impressions + $2,
+           invalid_clicks = invalid_clicks + $3,
+           updated_at = $4
+         WHERE id = $1 RETURNING *`,
+        [params.campaignId, params.eventType === 'impression' ? 1 : 0, params.eventType === 'click' ? 1 : 0, now]
+      );
+      return {
+        unit: mapAdUnitRow(updUnitRes.rows[0]),
+        campaign: mapCampaignRow(updCmpRes.rows[0]),
+        ledgerEntries,
+      };
+    }
+
+    // Lock user rows in consistent deterministic UID order to eliminate deadlock risk
+    const uidsToLock = Array.from(new Set([pubUid, advUid].filter(Boolean))).sort();
+    const lockedUsers = new Map<string, Record<string, any>>();
+    for (const id of uidsToLock) {
+      const ur = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [id]);
+      if (ur.rows.length > 0) lockedUsers.set(id, mapUserRow(ur.rows[0]));
+    }
+
+    const advCost = roundMoney(Math.max(0, params.advertiserCost));
+    const pubShare = roundMoney(Math.max(0, params.pubShare));
+    const platformProfit = roundMoney(Math.max(0, params.platformProfit));
+
+    let nextUnit = unit;
+    let nextCmp = campaign;
+    let nextAdv = advUid ? lockedUsers.get(advUid) : undefined;
+    let nextPub = pubUid ? lockedUsers.get(pubUid) : undefined;
+
+    const uUpd = await client.query(
+      `UPDATE ad_units SET
+         impressions = impressions + $2,
+         valid_impressions = valid_impressions + $2,
+         clicks = clicks + $3,
+         valid_clicks = valid_clicks + $3,
+         earnings_usd = ROUND((earnings_usd + $4)::numeric, 6),
+         updated_at = $5
+       WHERE id = $1 RETURNING *`,
+      [params.unitId, params.eventType === 'impression' ? 1 : 0, params.eventType === 'click' ? 1 : 0, pubShare, now]
+    );
+    nextUnit = mapAdUnitRow(uUpd.rows[0]);
+
+    const nextSpent = roundMoney(toNum(campaign.spentBudget, 0) + advCost);
+    const totalBudget = toNum(campaign.totalBudget, 0);
+    const nextStatus = totalBudget > 0 && nextSpent >= totalBudget ? 'completed' : campaign.status;
+    const cUpd = await client.query(
+      `UPDATE ad_campaigns SET
+         impressions = impressions + $2,
+         valid_clicks = valid_clicks + $3,
+         spent_budget = $4,
+         status = $5,
+         updated_at = $6
+       WHERE id = $1 RETURNING *`,
+      [params.campaignId, params.eventType === 'impression' ? 1 : 0, params.eventType === 'click' ? 1 : 0, nextSpent, nextStatus, now]
+    );
+    nextCmp = mapCampaignRow(cUpd.rows[0]);
+
+    if (advCost > 0 && nextAdv) {
+      let rem = advCost;
+      let nextPromo = toNum(nextAdv.promoCreditBalance, 0);
+      if (nextPromo > 0) {
+        const used = Math.min(nextPromo, rem);
+        nextPromo = roundMoney(nextPromo - used);
+        rem = roundMoney(rem - used);
+      }
+      const nextAdvBal = roundMoney(Math.max(0, toNum(nextAdv.advertiserBalance, 0) - rem));
+      const aUpd = await client.query(
+        `UPDATE users SET advertiser_balance = $2, promo_credit_balance = $3, updated_at = $4 WHERE uid = $1 RETURNING *`,
+        [advUid, nextAdvBal, nextPromo, now]
+      );
+      nextAdv = mapUserRow(aUpd.rows[0]);
+      ledgerEntries.push(
+        await pgInsertLedger(
+          {
+            id: genId('tx'),
+            userId: advUid,
+            roleContext: 'advertiser',
+            type: 'ad_spend',
+            amountUsd: -advCost,
+            platformFeeUsd: platformProfit,
+            balanceAfterUsd: nextAdv.advertiserBalance,
+            referenceId: campaign.id,
+            description: `${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} valid iklan "${campaign.name}"`,
+            status: 'completed',
+            createdAt: now,
+          },
+          client
+        )
+      );
+    }
+
+    if (pubShare > 0 && nextPub) {
+      const pUpd = await client.query(
+        `UPDATE users SET
+           available_balance = ROUND((available_balance + $2)::numeric, 6),
+           total_earnings = ROUND((total_earnings + $2)::numeric, 6),
+           updated_at = $3
+         WHERE uid = $1 RETURNING *`,
+        [pubUid, pubShare, now]
+      );
+      nextPub = mapUserRow(pUpd.rows[0]);
+      ledgerEntries.push(
+        await pgInsertLedger(
+          {
+            id: genId('tx'),
+            userId: pubUid,
+            roleContext: 'publisher',
+            type: 'publisher_earning',
+            amountUsd: pubShare,
+            platformFeeUsd: platformProfit,
+            balanceAfterUsd: nextPub.availableBalance,
+            referenceId: unit.id,
+            description: `${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} valid pada unit "${unit.name}"`,
+            status: 'completed',
+            createdAt: now,
+          },
+          client
+        )
+      );
+    }
+
+    return { unit: nextUnit, campaign: nextCmp, advUser: nextAdv, pubUser: nextPub, ledgerEntries };
+  });
+}
+
+export async function txProcessMonetizedGateSpend(params: {
+  campaignId: string;
+  eventType: 'impression' | 'click';
+  isValid: boolean;
+  advertiserCost: number;
+  sourceLabel?: string;
+}): Promise<{ campaign?: Record<string, any>; advUser?: Record<string, any>; ledgerEntry?: Record<string, any> }> {
+  return withTransaction(async (client) => {
+    const now = new Date().toISOString();
+    const cRes = await client.query('SELECT * FROM ad_campaigns WHERE id = $1 FOR UPDATE', [params.campaignId]);
+    if (cRes.rows.length === 0) return {};
+    const cmp = mapCampaignRow(cRes.rows[0]);
+    const cost = params.isValid ? roundMoney(Math.max(0, params.advertiserCost)) : 0;
+    const nextSpent = roundMoney(toNum(cmp.spentBudget, 0) + cost);
+    const totalBudget = toNum(cmp.totalBudget, 0);
+    const nextStatus = totalBudget > 0 && nextSpent >= totalBudget ? 'completed' : cmp.status;
+
+    const updCmp = await client.query(
+      `UPDATE ad_campaigns SET
+         impressions = impressions + $2,
+         valid_clicks = valid_clicks + $3,
+         spent_budget = $4,
+         status = $5,
+         updated_at = $6
+       WHERE id = $1 RETURNING *`,
+      [
+        params.campaignId,
+        params.eventType === 'impression' ? 1 : 0,
+        params.eventType === 'click' && params.isValid ? 1 : 0,
+        nextSpent,
+        nextStatus,
+        now,
+      ]
+    );
+    const nextCampaign = mapCampaignRow(updCmp.rows[0]);
+
+    let advUser: Record<string, any> | undefined;
+    let ledgerEntry: Record<string, any> | undefined;
+    const advId = String(nextCampaign.advertiserId || '');
+    if (cost > 0 && advId) {
+      const uRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [advId]);
+      if (uRes.rows.length > 0) {
+        const u = mapUserRow(uRes.rows[0]);
+        let rem = cost;
+        let nextPromo = toNum(u.promoCreditBalance, 0);
+        if (nextPromo > 0) {
+          const used = Math.min(nextPromo, rem);
+          nextPromo = roundMoney(nextPromo - used);
+          rem = roundMoney(rem - used);
+        }
+        const nextBal = roundMoney(Math.max(0, toNum(u.advertiserBalance, 0) - rem));
+        const uUpd = await client.query(
+          `UPDATE users SET advertiser_balance = $2, promo_credit_balance = $3, updated_at = $4 WHERE uid = $1 RETURNING *`,
+          [advId, nextBal, nextPromo, now]
+        );
+        advUser = mapUserRow(uUpd.rows[0]);
+        ledgerEntry = await pgInsertLedger(
+          {
+            id: genId('tx'),
+            userId: advId,
+            roleContext: 'advertiser',
+            type: 'ad_spend',
+            amountUsd: -cost,
+            platformFeeUsd: 0,
+            balanceAfterUsd: advUser.advertiserBalance,
+            referenceId: params.campaignId,
+            description: `${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} iklan "${nextCampaign.title || nextCampaign.name}" (${params.sourceLabel || 'monetized-gate'})`,
+            status: 'completed',
+            createdAt: now,
+          },
+          client
+        );
+      }
+    }
+    return { campaign: nextCampaign, advUser, ledgerEntry };
+  });
+}
+
+// --- Canonical Public Stats computed directly from PostgreSQL ---
+const COUNTRY_NAME_TO_ISO_DB: Record<string, string> = {
+  indonesia: 'ID', 'united states': 'US', usa: 'US', 'united kingdom': 'GB', uk: 'GB',
+  singapore: 'SG', singapura: 'SG', malaysia: 'MY', australia: 'AU', india: 'IN',
+  japan: 'JP', jepang: 'JP', germany: 'DE', jerman: 'DE', france: 'FR', prancis: 'FR',
+  netherlands: 'NL', belanda: 'NL', canada: 'CA', kanada: 'CA', brazil: 'BR', brasil: 'BR',
+  philippines: 'PH', filipina: 'PH', thailand: 'TH', vietnam: 'VN', 'south korea': 'KR',
+  'korea selatan': 'KR', taiwan: 'TW', 'hong kong': 'HK',
+};
+
+function normIsoCountry(raw: unknown): string | null {
+  const val = String(raw || '').trim();
+  if (!val) return null;
+  const lower = val.toLowerCase();
+  if (['other', 'global', 'unknown', 'n/a', '-', 'none', 'null', 'undefined'].includes(lower)) return null;
+  if (COUNTRY_NAME_TO_ISO_DB[lower]) return COUNTRY_NAME_TO_ISO_DB[lower];
+  const upper = val.toUpperCase();
+  return /^[A-Z]{2}$/.test(upper) ? upper : null;
+}
+
+export async function queryCanonicalPublicStats(): Promise<{
+  totalClicks: number;
+  totalAdImpressions: number;
+  totalUsers: number;
+  totalCountries: number;
+  totalEarningsUsd: number;
+}> {
+  const [usersRes, shortRes, directRes, adUnitsRes, clicksRes] = await Promise.all([
+    query(`SELECT uid, email, role, country, extra_data->>'taxCountry' AS tax_country, total_earnings, deletion_status, updated_at FROM users WHERE deletion_status IS DISTINCT FROM 'deleted'`),
+    query(`SELECT id, user_id, valid_clicks, earnings FROM short_links`),
+    query(`SELECT id, user_id, valid_clicks, earnings FROM direct_links`),
+    query(`SELECT id, user_id, impressions, clicks, valid_clicks, earnings_usd FROM ad_units`),
+    query(`SELECT link_id, owner_id, country, earned_amount, credited FROM link_clicks WHERE is_valid = true AND is_bot = false`),
+  ]);
+
+  const dedupUsersByKey = new Map<string, QueryResultRow>();
+  for (const u of usersRes.rows) {
+    const emailKey = String(u.email || '').trim().toLowerCase();
+    const dedupKey = emailKey ? `email:${emailKey}` : `uid:${String(u.uid)}`;
+    const prev = dedupUsersByKey.get(dedupKey);
+    if (!prev || String(u.updated_at || '') > String(prev.updated_at || '')) {
+      dedupUsersByKey.set(dedupKey, u);
+    }
+  }
+  const activeUsers = Array.from(dedupUsersByKey.values());
+  const totalUsers = activeUsers.filter((u) => ['publisher', 'advertiser', 'both'].includes(String(u.role || '').toLowerCase())).length;
+
+  const countrySet = new Set<string>();
+  for (const u of activeUsers) {
+    const c = normIsoCountry(u.country || u.tax_country);
+    if (c) countrySet.add(c);
+  }
+
+  const validClicksByLinkId = new Map<string, number>();
+  const validClickEarningsByOwner = new Map<string, number>();
+  const uncreditedValidEarningsByOwner = new Map<string, number>();
+  for (const c of clicksRes.rows) {
+    const lId = String(c.link_id || '').trim();
+    if (lId) validClicksByLinkId.set(lId, (validClicksByLinkId.get(lId) || 0) + 1);
+    const oid = String(c.owner_id || '').trim();
+    const earned = toNum(c.earned_amount, 0);
+    if (oid && oid !== 'guest' && earned > 0) {
+      validClickEarningsByOwner.set(oid, (validClickEarningsByOwner.get(oid) || 0) + earned);
+      if (!c.credited) {
+        uncreditedValidEarningsByOwner.set(oid, (uncreditedValidEarningsByOwner.get(oid) || 0) + earned);
+      }
+    }
+    const cc = normIsoCountry(c.country);
+    if (cc) countrySet.add(cc);
+  }
+
+  const accountedLinkIds = new Set<string>();
+  let totalValidClicks = 0;
+  for (const s of shortRes.rows) {
+    const id = String(s.id);
+    accountedLinkIds.add(id);
+    totalValidClicks += Math.max(toInt(s.valid_clicks, 0), validClicksByLinkId.get(id) || 0);
+  }
+  for (const d of directRes.rows) {
+    const id = String(d.id);
+    accountedLinkIds.add(id);
+    totalValidClicks += Math.max(toInt(d.valid_clicks, 0), validClicksByLinkId.get(id) || 0);
+  }
+  for (const [lId, cnt] of validClicksByLinkId.entries()) {
+    if (!accountedLinkIds.has(lId)) totalValidClicks += cnt;
+  }
+  for (const au of adUnitsRes.rows) {
+    totalValidClicks += Math.max(0, toInt(au.valid_clicks ?? au.clicks, 0));
+  }
+  const totalAdImpressions = adUnitsRes.rows.reduce((sum, u) => sum + toInt(u.impressions, 0), 0);
+
+  const linkEarningsByOwner = new Map<string, number>();
+  for (const s of shortRes.rows) {
+    const oid = String(s.user_id || '');
+    if (oid) linkEarningsByOwner.set(oid, (linkEarningsByOwner.get(oid) || 0) + toNum(s.earnings, 0));
+  }
+  for (const d of directRes.rows) {
+    const oid = String(d.user_id || '');
+    if (oid) linkEarningsByOwner.set(oid, (linkEarningsByOwner.get(oid) || 0) + toNum(d.earnings, 0));
+  }
+  for (const au of adUnitsRes.rows) {
+    const oid = String(au.user_id || '');
+    if (oid) linkEarningsByOwner.set(oid, (linkEarningsByOwner.get(oid) || 0) + toNum(au.earnings_usd, 0));
+  }
+
+  const allEarningOwners = new Set<string>();
+  for (const u of activeUsers) allEarningOwners.add(String(u.uid));
+  for (const oid of validClickEarningsByOwner.keys()) allEarningOwners.add(oid);
+  for (const oid of linkEarningsByOwner.keys()) allEarningOwners.add(oid);
+
+  let totalEarningsUsd = 0;
+  for (const oid of allEarningOwners) {
+    const u = activeUsers.find((rec) => String(rec.uid) === oid);
+    const userRecorded = toNum(u?.total_earnings, 0);
+    const uncredited = uncreditedValidEarningsByOwner.get(oid) || 0;
+    const fromClicks = validClickEarningsByOwner.get(oid) || 0;
+    const fromLinks = linkEarningsByOwner.get(oid) || 0;
+    totalEarningsUsd += Math.max(userRecorded + uncredited, fromClicks, fromLinks);
+  }
+
+  return {
+    totalClicks: totalValidClicks,
+    totalAdImpressions,
+    totalUsers,
+    totalCountries: countrySet.size,
+    totalEarningsUsd: Number(totalEarningsUsd.toFixed(4)),
+  };
+}
+
+// --- Hydrate In-Memory Runtime Store from Neon PostgreSQL ---
+export async function hydratePlatformStoreFromPostgres(targetStore: Record<string, any>): Promise<void> {
+  const [
+    usersRes, shortRes, directRes, clicksRes, websitesRes, adUnitsRes, campaignsRes,
+    withdrawalsRes, topupsRes, ledgerRes, kycRes, notifsRes, auditRes, settingsRes,
+    adsenseRes, cpmRes, ticketsRes, chatRes, articlesRes, helpArticlesRes, themesRes,
+    guestRes, blockedAdsRes, adReportsRes, fraudAlertsRes, appealsRes, blacklistRes,
+    sessionsRes, emailActRes, emailLogsRes, notifReadsRes, kvRes,
+  ] = await Promise.all([
+    query('SELECT * FROM users'),
+    query('SELECT * FROM short_links'),
+    query('SELECT * FROM direct_links'),
+    query('SELECT * FROM link_clicks ORDER BY created_at DESC LIMIT 10000'),
+    query('SELECT * FROM websites'),
+    query('SELECT * FROM ad_units'),
+    query('SELECT * FROM ad_campaigns'),
+    query('SELECT * FROM withdrawals'),
+    query('SELECT * FROM advertiser_topups'),
+    query('SELECT * FROM wallet_ledger ORDER BY created_at DESC LIMIT 5000'),
+    query('SELECT * FROM identity_verifications'),
+    query('SELECT * FROM notifications ORDER BY created_at DESC LIMIT 2000'),
+    query('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 3000'),
+    query(`SELECT * FROM settings WHERE id = 'public'`),
+    query('SELECT * FROM adsense_integrations'),
+    query('SELECT * FROM country_cpm_rates'),
+    query('SELECT * FROM support_tickets'),
+    query('SELECT * FROM support_chat_messages ORDER BY created_at ASC'),
+    query('SELECT * FROM articles'),
+    query('SELECT * FROM help_articles'),
+    query('SELECT * FROM website_themes'),
+    query('SELECT * FROM guest_links'),
+    query('SELECT * FROM blocked_ads'),
+    query('SELECT * FROM ad_reports'),
+    query('SELECT * FROM fraud_alerts ORDER BY created_at DESC'),
+    query('SELECT * FROM traffic_appeals ORDER BY created_at DESC'),
+    query('SELECT * FROM blacklisted_ips'),
+    query('SELECT * FROM user_sessions'),
+    query('SELECT * FROM email_activations'),
+    query('SELECT * FROM email_logs ORDER BY timestamp DESC LIMIT 1000'),
+    query('SELECT * FROM notification_reads'),
+    query('SELECT key, value FROM platform_state_kv'),
+  ]);
+
+  targetStore.users = {};
+  for (const r of usersRes.rows) { const u = mapUserRow(r); targetStore.users[u.uid] = u; }
+
+  targetStore.shortLinks = {};
+  for (const r of shortRes.rows) { const s = mapShortLinkRow(r); targetStore.shortLinks[s.id] = s; }
+
+  targetStore.directLinks = {};
+  for (const r of directRes.rows) { const d = mapDirectLinkRow(r); targetStore.directLinks[d.id] = d; }
+
+  targetStore.clicks = {};
+  for (const r of clicksRes.rows) { const c = mapClickRow(r); targetStore.clicks[c.id] = c; }
+
+  targetStore.websites = {};
+  for (const r of websitesRes.rows) { const w = mapWebsiteRow(r); targetStore.websites[w.id] = w; }
+
+  targetStore.publisherAdUnits = {};
+  for (const r of adUnitsRes.rows) { const au = mapAdUnitRow(r); targetStore.publisherAdUnits[au.id] = au; }
+
+  targetStore.campaigns = {};
+  for (const r of campaignsRes.rows) { const c = mapCampaignRow(r); targetStore.campaigns[c.id] = c; }
+
+  targetStore.withdrawals = {};
+  for (const r of withdrawalsRes.rows) { const w = mapWithdrawalRow(r); targetStore.withdrawals[w.id] = w; }
+
+  targetStore.topups = {};
+  for (const r of topupsRes.rows) { const t = mapTopupRow(r); targetStore.topups[t.id] = t; }
+
+  targetStore.walletTransactions = ledgerRes.rows.map(mapLedgerRow);
+
+  targetStore.identityVerifications = {};
+  for (const r of kycRes.rows) { const k = mapKycRow(r); targetStore.identityVerifications[k.id] = k; }
+
+  targetStore.notifications = {};
+  for (const r of notifsRes.rows) { const n = mapNotificationRow(r); targetStore.notifications[n.id] = n; }
+
+  targetStore.auditLogs = {};
+  for (const r of auditRes.rows) { const a = mapAuditLogRow(r); targetStore.auditLogs[a.id] = a; }
+
+  if (settingsRes.rows.length > 0 && settingsRes.rows[0].data) {
+    targetStore.settings = settingsRes.rows[0].data;
+  }
+
+  targetStore.adsenseConfigs = {};
+  for (const r of adsenseRes.rows) {
+    const extra = r.extra_data && typeof r.extra_data === 'object' ? r.extra_data : {};
+    targetStore.adsenseConfigs[r.id] = {
+      ...extra,
+      id: r.id,
+      userId: r.user_id,
+      websiteId: r.website_id || '',
+      websiteUrl: r.website_url || '',
+      publisherId: r.publisher_id || '',
+      clientId: r.client_id || '',
+      adUnitName: r.ad_unit_name || '',
+      adSlotId: r.ad_slot_id || '',
+      adPlacement: r.ad_placement || 'display',
+      status: r.status || 'active',
+      autoAds: Boolean(r.auto_ads),
+      adCode: r.ad_code || '',
+      adsTxtContent: r.ads_txt_content || '',
+      createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+      updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
+    };
+  }
+
+  targetStore.cpmRates = {};
+  for (const r of cpmRes.rows) {
+    targetStore.cpmRates[r.country_code] = {
+      countryCode: r.country_code,
+      countryName: r.country_name,
+      cpmRate: toNum(r.cpm_rate, 0.5),
+      cpcRate: toNum(r.cpc_rate, 0.01),
+      mobileMultiplier: toNum(r.mobile_multiplier, 1),
+      desktopMultiplier: toNum(r.desktop_multiplier, 1.05),
+      updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
+    };
+  }
+
+  targetStore.tickets = {};
+  for (const r of ticketsRes.rows) {
+    const extra = r.extra_data && typeof r.extra_data === 'object' ? r.extra_data : {};
+    targetStore.tickets[r.id] = {
+      ...extra,
+      id: r.id,
+      userId: r.user_id,
+      subject: r.subject,
+      category: r.category,
+      priority: r.priority,
+      status: r.status,
+      createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+      updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
+    };
+  }
+
+  targetStore.liveChatMessages = {};
+  for (const r of chatRes.rows) {
+    const tid = String(r.ticket_id);
+    if (!targetStore.liveChatMessages[tid]) targetStore.liveChatMessages[tid] = [];
+    const extra = r.extra_data && typeof r.extra_data === 'object' ? r.extra_data : {};
+    targetStore.liveChatMessages[tid].push({
+      ...extra,
+      id: r.id,
+      ticketId: tid,
+      senderId: r.sender_id,
+      senderName: r.sender_name,
+      senderRole: r.sender_role,
+      message: r.message,
+      isInternalNote: Boolean(r.is_internal_note),
+      createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+    });
+  }
+
+  targetStore.articles = {};
+  for (const r of articlesRes.rows) {
+    if (r.data) targetStore.articles[r.id] = r.data;
+  }
+
+  targetStore.helpArticles = {};
+  for (const r of helpArticlesRes.rows) {
+    if (r.data) targetStore.helpArticles[r.id] = r.data;
+  }
+
+  if (themesRes.rows.length > 0) {
+    targetStore.themeState = targetStore.themeState || {};
+    targetStore.themeState.themes = targetStore.themeState.themes || {};
+    for (const r of themesRes.rows) {
+      if (r.data) targetStore.themeState.themes[r.id] = r.data;
+    }
+  }
+
+  targetStore.guestLinks = {};
+  for (const r of guestRes.rows) {
+    targetStore.guestLinks[r.slug] = {
+      slug: r.slug,
+      originalUrl: r.original_url,
+      redirectMode: r.redirect_mode,
+      clicks: toInt(r.clicks, 0),
+      createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+    };
+  }
+
+  targetStore.blockedAds = {};
+  for (const r of blockedAdsRes.rows) {
+    targetStore.blockedAds[r.id] = {
+      id: r.id,
+      userId: r.user_id,
+      campaignId: r.campaign_id,
+      advertiserId: r.advertiser_id,
+      reason: r.reason,
+      sourcePath: r.source_path,
+      createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+    };
+  }
+
+  targetStore.adReports = {};
+  for (const r of adReportsRes.rows) {
+    if (r.data) targetStore.adReports[r.id] = r.data;
+  }
+
+  targetStore.fraudAlerts = fraudAlertsRes.rows.map((r) => r.data).filter(Boolean);
+  targetStore.trafficAppeals = appealsRes.rows.map((r) => r.data).filter(Boolean);
+
+  targetStore.blacklistedIps = {};
+  for (const r of blacklistRes.rows) {
+    if (r.data) targetStore.blacklistedIps[r.id] = r.data;
+  }
+
+  targetStore.userSessions = {};
+  for (const r of sessionsRes.rows) {
+    if (r.data) targetStore.userSessions[r.session_id] = r.data;
+  }
+
+  targetStore.emailActivations = {};
+  for (const r of emailActRes.rows) {
+    if (r.data) targetStore.emailActivations[r.uid] = r.data;
+  }
+
+  targetStore.emailLogs = emailLogsRes.rows.map((r) => r.data).filter(Boolean);
+
+  targetStore.userNotificationReads = {};
+  targetStore.userNotificationReadAt = {};
+  targetStore.userNotificationReadRoles = {};
+  for (const r of notifReadsRes.rows) {
+    const uid = String(r.user_id);
+    const nid = String(r.notification_id);
+    const roleCtx = String(r.role_context || 'both');
+    const ts = r.read_at ? new Date(r.read_at).toISOString() : new Date().toISOString();
+    if (roleCtx === 'publisher' || roleCtx === 'advertiser') {
+      targetStore.userNotificationReadRoles[uid] = targetStore.userNotificationReadRoles[uid] || {};
+      targetStore.userNotificationReadRoles[uid][roleCtx] = targetStore.userNotificationReadRoles[uid][roleCtx] || {};
+      targetStore.userNotificationReadRoles[uid][roleCtx][nid] = ts;
+    } else {
+      targetStore.userNotificationReads[uid] = targetStore.userNotificationReads[uid] || {};
+      targetStore.userNotificationReads[uid][nid] = true;
+      targetStore.userNotificationReadAt[uid] = targetStore.userNotificationReadAt[uid] || {};
+      targetStore.userNotificationReadAt[uid][nid] = ts;
+    }
+  }
+
+  const kvMap = new Map<string, any>();
+  for (const r of kvRes.rows) kvMap.set(r.key, r.value);
+
+  const assignKv = (kvKey: string, storeKey: string) => {
+    if (kvMap.has(kvKey) && kvMap.get(kvKey) !== null) {
+      targetStore[storeKey] = kvMap.get(kvKey);
+    }
+  };
+  assignKv('admin_profile', 'adminProfile');
+  assignKv('admin_login_logs', 'adminLoginLogs');
+  assignKv('user_two_factor', 'userTwoFactor');
+  assignKv('advertiser_balance_alerts', 'advertiserBalanceAlerts');
+  assignKv('advertiser_activity_logs', 'advertiserActivityLogs');
+  assignKv('advertiser_campaign_alerts', 'advertiserCampaignAlerts');
+  assignKv('ad_conversion_pixels', 'adConversionPixels');
+  assignKv('ad_conversion_events', 'adConversionEvents');
+  assignKv('auto_smtp', 'autoSmtp');
+  assignKv('integrations', 'integrations');
+  assignKv('login_history', 'loginHistory');
+  assignKv('public_advertisers', 'publicAdvertisers');
+  assignKv('advertiser_webhooks', 'advertiserWebhooks');
+  assignKv('monetized_ad_events', 'monetizedAdEvents');
+  assignKv('admin_roles', 'adminRoles');
+  assignKv('premium_plans', 'premiumPlans');
+  assignKv('premium_subscriptions', 'premiumSubscriptions');
+  assignKv('webhook_logs', 'webhookLogs');
+  assignKv('contact_messages', 'contactMessages');
+  assignKv('sdk_request_logs', 'sdkRequestLogs');
+  assignKv('sdk_error_logs', 'sdkErrorLogs');
+  assignKv('sdk_diagnostic_pings', 'sdkDiagnosticPings');
+  assignKv('processed_public_ad_event_ids', 'processedPublicAdEventIds');
+  assignKv('deleted_accounts', 'deletedAccounts');
+  assignKv('deleted_email_hashes', 'deletedEmailHashes');
+  if (kvMap.has('theme_meta') && kvMap.get('theme_meta')) {
+    const tm = kvMap.get('theme_meta');
+    targetStore.themeState = {
+      ...(targetStore.themeState || {}),
+      activeThemeId: tm.activeThemeId,
+      defaultThemeId: tm.defaultThemeId,
+      customOverrides: tm.customOverrides,
+      updatedBy: tm.updatedBy,
+      updatedAt: tm.updatedAt,
+    };
+  }
+}
+
+// --- Flush Store Changes to PostgreSQL (Non-destructive sync; never overwrites transactional balances!) ---
+let flushInFlight = false;
+let flushQueued = false;
+
+export async function flushStoreMetadataToPostgres(store: Record<string, any>): Promise<void> {
+  if (!hasDatabaseUrl() || !schemaInitialized) return;
+  if (flushInFlight) {
+    flushQueued = true;
+    return;
+  }
+  flushInFlight = true;
+  try {
+    await withTransaction(async (client) => {
+      if (store.settings) await pgUpsertSettings(store.settings, client);
+
+      for (const r of Object.values(store.cpmRates || {}) as any[]) {
+        if (!r?.countryCode) continue;
+        await client.query(
+          `INSERT INTO country_cpm_rates (country_code, country_name, cpm_rate, cpc_rate, mobile_multiplier, desktop_multiplier, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7)
+           ON CONFLICT (country_code) DO UPDATE SET
+             country_name = EXCLUDED.country_name,
+             cpm_rate = EXCLUDED.cpm_rate,
+             cpc_rate = EXCLUDED.cpc_rate,
+             mobile_multiplier = EXCLUDED.mobile_multiplier,
+             desktop_multiplier = EXCLUDED.desktop_multiplier,
+             updated_at = EXCLUDED.updated_at`,
+          [
+            String(r.countryCode).toUpperCase(),
+            String(r.countryName || r.countryCode),
+            toNum(r.cpmRate, 0.5),
+            toNum(r.cpcRate, 0.01),
+            toNum(r.mobileMultiplier, 1),
+            toNum(r.desktopMultiplier, 1.05),
+            toTimestampOrNull(r.updatedAt) || new Date().toISOString(),
+          ]
+        );
+      }
+
+      for (const a of Object.values(store.auditLogs || {}) as any[]) {
+        if (a?.id) await pgInsertAuditLog(a, client);
+      }
+
+      for (const n of Object.values(store.notifications || {}) as any[]) {
+        if (n?.id) await pgUpsertNotification(n, client);
+      }
+
+      // Sync notification reads
+      for (const [uid, map] of Object.entries(store.userNotificationReads || {}) as [string, Record<string, boolean>][]) {
+        for (const [nid, isRead] of Object.entries(map || {})) {
+          if (!isRead) continue;
+          const ts = toTimestampOrNull(store.userNotificationReadAt?.[uid]?.[nid]) || new Date().toISOString();
+          await client.query(
+            `INSERT INTO notification_reads (user_id, notification_id, role_context, read_at)
+             VALUES ($1,$2,'both',$3) ON CONFLICT (user_id, notification_id, role_context) DO NOTHING`,
+            [uid, nid, ts]
+          );
+        }
+      }
+      for (const [uid, roleObj] of Object.entries(store.userNotificationReadRoles || {}) as [string, any][]) {
+        for (const roleCtx of ['publisher', 'advertiser'] as const) {
+          for (const [nid, readAt] of Object.entries(roleObj?.[roleCtx] || {})) {
+            const ts = toTimestampOrNull(readAt) || new Date().toISOString();
+            await client.query(
+              `INSERT INTO notification_reads (user_id, notification_id, role_context, read_at)
+               VALUES ($1,$2,$3,$4) ON CONFLICT (user_id, notification_id, role_context) DO NOTHING`,
+              [uid, nid, roleCtx, ts]
+            );
+          }
+        }
+      }
+
+      for (const art of Object.values(store.articles || {}) as any[]) {
+        if (!art?.id) continue;
+        await client.query(
+          `INSERT INTO articles (id, slug, title, category, status, data, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)
+           ON CONFLICT (id) DO UPDATE SET
+             slug = EXCLUDED.slug, title = EXCLUDED.title, category = EXCLUDED.category,
+             status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+          [
+            String(art.id), String(art.slug || ''), String(art.title || ''), String(art.category || 'Berita'),
+            String(art.status || 'published'), JSON.stringify(art),
+            toTimestampOrNull(art.createdAt) || new Date().toISOString(),
+            toTimestampOrNull(art.updatedAt) || new Date().toISOString(),
+          ]
+        );
+      }
+
+      for (const hArt of Object.values(store.helpArticles || {}) as any[]) {
+        if (!hArt?.id) continue;
+        await client.query(
+          `INSERT INTO help_articles (id, slug, title, category, status, data, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)
+           ON CONFLICT (id) DO UPDATE SET
+             slug = EXCLUDED.slug, title = EXCLUDED.title, category = EXCLUDED.category,
+             status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+          [
+            String(hArt.id), String(hArt.slug || ''), String(hArt.title || ''), String(hArt.category || 'Tutorial'),
+            String(hArt.status || 'published'), JSON.stringify(hArt),
+            toTimestampOrNull(hArt.createdAt) || new Date().toISOString(),
+            toTimestampOrNull(hArt.updatedAt) || new Date().toISOString(),
+          ]
+        );
+      }
+
+      if (store.themeState?.themes && typeof store.themeState.themes === 'object') {
+        for (const t of Object.values(store.themeState.themes) as any[]) {
+          if (!t?.id) continue;
+          await client.query(
+            `INSERT INTO website_themes (id, name, category, is_default, data, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7)
+             ON CONFLICT (id) DO UPDATE SET
+               name = EXCLUDED.name, category = EXCLUDED.category, is_default = EXCLUDED.is_default,
+               data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+            [
+              String(t.id), String(t.name || t.id), String(t.category || 'Minimalist'),
+              Boolean(t.isDefault), JSON.stringify(t),
+              toTimestampOrNull(t.createdAt) || new Date().toISOString(),
+              toTimestampOrNull(t.updatedAt) || new Date().toISOString(),
+            ]
+          );
+        }
+        await pgUpsertKv(
+          'theme_meta',
+          {
+            activeThemeId: store.themeState.activeThemeId,
+            defaultThemeId: store.themeState.defaultThemeId,
+            customOverrides: store.themeState.customOverrides || null,
+            updatedBy: store.themeState.updatedBy || 'system',
+            updatedAt: store.themeState.updatedAt || new Date().toISOString(),
+          },
+          client
+        );
+      }
+
+      for (const gl of Object.values(store.guestLinks || {}) as any[]) {
+        if (!gl?.slug) continue;
+        await client.query(
+          `INSERT INTO guest_links (slug, original_url, redirect_mode, clicks, created_at)
+           VALUES ($1,$2,$3,$4,$5)
+           ON CONFLICT (slug) DO UPDATE SET clicks = GREATEST(guest_links.clicks, EXCLUDED.clicks)`,
+          [String(gl.slug), String(gl.originalUrl), String(gl.redirectMode || 'direct'), toInt(gl.clicks, 0), toTimestampOrNull(gl.createdAt) || new Date().toISOString()]
+        );
+      }
+
+      for (const b of Object.values(store.blockedAds || {}) as any[]) {
+        if (!b?.id) continue;
+        await client.query(
+          `INSERT INTO blocked_ads (id, user_id, campaign_id, advertiser_id, reason, source_path, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING`,
+          [String(b.id), String(b.userId || ''), String(b.campaignId || ''), String(b.advertiserId || ''), String(b.reason || ''), String(b.sourcePath || ''), toTimestampOrNull(b.createdAt) || new Date().toISOString()]
+        );
+      }
+
+      for (const rpt of Object.values(store.adReports || {}) as any[]) {
+        if (!rpt?.id) continue;
+        await client.query(
+          `INSERT INTO ad_reports (id, campaign_id, reporter_user_id, status, data, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7)
+           ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+          [String(rpt.id), String(rpt.campaignId || ''), String(rpt.reporterUserId || ''), String(rpt.status || 'open'), JSON.stringify(rpt), toTimestampOrNull(rpt.createdAt) || new Date().toISOString(), toTimestampOrNull(rpt.updatedAt) || new Date().toISOString()]
+        );
+      }
+
+      for (const fa of Array.isArray(store.fraudAlerts) ? store.fraudAlerts : []) {
+        if (!fa?.id) continue;
+        await client.query(
+          `INSERT INTO fraud_alerts (id, target_user_id, ad_unit_id, campaign_id, severity, status, data, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9)
+           ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+          [String(fa.id), String(fa.targetUserId || ''), String(fa.adUnitId || ''), String(fa.campaignId || ''), String(fa.severity || 'medium'), String(fa.status || 'open'), JSON.stringify(fa), toTimestampOrNull(fa.createdAt) || new Date().toISOString(), toTimestampOrNull(fa.updatedAt) || new Date().toISOString()]
+        );
+      }
+
+      for (const ap of Array.isArray(store.trafficAppeals) ? store.trafficAppeals : []) {
+        if (!ap?.id) continue;
+        await client.query(
+          `INSERT INTO traffic_appeals (id, user_id, status, data, created_at, updated_at)
+           VALUES ($1,$2,$3,$4::jsonb,$5,$6)
+           ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+          [String(ap.id), String(ap.userId || ''), String(ap.status || 'pending'), JSON.stringify(ap), toTimestampOrNull(ap.createdAt) || new Date().toISOString(), toTimestampOrNull(ap.updatedAt) || new Date().toISOString()]
+        );
+      }
+
+      for (const ipItem of Object.values(store.blacklistedIps || {}) as any[]) {
+        if (!ipItem?.id) continue;
+        await client.query(
+          `INSERT INTO blacklisted_ips (id, ip, ip_hash, active, data, created_at)
+           VALUES ($1,$2,$3,$4,$5::jsonb,$6)
+           ON CONFLICT (id) DO UPDATE SET active = EXCLUDED.active, data = EXCLUDED.data`,
+          [String(ipItem.id), String(ipItem.ip || ''), String(ipItem.ipHash || ''), ipItem.active !== false, JSON.stringify(ipItem), toTimestampOrNull(ipItem.createdAt) || new Date().toISOString()]
+        );
+      }
+
+      for (const sess of Object.values(store.userSessions || {}) as any[]) {
+        if (!sess?.sessionId) continue;
+        await client.query(
+          `INSERT INTO user_sessions (session_id, uid, revoked, data, created_at, last_active_at)
+           VALUES ($1,$2,$3,$4::jsonb,$5,$6)
+           ON CONFLICT (session_id) DO UPDATE SET revoked = EXCLUDED.revoked, data = EXCLUDED.data, last_active_at = EXCLUDED.last_active_at`,
+          [String(sess.sessionId), String(sess.uid || ''), Boolean(sess.revoked), JSON.stringify(sess), toTimestampOrNull(sess.createdAt) || new Date().toISOString(), toTimestampOrNull(sess.lastActiveAt) || new Date().toISOString()]
+        );
+      }
+
+      for (const ea of Object.values(store.emailActivations || {}) as any[]) {
+        if (!ea?.uid) continue;
+        await client.query(
+          `INSERT INTO email_activations (uid, email, token_hash, expires_at_ms, data, created_at)
+           VALUES ($1,$2,$3,$4,$5::jsonb,$6)
+           ON CONFLICT (uid) DO UPDATE SET token_hash = EXCLUDED.token_hash, expires_at_ms = EXCLUDED.expires_at_ms, data = EXCLUDED.data`,
+          [String(ea.uid), String(ea.email || ''), String(ea.tokenHash || ''), toInt(ea.expiresAtMs, 0), JSON.stringify(ea), toTimestampOrNull(ea.createdAt) || new Date().toISOString()]
+        );
+      }
+
+      for (const el of Array.isArray(store.emailLogs) ? store.emailLogs.slice(0, 300) : []) {
+        if (!el?.id) continue;
+        await client.query(
+          `INSERT INTO email_logs (id, template_type, recipient, subject, status, data, timestamp)
+           VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7) ON CONFLICT (id) DO NOTHING`,
+          [String(el.id), String(el.templateType || 'system'), String(el.recipient || ''), String(el.subject || ''), String(el.status || 'success'), JSON.stringify(el), toTimestampOrNull(el.timestamp) || new Date().toISOString()]
+        );
+      }
+
+      for (const t of Object.values(store.tickets || {}) as any[]) {
+        if (!t?.id) continue;
+        await client.query(
+          `INSERT INTO support_tickets (id, user_id, subject, category, priority, status, extra_data, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9)
+           ON CONFLICT (id) DO UPDATE SET
+             subject = EXCLUDED.subject, category = EXCLUDED.category, priority = EXCLUDED.priority,
+             status = EXCLUDED.status, extra_data = EXCLUDED.extra_data, updated_at = EXCLUDED.updated_at`,
+          [String(t.id), String(t.userId || ''), String(t.subject || ''), String(t.category || 'general'), String(t.priority || 'medium'), String(t.status || 'open'), JSON.stringify(t), toTimestampOrNull(t.createdAt) || new Date().toISOString(), toTimestampOrNull(t.updatedAt) || new Date().toISOString()]
+        );
+      }
+
+      for (const [tid, msgs] of Object.entries(store.liveChatMessages || {}) as [string, any[]][]) {
+        if (!store.tickets?.[tid]) continue;
+        for (const m of Array.isArray(msgs) ? msgs : []) {
+          if (!m?.id) continue;
+          await client.query(
+            `INSERT INTO support_chat_messages (id, ticket_id, sender_id, sender_name, sender_role, message, is_internal_note, extra_data, created_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9) ON CONFLICT (id) DO NOTHING`,
+            [String(m.id), tid, String(m.senderId || ''), String(m.senderName || ''), String(m.senderRole || 'user'), String(m.message || ''), Boolean(m.isInternalNote), JSON.stringify(m), toTimestampOrNull(m.createdAt) || new Date().toISOString()]
+          );
+        }
+      }
+
+      // Sync operational KV buckets
+      const kvPairs: Array<[string, unknown]> = [
+        ['admin_profile', store.adminProfile || null],
+        ['admin_login_logs', Array.isArray(store.adminLoginLogs) ? store.adminLoginLogs.slice(0, 500) : []],
+        ['user_two_factor', store.userTwoFactor || {}],
+        ['advertiser_balance_alerts', store.advertiserBalanceAlerts || {}],
+        ['advertiser_activity_logs', store.advertiserActivityLogs || {}],
+        ['advertiser_campaign_alerts', store.advertiserCampaignAlerts || {}],
+        ['ad_conversion_pixels', store.adConversionPixels || {}],
+        ['ad_conversion_events', Array.isArray(store.adConversionEvents) ? store.adConversionEvents.slice(0, 500) : []],
+        ['auto_smtp', store.autoSmtp || null],
+        ['integrations', store.integrations || null],
+        ['login_history', store.loginHistory || {}],
+        ['public_advertisers', store.publicAdvertisers || {}],
+        ['advertiser_webhooks', store.advertiserWebhooks || {}],
+        ['monetized_ad_events', Array.isArray(store.monetizedAdEvents) ? store.monetizedAdEvents.slice(0, 1000) : []],
+        ['admin_roles', store.adminRoles || {}],
+        ['premium_plans', store.premiumPlans || {}],
+        ['premium_subscriptions', Array.isArray(store.premiumSubscriptions) ? store.premiumSubscriptions : []],
+        ['webhook_logs', Array.isArray(store.webhookLogs) ? store.webhookLogs.slice(0, 300) : []],
+        ['contact_messages', Array.isArray(store.contactMessages) ? store.contactMessages.slice(0, 200) : []],
+        ['sdk_request_logs', Array.isArray(store.sdkRequestLogs) ? store.sdkRequestLogs.slice(0, 300) : []],
+        ['sdk_error_logs', Array.isArray(store.sdkErrorLogs) ? store.sdkErrorLogs.slice(0, 300) : []],
+        ['sdk_diagnostic_pings', Array.isArray(store.sdkDiagnosticPings) ? store.sdkDiagnosticPings.slice(0, 200) : []],
+        ['processed_public_ad_event_ids', Array.isArray(store.processedPublicAdEventIds) ? store.processedPublicAdEventIds.slice(-1000) : []],
+        ['deleted_accounts', store.deletedAccounts || {}],
+        ['deleted_email_hashes', store.deletedEmailHashes || {}],
+      ];
+      for (const [k, v] of kvPairs) {
+        if (v !== undefined) await pgUpsertKv(k, v, client);
+      }
+    });
+  } finally {
+    flushInFlight = false;
+    if (flushQueued) {
+      flushQueued = false;
+      void flushStoreMetadataToPostgres(store);
+    }
+  }
+}
+
+// --- Legacy JSON -> Neon PostgreSQL Migration (One-Time Idempotent Import; Preserves JSON File Intact) ---
+export interface MigrationReport {
+  executedAt: string;
+  alreadyMigrated: boolean;
+  sourceFile: string;
+  beforeJsonCounts: Record<string, number>;
+  afterPgCounts: Record<string, number>;
+  skippedOrOrphanNotes: string[];
+}
+
+export async function importLegacyJsonToPostgresOnce(jsonPath: string, force = false): Promise<MigrationReport> {
+  if (!schemaInitialized) await runPostgresMigrations();
+
+  const existingFlag = await pgGetKv<any>('legacy_json_migrated_v1');
+  if (existingFlag?.completed && !force) {
+    const existingReport = await pgGetKv<MigrationReport>('legacy_json_migration_report');
+    const afterPgCounts = await getPostgresTableCounts();
+    return {
+      executedAt: existingReport?.executedAt || existingFlag.completedAt || new Date().toISOString(),
+      alreadyMigrated: true,
+      sourceFile: jsonPath,
+      beforeJsonCounts: existingReport?.beforeJsonCounts || {},
+      afterPgCounts,
+      skippedOrOrphanNotes: existingReport?.skippedOrOrphanNotes || [],
+    };
+  }
+
+  if (!fs.existsSync(jsonPath)) {
+    const afterPgCounts = await getPostgresTableCounts();
+    return {
+      executedAt: new Date().toISOString(),
+      alreadyMigrated: false,
+      sourceFile: jsonPath,
+      beforeJsonCounts: {},
+      afterPgCounts,
+      skippedOrOrphanNotes: ['File JSON lama tidak ditemukan; menggunakan database PostgreSQL langsung.'],
+    };
+  }
+
+  const parsed = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+  const objCount = (v: unknown) => (Array.isArray(v) ? v.length : v && typeof v === 'object' ? Object.keys(v).length : 0);
+
+  const beforeJsonCounts: Record<string, number> = {
+    users: objCount(parsed.users),
+    short_links: objCount(parsed.shortLinks),
+    direct_links: objCount(parsed.directLinks),
+    link_clicks: objCount(parsed.clicks),
+    websites: objCount(parsed.websites),
+    ad_units: objCount(parsed.publisherAdUnits),
+    ad_campaigns: objCount(parsed.campaigns),
+    withdrawals: objCount(parsed.withdrawals),
+    advertiser_topups: objCount(parsed.topups),
+    wallet_ledger: objCount(parsed.walletTransactions),
+    identity_verifications: objCount(parsed.identityVerifications),
+    notifications: objCount(parsed.notifications),
+    audit_logs: objCount(parsed.auditLogs),
+    settings: parsed.settings ? 1 : 0,
+    adsense_integrations: objCount(parsed.adsenseConfigs),
+    country_cpm_rates: objCount(parsed.cpmRates),
+    blocked_ads: objCount(parsed.blockedAds),
+    email_logs: objCount(parsed.emailLogs),
+    user_sessions: objCount(parsed.userSessions),
+  };
+
+  const skippedOrOrphanNotes: string[] = [];
+  const validUserIds = new Set<string>(Object.keys(parsed.users || {}));
+
+  await withTransaction(async (client) => {
+    // 1. users
+    for (const u of Object.values(parsed.users || {}) as any[]) {
+      if (!u?.uid) continue;
+      await client.query(
+        `INSERT INTO users (
+          uid, username, email, full_name, role, admin_sub_role, active_workspace, status,
+          available_balance, pending_balance, total_paid, total_earnings, advertiser_balance, promo_credit_balance,
+          referral_code, referred_by, country, phone, avatar_url, avatar_data_url, custom_cpm_override,
+          identity_verified, identity_verification_status, identity_verified_at, identity_verification_id,
+          identity_reviewed_by_type, identity_rejection_reason, email_verified, deletion_status,
+          violation_count, suspend_days, suspended_until_ms, ban_type, moderation_reason, session_epoch,
+          low_balance_threshold, low_balance_alert_enabled, premium_plan_id, premium_expires_at,
+          extra_data, created_at, updated_at
+        ) VALUES (
+          $1,$2,$3,$4,$5,$6,$7,$8,
+          $9,$10,$11,$12,$13,$14,
+          $15,$16,$17,$18,$19,$20,$21,
+          $22,$23,$24,$25,
+          $26,$27,$28,$29,
+          $30,$31,$32,$33,$34,$35,
+          $36,$37,$38,$39,
+          $40::jsonb,$41,$42
+        ) ON CONFLICT (uid) DO NOTHING`,
+        [
+          String(u.uid), String(u.username || ''), String(u.email || ''), String(u.fullName || ''),
+          String(u.role || 'publisher'), u.adminSubRole || null, u.activeWorkspace || null, String(u.status || 'active'),
+          roundMoney(toNum(u.availableBalance, 0)), roundMoney(toNum(u.pendingBalance, 0)),
+          roundMoney(toNum(u.totalPaid, 0)), roundMoney(toNum(u.totalEarnings, 0)),
+          roundMoney(toNum(u.advertiserBalance, 0)), roundMoney(toNum(u.promoCreditBalance, 0)),
+          String(u.referralCode || ''), u.referredBy || null, String(u.country || 'Indonesia'),
+          String(u.phone || ''), String(u.avatarUrl || ''), u.avatarDataUrl || null, toNum(u.customCpmOverride, 0),
+          Boolean(u.identityVerified), String(u.identityVerificationStatus || 'unverified'),
+          toTimestampOrNull(u.identityVerifiedAt), u.identityVerificationId || null,
+          u.identityReviewedByType || null, u.identityRejectionReason || null,
+          Boolean(u.emailVerified), String(u.deletionStatus || 'none'),
+          toInt(u.violationCount, 0), toInt(u.suspendDays, 0), toInt(u.suspendedUntilMs, 0),
+          String(u.banType || ''), String(u.moderationReason || ''), toInt(u.sessionEpoch, 1),
+          roundMoney(toNum(u.lowBalanceThreshold, 10), 2), Boolean(u.lowBalanceAlertEnabled),
+          u.premiumPlanId || null, toTimestampOrNull(u.premiumExpiresAt),
+          JSON.stringify(extractExtra(u, ['uid', 'username', 'email', 'fullName', 'role', 'status', 'availableBalance', 'pendingBalance', 'totalPaid', 'totalEarnings', 'advertiserBalance', 'promoCreditBalance', 'referralCode', 'createdAt', 'updatedAt'])),
+          toTimestampOrNull(u.createdAt) || new Date().toISOString(),
+          toTimestampOrNull(u.updatedAt) || new Date().toISOString(),
+        ]
+      );
+    }
+
+    // 2. websites
+    for (const w of Object.values(parsed.websites || {}) as any[]) {
+      if (!w?.id || !validUserIds.has(String(w.userId))) {
+        if (w?.id) skippedOrOrphanNotes.push(`website:${w.id} dilewati karena userId tidak ada.`);
+        continue;
+      }
+      await client.query(
+        `INSERT INTO websites (id, user_id, name, domain, url, category, verification_method, verification_token, verification_status, rejection_reason, tracking_enabled, webhook_url, extra_data, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15) ON CONFLICT (id) DO NOTHING`,
+        [
+          String(w.id), String(w.userId), String(w.name || w.domain || ''), String(w.domain || ''),
+          String(w.url || ''), String(w.category || ''), String(w.verificationMethod || 'meta'),
+          String(w.verificationToken || ''), String(w.verificationStatus || 'pending'), String(w.rejectionReason || ''),
+          w.trackingEnabled !== false, String(w.webhookUrl || ''), JSON.stringify(w),
+          toTimestampOrNull(w.createdAt) || new Date().toISOString(),
+          toTimestampOrNull(w.updatedAt) || new Date().toISOString(),
+        ]
+      );
+    }
+
+    // 3. short_links
+    for (const s of Object.values(parsed.shortLinks || {}) as any[]) {
+      if (!s?.id || !validUserIds.has(String(s.userId))) {
+        if (s?.id) skippedOrOrphanNotes.push(`short_link:${s.id} dilewati karena userId tidak ada.`);
+        continue;
+      }
+      await client.query(
+        `INSERT INTO short_links (id, user_id, slug, original_url, title, redirect_mode, status, security_status, has_password, password_hash, total_clicks, valid_clicks, unique_visitors, earnings, expires_at, country_rules, device_rules, extra_data, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19,$20) ON CONFLICT (id) DO NOTHING`,
+        [
+          String(s.id), String(s.userId), String(s.slug), String(s.originalUrl || ''), String(s.title || ''),
+          String(s.redirectMode || 'monetized'), String(s.status || 'active'), String(s.securityStatus || 'safe'),
+          Boolean(s.hasPassword), s.passwordHash || null, toInt(s.totalClicks, 0), toInt(s.validClicks, 0),
+          toInt(s.uniqueVisitors, 0), roundMoney(toNum(s.earnings, 0)), toTimestampOrNull(s.expiresAt),
+          s.countryRules || null, s.deviceRules || null, JSON.stringify(s),
+          toTimestampOrNull(s.createdAt) || new Date().toISOString(),
+          toTimestampOrNull(s.updatedAt) || new Date().toISOString(),
+        ]
+      );
+    }
+
+    // 4. direct_links
+    for (const d of Object.values(parsed.directLinks || {}) as any[]) {
+      if (!d?.id || !validUserIds.has(String(d.userId))) continue;
+      await client.query(
+        `INSERT INTO direct_links (id, user_id, code, website_id, website_name, destination_url, mode, status, total_clicks, valid_clicks, earnings, expires_at, extra_data, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15) ON CONFLICT (id) DO NOTHING`,
+        [
+          String(d.id), String(d.userId), String(d.code), d.websiteId || null, String(d.websiteName || ''),
+          String(d.destinationUrl || ''), String(d.mode || 'monetized'), String(d.status || 'active'),
+          toInt(d.totalClicks, 0), toInt(d.validClicks, 0), roundMoney(toNum(d.earnings, 0)),
+          toTimestampOrNull(d.expiresAt), JSON.stringify(d),
+          toTimestampOrNull(d.createdAt) || new Date().toISOString(),
+          toTimestampOrNull(d.updatedAt) || new Date().toISOString(),
+        ]
+      );
+    }
+
+    // 5. link_clicks (preserves deleted shortlink click logs cleanly)
+    for (const c of Object.values(parsed.clicks || {}) as any[]) {
+      if (!c?.id) continue;
+      await client.query(
+        `INSERT INTO link_clicks (id, link_id, link_type, owner_id, ip_hash, country, device, browser, os, referrer, is_valid, is_bot, fraud_reason, cpm_rate, earned_amount, credited, extra_data, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18) ON CONFLICT (id) DO NOTHING`,
+        [
+          String(c.id), String(c.linkId || ''), String(c.linkType || 'short'), String(c.ownerId || 'guest'),
+          String(c.ipHash || ''), String(c.country || 'ID'), String(c.device || 'desktop'),
+          String(c.browser || 'Other'), String(c.os || 'Other'), String(c.referrer || 'Direct'),
+          Boolean(c.isValid), Boolean(c.isBot), String(c.fraudReason || ''),
+          toNum(c.cpmRate, 0), roundMoney(toNum(c.earnedAmount, 0)), Boolean(c.credited),
+          JSON.stringify(c), toTimestampOrNull(c.createdAt) || new Date().toISOString(),
+        ]
+      );
+    }
+
+    // 6. ad_units
+    for (const au of Object.values(parsed.publisherAdUnits || {}) as any[]) {
+      if (!au?.id || !validUserIds.has(String(au.userId))) continue;
+      await pgUpsertAdUnit(au, client);
+    }
+
+    // 7. ad_campaigns
+    for (const cmp of Object.values(parsed.campaigns || {}) as any[]) {
+      if (!cmp?.id || !validUserIds.has(String(cmp.advertiserId))) {
+        if (cmp?.id) skippedOrOrphanNotes.push(`campaign:${cmp.id} dilewati karena advertiserId tidak ada.`);
+        continue;
+      }
+      await client.query(
+        `INSERT INTO ad_campaigns (
+          id, advertiser_id, name, campaign_objective, ad_type, banner_size, pricing_model,
+          title, description, call_to_action, destination_url, image_url, video_url,
+          status, rejection_reason, bid_rate, max_bid_cap, daily_budget, total_budget, spent_budget,
+          impressions, valid_clicks, invalid_impressions, invalid_clicks, conversions,
+          priority_weight, quality_score, geo_targeting_mode, geo_target_countries, start_date, end_date,
+          extra_data, created_at, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29::jsonb,$30,$31,$32::jsonb,$33,$34)
+        ON CONFLICT (id) DO NOTHING`,
+        [
+          String(cmp.id), String(cmp.advertiserId), String(cmp.name || cmp.title || 'Campaign'),
+          String(cmp.campaignObjective || 'traffic'), String(cmp.adType || 'banner'), String(cmp.bannerSize || 'responsive'),
+          String(cmp.pricingModel || 'cpm'), String(cmp.title || cmp.name || ''), String(cmp.description || ''),
+          String(cmp.callToAction || ''), String(cmp.destinationUrl || ''), String(cmp.imageUrl || ''),
+          String(cmp.videoUrl || ''), String(cmp.status || 'pending_review'), String(cmp.rejectionReason || ''),
+          roundMoney(toNum(cmp.bidRate, 1)), cmp.maxBidCap !== undefined && cmp.maxBidCap !== null ? roundMoney(toNum(cmp.maxBidCap)) : null,
+          roundMoney(toNum(cmp.dailyBudget, 0)), roundMoney(toNum(cmp.totalBudget, 0)), roundMoney(toNum(cmp.spentBudget, 0)),
+          toInt(cmp.impressions, 0), toInt(cmp.validClicks, 0), toInt(cmp.invalidImpressions, 0),
+          toInt(cmp.invalidClicks, 0), toInt(cmp.conversions, 0), toNum(cmp.priorityWeight, 1), toNum(cmp.qualityScore, 80),
+          String(cmp.geoTargetingMode || 'all'), JSON.stringify(Array.isArray(cmp.geoTargetCountries) ? cmp.geoTargetCountries : []),
+          cmp.startDate ? String(cmp.startDate) : null, cmp.endDate ? String(cmp.endDate) : null,
+          JSON.stringify(cmp),
+          toTimestampOrNull(cmp.createdAt) || new Date().toISOString(),
+          toTimestampOrNull(cmp.updatedAt) || new Date().toISOString(),
+        ]
+      );
+    }
+
+    // 8. withdrawals
+    for (const w of Object.values(parsed.withdrawals || {}) as any[]) {
+      if (!w?.id || !validUserIds.has(String(w.userId))) continue;
+      await client.query(
+        `INSERT INTO withdrawals (id, user_id, amount, amount_idr, method, account_name, account_number, status, balance_returned, receipt_url, admin_note, processed_by, kyc_verification_id, extra_data, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16) ON CONFLICT (id) DO NOTHING`,
+        [
+          String(w.id), String(w.userId), roundMoney(toNum(w.amount, 0)), toNum(w.amountIdr, 0),
+          String(w.method || ''), String(w.accountName || ''), String(w.accountNumber || ''),
+          String(w.status || 'pending'), Boolean(w.balanceReturned), String(w.receiptUrl || ''),
+          String(w.adminNote || ''), String(w.processedBy || ''), w.kycVerificationId || null,
+          JSON.stringify(w), toTimestampOrNull(w.createdAt) || new Date().toISOString(),
+          toTimestampOrNull(w.updatedAt) || new Date().toISOString(),
+        ]
+      );
+    }
+
+    // 9. advertiser_topups
+    for (const t of Object.values(parsed.topups || {}) as any[]) {
+      if (!t?.id || !validUserIds.has(String(t.userId))) continue;
+      await client.query(
+        `INSERT INTO advertiser_topups (id, user_id, amount_idr, amount_usd, method, channel, payment_code, reference_code, status, admin_note, extra_data, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13) ON CONFLICT (id) DO NOTHING`,
+        [
+          String(t.id), String(t.userId), toNum(t.amountIdr, 0), roundMoney(toNum(t.amountUsd, 0)),
+          String(t.method || 'bank_transfer'), String(t.channel || ''), String(t.paymentCode || ''),
+          String(t.referenceCode || ''), String(t.status || 'pending'), String(t.adminNote || ''),
+          JSON.stringify(t), toTimestampOrNull(t.createdAt) || new Date().toISOString(),
+          toTimestampOrNull(t.updatedAt) || new Date().toISOString(),
+        ]
+      );
+    }
+
+    // 10. wallet_ledger
+    for (const tx of Array.isArray(parsed.walletTransactions) ? parsed.walletTransactions : []) {
+      if (!tx?.id) continue;
+      await pgInsertLedger(tx, client);
+    }
+
+    // 11. identity_verifications
+    for (const k of Object.values(parsed.identityVerifications || {}) as any[]) {
+      if (!k?.id || !validUserIds.has(String(k.userId))) continue;
+      await pgUpsertIdentityVerification(k, client);
+    }
+
+    // 12. notifications
+    for (const n of Object.values(parsed.notifications || {}) as any[]) {
+      if (n?.id) await pgUpsertNotification(n, client);
+    }
+
+    // 13. audit_logs
+    for (const a of Object.values(parsed.auditLogs || {}) as any[]) {
+      if (a?.id) await pgInsertAuditLog(a, client);
+    }
+
+    // 14. settings
+    if (parsed.settings && typeof parsed.settings === 'object') {
+      await pgUpsertSettings(parsed.settings, client);
+    }
+
+    // Supporting tables
+    for (const ads of Object.values(parsed.adsenseConfigs || {}) as any[]) {
+      if (!ads?.id || !validUserIds.has(String(ads.userId))) continue;
+      await client.query(
+        `INSERT INTO adsense_integrations (id, user_id, website_id, website_url, publisher_id, client_id, ad_unit_name, ad_slot_id, ad_placement, status, auto_ads, ad_code, ads_txt_content, extra_data, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16) ON CONFLICT (id) DO NOTHING`,
+        [
+          String(ads.id), String(ads.userId), String(ads.websiteId || ''), String(ads.websiteUrl || ''),
+          String(ads.publisherId || ''), String(ads.clientId || ''), String(ads.adUnitName || ''),
+          String(ads.adSlotId || ''), String(ads.adPlacement || 'display'), String(ads.status || 'active'),
+          Boolean(ads.autoAds), String(ads.adCode || ''), String(ads.adsTxtContent || ''), JSON.stringify(ads),
+          toTimestampOrNull(ads.createdAt) || new Date().toISOString(),
+          toTimestampOrNull(ads.updatedAt) || new Date().toISOString(),
+        ]
+      );
+    }
+
+    for (const r of Object.values(parsed.cpmRates || {}) as any[]) {
+      if (!r?.countryCode) continue;
+      await client.query(
+        `INSERT INTO country_cpm_rates (country_code, country_name, cpm_rate, cpc_rate, mobile_multiplier, desktop_multiplier, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (country_code) DO NOTHING`,
+        [String(r.countryCode).toUpperCase(), String(r.countryName || r.countryCode), toNum(r.cpmRate, 0.5), toNum(r.cpcRate, 0.01), toNum(r.mobileMultiplier, 1), toNum(r.desktopMultiplier, 1.05), toTimestampOrNull(r.updatedAt) || new Date().toISOString()]
+      );
+    }
+
+    for (const b of Object.values(parsed.blockedAds || {}) as any[]) {
+      if (!b?.id) continue;
+      await client.query(
+        `INSERT INTO blocked_ads (id, user_id, campaign_id, advertiser_id, reason, source_path, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING`,
+        [String(b.id), String(b.userId || ''), String(b.campaignId || ''), String(b.advertiserId || ''), String(b.reason || ''), String(b.sourcePath || ''), toTimestampOrNull(b.createdAt) || new Date().toISOString()]
+      );
+    }
+
+    for (const sess of Object.values(parsed.userSessions || {}) as any[]) {
+      if (!sess?.sessionId) continue;
+      await client.query(
+        `INSERT INTO user_sessions (session_id, uid, revoked, data, created_at, last_active_at)
+         VALUES ($1,$2,$3,$4::jsonb,$5,$6) ON CONFLICT (session_id) DO NOTHING`,
+        [String(sess.sessionId), String(sess.uid || ''), Boolean(sess.revoked), JSON.stringify(sess), toTimestampOrNull(sess.createdAt) || new Date().toISOString(), toTimestampOrNull(sess.lastActiveAt) || new Date().toISOString()]
+      );
+    }
+
+    for (const el of Array.isArray(parsed.emailLogs) ? parsed.emailLogs : []) {
+      if (!el?.id) continue;
+      await client.query(
+        `INSERT INTO email_logs (id, template_type, recipient, subject, status, data, timestamp)
+         VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7) ON CONFLICT (id) DO NOTHING`,
+        [String(el.id), String(el.templateType || 'system'), String(el.recipient || ''), String(el.subject || ''), String(el.status || 'success'), JSON.stringify(el), toTimestampOrNull(el.timestamp) || new Date().toISOString()]
+      );
+    }
+
+    if (parsed.themeState?.themes) {
+      for (const t of Object.values(parsed.themeState.themes) as any[]) {
+        if (!t?.id) continue;
+        await client.query(
+          `INSERT INTO website_themes (id, name, category, is_default, data, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7) ON CONFLICT (id) DO NOTHING`,
+          [String(t.id), String(t.name || t.id), String(t.category || 'Minimalist'), Boolean(t.isDefault), JSON.stringify(t), toTimestampOrNull(t.createdAt) || new Date().toISOString(), toTimestampOrNull(t.updatedAt) || new Date().toISOString()]
+        );
+      }
+      await pgUpsertKv('theme_meta', {
+        activeThemeId: parsed.themeState.activeThemeId,
+        defaultThemeId: parsed.themeState.defaultThemeId,
+        customOverrides: parsed.themeState.customOverrides || null,
+        updatedBy: parsed.themeState.updatedBy || 'migration',
+        updatedAt: parsed.themeState.updatedAt || new Date().toISOString(),
+      }, client);
+    }
+
+    const kvMigrationMap: Array<[string, unknown]> = [
+      ['admin_profile', parsed.adminProfile],
+      ['admin_login_logs', parsed.adminLoginLogs],
+      ['user_two_factor', parsed.userTwoFactor],
+      ['advertiser_balance_alerts', parsed.advertiserBalanceAlerts],
+      ['advertiser_activity_logs', parsed.advertiserActivityLogs],
+      ['advertiser_campaign_alerts', parsed.advertiserCampaignAlerts],
+      ['ad_conversion_pixels', parsed.adConversionPixels],
+      ['ad_conversion_events', parsed.adConversionEvents],
+      ['auto_smtp', parsed.autoSmtp],
+      ['integrations', parsed.integrations],
+      ['login_history', parsed.loginHistory],
+      ['public_advertisers', parsed.publicAdvertisers],
+      ['advertiser_webhooks', parsed.advertiserWebhooks],
+      ['monetized_ad_events', parsed.monetizedAdEvents],
+      ['admin_roles', parsed.adminRoles],
+      ['premium_plans', parsed.premiumPlans],
+      ['premium_subscriptions', parsed.premiumSubscriptions],
+      ['webhook_logs', parsed.webhookLogs],
+      ['contact_messages', parsed.contactMessages],
+      ['deleted_accounts', parsed.deletedAccounts],
+      ['deleted_email_hashes', parsed.deletedEmailHashes],
+    ];
+    for (const [k, v] of kvMigrationMap) {
+      if (v !== undefined && v !== null) {
+        await client.query(
+          `INSERT INTO platform_state_kv (key, value, updated_at) VALUES ($1, $2::jsonb, NOW()) ON CONFLICT (key) DO NOTHING`,
+          [k, JSON.stringify(v)]
+        );
+      }
+    }
+
+    await pgUpsertKv('legacy_json_migrated_v1', { completed: true, completedAt: new Date().toISOString() }, client);
+  });
+
+  const afterPgCounts = await getPostgresTableCounts();
+  const report: MigrationReport = {
+    executedAt: new Date().toISOString(),
+    alreadyMigrated: false,
+    sourceFile: jsonPath,
+    beforeJsonCounts,
+    afterPgCounts,
+    skippedOrOrphanNotes,
+  };
+  await pgUpsertKv('legacy_json_migration_report', report);
+  return report;
+}
+
+export async function getPostgresTableCounts(): Promise<Record<string, number>> {
+  const tables = [
+    'users',
+    'short_links',
+    'direct_links',
+    'link_clicks',
+    'websites',
+    'ad_units',
+    'ad_campaigns',
+    'withdrawals',
+    'advertiser_topups',
+    'wallet_ledger',
+    'identity_verifications',
+    'notifications',
+    'audit_logs',
+    'settings',
+    'adsense_integrations',
+    'api_keys',
+    'country_cpm_rates',
+    'support_tickets',
+    'support_chat_messages',
+    'articles',
+    'help_articles',
+    'website_themes',
+    'guest_links',
+    'blocked_ads',
+    'ad_reports',
+    'fraud_alerts',
+    'traffic_appeals',
+    'blacklisted_ips',
+    'user_sessions',
+    'email_activations',
+    'email_logs',
+    'notification_reads',
+    'platform_state_kv',
+  ];
+  const counts: Record<string, number> = {};
+  for (const tbl of tables) {
+    const res = await query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM ${tbl}`);
+    counts[tbl] = parseInt(res.rows[0]?.cnt || '0', 10) || 0;
+  }
+  return counts;
+}
