@@ -449,7 +449,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
     if (!firebaseUser) return;
     setLoadingData(true);
     try {
-      if (firebaseUser.emailVerified) {
+      if (firebaseUser.emailVerified || profile?.smtpEmailVerified || profile?.emailVerified) {
         await syncPublisherClicksAndEarnings(firebaseUser.uid);
       }
       const idToken = await firebaseUser.getIdToken().catch(() => '');

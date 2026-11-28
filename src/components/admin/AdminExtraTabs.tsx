@@ -213,6 +213,7 @@ export function AdminExtraTabs({
   const [verifyingSmtp, setVerifyingSmtp] = useState(false);
   const [savingSmtpReg, setSavingSmtpReg] = useState(false);
   const [showSmtpPass, setShowSmtpPass] = useState(false);
+  const [smtpHasSavedPass, setSmtpHasSavedPass] = useState(false);
 
   const [paymentGateways, setPaymentGateways] = useState<AdminPaymentGatewaysConfig>({
     midtrans: {
@@ -250,7 +251,7 @@ export function AdminExtraTabs({
     return EMAIL_TEMPLATE_META_LIST.reduce((acc, meta) => {
       acc[meta.key] = {
         subject: `${meta.label} — {{siteName}}`,
-        html: `<div style="max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"><div style="background:#0f172a;padding:18px 24px;color:#ffffff;"><img src="{{logoUrl}}" alt="{{siteName}}" height="32" style="display:block;max-height:32px;" /></div><img src="{{bannerUrl}}" alt="${meta.label}" style="width:100%;max-height:180px;object-fit:cover;display:block;" /><div style="padding:24px;color:#0f172a;font-size:14px;line-height:1.6;"><h2 style="margin:0 0 10px;">${meta.label}</h2><p style="margin:0 0 14px;">${meta.description}</p><a href="{{ctaUrl}}" style="display:inline-block;background:{{primaryColor}};color:#ffffff;padding:11px 22px;border-radius:8px;text-decoration:none;font-weight:700;">{{ctaText}}</a></div></div>`,
+        html: `<div style="max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"><div style="background:#0f172a;padding:18px 24px;color:#ffffff;"><img src="{{logoUrl}}" alt="{{siteName}}" height="32" style="display:block;height:32px;width:auto;border:0;outline:none;text-decoration:none;" /></div><img src="{{bannerUrl}}" alt="${meta.label}" width="600" style="display:block;width:100%;max-width:600px;height:auto;border:0;outline:none;text-decoration:none;" /><div style="padding:24px;color:#0f172a;font-size:14px;line-height:1.6;"><h2 style="margin:0 0 10px;">${meta.label}</h2><p style="margin:0 0 14px;">${meta.description}</p><a href="{{ctaUrl}}" style="display:inline-block;background:{{primaryColor}};color:#ffffff;padding:11px 22px;border-radius:8px;text-decoration:none;font-weight:700;">{{ctaText}}</a></div></div>`,
         enabled: true,
         designConfig: {
           logoUrl: `${origin}/email-assets/${EMAIL_LOGO_FILE}`,
@@ -276,6 +277,16 @@ export function AdminExtraTabs({
   const [resettingTemplates, setResettingTemplates] = useState(false);
   const [triggeringReport, setTriggeringReport] = useState(false);
   const [uploadingAsset, setUploadingAsset] = useState<'logo' | 'banner' | null>(null);
+  const [activePublicBaseUrl, setActivePublicBaseUrl] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app'
+  );
+  const [serverPreview, setServerPreview] = useState<{
+    key: EmailTemplateType;
+    subject: string;
+    html: string;
+    logoUrl: string;
+    bannerUrl: string;
+  } | null>(null);
   const [templateTestEmail, setTemplateTestEmail] = useState('');
   const [templateTestResult, setTemplateTestResult] = useState<{
     ok: boolean;
@@ -343,7 +354,8 @@ export function AdminExtraTabs({
               const loadedSecurity =
                 data.smtp.security ||
                 (data.smtp.secure || Number(data.smtp.port) === 465 ? 'ssl' : 'tls');
-              setSmtpConfig({ ...data.smtp, security: loadedSecurity });
+              setSmtpHasSavedPass(Boolean(data.smtp.hasSavedPass));
+              setSmtpConfig({ ...data.smtp, pass: '', security: loadedSecurity });
             }
             if (data?.paymentGateways) setPaymentGateways(data.paymentGateways);
             if (data?.smtpStatus) setSmtpStatus(data.smtpStatus);
@@ -355,6 +367,9 @@ export function AdminExtraTabs({
         if (tplResp.ok) {
           const tplData = await tplResp.json();
           if (!cancelled) {
+            if (tplData?.activePublicBaseUrl) {
+              setActivePublicBaseUrl(String(tplData.activePublicBaseUrl));
+            }
             if (tplData?.defaults) {
               setDefaultEmailTemplates((prev) => ({ ...prev, ...tplData.defaults }));
             }
@@ -378,6 +393,54 @@ export function AdminExtraTabs({
       cancelled = true;
     };
   }, [tab, adminToken, isFirebaseAdmin]);
+
+  const activeDraftForPreview = emailTemplates[activeTemplateTab] || defaultEmailTemplates[activeTemplateTab];
+  useEffect(() => {
+    if (tab !== 'website_settings' && tab !== 'system') return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const headers = await getAdminAuthHeaders();
+        const resp = await fetch('/api/admin/email-templates/preview', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            templateType: activeTemplateTab,
+            draftTemplate: activeDraftForPreview,
+          }),
+        });
+        if (!resp.ok || cancelled) return;
+        const data = await resp.json().catch(() => null);
+        if (!cancelled && data?.ok && data?.html) {
+          setServerPreview({
+            key: activeTemplateTab,
+            subject: String(data.subject || ''),
+            html: String(data.html || ''),
+            logoUrl: String(data.logoUrl || ''),
+            bannerUrl: String(data.bannerUrl || ''),
+          });
+        }
+      } catch {
+        // Keep local fallback preview if offline
+      }
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    tab,
+    activeTemplateTab,
+    activeDraftForPreview?.subject,
+    activeDraftForPreview?.html,
+    activeDraftForPreview?.designConfig?.logoUrl,
+    activeDraftForPreview?.designConfig?.bannerUrl,
+    activeDraftForPreview?.designConfig?.primaryColor,
+    activeDraftForPreview?.designConfig?.ctaText,
+    activeDraftForPreview?.designConfig?.ctaUrl,
+    adminToken,
+    isFirebaseAdmin,
+  ]);
 
   const compressSeoImageFile = (file: File): Promise<string> =>
     new Promise((resolve, reject) => {
@@ -1846,10 +1909,34 @@ export function AdminExtraTabs({
     </div>
   );
 
+  const resolveEditorAssetUrl = (u: string | undefined, fallbackPath: string) => {
+    const cleanBase = (activePublicBaseUrl || (typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app')).replace(/\/+$/, '');
+    const clean = String(u || '').trim();
+    if (!clean) return `${cleanBase}${fallbackPath}`;
+    if (/^\//.test(clean) && !clean.startsWith('//')) return `${cleanBase}${clean}`;
+    try {
+      const parsed = new URL(clean);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return `${cleanBase}${fallbackPath}`;
+      const h = parsed.hostname.toLowerCase();
+      if (
+        (h === 'localhost' || h === '127.0.0.1' || h === '0.0.0.0' || h === 'shortlinku.app' || h === 'www.shortlinku.app') &&
+        parsed.pathname.startsWith('/email-assets/')
+      ) {
+        return `${cleanBase}${parsed.pathname}${parsed.search}`;
+      }
+      return parsed.toString();
+    } catch {
+      return `${cleanBase}${fallbackPath}`;
+    }
+  };
+
   const renderEmailTemplatePreviewHtml = (type: EmailTemplateType) => {
+    if (serverPreview && serverPreview.key === type && serverPreview.html) {
+      return { renderedSubject: serverPreview.subject, srcDoc: serverPreview.html };
+    }
     const meta = EMAIL_TEMPLATE_META_MAP[type];
     const tpl = emailTemplates[type] || defaultEmailTemplates[type] || FALLBACK_EMAIL_TEMPLATES[type];
-    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app';
+    const origin = (activePublicBaseUrl || (typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app')).replace(/\/+$/, '');
     const baseVars = buildSampleTemplateVariables(
       origin,
       formSettings.siteName || 'SHORTLINKU',
@@ -1859,8 +1946,8 @@ export function AdminExtraTabs({
     const sampleVars: Record<string, string> = {
       ...baseVars,
       role: meta.roleGroup.toUpperCase(),
-      logoUrl: design.logoUrl || `${origin}/email-assets/${EMAIL_LOGO_FILE}`,
-      bannerUrl: design.bannerUrl || `${origin}/email-assets/${meta.bannerFile}`,
+      logoUrl: resolveEditorAssetUrl(design.logoUrl, `/email-assets/${EMAIL_LOGO_FILE}`),
+      bannerUrl: resolveEditorAssetUrl(design.bannerUrl, `/email-assets/${meta.bannerFile}`),
       primaryColor: design.primaryColor || meta.primaryColor || '#2563eb',
       ctaText: design.ctaText || meta.defaultCtaText,
       ctaUrl: design.ctaUrl || `${origin}${meta.defaultCtaPath}`,
@@ -1910,7 +1997,7 @@ export function AdminExtraTabs({
       if (k === 'primaryColor') return /^#[0-9a-fA-F]{6}$/.test(val) ? val : '#2563eb';
       return escapeHtml(val);
     });
-    const srcDoc = `<!DOCTYPE html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><style>body{margin:0;padding:14px;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;}@media only screen and (max-width:620px){body{padding:6px!important;}table[class="email-container"],.email-container{width:100%!important;max-width:100%!important;}.stack-col{display:block!important;width:100%!important;padding-bottom:8px!important;}}</style></head><body>${renderedBody}</body></html>`;
+    const srcDoc = `<!DOCTYPE html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><style>body{margin:0;padding:14px;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;}@media only screen and (max-width:620px){body{padding:6px!important;}table[data-shortlinku-template-v2="1"]{width:100%!important;max-width:100%!important;}}</style></head><body>${renderedBody}</body></html>`;
     return { renderedSubject, srcDoc };
   };
 
@@ -1955,16 +2042,16 @@ export function AdminExtraTabs({
               logoUrl:
                 assetType === 'logo'
                   ? nextUrl
-                  : curr.designConfig?.logoUrl || `/email-assets/${EMAIL_LOGO_FILE}`,
+                  : resolveEditorAssetUrl(curr.designConfig?.logoUrl, `/email-assets/${EMAIL_LOGO_FILE}`),
               bannerUrl:
                 assetType === 'banner'
                   ? nextUrl
-                  : curr.designConfig?.bannerUrl || `/email-assets/${activeMeta.bannerFile}`,
+                  : resolveEditorAssetUrl(curr.designConfig?.bannerUrl, `/email-assets/${activeMeta.bannerFile}`),
             },
           },
         };
       });
-      onNotify('success', `${assetType === 'logo' ? 'Logo' : 'Banner'} email berhasil diunggah. Klik Simpan untuk menyimpan permanen.`);
+      onNotify('success', `${assetType === 'logo' ? 'Logo' : 'Banner'} email berhasil diunggah ke URL publik HTTPS. Klik Simpan Semua untuk menyimpan permanen ke Neon PostgreSQL.`);
     } catch (err: any) {
       onNotify('error', err?.message || 'Gagal mengunggah gambar email.');
     } finally {
@@ -2356,14 +2443,19 @@ export function AdminExtraTabs({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                URL Logo Header Email
+            <div className="space-y-1.5">
+              <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                URL Logo Header Email (Publik HTTPS)
               </label>
               <div className="flex items-center gap-2">
+                <img
+                  src={resolveEditorAssetUrl(design.logoUrl, `/email-assets/${EMAIL_LOGO_FILE}`)}
+                  alt="Logo Email"
+                  className="w-8 h-8 rounded border border-slate-300 dark:border-slate-700 bg-slate-900 object-contain shrink-0"
+                />
                 <input
                   type="text"
-                  value={design.logoUrl ?? `/email-assets/${EMAIL_LOGO_FILE}`}
+                  value={resolveEditorAssetUrl(design.logoUrl, `/email-assets/${EMAIL_LOGO_FILE}`)}
                   onChange={(e) =>
                     setEmailTemplates((prev) => ({
                       ...prev,
@@ -2395,14 +2487,19 @@ export function AdminExtraTabs({
                 </label>
               </div>
             </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                URL Banner Hero Email
+            <div className="space-y-1.5">
+              <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                URL Banner Hero Email (Publik HTTPS)
               </label>
               <div className="flex items-center gap-2">
+                <img
+                  src={resolveEditorAssetUrl(design.bannerUrl, `/email-assets/${activeMeta.bannerFile}`)}
+                  alt="Banner Email"
+                  className="w-12 h-8 rounded border border-slate-300 dark:border-slate-700 bg-slate-900 object-cover shrink-0"
+                />
                 <input
                   type="text"
-                  value={design.bannerUrl ?? `/email-assets/${activeMeta.bannerFile}`}
+                  value={resolveEditorAssetUrl(design.bannerUrl, `/email-assets/${activeMeta.bannerFile}`)}
                   onChange={(e) =>
                     setEmailTemplates((prev) => ({
                       ...prev,
@@ -2691,6 +2788,7 @@ export function AdminExtraTabs({
                 if (!resp.ok) {
                   throw new Error(data?.error || 'Gagal menyimpan email templates.');
                 }
+                if (data?.activePublicBaseUrl) setActivePublicBaseUrl(String(data.activePublicBaseUrl));
                 if (data?.emailTemplates) setEmailTemplates(data.emailTemplates);
                 onNotify(
                   'success',
@@ -3716,7 +3814,11 @@ export function AdminExtraTabs({
                       type={showSmtpPass ? 'text' : 'password'}
                       value={smtpConfig.pass}
                       onChange={(e) => setSmtpConfig((p) => ({ ...p, pass: e.target.value }))}
-                      placeholder="Masukkan password email SMTP hosting"
+                      placeholder={
+                        smtpHasSavedPass
+                          ? 'Password tersimpan aman di server (isi jika ingin mengganti)'
+                          : 'Masukkan password email SMTP hosting'
+                      }
                       className="w-full pl-3 pr-9 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-lg text-xs font-mono"
                     />
                     <button
@@ -3989,7 +4091,8 @@ export function AdminExtraTabs({
                     const loadedSecurity =
                       data.smtp.security ||
                       (data.smtp.secure || Number(data.smtp.port) === 465 ? 'ssl' : 'tls');
-                    setSmtpConfig({ ...data.smtp, security: loadedSecurity });
+                    setSmtpHasSavedPass(Boolean(data.smtp.hasSavedPass));
+                    setSmtpConfig({ ...data.smtp, pass: '', security: loadedSecurity });
                   }
                   if (data?.smtpStatus) setSmtpStatus(data.smtpStatus);
                   const saved = await persistSettings(

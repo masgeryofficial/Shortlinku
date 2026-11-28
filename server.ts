@@ -36,10 +36,14 @@ import {
   pgInsertLedger,
   pgGetKv,
   pgGetAllEmailTemplates,
+  pgGetEmailActivation,
   pgGetEmailPreference,
+  pgGetUserByUid,
+  pgMarkEmailActivationVerifiedAndActivateUser,
   pgUpsertAdUnit,
   pgUpsertCampaign,
   pgUpsertDirectLink,
+  pgUpsertEmailActivation,
   pgUpsertEmailPreference,
   pgUpsertEmailTemplate,
   pgUpsertIdentityVerification,
@@ -76,8 +80,11 @@ import {
   getTemplateDefaultDesign,
   isValidEmailAddress,
   isV2ShortlinkuTemplateHtml,
+  normalizeEmailAssetUrl,
+  normalizeEmailLinkUrl,
   normalizeSmtpSecurity,
   renderEmailTemplate,
+  upgradeEmailTemplateImgHtml,
   type AdminEmailTemplatesConfig,
   type AdminSmtpConfig as AdminSmtpIntegrationConfig,
   type AutoSmtpConfig,
@@ -2275,17 +2282,38 @@ async function startServer() {
   app.use(['/api/ad-unit', '/api/sdk'], express.text({ type: 'text/plain', limit: '256kb' }));
 
   let lastObservedExternalBaseUrl = '';
+  if (hasDatabaseUrl()) {
+    try {
+      const savedObservedBase = await pgGetKv<string>('observed_app_base_url');
+      if (
+        typeof savedObservedBase === 'string' &&
+        /^https?:\/\//i.test(savedObservedBase) &&
+        !/localhost|127\.0\.0\.1|0\.0\.0\.0|shortlinku\.app/i.test(savedObservedBase)
+      ) {
+        lastObservedExternalBaseUrl = savedObservedBase.replace(/\/+$/, '');
+      }
+    } catch {
+      // ignore KV lookup error
+    }
+  }
 
   // Track external host + Security headers
   app.use((req, res, next) => {
+    let observedNow = '';
     const reqOrigin = String(req.headers['origin'] || '').trim();
     if (/^https?:\/\//i.test(reqOrigin) && !/localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(reqOrigin)) {
-      lastObservedExternalBaseUrl = reqOrigin.replace(/\/+$/, '');
+      observedNow = reqOrigin.replace(/\/+$/, '');
     } else {
       const fHost = String(req.headers['x-forwarded-host'] || req.headers['host'] || '').trim();
       const fProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || 'https';
       if (fHost && !/localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(fHost)) {
-        lastObservedExternalBaseUrl = `${fProto}://${fHost}`.replace(/\/+$/, '');
+        observedNow = `${fProto}://${fHost}`.replace(/\/+$/, '');
+      }
+    }
+    if (observedNow && observedNow !== lastObservedExternalBaseUrl) {
+      lastObservedExternalBaseUrl = observedNow;
+      if (hasDatabaseUrl()) {
+        void pgUpsertKv('observed_app_base_url', observedNow).catch(() => {});
       }
     }
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -3864,17 +3892,23 @@ async function startServer() {
           designConfig: {
             ...defaultDesign,
             ...(existing?.designConfig || {}),
+            logoUrl: normalizeEmailAssetUrl(existing?.designConfig?.logoUrl, baseUrl, defaultDesign.logoUrl),
+            bannerUrl: normalizeEmailAssetUrl(existing?.designConfig?.bannerUrl, baseUrl, defaultDesign.bannerUrl),
+            ctaUrl: normalizeEmailLinkUrl(existing?.designConfig?.ctaUrl, baseUrl, defaultDesign.ctaUrl),
           },
           updatedAt: defEntry.updatedAt,
         };
       } else {
         mergedTemplates[tKey] = {
           subject: String(existing.subject || '').trim() || defEntry.subject,
-          html: existingHtml,
+          html: upgradeEmailTemplateImgHtml(existingHtml),
           enabled: existing.enabled !== false,
           designConfig: {
             ...defaultDesign,
             ...(existing.designConfig || {}),
+            logoUrl: normalizeEmailAssetUrl(existing.designConfig?.logoUrl, baseUrl, defaultDesign.logoUrl),
+            bannerUrl: normalizeEmailAssetUrl(existing.designConfig?.bannerUrl, baseUrl, defaultDesign.bannerUrl),
+            ctaUrl: normalizeEmailLinkUrl(existing.designConfig?.ctaUrl, baseUrl, defaultDesign.ctaUrl),
           },
           updatedAt: existing.updatedAt || defEntry.updatedAt,
         };
@@ -3933,23 +3967,53 @@ async function startServer() {
 
         let chosen: EmailTemplateConfig;
         if (pgRow && isV2ShortlinkuTemplateHtml(pgRow.html)) {
+          const rawDesign = pgRow.designConfig || {};
+          const normDesign = {
+            ...defaultDesign,
+            ...rawDesign,
+            logoUrl: normalizeEmailAssetUrl(rawDesign.logoUrl, baseUrl, defaultDesign.logoUrl),
+            bannerUrl: normalizeEmailAssetUrl(rawDesign.bannerUrl, baseUrl, defaultDesign.bannerUrl),
+            ctaUrl: normalizeEmailLinkUrl(rawDesign.ctaUrl, baseUrl, defaultDesign.ctaUrl),
+          };
+          const normHtml = upgradeEmailTemplateImgHtml(pgRow.html);
           chosen = {
             subject: String(pgRow.subject || '').trim() || defEntry.subject,
-            html: pgRow.html,
+            html: normHtml,
             enabled: pgRow.enabled !== false,
-            designConfig: {
-              ...defaultDesign,
-              ...(pgRow.designConfig || {}),
-            },
+            designConfig: normDesign,
             updatedAt: pgRow.updatedAt || defEntry.updatedAt,
           };
+          if (
+            normHtml !== pgRow.html ||
+            normDesign.logoUrl !== rawDesign.logoUrl ||
+            normDesign.bannerUrl !== rawDesign.bannerUrl ||
+            normDesign.ctaUrl !== rawDesign.ctaUrl
+          ) {
+            await pgUpsertEmailTemplate({
+              templateKey: tKey,
+              roleGroup: meta.roleGroup,
+              category: meta.category,
+              subject: chosen.subject,
+              html: chosen.html,
+              enabled: chosen.enabled !== false,
+              designConfig: normDesign,
+              version: 2,
+            });
+            upgradedCount += 1;
+          }
         } else if (storeRow && isV2ShortlinkuTemplateHtml(storeRow.html)) {
+          const rawDesign = storeRow.designConfig || {};
+          const normDesign = {
+            ...defaultDesign,
+            ...rawDesign,
+            logoUrl: normalizeEmailAssetUrl(rawDesign.logoUrl, baseUrl, defaultDesign.logoUrl),
+            bannerUrl: normalizeEmailAssetUrl(rawDesign.bannerUrl, baseUrl, defaultDesign.bannerUrl),
+            ctaUrl: normalizeEmailLinkUrl(rawDesign.ctaUrl, baseUrl, defaultDesign.ctaUrl),
+          };
           chosen = {
             ...storeRow,
-            designConfig: {
-              ...defaultDesign,
-              ...(storeRow.designConfig || {}),
-            },
+            html: upgradeEmailTemplateImgHtml(storeRow.html),
+            designConfig: normDesign,
           };
           await pgUpsertEmailTemplate({
             templateKey: tKey,
@@ -3958,19 +4022,24 @@ async function startServer() {
             subject: chosen.subject,
             html: chosen.html,
             enabled: chosen.enabled !== false,
-            designConfig: chosen.designConfig || defaultDesign,
+            designConfig: normDesign,
             version: 2,
           });
           upgradedCount += 1;
         } else {
           const keepEnabled = pgRow?.enabled ?? storeRow?.enabled ?? true;
+          const rawDesign = pgRow?.designConfig || storeRow?.designConfig || {};
+          const normDesign = {
+            ...defaultDesign,
+            ...rawDesign,
+            logoUrl: normalizeEmailAssetUrl(rawDesign.logoUrl, baseUrl, defaultDesign.logoUrl),
+            bannerUrl: normalizeEmailAssetUrl(rawDesign.bannerUrl, baseUrl, defaultDesign.bannerUrl),
+            ctaUrl: normalizeEmailLinkUrl(rawDesign.ctaUrl, baseUrl, defaultDesign.ctaUrl),
+          };
           chosen = {
             ...defEntry,
             enabled: keepEnabled !== false,
-            designConfig: {
-              ...defaultDesign,
-              ...(pgRow?.designConfig || storeRow?.designConfig || {}),
-            },
+            designConfig: normDesign,
           };
           await pgUpsertEmailTemplate({
             templateKey: tKey,
@@ -3979,7 +4048,7 @@ async function startServer() {
             subject: chosen.subject,
             html: chosen.html,
             enabled: chosen.enabled !== false,
-            designConfig: chosen.designConfig || defaultDesign,
+            designConfig: normDesign,
             version: 2,
           });
           upgradedCount += 1;
@@ -4378,10 +4447,16 @@ async function startServer() {
     dedupTtlMinutes?: number;
   }) => emailService.sendEmail(params);
 
+  function isValidExternalHttpUrl(raw?: string): boolean {
+    const s = String(raw || '').trim();
+    if (!s || s === 'MY_APP_URL' || s === 'null' || s === 'undefined') return false;
+    return /^https?:\/\//i.test(s) && !/localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(s);
+  }
+
   function resolveAppBaseUrl(req?: Request): string {
     if (req) {
       const origin = String(req.headers['origin'] || '').trim();
-      if (/^https?:\/\//i.test(origin) && !/localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(origin)) {
+      if (isValidExternalHttpUrl(origin)) {
         return origin.replace(/\/+$/, '');
       }
       const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
@@ -4390,24 +4465,29 @@ async function startServer() {
         const proto = forwardedProto || 'https';
         return `${proto}://${host}`.replace(/\/+$/, '');
       }
+    }
+    const envUrl = String(process.env.APP_URL || '').trim();
+    if (isValidExternalHttpUrl(envUrl)) {
+      return envUrl.replace(/\/+$/, '');
+    }
+    if (isValidExternalHttpUrl(lastObservedExternalBaseUrl)) {
+      return lastObservedExternalBaseUrl.replace(/\/+$/, '');
+    }
+    const settingsUrl = String(platformStore.settings?.siteUrl || '').trim();
+    if (isValidExternalHttpUrl(settingsUrl) && !/shortlinku\.app/i.test(settingsUrl)) {
+      return settingsUrl.replace(/\/+$/, '');
+    }
+    if (req) {
+      const origin = String(req.headers['origin'] || '').trim();
       if (/^https?:\/\//i.test(origin)) {
         return origin.replace(/\/+$/, '');
       }
+      const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+      const host = String(req.headers['x-forwarded-host'] || req.headers['host'] || '').trim();
       if (host) {
         const proto = forwardedProto || 'http';
         return `${proto}://${host}`.replace(/\/+$/, '');
       }
-    }
-    const envUrl = String(process.env.APP_URL || '').trim();
-    if (envUrl && !/localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(envUrl)) {
-      return envUrl.replace(/\/+$/, '');
-    }
-    if (lastObservedExternalBaseUrl) {
-      return lastObservedExternalBaseUrl;
-    }
-    const settingsUrl = String(platformStore.settings?.siteUrl || '').trim();
-    if (/^https?:\/\//i.test(settingsUrl) && !/localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(settingsUrl)) {
-      return settingsUrl.replace(/\/+$/, '');
     }
     return 'https://shortlinku.app';
   }
@@ -4476,13 +4556,29 @@ async function startServer() {
     };
   }
 
+  function sanitizeSmtpConfigForClient(smtp: AdminSmtpIntegrationConfig) {
+    return {
+      mode: smtp.mode,
+      host: smtp.host,
+      port: smtp.port,
+      secure: smtp.secure,
+      security: smtp.security,
+      user: smtp.user,
+      pass: '',
+      hasSavedPass: Boolean(smtp.pass),
+      fromName: smtp.fromName,
+      fromEmail: smtp.fromEmail,
+      updatedAt: smtp.updatedAt,
+    };
+  }
+
   // Admin Integrations Config Endpoints (SMTP Hosting & Midtrans/Xendit/PayPal API Keys)
   app.get('/api/admin/integrations-config', async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
     if (!actor) return res.status(403).json({ error: 'Akses ditolak. Hanya Admin yang dapat mengakses konfigurasi integrasi.' });
     const integ = ensureIntegrationsStore();
     return res.json({
-      smtp: integ.smtp,
+      smtp: sanitizeSmtpConfigForClient(integ.smtp),
       paymentGateways: integ.paymentGateways,
       emailTemplates: integ.emailTemplates,
       smtpStatus: getPublicSmtpStatus(),
@@ -4506,6 +4602,11 @@ async function startServer() {
         s.secure ?? integ.smtp.secure,
         nextPort
       );
+      const rawPass = String(s.pass ?? '').trim();
+      const nextPass =
+        !rawPass || rawPass === '••••••••' || /^\*+$/.test(rawPass)
+          ? String(integ.smtp.pass || '')
+          : rawPass.slice(0, 300);
       integ.smtp = {
         mode: nextMode,
         host: String(s.host ?? integ.smtp.host ?? '').trim().slice(0, 200),
@@ -4513,7 +4614,7 @@ async function startServer() {
         security: nextSecurity,
         secure: nextSecurity === 'ssl',
         user: String(s.user ?? integ.smtp.user ?? '').trim().slice(0, 200),
-        pass: String(s.pass ?? integ.smtp.pass ?? '').slice(0, 300),
+        pass: nextPass,
         fromName: String(s.fromName ?? integ.smtp.fromName ?? 'Shortlinku').trim().slice(0, 120) || 'Shortlinku',
         fromEmail: String(s.fromEmail ?? integ.smtp.fromEmail ?? '').trim().slice(0, 200),
         updatedAt: now,
@@ -4576,7 +4677,7 @@ async function startServer() {
     saveStoreNow();
     return res.json({
       ok: true,
-      smtp: integ.smtp,
+      smtp: sanitizeSmtpConfigForClient(integ.smtp),
       paymentGateways: integ.paymentGateways,
       smtpStatus: getPublicSmtpStatus(),
     });
@@ -4632,11 +4733,59 @@ async function startServer() {
     const integ = ensureIntegrationsStore();
     const baseUrl = resolveAppBaseUrl(req);
     const defaultsForReq = createDefaultEmailTemplates(baseUrl);
+    const merged = { ...(integ.emailTemplates || defaultsForReq) } as AdminEmailTemplatesConfig;
+
+    if (hasDatabaseUrl()) {
+      try {
+        const pgRows = await pgGetAllEmailTemplates();
+        const pgByKey = Object.fromEntries(pgRows.map((r) => [r.templateKey, r]));
+        for (const k of ALL_EMAIL_TEMPLATE_KEYS) {
+          const row = pgByKey[k];
+          const defDesign = getTemplateDefaultDesign(k, baseUrl);
+          if (row && isV2ShortlinkuTemplateHtml(row.html)) {
+            const rawDesign = row.designConfig || {};
+            merged[k] = {
+              subject: String(row.subject || '').trim() || defaultsForReq[k].subject,
+              html: upgradeEmailTemplateImgHtml(row.html),
+              enabled: row.enabled !== false,
+              designConfig: {
+                ...defDesign,
+                ...rawDesign,
+                logoUrl: normalizeEmailAssetUrl(rawDesign.logoUrl, baseUrl, defDesign.logoUrl),
+                bannerUrl: normalizeEmailAssetUrl(rawDesign.bannerUrl, baseUrl, defDesign.bannerUrl),
+                ctaUrl: normalizeEmailLinkUrl(rawDesign.ctaUrl, baseUrl, defDesign.ctaUrl),
+              },
+              updatedAt: row.updatedAt || defaultsForReq[k].updatedAt,
+            };
+          } else {
+            const cur = merged[k] || defaultsForReq[k];
+            merged[k] = {
+              ...cur,
+              html: upgradeEmailTemplateImgHtml(cur.html),
+              designConfig: {
+                ...defDesign,
+                ...(cur.designConfig || {}),
+                logoUrl: normalizeEmailAssetUrl(cur.designConfig?.logoUrl, baseUrl, defDesign.logoUrl),
+                bannerUrl: normalizeEmailAssetUrl(cur.designConfig?.bannerUrl, baseUrl, defDesign.bannerUrl),
+                ctaUrl: normalizeEmailLinkUrl(cur.designConfig?.ctaUrl, baseUrl, defDesign.ctaUrl),
+              },
+            };
+          }
+        }
+        integ.emailTemplates = merged;
+        platformStore.integrations = integ;
+      } catch {
+        // Fallback to synced RAM cache
+      }
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
     return res.json({
       emailTemplates: integ.emailTemplates,
       defaults: defaultsForReq,
       metaList: EMAIL_TEMPLATE_META_LIST,
       totalCount: ALL_EMAIL_TEMPLATE_KEYS.length,
+      activePublicBaseUrl: baseUrl,
     });
   });
 
@@ -4659,7 +4808,7 @@ async function startServer() {
       const patch = incoming[k];
       if (patch && typeof patch === 'object') {
         const nextSubject = String(patch.subject ?? current[k]?.subject ?? '').trim().slice(0, 250);
-        const nextHtml = String(patch.html ?? current[k]?.html ?? '').trim().slice(0, 60000);
+        const nextHtml = upgradeEmailTemplateImgHtml(String(patch.html ?? current[k]?.html ?? '').trim().slice(0, 60000));
         if (!nextSubject || !nextHtml) {
           return res.status(400).json({ error: `Subject dan HTML untuk template '${k}' wajib diisi.` });
         }
@@ -4670,13 +4819,25 @@ async function startServer() {
         const rawDesign = patch.designConfig && typeof patch.designConfig === 'object' ? patch.designConfig : {};
         const prevDesign = current[k]?.designConfig || {};
         const nextDesign = {
-          logoUrl: String(rawDesign.logoUrl ?? prevDesign.logoUrl ?? defaultDesign.logoUrl).trim().slice(0, 600),
-          bannerUrl: String(rawDesign.bannerUrl ?? prevDesign.bannerUrl ?? defaultDesign.bannerUrl).trim().slice(0, 600),
+          logoUrl: normalizeEmailAssetUrl(
+            String(rawDesign.logoUrl ?? prevDesign.logoUrl ?? defaultDesign.logoUrl).trim().slice(0, 600),
+            baseUrl,
+            defaultDesign.logoUrl
+          ),
+          bannerUrl: normalizeEmailAssetUrl(
+            String(rawDesign.bannerUrl ?? prevDesign.bannerUrl ?? defaultDesign.bannerUrl).trim().slice(0, 600),
+            baseUrl,
+            defaultDesign.bannerUrl
+          ),
           primaryColor: /^#[0-9a-fA-F]{6}$/.test(String(rawDesign.primaryColor || ''))
             ? String(rawDesign.primaryColor)
             : prevDesign.primaryColor || defaultDesign.primaryColor,
           ctaText: String(rawDesign.ctaText ?? prevDesign.ctaText ?? defaultDesign.ctaText).trim().slice(0, 80),
-          ctaUrl: String(rawDesign.ctaUrl ?? prevDesign.ctaUrl ?? defaultDesign.ctaUrl).trim().slice(0, 600),
+          ctaUrl: normalizeEmailLinkUrl(
+            String(rawDesign.ctaUrl ?? prevDesign.ctaUrl ?? defaultDesign.ctaUrl).trim().slice(0, 600),
+            baseUrl,
+            defaultDesign.ctaUrl
+          ),
           footerText: String(rawDesign.footerText ?? prevDesign.footerText ?? defaultDesign.footerText).trim().slice(0, 300),
         };
         current[k] = {
@@ -4704,7 +4865,10 @@ async function startServer() {
         enabled: current[k].enabled !== false,
         designConfig: current[k].designConfig || {},
         version: 2,
-      }).catch(() => {});
+      });
+    }
+    if (hasDatabaseUrl()) {
+      await pgUpsertKv('integrations', integ).catch(() => {});
     }
 
     const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
@@ -4723,6 +4887,40 @@ async function startServer() {
       ok: true,
       updatedCount: updatedKeys.length,
       emailTemplates: integ.emailTemplates,
+      activePublicBaseUrl: baseUrl,
+    });
+  });
+
+  app.post('/api/admin/email-templates/preview', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+
+    const { templateType, draftTemplate } = req.body || {};
+    const tType = String(templateType || '').trim() as EmailTemplateType;
+    if (!ALL_EMAIL_TEMPLATE_KEYS.includes(tType)) {
+      return res.status(400).json({ error: 'Jenis template email tidak valid.' });
+    }
+
+    const baseUrl = resolveAppBaseUrl(req);
+    const siteName = String(platformStore.settings?.siteName || 'Shortlinku');
+    const contactEmail = String(platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
+    const sampleVars = buildSampleTemplateVariables(baseUrl, siteName, contactEmail);
+
+    const preview = emailService.renderTemplatePreview(tType, {
+      to: contactEmail,
+      baseUrl,
+      draftTemplate,
+      vars: {
+        ...sampleVars,
+        email: contactEmail,
+        fullName: actor.username || sampleVars.fullName,
+        unsubscribeUrl: buildSignedUnsubscribeUrl(contactEmail, baseUrl),
+      },
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      ok: true,
+      ...preview,
     });
   });
 
@@ -4761,11 +4959,15 @@ async function startServer() {
 
     integ.emailTemplates = current;
     platformStore.integrations = integ;
+    if (hasDatabaseUrl()) {
+      await pgUpsertKv('integrations', integ).catch(() => {});
+    }
     saveStoreNow();
     return res.json({
       ok: true,
       resetCount: keysToReset.length,
       emailTemplates: integ.emailTemplates,
+      activePublicBaseUrl: baseUrl,
     });
   });
 
@@ -4806,10 +5008,12 @@ async function startServer() {
     fs.writeFileSync(destPath, buffer);
     const baseUrl = resolveAppBaseUrl(req);
     const publicPath = `/email-assets/${filename}`;
+    const fullPublicUrl = `${baseUrl}${publicPath}`;
     return res.json({
       ok: true,
-      url: publicPath,
-      assetUrl: `${baseUrl}${publicPath}`,
+      url: fullPublicUrl,
+      assetUrl: fullPublicUrl,
+      relativePath: publicPath,
       filename,
     });
   });
@@ -5023,13 +5227,60 @@ async function startServer() {
     const isSuperAdmin =
       tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() && Boolean(tokenUser.emailVerified);
     if (isSuperAdmin) {
-      return res.json({ ok: true, skipped: true, smtpEmailVerified: true });
+      return res.json({
+        ok: true,
+        alreadyVerified: true,
+        skipped: true,
+        smtpEmailVerified: true,
+        emailVerified: true,
+        role: 'super_admin',
+      });
     }
 
     const liveSettings = await getLivePlatformSettings();
-    const existing = platformStore.users[uid];
-    if (existing?.smtpEmailVerified === true || tokenUser.emailVerified) {
-      return res.json({ ok: true, alreadyVerified: true, smtpEmailVerified: true });
+    const [pgUser, pgAct] = await Promise.all([
+      pgGetUserByUid(uid).catch(() => null),
+      pgGetEmailActivation(uid).catch(() => null),
+    ]);
+    const existing = pgUser || platformStore.users[uid] || null;
+    const existingAct = pgAct || platformStore.emailActivations?.[uid] || null;
+
+    const alreadyVerified = Boolean(
+      tokenUser.emailVerified ||
+        existing?.smtpEmailVerified ||
+        existing?.emailVerified ||
+        existing?.emailVerifiedAt ||
+        existingAct?.usedAt
+    );
+
+    if (alreadyVerified) {
+      const verifiedAt = String(existing?.emailVerifiedAt || existingAct?.usedAt || new Date().toISOString());
+      const resolvedRole = existing?.role || existingAct?.role || 'publisher';
+      const resolvedWorkspace =
+        existing?.activeWorkspace || (resolvedRole === 'advertiser' ? 'advertiser' : 'publisher');
+
+      if (existing && (!existing.smtpEmailVerified || !existing.emailVerified || !existing.emailVerifiedAt)) {
+        const repairedUser = {
+          ...existing,
+          uid,
+          smtpEmailVerified: true,
+          emailVerified: true,
+          emailVerifiedAt: verifiedAt,
+          updatedAt: new Date().toISOString(),
+        };
+        platformStore.users[uid] = repairedUser;
+        await pgUpsertUser(repairedUser).catch(() => {});
+      }
+      return res.json({
+        ok: true,
+        alreadyVerified: true,
+        smtpEmailVerified: true,
+        emailVerified: true,
+        emailVerifiedAt: verifiedAt,
+        role: resolvedRole,
+        activeWorkspace: resolvedWorkspace,
+        recipient: existing?.email || tokenUser.email,
+      });
     }
 
     const body = req.body || {};
@@ -5058,7 +5309,7 @@ async function startServer() {
     const expiresAtMs = Date.now() + expiresHours * 3600 * 1000;
 
     if (!platformStore.emailActivations) platformStore.emailActivations = {};
-    platformStore.emailActivations[uid] = {
+    const activationRecord = {
       uid,
       email: cleanEmail,
       fullName,
@@ -5069,7 +5320,9 @@ async function startServer() {
       tokenHash,
       createdAt: now,
       expiresAtMs,
+      usedAt: undefined,
     };
+    platformStore.emailActivations[uid] = activationRecord;
 
     const nextStatus =
       existing?.status === 'banned'
@@ -5078,7 +5331,7 @@ async function startServer() {
         ? 'pending'
         : 'active';
 
-    platformStore.users[uid] = {
+    const userRecord = {
       ...(existing || {}),
       uid,
       username,
@@ -5087,8 +5340,10 @@ async function startServer() {
       phone,
       country,
       role: existing?.role || role,
+      activeWorkspace: existing?.activeWorkspace || (role === 'advertiser' ? 'advertiser' : 'publisher'),
       status: nextStatus,
       smtpEmailVerified: false,
+      emailVerified: false,
       deletionStatus: existing?.deletionStatus || 'none',
       referralCode: existing?.referralCode || uid.slice(0, 8).toUpperCase(),
       availableBalance: Number(existing?.availableBalance || 0),
@@ -5100,6 +5355,13 @@ async function startServer() {
       createdAt: existing?.createdAt || now,
       updatedAt: now,
     };
+    platformStore.users[uid] = userRecord;
+
+    // Persist authoritatively to Neon PostgreSQL BEFORE sending email so multi-worker / restarts can verify immediately
+    await Promise.all([
+      pgUpsertEmailActivation(activationRecord),
+      pgUpsertUser(userRecord),
+    ]);
     saveStoreNow();
 
     const baseUrl = resolveAppBaseUrl(req);
@@ -5131,7 +5393,7 @@ async function startServer() {
       ).catch(() => {});
     }
 
-    platformStore.emailActivations[uid] = {
+    const updatedActRecord = {
       ...platformStore.emailActivations[uid],
       lastSentAt: now,
       lastDeliveryStatus: delivery.status,
@@ -5139,9 +5401,11 @@ async function startServer() {
       lastDeliverySmtpMode: delivery.smtpMode || 'none',
       lastDeliveryPreviewUrl: delivery.smtpMode === 'auto_ethereal' ? delivery.previewUrl : undefined,
     };
+    platformStore.emailActivations[uid] = updatedActRecord;
+    await pgUpsertEmailActivation(updatedActRecord).catch(() => {});
 
     const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
-    platformStore.auditLogs[auditId] = {
+    const auditEntry = {
       id: auditId,
       actorId: uid,
       actorRole: role,
@@ -5151,6 +5415,8 @@ async function startServer() {
       details: `${cleanEmail} (${delivery.status}: ${delivery.smtpMode || 'none'})`,
       createdAt: now,
     };
+    platformStore.auditLogs[auditId] = auditEntry;
+    await pgInsertAuditLog(auditEntry).catch(() => {});
     saveStoreNow();
 
     const smtpPub = getPublicSmtpStatus();
@@ -5164,6 +5430,7 @@ async function startServer() {
       smtpFrom: smtpPub.from,
       previewUrl: delivery.smtpMode === 'auto_ethereal' ? delivery.previewUrl : undefined,
       smtpEmailVerified: false,
+      emailVerified: false,
     });
   });
 
@@ -5175,7 +5442,14 @@ async function startServer() {
       return res.status(400).json({ error: 'Parameter uid dan token aktivasi wajib disertakan.' });
     }
 
-    const record = platformStore.emailActivations?.[targetUid];
+    // Authoritative lookup from RAM + Neon PostgreSQL
+    const [pgAct, pgUser] = await Promise.all([
+      pgGetEmailActivation(targetUid).catch(() => null),
+      pgGetUserByUid(targetUid).catch(() => null),
+    ]);
+    const record = pgAct || platformStore.emailActivations?.[targetUid] || null;
+    const existingUser = pgUser || platformStore.users[targetUid] || null;
+
     if (!record) {
       return res.status(404).json({ error: 'Tautan aktivasi tidak ditemukan atau sudah kedaluwarsa.' });
     }
@@ -5187,14 +5461,42 @@ async function startServer() {
       return res.status(400).json({ error: 'Token aktivasi email tidak valid.' });
     }
 
-    const existingUser = platformStore.users[targetUid];
-    if (record.usedAt || existingUser?.smtpEmailVerified === true) {
+    const isAlreadyVerified = Boolean(
+      record.usedAt || existingUser?.smtpEmailVerified || existingUser?.emailVerified || existingUser?.emailVerifiedAt
+    );
+
+    if (isAlreadyVerified) {
+      const verifiedAt = String(record.usedAt || existingUser?.emailVerifiedAt || new Date().toISOString());
+      const resolvedStatus = existingUser?.status || 'active';
+      const resolvedRole = existingUser?.role || record.role || 'publisher';
+      const resolvedWorkspace =
+        existingUser?.activeWorkspace || (resolvedRole === 'advertiser' ? 'advertiser' : 'publisher');
+
+      if (!record.usedAt || !existingUser?.smtpEmailVerified || !existingUser?.emailVerified) {
+        const healed = await pgMarkEmailActivationVerifiedAndActivateUser({
+          uid: targetUid,
+          activationRecord: record,
+          nextStatus: resolvedStatus,
+          verifiedAt,
+        }).catch(() => null);
+        if (healed) {
+          platformStore.users[targetUid] = { ...(platformStore.users[targetUid] || {}), ...healed.user };
+          if (!platformStore.emailActivations) platformStore.emailActivations = {};
+          platformStore.emailActivations[targetUid] = healed.activation as EmailActivationRecord;
+        }
+      }
+
       return res.json({
         ok: true,
         alreadyVerified: true,
-        status: existingUser?.status || 'active',
-        email: record.email,
-        fullName: record.fullName,
+        status: resolvedStatus,
+        role: resolvedRole,
+        activeWorkspace: resolvedWorkspace,
+        email: record.email || existingUser?.email,
+        fullName: record.fullName || existingUser?.fullName,
+        emailVerified: true,
+        smtpEmailVerified: true,
+        emailVerifiedAt: verifiedAt,
       });
     }
 
@@ -5212,34 +5514,26 @@ async function startServer() {
         ? 'pending'
         : 'active';
 
-    record.usedAt = now;
+    // Atomic transactional write to Neon PostgreSQL BEFORE responding 200 OK
+    const committed = await pgMarkEmailActivationVerifiedAndActivateUser({
+      uid: targetUid,
+      activationRecord: record,
+      nextStatus,
+      verifiedAt: now,
+    });
+
+    if (!platformStore.emailActivations) platformStore.emailActivations = {};
+    platformStore.emailActivations[targetUid] = committed.activation as EmailActivationRecord;
     platformStore.users[targetUid] = {
       ...(existingUser || {}),
-      uid: targetUid,
-      username: existingUser?.username || record.username,
-      fullName: existingUser?.fullName || record.fullName,
-      email: existingUser?.email || record.email,
-      phone: existingUser?.phone || record.phone || '',
-      country: existingUser?.country || record.country || 'Indonesia',
-      role: existingUser?.role || record.role || 'publisher',
-      status: nextStatus,
+      ...committed.user,
       smtpEmailVerified: true,
       emailVerified: true,
       emailVerifiedAt: now,
-      deletionStatus: existingUser?.deletionStatus || 'none',
-      referralCode: existingUser?.referralCode || targetUid.slice(0, 8).toUpperCase(),
-      availableBalance: Number(existingUser?.availableBalance || 0),
-      pendingBalance: Number(existingUser?.pendingBalance || 0),
-      totalPaid: Number(existingUser?.totalPaid || 0),
-      totalEarnings: Number(existingUser?.totalEarnings || 0),
-      advertiserBalance: Number(existingUser?.advertiserBalance || 0),
-      sessionEpoch: Number(existingUser?.sessionEpoch || 1),
-      createdAt: existingUser?.createdAt || now,
-      updatedAt: now,
     };
 
     const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
-    platformStore.auditLogs[auditId] = {
+    const auditEntry = {
       id: auditId,
       actorId: targetUid,
       actorRole: platformStore.users[targetUid].role,
@@ -5249,9 +5543,15 @@ async function startServer() {
       details: `${record.email} verified via SMTP activation link (status=${nextStatus})`,
       createdAt: now,
     };
+    platformStore.auditLogs[auditId] = auditEntry;
+    await pgInsertAuditLog(auditEntry).catch(() => {});
 
     const baseUrl = resolveAppBaseUrl(req);
     const verifiedRole = String(platformStore.users[targetUid].role || record.role || 'publisher').toLowerCase();
+    const resolvedWorkspace =
+      platformStore.users[targetUid].activeWorkspace ||
+      (verifiedRole === 'advertiser' ? 'advertiser' : 'publisher');
+
     const verifiedTplKey: EmailTemplateType =
       verifiedRole === 'advertiser' ? 'adv_email_verified' : 'pub_email_verified';
     void sendUserTemplatedEmail(
@@ -5266,6 +5566,7 @@ async function startServer() {
 
     if (nextStatus === 'active' && !platformStore.users[targetUid].welcomeEmailSentAt) {
       platformStore.users[targetUid].welcomeEmailSentAt = now;
+      await pgUpsertUser(platformStore.users[targetUid]).catch(() => {});
       const contactEmail = String(liveSettings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
       void emailService
         .sendWelcomeEmail({
@@ -5301,8 +5602,13 @@ async function startServer() {
       alreadyVerified: false,
       status: nextStatus,
       requireApproval: requiresApproval,
+      role: platformStore.users[targetUid].role || 'publisher',
+      activeWorkspace: resolvedWorkspace,
       email: record.email,
       fullName: record.fullName,
+      emailVerified: true,
+      smtpEmailVerified: true,
+      emailVerifiedAt: now,
     });
   });
 
@@ -5315,7 +5621,7 @@ async function startServer() {
     }
 
     const uid = tokenUser.uid;
-    const existing = platformStore.users[uid];
+    const existing = (await pgGetUserByUid(uid).catch(() => null)) || platformStore.users[uid];
     if (existing?.welcomeEmailSentAt) {
       return res.json({ ok: true, skipped: true });
     }
@@ -5333,6 +5639,8 @@ async function startServer() {
 
     if (existing) {
       existing.welcomeEmailSentAt = now;
+      platformStore.users[uid] = { ...(platformStore.users[uid] || {}), ...existing };
+      await pgUpsertUser(existing).catch(() => {});
       scheduleSaveStore();
     }
 
@@ -5399,21 +5707,64 @@ async function startServer() {
     if (!tokenUser) {
       return res.status(401).json({ error: 'Token pengguna tidak valid.' });
     }
-    const liveSettings = await getLivePlatformSettings();
-    const u = platformStore.users[tokenUser.uid];
-    const act = platformStore.emailActivations?.[tokenUser.uid];
+    const uid = tokenUser.uid;
+    const [liveSettings, pgUser, pgAct] = await Promise.all([
+      getLivePlatformSettings(),
+      pgGetUserByUid(uid).catch(() => null),
+      pgGetEmailActivation(uid).catch(() => null),
+    ]);
+    const u = pgUser || platformStore.users[uid] || null;
+    const act = pgAct || platformStore.emailActivations?.[uid] || null;
     const smtpPub = getPublicSmtpStatus();
     const isSuperAdmin =
       tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() && Boolean(tokenUser.emailVerified);
-    const verified = isSuperAdmin || Boolean(tokenUser.emailVerified) || Boolean(u?.smtpEmailVerified);
+    const verified =
+      isSuperAdmin ||
+      Boolean(tokenUser.emailVerified) ||
+      Boolean(u?.smtpEmailVerified) ||
+      Boolean(u?.emailVerified) ||
+      Boolean(u?.emailVerifiedAt) ||
+      Boolean(act?.usedAt);
+
+    const verifiedAt = verified
+      ? String(u?.emailVerifiedAt || act?.usedAt || new Date().toISOString())
+      : null;
+
+    if (verified && u && (!u.smtpEmailVerified || !u.emailVerified || !u.emailVerifiedAt)) {
+      const repaired = {
+        ...u,
+        smtpEmailVerified: true,
+        emailVerified: true,
+        emailVerifiedAt: verifiedAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      platformStore.users[uid] = { ...(platformStore.users[uid] || {}), ...repaired };
+      await pgUpsertUser(repaired).catch(() => {});
+    } else if (u) {
+      platformStore.users[uid] = { ...(platformStore.users[uid] || {}), ...u };
+    }
+    if (act) {
+      if (!platformStore.emailActivations) platformStore.emailActivations = {};
+      platformStore.emailActivations[uid] = act as EmailActivationRecord;
+    }
+
+    const resolvedRole = isSuperAdmin ? 'super_admin' : u?.role || act?.role || 'publisher';
+    const resolvedWorkspace =
+      u?.activeWorkspace || (resolvedRole === 'advertiser' ? 'advertiser' : 'publisher');
+
+    res.setHeader('Cache-Control', 'no-store');
     return res.json({
-      uid: tokenUser.uid,
-      email: u?.email || tokenUser.email,
+      uid,
+      email: u?.email || act?.email || tokenUser.email,
       smtpEmailVerified: verified,
+      emailVerified: verified,
+      emailVerifiedAt: verifiedAt,
       firebaseEmailVerified: Boolean(tokenUser.emailVerified),
       requireEmailSmtpVerification: Boolean(liveSettings?.requireEmailSmtpVerification),
       requireRegistrationApproval: Boolean(liveSettings?.requireRegistrationApproval),
       status: u?.status || 'active',
+      role: resolvedRole,
+      activeWorkspace: resolvedWorkspace,
       smtpStatus: smtpPub,
       lastActivationSentAt: act?.lastSentAt,
       lastDeliveryStatus: act?.lastDeliveryStatus,
@@ -6548,26 +6899,45 @@ async function startServer() {
     const now = new Date().toISOString();
     const isSuperAdmin =
       tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() && Boolean(tokenUser.emailVerified);
-    let existing = platformStore.users[uid];
+    let existing = await pgGetUserByUid(uid).catch(() => null);
     if (!existing) {
-      try {
-        const pgRes = await pgQuery('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]);
-        if (pgRes.rows.length > 0) {
-          existing = mapUserRow(pgRes.rows[0]);
-          platformStore.users[uid] = existing;
-        }
-      } catch {
-        // ignore fallback query error
-      }
+      existing = platformStore.users[uid] || null;
+    } else {
+      platformStore.users[uid] = { ...(platformStore.users[uid] || {}), ...existing };
     }
     const opts = (req.body && typeof req.body === 'object' ? req.body.opts : null) || {};
 
     if (existing) {
+      const act = await pgGetEmailActivation(uid).catch(() => null);
+      const isVerified = Boolean(
+        isSuperAdmin ||
+          tokenUser.emailVerified ||
+          existing.smtpEmailVerified ||
+          existing.emailVerified ||
+          existing.emailVerifiedAt ||
+          act?.usedAt
+      );
+      const verifiedAt = isVerified
+        ? String(existing.emailVerifiedAt || act?.usedAt || now)
+        : undefined;
+      if (isVerified && (!existing.smtpEmailVerified || !existing.emailVerified)) {
+        existing = {
+          ...existing,
+          smtpEmailVerified: true,
+          emailVerified: true,
+          emailVerifiedAt: verifiedAt,
+          updatedAt: now,
+        };
+        platformStore.users[uid] = existing;
+        await pgUpsertUser(existing).catch(() => {});
+      }
       const profile = {
         ...existing,
         uid,
         role: isSuperAdmin ? 'super_admin' : existing.role || opts.role || 'publisher',
-        smtpEmailVerified: Boolean(tokenUser.emailVerified || existing.smtpEmailVerified),
+        smtpEmailVerified: isVerified,
+        emailVerified: isVerified,
+        ...(verifiedAt ? { emailVerifiedAt: verifiedAt } : {}),
       };
       const privateInfo = {
         uid,
@@ -6579,7 +6949,7 @@ async function startServer() {
         twoFactorEnabled: Boolean(existing.twoFactorEnabled),
         emailNotifications: existing.emailNotifications !== false,
         privacyPublicProfile: Boolean(existing.privacyPublicProfile),
-        emailVerified: Boolean(tokenUser.emailVerified || existing.smtpEmailVerified),
+        emailVerified: isVerified,
         updatedAt: existing.updatedAt || now,
       };
       return res.json({ profile, privateInfo, source: 'postgresql' });
@@ -6601,7 +6971,6 @@ async function startServer() {
         status: initialStatus,
         country: String(opts.country || 'Indonesia'),
         phone: String(opts.phone || ''),
-        smtpEmailVerified,
       },
       {
         email: tokenUser.email || `${uid.slice(0, 12)}@users.shortlinku`,
@@ -6625,7 +6994,7 @@ async function startServer() {
       twoFactorEnabled: Boolean(savedProfile.twoFactorEnabled),
       emailNotifications: savedProfile.emailNotifications !== false,
       privacyPublicProfile: Boolean(savedProfile.privacyPublicProfile),
-      emailVerified: Boolean(tokenUser.emailVerified || smtpEmailVerified),
+      emailVerified: Boolean(tokenUser.emailVerified || savedProfile.smtpEmailVerified || savedProfile.emailVerified),
       updatedAt: savedProfile.updatedAt || now,
     };
     platformStore.users[uid] = { ...savedProfile, email: privateInfo.email, phone: privateInfo.phone, country: privateInfo.country };
@@ -6934,11 +7303,27 @@ async function startServer() {
     if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
     const uid = tokenUser.uid;
     try {
-      const uRes = await pgQuery('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]);
+      const [uRes, pgAct] = await Promise.all([
+        pgQuery('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]),
+        pgGetEmailActivation(uid).catch(() => null),
+      ]);
       if (uRes.rows.length === 0) {
         return res.status(404).json({ error: 'Profil pengguna tidak ditemukan.' });
       }
       const profile = mapUserRow(uRes.rows[0]);
+      const isVerified = Boolean(
+        tokenUser.emailVerified ||
+          profile.smtpEmailVerified ||
+          profile.emailVerified ||
+          profile.emailVerifiedAt ||
+          pgAct?.usedAt
+      );
+      if (isVerified && (!profile.smtpEmailVerified || !profile.emailVerified)) {
+        profile.smtpEmailVerified = true;
+        profile.emailVerified = true;
+        profile.emailVerifiedAt = String(profile.emailVerifiedAt || pgAct?.usedAt || new Date().toISOString());
+        await pgUpsertUser(profile).catch(() => {});
+      }
       platformStore.users[uid] = { ...(platformStore.users[uid] || {}), ...profile };
       const privateInfo = {
         uid,
@@ -6950,7 +7335,7 @@ async function startServer() {
         twoFactorEnabled: Boolean(profile.twoFactorEnabled),
         emailNotifications: profile.emailNotifications !== false,
         privacyPublicProfile: Boolean(profile.privacyPublicProfile),
-        emailVerified: Boolean(tokenUser.emailVerified || profile.smtpEmailVerified || profile.emailVerified),
+        emailVerified: isVerified,
         updatedAt: profile.updatedAt,
       };
       return res.json({ profile, privateInfo });
@@ -6984,22 +7369,35 @@ async function startServer() {
     const isSuperAdmin =
       tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() && Boolean(tokenUser.emailVerified);
 
-    const existingRes = await pgQuery('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]);
+    const [existingRes, pgAct] = await Promise.all([
+      pgQuery('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]),
+      pgGetEmailActivation(uid).catch(() => null),
+    ]);
     let isNew = existingRes.rows.length === 0;
     let profile: Record<string, any>;
 
     if (!isNew) {
       const cur = mapUserRow(existingRes.rows[0]);
+      const shouldBeVerified = Boolean(
+        isSuperAdmin ||
+          tokenUser.emailVerified ||
+          cur.smtpEmailVerified ||
+          cur.emailVerified ||
+          cur.emailVerifiedAt ||
+          pgAct?.usedAt
+      );
       if (isSuperAdmin && (cur.role !== 'super_admin' || cur.status !== 'active')) {
         cur.role = 'super_admin';
         cur.status = 'active';
         cur.smtpEmailVerified = true;
         cur.emailVerified = true;
+        cur.emailVerifiedAt = cur.emailVerifiedAt || now;
         cur.updatedAt = now;
         await pgUpsertUser(cur);
-      } else if (tokenUser.emailVerified && !cur.emailVerified) {
+      } else if (shouldBeVerified && (!cur.emailVerified || !cur.smtpEmailVerified || !cur.emailVerifiedAt)) {
         cur.emailVerified = true;
         cur.smtpEmailVerified = true;
+        cur.emailVerifiedAt = String(cur.emailVerifiedAt || pgAct?.usedAt || now);
         cur.updatedAt = now;
         await pgUpsertUser(cur);
       }
@@ -7007,7 +7405,11 @@ async function startServer() {
     } else {
       const liveSettings = await getLivePlatformSettings();
       const initialStatus = !isSuperAdmin && liveSettings?.requireRegistrationApproval ? 'pending' : 'active';
-      const smtpEmailVerified = isSuperAdmin || Boolean(tokenUser.emailVerified) || !liveSettings?.requireEmailSmtpVerification;
+      const smtpEmailVerified =
+        isSuperAdmin ||
+        Boolean(tokenUser.emailVerified) ||
+        Boolean(pgAct?.usedAt) ||
+        !liveSettings?.requireEmailSmtpVerification;
       const rawName = String(opts.fullName || tokenUser.email.split('@')[0] || 'Publisher').trim();
       const cleanUsername = `${(String(opts.username || rawName).toLowerCase().replace(/[^a-z0-9_]/g, '') || 'user')}_${uid.slice(0, 4)}`.slice(0, 32);
       const requestedRole = isSuperAdmin ? 'super_admin' : opts.role === 'advertiser' ? 'advertiser' : opts.role === 'both' ? 'both' : 'publisher';
@@ -7022,7 +7424,6 @@ async function startServer() {
           country: String(opts.country || 'Indonesia'),
           phone: String(opts.phone || ''),
           referredBy: opts.referredBy ? String(opts.referredBy) : undefined,
-          smtpEmailVerified,
         },
         {
           email: tokenUser.email || `${uid.slice(0, 12)}@users.shortlinku`,
@@ -7037,6 +7438,17 @@ async function startServer() {
       }
     }
 
+    const finalVerified = Boolean(
+      isSuperAdmin ||
+        tokenUser.emailVerified ||
+        profile.smtpEmailVerified ||
+        profile.emailVerified ||
+        profile.emailVerifiedAt ||
+        pgAct?.usedAt
+    );
+    profile.smtpEmailVerified = finalVerified;
+    profile.emailVerified = finalVerified;
+
     platformStore.users[uid] = { ...(platformStore.users[uid] || {}), ...profile };
     const privateInfo = {
       uid,
@@ -7048,7 +7460,7 @@ async function startServer() {
       twoFactorEnabled: Boolean(profile.twoFactorEnabled),
       emailNotifications: profile.emailNotifications !== false,
       privacyPublicProfile: Boolean(profile.privacyPublicProfile),
-      emailVerified: Boolean(tokenUser.emailVerified || profile.smtpEmailVerified || profile.emailVerified),
+      emailVerified: finalVerified,
       updatedAt: profile.updatedAt || now,
     };
     return res.json({ profile, privateInfo, isNew });
@@ -8873,6 +9285,8 @@ async function startServer() {
     const isEmailVerified = Boolean(
       tokenUser.emailVerified ||
         existingUser?.smtpEmailVerified === true ||
+        existingUser?.emailVerified === true ||
+        Boolean(existingUser?.emailVerifiedAt) ||
         tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()
     );
     if (!isEmailVerified) {

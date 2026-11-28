@@ -117,7 +117,7 @@ export function buildShortlinkuEmailHtml(spec: {
       <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;border-collapse:collapse;">
         <tr>
           <td style="vertical-align:middle;">
-            <img src="{{logoUrl}}" alt="{{siteName}}" width="34" height="34" style="display:inline-block;vertical-align:middle;width:34px;height:34px;border-radius:8px;border:0;object-fit:cover;" />
+            <img src="{{logoUrl}}" alt="{{siteName}}" width="34" height="34" style="display:inline-block;vertical-align:middle;width:34px;height:34px;border-radius:8px;border:0;outline:none;text-decoration:none;" />
             <span style="display:inline-block;vertical-align:middle;margin-left:10px;font-size:16px;font-weight:800;letter-spacing:0.06em;color:#ffffff;">{{siteName}}</span>
           </td>
           <td style="vertical-align:middle;text-align:right;">
@@ -131,7 +131,7 @@ export function buildShortlinkuEmailHtml(spec: {
   <!-- Banner Ilustrasi Kategori -->
   <tr>
     <td style="background-color:#0f172a;padding:0;margin:0;line-height:0;">
-      <img src="{{bannerUrl}}" alt="${spec.heroTitle}" width="600" style="display:block;width:100%;max-width:600px;height:auto;max-height:210px;object-fit:cover;border:0;" />
+      <img src="{{bannerUrl}}" alt="${spec.heroTitle}" width="600" style="display:block;width:100%;max-width:600px;height:auto;border:0;outline:none;text-decoration:none;" />
     </td>
   </tr>
 
@@ -1460,8 +1460,29 @@ const TEMPLATE_SPECS: Record<EmailTemplateType, TemplateContentSpec> = {
   },
 };
 
+function cleanEmailBaseUrl(baseUrl?: string): string {
+  const raw = String(baseUrl || '').trim();
+  if (!raw || raw === 'MY_APP_URL' || !/^https?:\/\//i.test(raw)) {
+    return 'https://shortlinku.app';
+  }
+  return raw.replace(/\/+$/, '');
+}
+
+export function upgradeEmailTemplateImgHtml(html: string): string {
+  let out = String(html || '');
+  out = out.replace(
+    'style="display:inline-block;vertical-align:middle;width:34px;height:34px;border-radius:8px;border:0;object-fit:cover;"',
+    'style="display:inline-block;vertical-align:middle;width:34px;height:34px;border-radius:8px;border:0;outline:none;text-decoration:none;"'
+  );
+  out = out.replace(
+    'style="display:block;width:100%;max-width:600px;height:auto;max-height:210px;object-fit:cover;border:0;"',
+    'style="display:block;width:100%;max-width:600px;height:auto;border:0;outline:none;text-decoration:none;"'
+  );
+  return out;
+}
+
 export function createDefaultEmailTemplates(baseUrl = 'https://shortlinku.app'): AdminEmailTemplatesConfig {
-  const cleanBase = String(baseUrl || 'https://shortlinku.app').replace(/\/+$/, '');
+  const cleanBase = cleanEmailBaseUrl(baseUrl);
   const now = new Date().toISOString();
   const result = {} as AdminEmailTemplatesConfig;
 
@@ -1511,7 +1532,7 @@ export function isV2ShortlinkuTemplateHtml(html?: string): boolean {
 
 export function getTemplateDefaultDesign(key: EmailTemplateType, baseUrl: string): Required<EmailTemplateDesignConfig> {
   const meta = EMAIL_TEMPLATE_META_MAP[key];
-  const cleanBase = String(baseUrl || 'https://shortlinku.app').replace(/\/+$/, '');
+  const cleanBase = cleanEmailBaseUrl(baseUrl);
   return {
     logoUrl: `${cleanBase}/email-assets/shortlinku-logo.png`,
     bannerUrl: `${cleanBase}/email-assets/${meta.bannerFile}`,

@@ -7,6 +7,7 @@ import {
   createDefaultEmailTemplates,
   getTemplateDefaultDesign,
   isV2ShortlinkuTemplateHtml,
+  upgradeEmailTemplateImgHtml,
   type AdminEmailTemplatesConfig,
 } from './emailTemplatesCatalog.ts';
 import type { EmailTemplateConfig, EmailTemplateType } from '../src/lib/emailTemplateMeta.ts';
@@ -25,6 +26,7 @@ export {
   createDefaultEmailTemplates,
   getTemplateDefaultDesign,
   isV2ShortlinkuTemplateHtml,
+  upgradeEmailTemplateImgHtml,
 };
 export type { EmailTemplateType, EmailTemplateConfig, AdminEmailTemplatesConfig };
 
@@ -119,6 +121,78 @@ export function sanitizeSafeUrl(rawUrl: string, fallbackBase = 'https://shortlin
     // Reject invalid/unsafe protocols such as javascript:, data:, vbscript:
   }
   return cleanBase;
+}
+
+function isPlaceholderOrLoopbackHost(hostname: string): boolean {
+  const h = String(hostname || '').toLowerCase();
+  return (
+    h === 'localhost' ||
+    h === '127.0.0.1' ||
+    h === '0.0.0.0' ||
+    h === 'shortlinku.app' ||
+    h === 'www.shortlinku.app'
+  );
+}
+
+export function normalizeEmailAssetUrl(
+  rawUrl: string | undefined,
+  activeBaseUrl: string,
+  fallbackUrl?: string
+): string {
+  const cleanBase = String(activeBaseUrl || 'https://shortlinku.app').replace(/\/+$/, '');
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) {
+    return fallbackUrl ? normalizeEmailAssetUrl(fallbackUrl, cleanBase) : cleanBase;
+  }
+  if (/^(data:|javascript:|vbscript:)/i.test(trimmed)) {
+    return fallbackUrl ? normalizeEmailAssetUrl(fallbackUrl, cleanBase) : cleanBase;
+  }
+  if (/^\//.test(trimmed) && !trimmed.startsWith('//')) {
+    return `${cleanBase}${trimmed}`;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return fallbackUrl ? normalizeEmailAssetUrl(fallbackUrl, cleanBase) : cleanBase;
+    }
+    if (isPlaceholderOrLoopbackHost(parsed.hostname) && parsed.pathname.startsWith('/email-assets/')) {
+      return `${cleanBase}${parsed.pathname}${parsed.search}`;
+    }
+    return parsed.toString();
+  } catch {
+    return fallbackUrl ? normalizeEmailAssetUrl(fallbackUrl, cleanBase) : cleanBase;
+  }
+}
+
+export function normalizeEmailLinkUrl(
+  rawUrl: string | undefined,
+  activeBaseUrl: string,
+  fallbackUrl?: string
+): string {
+  const cleanBase = String(activeBaseUrl || 'https://shortlinku.app').replace(/\/+$/, '');
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) {
+    return fallbackUrl ? normalizeEmailLinkUrl(fallbackUrl, cleanBase) : cleanBase;
+  }
+  if (/^(data:|javascript:|vbscript:)/i.test(trimmed)) {
+    return fallbackUrl ? normalizeEmailLinkUrl(fallbackUrl, cleanBase) : cleanBase;
+  }
+  if (/^\//.test(trimmed) && !trimmed.startsWith('//')) {
+    return `${cleanBase}${trimmed}`;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'mailto:') return parsed.toString();
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return fallbackUrl ? normalizeEmailLinkUrl(fallbackUrl, cleanBase) : cleanBase;
+    }
+    if (isPlaceholderOrLoopbackHost(parsed.hostname)) {
+      return `${cleanBase}${parsed.pathname}${parsed.search}${parsed.hash}`;
+    }
+    return parsed.toString();
+  } catch {
+    return fallbackUrl ? normalizeEmailLinkUrl(fallbackUrl, cleanBase) : cleanBase;
+  }
 }
 
 export function sanitizeHexColor(raw: string | undefined, fallback = '#2563eb'): string {
@@ -318,10 +392,20 @@ export function createSystemEmailService(deps: {
   const memoryDedupCache = new Map<string, number>();
 
   function getEffectiveBaseUrl(overrideBaseUrl?: string): string {
-    const raw = String(
-      overrideBaseUrl || deps.getBaseUrl?.() || process.env.APP_URL || 'https://shortlinku.app'
-    ).trim();
-    return raw.replace(/\/+$/, '');
+    const candidates = [
+      overrideBaseUrl,
+      deps.getBaseUrl?.(),
+      process.env.APP_URL,
+      'https://shortlinku.app',
+    ];
+    for (const c of candidates) {
+      const raw = String(c || '').trim();
+      if (!raw || raw === 'MY_APP_URL' || raw === 'null' || raw === 'undefined') continue;
+      if (/^https?:\/\//i.test(raw)) {
+        return raw.replace(/\/+$/, '');
+      }
+    }
+    return 'https://shortlinku.app';
   }
 
   function resolveTemplate(type: EmailTemplateType, draftTemplate?: Partial<EmailTemplateConfig>): EmailTemplateConfig {
@@ -332,15 +416,16 @@ export function createSystemEmailService(deps: {
       ...(custom?.designConfig || {}),
       ...(draftTemplate?.designConfig || {}),
     };
+    const rawHtml =
+      String(draftTemplate?.html || '').trim() ||
+      String(custom?.html || '').trim() ||
+      fallback.html;
     return {
       subject:
         String(draftTemplate?.subject || '').trim() ||
         String(custom?.subject || '').trim() ||
         fallback.subject,
-      html:
-        String(draftTemplate?.html || '').trim() ||
-        String(custom?.html || '').trim() ||
-        fallback.html,
+      html: upgradeEmailTemplateImgHtml(rawHtml),
       enabled:
         draftTemplate?.enabled !== undefined
           ? draftTemplate.enabled !== false
@@ -368,7 +453,15 @@ export function createSystemEmailService(deps: {
     draft?: Partial<AdminSmtpConfig>
   ): ResolvedSmtpTransportConfig | null {
     const saved = deps.getCustomConfig();
-    const src: Partial<AdminSmtpConfig> = draft ? { ...(saved || {}), ...draft } : saved || {};
+    const incomingPass = String(draft?.pass || '').trim();
+    const useSavedPass = !incomingPass || incomingPass === '••••••••' || /^\*+$/.test(incomingPass);
+    const src: Partial<AdminSmtpConfig> = draft
+      ? {
+          ...(saved || {}),
+          ...draft,
+          pass: useSavedPass ? String(saved?.pass || '') : incomingPass,
+        }
+      : saved || {};
     if (src.mode !== 'custom') return null;
 
     const host = String(src.host || '').trim();
@@ -715,10 +808,14 @@ export function createSystemEmailService(deps: {
     const brandedHtml = wrapBrandedEmailHtml(params.html, deps.getSiteName() || 'SHORTLINKU');
     const queueId = `eq_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
 
+    const replyToRaw = String(deps.getContactEmail?.() || '').trim();
+    const replyToHeader = isValidEmailAddress(replyToRaw) ? replyToRaw : undefined;
+
     const attemptSend = async (cfg: ResolvedSmtpTransportConfig) => {
       const transporter = nodemailer.createTransport(buildNodemailerTransportOptions(cfg));
       return await transporter.sendMail({
         from: cfg.from,
+        ...(replyToHeader ? { replyTo: replyToHeader } : {}),
         to: cleanRecipient,
         subject: params.subject,
         text: params.text,
@@ -842,6 +939,9 @@ export function createSystemEmailService(deps: {
     const smtpCfg = await resolveActiveSmtpConfig();
     if (!smtpCfg) return 0;
 
+    const replyToRaw = String(deps.getContactEmail?.() || '').trim();
+    const replyToHeader = isValidEmailAddress(replyToRaw) ? replyToRaw : undefined;
+
     let processed = 0;
     for (const item of dueItems) {
       processed += 1;
@@ -849,6 +949,7 @@ export function createSystemEmailService(deps: {
         const transporter = nodemailer.createTransport(buildNodemailerTransportOptions(smtpCfg));
         const info = await transporter.sendMail({
           from: smtpCfg.from,
+          ...(replyToHeader ? { replyTo: replyToHeader } : {}),
           to: item.recipient,
           subject: item.subject,
           text: item.textBody,
@@ -895,6 +996,108 @@ export function createSystemEmailService(deps: {
     return processed;
   }
 
+  function buildTemplateRenderOutput(
+    type: EmailTemplateType,
+    params: {
+      to?: string;
+      vars?: Record<string, string>;
+      baseUrl?: string;
+      draftTemplate?: Partial<EmailTemplateConfig>;
+    }
+  ): {
+    template: EmailTemplateConfig;
+    subject: string;
+    html: string;
+    wrappedHtml: string;
+    text: string;
+    resolvedVars: Record<string, string>;
+    baseUrl: string;
+  } {
+    const meta = EMAIL_TEMPLATE_META_MAP[type];
+    const tpl = resolveTemplate(type, params.draftTemplate);
+    const baseUrl = getEffectiveBaseUrl(params.baseUrl);
+    const defaultDesign = getTemplateDefaultDesign(type, baseUrl);
+    const design = tpl.designConfig || {};
+    const siteName = deps.getSiteName() || 'SHORTLINKU';
+    const contactEmail = deps.getContactEmail?.() || 'support@shortlinku.app';
+    const cleanTo = String(params.to || contactEmail).trim();
+
+    const resolvedLogoUrl = normalizeEmailAssetUrl(
+      design.logoUrl || params.vars?.logoUrl,
+      baseUrl,
+      defaultDesign.logoUrl
+    );
+    const resolvedBannerUrl = normalizeEmailAssetUrl(
+      design.bannerUrl || params.vars?.bannerUrl,
+      baseUrl,
+      defaultDesign.bannerUrl
+    );
+    const resolvedCtaUrl = normalizeEmailLinkUrl(
+      String(params.vars?.ctaUrl || design.ctaUrl || defaultDesign.ctaUrl),
+      baseUrl,
+      defaultDesign.ctaUrl
+    );
+
+    const resolvedVars: Record<string, string> = {
+      siteName,
+      contactEmail,
+      year: String(new Date().getFullYear()),
+      helpUrl: `${baseUrl}/pusat-bantuan`,
+      privacyUrl: `${baseUrl}/privacy`,
+      termsUrl: `${baseUrl}/terms`,
+      preferencesUrl: `${baseUrl}/${meta?.roleGroup === 'advertiser' ? 'advertiser/dashboard/pengaturan-akun' : meta?.roleGroup === 'admin' ? 'admin/dashboard' : 'dashboard/pengaturan-akun'}`,
+      unsubscribeUrl: deps.buildUnsubscribeUrl
+        ? deps.buildUnsubscribeUrl(cleanTo)
+        : `${baseUrl}/api/email/unsubscribe?email=${encodeURIComponent(cleanTo)}`,
+      ...(params.vars || {}),
+      logoUrl: resolvedLogoUrl,
+      bannerUrl: resolvedBannerUrl,
+      primaryColor: sanitizeHexColor(design.primaryColor || defaultDesign.primaryColor, defaultDesign.primaryColor),
+      ctaText: String(params.vars?.ctaText || design.ctaText || defaultDesign.ctaText),
+      ctaUrl: resolvedCtaUrl,
+    };
+
+    if (!resolvedVars.loginUrl) resolvedVars.loginUrl = `${baseUrl}/login`;
+    if (!resolvedVars.dashboardUrl) resolvedVars.dashboardUrl = resolvedVars.ctaUrl;
+    if (!resolvedVars.billingUrl) resolvedVars.billingUrl = `${baseUrl}/advertiser/dashboard/saldo-invoice`;
+    if (!resolvedVars.securityUrl) resolvedVars.securityUrl = resolvedVars.preferencesUrl;
+
+    const rendered = renderEmailTemplate(tpl, resolvedVars, baseUrl);
+    const wrappedHtml = wrapBrandedEmailHtml(rendered.html, siteName);
+    return {
+      template: tpl,
+      subject: rendered.subject,
+      html: rendered.html,
+      wrappedHtml,
+      text: rendered.text,
+      resolvedVars,
+      baseUrl,
+    };
+  }
+
+  function renderTemplatePreview(
+    type: EmailTemplateType,
+    params?: {
+      to?: string;
+      vars?: Record<string, string>;
+      baseUrl?: string;
+      draftTemplate?: Partial<EmailTemplateConfig>;
+    }
+  ) {
+    const out = buildTemplateRenderOutput(type, params || {});
+    return {
+      subject: out.subject,
+      html: out.wrappedHtml,
+      innerHtml: out.html,
+      text: out.text,
+      logoUrl: out.resolvedVars.logoUrl,
+      bannerUrl: out.resolvedVars.bannerUrl,
+      ctaUrl: out.resolvedVars.ctaUrl,
+      primaryColor: out.resolvedVars.primaryColor,
+      baseUrl: out.baseUrl,
+    };
+  }
+
   async function sendTemplatedEmail(
     type: EmailTemplateType,
     params: {
@@ -937,42 +1140,16 @@ export function createSystemEmailService(deps: {
       }
     }
 
-    const baseUrl = getEffectiveBaseUrl(params.baseUrl);
-    const defaultDesign = getTemplateDefaultDesign(type, baseUrl);
-    const design = tpl.designConfig || {};
-    const siteName = deps.getSiteName() || 'SHORTLINKU';
-    const contactEmail = deps.getContactEmail?.() || 'support@shortlinku.app';
-
-    const resolvedVars: Record<string, string> = {
-      siteName,
-      contactEmail,
-      year: String(new Date().getFullYear()),
-      logoUrl: sanitizeSafeUrl(design.logoUrl || defaultDesign.logoUrl, baseUrl),
-      bannerUrl: sanitizeSafeUrl(design.bannerUrl || defaultDesign.bannerUrl, baseUrl),
-      primaryColor: sanitizeHexColor(design.primaryColor || defaultDesign.primaryColor, defaultDesign.primaryColor),
-      helpUrl: `${baseUrl}/pusat-bantuan`,
-      privacyUrl: `${baseUrl}/privacy`,
-      termsUrl: `${baseUrl}/terms`,
-      preferencesUrl: `${baseUrl}/${meta?.roleGroup === 'advertiser' ? 'advertiser/dashboard/pengaturan-akun' : meta?.roleGroup === 'admin' ? 'admin/dashboard' : 'dashboard/pengaturan-akun'}`,
-      unsubscribeUrl: deps.buildUnsubscribeUrl
-        ? deps.buildUnsubscribeUrl(cleanTo)
-        : `${baseUrl}/api/email/unsubscribe?email=${encodeURIComponent(cleanTo)}`,
-      ctaText: String(params.vars?.ctaText || design.ctaText || defaultDesign.ctaText),
-      ctaUrl: sanitizeSafeUrl(String(params.vars?.ctaUrl || design.ctaUrl || defaultDesign.ctaUrl), baseUrl),
-      ...(params.vars || {}),
-    };
-
-    // Ensure common aliases resolve gracefully even when callers pass only one
-    if (!resolvedVars.loginUrl) resolvedVars.loginUrl = `${baseUrl}/login`;
-    if (!resolvedVars.dashboardUrl) resolvedVars.dashboardUrl = resolvedVars.ctaUrl;
-    if (!resolvedVars.billingUrl) resolvedVars.billingUrl = `${baseUrl}/advertiser/dashboard/saldo-invoice`;
-    if (!resolvedVars.securityUrl) resolvedVars.securityUrl = resolvedVars.preferencesUrl;
-
-    const rendered = renderEmailTemplate(tpl, resolvedVars, baseUrl);
+    const rendered = buildTemplateRenderOutput(type, {
+      to: cleanTo,
+      vars: params.vars,
+      baseUrl: params.baseUrl,
+      draftTemplate: params.draftTemplate,
+    });
     return sendEmail({
       to: cleanTo,
       subject: rendered.subject,
-      html: rendered.html,
+      html: rendered.wrappedHtml,
       text: rendered.text,
       draftSmtp: params.draftSmtp,
       templateType: type,
@@ -1397,6 +1574,7 @@ export function createSystemEmailService(deps: {
     verifyConnection,
     sendEmail,
     processRetryQueue,
+    renderTemplatePreview,
     sendTemplatedEmail,
     sendRegistrationActivationEmail,
     sendWelcomeEmail,

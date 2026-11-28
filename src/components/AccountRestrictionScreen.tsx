@@ -14,14 +14,14 @@ import {
   CheckCircle2,
   ExternalLink,
 } from 'lucide-react';
-import { AccountRestrictionInfo } from '../context/AuthContext';
+import { AccountRestrictionInfo, RefreshAccountResult } from '../context/AuthContext';
 import { BrandMark } from './BrandMark';
 
 interface AccountRestrictionScreenProps {
   restriction: AccountRestrictionInfo;
   contactEmail: string;
   onExit: () => void;
-  onRetryCheck?: () => Promise<void>;
+  onRetryCheck?: () => Promise<RefreshAccountResult | void>;
   onCancelDeletion?: () => Promise<void>;
   onResendActivation?: () => Promise<{ previewUrl?: string; detail?: string } | void>;
 }
@@ -175,8 +175,26 @@ export function AccountRestrictionScreen({
                     disabled={retryBusy}
                     onClick={async () => {
                       setRetryBusy(true);
+                      setResendMessage(null);
                       try {
-                        await onRetryCheck();
+                        const result = await onRetryCheck();
+                        if (
+                          result &&
+                          ((!result.smtpEmailVerified && !result.emailVerified) ||
+                            result.restrictedStatus === 'pending_email_verification')
+                        ) {
+                          setResendMessage({
+                            ok: false,
+                            text:
+                              result.syncError ||
+                              `Status verifikasi untuk ${restriction.email} belum terdeteksi. Buka kotak masuk atau folder spam Anda lalu klik tautan aktivasi, atau tekan "Kirim Ulang Email Aktivasi".`,
+                          });
+                        }
+                      } catch (err: any) {
+                        setResendMessage({
+                          ok: false,
+                          text: err?.message || 'Gagal memeriksa status verifikasi akun.',
+                        });
                       } finally {
                         setRetryBusy(false);
                       }

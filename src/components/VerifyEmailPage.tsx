@@ -22,6 +22,8 @@ export function VerifyEmailPage({ onNavigate }: VerifyEmailPageProps) {
   const [phase, setPhase] = useState<VerifyPhase>('verifying');
   const [verifiedEmail, setVerifiedEmail] = useState('');
   const [fullName, setFullName] = useState('');
+  const [verifiedRole, setVerifiedRole] = useState<string>('');
+  const [verifiedWorkspace, setVerifiedWorkspace] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState('');
   const [alreadyVerified, setAlreadyVerified] = useState(false);
   const startedRef = useRef(false);
@@ -56,6 +58,8 @@ export function VerifyEmailPage({ onNavigate }: VerifyEmailPageProps) {
 
         setVerifiedEmail(String(data.email || ''));
         setFullName(String(data.fullName || ''));
+        setVerifiedRole(String(data.role || ''));
+        setVerifiedWorkspace(String(data.activeWorkspace || ''));
         setAlreadyVerified(Boolean(data.alreadyVerified));
 
         if (data.status === 'pending') {
@@ -75,8 +79,10 @@ export function VerifyEmailPage({ onNavigate }: VerifyEmailPageProps) {
   }, [firebaseUser, refreshAccount]);
 
   const handleContinueDashboard = async () => {
-    await refreshAccount().catch(() => {});
-    if (profile?.role === 'advertiser' || profile?.activeWorkspace === 'advertiser') {
+    const res = await refreshAccount().catch(() => undefined);
+    const role = res?.role || profile?.role || verifiedRole;
+    const workspace = res?.activeWorkspace || profile?.activeWorkspace || verifiedWorkspace;
+    if (role === 'advertiser' || (role === 'both' && workspace === 'advertiser')) {
       onNavigate('advertiser');
     } else {
       onNavigate('dashboard');

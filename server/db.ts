@@ -724,6 +724,8 @@ const MIGRATION_STATEMENTS: string[] = [
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
   `CREATE INDEX IF NOT EXISTS idx_email_preferences_user_id ON email_preferences (user_id)`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMPTZ`,
+  `ALTER TABLE email_activations ADD COLUMN IF NOT EXISTS used_at TIMESTAMPTZ`,
 ];
 
 export async function runPostgresMigrations(): Promise<void> {
@@ -756,6 +758,19 @@ function mergeExtra(row: QueryResultRow, mapped: Record<string, any>): Record<st
 }
 
 export function mapUserRow(row: QueryResultRow): Record<string, any> {
+  const extra = row?.extra_data && typeof row.extra_data === 'object' ? row.extra_data : {};
+  const isVerified = Boolean(
+    row.email_verified ||
+      extra.smtpEmailVerified ||
+      extra.emailVerified ||
+      row.email_verified_at ||
+      extra.emailVerifiedAt
+  );
+  const verifiedAt = row.email_verified_at
+    ? new Date(row.email_verified_at).toISOString()
+    : extra.emailVerifiedAt
+    ? String(extra.emailVerifiedAt)
+    : undefined;
   return mergeExtra(row, {
     uid: String(row.uid),
     username: String(row.username || ''),
@@ -784,7 +799,9 @@ export function mapUserRow(row: QueryResultRow): Record<string, any> {
     ...(row.identity_verification_id ? { identityVerificationId: String(row.identity_verification_id) } : {}),
     ...(row.identity_reviewed_by_type ? { identityReviewedByType: String(row.identity_reviewed_by_type) } : {}),
     ...(row.identity_rejection_reason ? { identityRejectionReason: String(row.identity_rejection_reason) } : {}),
-    emailVerified: Boolean(row.email_verified),
+    emailVerified: isVerified,
+    smtpEmailVerified: isVerified,
+    ...(verifiedAt ? { emailVerifiedAt: verifiedAt } : {}),
     deletionStatus: String(row.deletion_status || 'none'),
     violationCount: toInt(row.violation_count, 0),
     suspendDays: toInt(row.suspend_days, 0),
@@ -1072,23 +1089,40 @@ export async function pgUpsertUser(u: Record<string, any>, runner: SqlRunner = g
   const uid = String(u.uid);
   const createdAt = toTimestampOrNull(u.createdAt) || new Date().toISOString();
   const updatedAt = toTimestampOrNull(u.updatedAt) || new Date().toISOString();
-  const extra = extractExtra(u, [
+  const isVerified = Boolean(u.emailVerified || u.smtpEmailVerified || u.emailVerifiedAt);
+  const emailVerifiedAt = isVerified
+    ? toTimestampOrNull(u.emailVerifiedAt) || updatedAt
+    : null;
+  const normalizedUser = {
+    ...u,
+    emailVerified: isVerified,
+    smtpEmailVerified: isVerified,
+    ...(emailVerifiedAt ? { emailVerifiedAt } : {}),
+  };
+  const extra = extractExtra(normalizedUser, [
     'uid', 'username', 'email', 'fullName', 'role', 'adminSubRole', 'activeWorkspace', 'status',
     'availableBalance', 'pendingBalance', 'totalPaid', 'totalEarnings', 'advertiserBalance',
     'promoCreditBalance', 'referralCode', 'referredBy', 'country', 'phone', 'avatarUrl', 'avatarDataUrl',
     'customCpmOverride', 'identityVerified', 'identityVerificationStatus', 'identityVerifiedAt',
     'identityVerificationId', 'identityReviewedByType', 'identityRejectionReason', 'emailVerified',
-    'deletionStatus', 'violationCount', 'suspendDays', 'suspendedUntilMs', 'banType',
+    'emailVerifiedAt', 'deletionStatus', 'violationCount', 'suspendDays', 'suspendedUntilMs', 'banType',
     'moderationReason', 'sessionEpoch', 'lowBalanceThreshold', 'lowBalanceAlertEnabled',
     'premiumPlanId', 'premiumExpiresAt', 'createdAt', 'updatedAt',
   ]);
+  if (isVerified) {
+    extra.smtpEmailVerified = true;
+    if (emailVerifiedAt) extra.emailVerifiedAt = emailVerifiedAt;
+  } else {
+    delete extra.smtpEmailVerified;
+    delete extra.emailVerifiedAt;
+  }
   await runner.query(
     `INSERT INTO users (
       uid, username, email, full_name, role, admin_sub_role, active_workspace, status,
       available_balance, pending_balance, total_paid, total_earnings, advertiser_balance, promo_credit_balance,
       referral_code, referred_by, country, phone, avatar_url, avatar_data_url, custom_cpm_override,
       identity_verified, identity_verification_status, identity_verified_at, identity_verification_id,
-      identity_reviewed_by_type, identity_rejection_reason, email_verified, deletion_status,
+      identity_reviewed_by_type, identity_rejection_reason, email_verified, email_verified_at, deletion_status,
       violation_count, suspend_days, suspended_until_ms, ban_type, moderation_reason, session_epoch,
       low_balance_threshold, low_balance_alert_enabled, premium_plan_id, premium_expires_at,
       extra_data, created_at, updated_at
@@ -1097,10 +1131,10 @@ export async function pgUpsertUser(u: Record<string, any>, runner: SqlRunner = g
       $9,$10,$11,$12,$13,$14,
       $15,$16,$17,$18,$19,$20,$21,
       $22,$23,$24,$25,
-      $26,$27,$28,$29,
-      $30,$31,$32,$33,$34,$35,
-      $36,$37,$38,$39,
-      $40::jsonb,$41,$42
+      $26,$27,$28,$29,$30,
+      $31,$32,$33,$34,$35,$36,
+      $37,$38,$39,$40,
+      $41::jsonb,$42,$43
     )
     ON CONFLICT (uid) DO UPDATE SET
       username = EXCLUDED.username,
@@ -1129,7 +1163,8 @@ export async function pgUpsertUser(u: Record<string, any>, runner: SqlRunner = g
       identity_verification_id = EXCLUDED.identity_verification_id,
       identity_reviewed_by_type = EXCLUDED.identity_reviewed_by_type,
       identity_rejection_reason = EXCLUDED.identity_rejection_reason,
-      email_verified = EXCLUDED.email_verified,
+      email_verified = (users.email_verified OR EXCLUDED.email_verified),
+      email_verified_at = COALESCE(users.email_verified_at, EXCLUDED.email_verified_at),
       deletion_status = EXCLUDED.deletion_status,
       violation_count = EXCLUDED.violation_count,
       suspend_days = EXCLUDED.suspend_days,
@@ -1141,7 +1176,19 @@ export async function pgUpsertUser(u: Record<string, any>, runner: SqlRunner = g
       low_balance_alert_enabled = EXCLUDED.low_balance_alert_enabled,
       premium_plan_id = EXCLUDED.premium_plan_id,
       premium_expires_at = EXCLUDED.premium_expires_at,
-      extra_data = users.extra_data || EXCLUDED.extra_data,
+      extra_data = (users.extra_data || EXCLUDED.extra_data) || CASE
+        WHEN (users.email_verified OR EXCLUDED.email_verified)
+        THEN jsonb_build_object(
+          'smtpEmailVerified', true,
+          'emailVerifiedAt', COALESCE(
+            users.email_verified_at::text,
+            EXCLUDED.email_verified_at::text,
+            users.extra_data->>'emailVerifiedAt',
+            EXCLUDED.extra_data->>'emailVerifiedAt'
+          )
+        )
+        ELSE '{}'::jsonb
+      END,
       updated_at = EXCLUDED.updated_at`,
     [
       uid,
@@ -1171,7 +1218,8 @@ export async function pgUpsertUser(u: Record<string, any>, runner: SqlRunner = g
       u.identityVerificationId ? String(u.identityVerificationId) : null,
       u.identityReviewedByType ? String(u.identityReviewedByType) : null,
       u.identityRejectionReason ? String(u.identityRejectionReason) : null,
-      Boolean(u.emailVerified),
+      isVerified,
+      emailVerifiedAt,
       String(u.deletionStatus || 'none'),
       toInt(u.violationCount, 0),
       toInt(u.suspendDays, 0),
@@ -1192,7 +1240,7 @@ export async function pgUpsertUser(u: Record<string, any>, runner: SqlRunner = g
 
 /**
  * Updates only non-financial profile/preference fields for an authenticated user.
- * Never overwrites server-authoritative balances, roles, badges, or moderation states!
+ * Never overwrites server-authoritative balances, roles, badges, verification latches, or moderation states!
  */
 export async function pgUpsertUserProfileSafe(
   uid: string,
@@ -1205,6 +1253,7 @@ export async function pgUpsertUserProfileSafe(
     if (existingRes.rows.length === 0) {
       const requestedRole = String(profilePatch.role || opts.defaultRole || 'publisher').toLowerCase();
       const safeInitialRole = ['publisher', 'advertiser', 'both'].includes(requestedRole) ? requestedRole : 'publisher';
+      const initVerified = Boolean(opts.emailVerified ?? profilePatch.smtpEmailVerified ?? profilePatch.emailVerified);
       const newUser: Record<string, any> = {
         uid,
         username: String(profilePatch.username || `user_${uid.slice(0, 6)}`),
@@ -1223,7 +1272,9 @@ export async function pgUpsertUserProfileSafe(
         promoCreditBalance: 0,
         country: String(profilePatch.country || 'Indonesia'),
         phone: String(profilePatch.phone || ''),
-        emailVerified: Boolean(opts.emailVerified ?? profilePatch.emailVerified),
+        emailVerified: initVerified,
+        smtpEmailVerified: initVerified,
+        ...(initVerified ? { emailVerifiedAt: now } : {}),
         identityVerified: false,
         identityVerificationStatus: 'unverified',
         sessionEpoch: 1,
@@ -1253,7 +1304,6 @@ export async function pgUpsertUserProfileSafe(
       'autoPayoutAccountName', 'autoPayoutAccountNumber', 'notificationPrefs',
       'activeWorkspace', 'lowBalanceThreshold', 'lowBalanceAlertEnabled',
       'emailNotifications', 'privacyPublicProfile', 'twoFactorEnabled',
-      'smtpEmailVerified', 'emailVerifiedAt',
     ];
     const next: Record<string, any> = { ...existing, updatedAt: now };
     for (const k of allowedKeys) {
@@ -1262,7 +1312,17 @@ export async function pgUpsertUserProfileSafe(
       }
     }
     if (opts.email) next.email = opts.email;
-    if (opts.emailVerified !== undefined) next.emailVerified = opts.emailVerified;
+    const isVerified = Boolean(
+      existing.emailVerified ||
+        existing.smtpEmailVerified ||
+        existing.emailVerifiedAt ||
+        opts.emailVerified
+    );
+    next.emailVerified = isVerified;
+    next.smtpEmailVerified = isVerified;
+    if (isVerified && !next.emailVerifiedAt) {
+      next.emailVerifiedAt = now;
+    }
     await pgUpsertUser(next, client);
     const fresh = await client.query('SELECT * FROM users WHERE uid = $1', [uid]);
     return mapUserRow(fresh.rows[0]);
@@ -2994,7 +3054,16 @@ export async function hydratePlatformStoreFromPostgres(targetStore: Record<strin
 
   targetStore.emailActivations = {};
   for (const r of emailActRes.rows) {
-    if (r.data) targetStore.emailActivations[r.uid] = r.data;
+    if (r.data) {
+      targetStore.emailActivations[r.uid] = {
+        ...r.data,
+        uid: String(r.uid),
+        email: String(r.email || r.data.email || ''),
+        tokenHash: String(r.token_hash || r.data.tokenHash || ''),
+        expiresAtMs: Number(r.expires_at_ms || r.data.expiresAtMs || 0),
+        ...(r.used_at ? { usedAt: new Date(r.used_at).toISOString() } : r.data.usedAt ? { usedAt: r.data.usedAt } : {}),
+      };
+    }
   }
 
   targetStore.emailLogs = emailLogsRes.rows.map((r) => r.data).filter(Boolean);
@@ -3273,10 +3342,22 @@ export async function flushStoreMetadataToPostgres(store: Record<string, any>): 
       for (const ea of Object.values(store.emailActivations || {}) as any[]) {
         if (!ea?.uid) continue;
         await client.query(
-          `INSERT INTO email_activations (uid, email, token_hash, expires_at_ms, data, created_at)
-           VALUES ($1,$2,$3,$4,$5::jsonb,$6)
-           ON CONFLICT (uid) DO UPDATE SET token_hash = EXCLUDED.token_hash, expires_at_ms = EXCLUDED.expires_at_ms, data = EXCLUDED.data`,
-          [String(ea.uid), String(ea.email || ''), String(ea.tokenHash || ''), toInt(ea.expiresAtMs, 0), JSON.stringify(ea), toTimestampOrNull(ea.createdAt) || new Date().toISOString()]
+          `INSERT INTO email_activations (uid, email, token_hash, expires_at_ms, used_at, data, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)
+           ON CONFLICT (uid) DO UPDATE SET
+             token_hash = EXCLUDED.token_hash,
+             expires_at_ms = EXCLUDED.expires_at_ms,
+             used_at = COALESCE(email_activations.used_at, EXCLUDED.used_at),
+             data = EXCLUDED.data`,
+          [
+            String(ea.uid),
+            String(ea.email || ''),
+            String(ea.tokenHash || ''),
+            toInt(ea.expiresAtMs, 0),
+            toTimestampOrNull(ea.usedAt),
+            JSON.stringify(ea),
+            toTimestampOrNull(ea.createdAt) || new Date().toISOString(),
+          ]
         );
       }
 
@@ -4047,4 +4128,142 @@ export async function pgUpsertEmailPreference(input: {
     updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : now,
   };
 }
+
+// --- Authoritative Email Verification & Activation Persistence (Neon PostgreSQL) ---
+export async function pgGetUserByUid(uid: string): Promise<Record<string, any> | null> {
+  if (!uid || !hasDatabaseUrl()) return null;
+  const res = await query('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]);
+  if (res.rows.length === 0) return null;
+  return mapUserRow(res.rows[0]);
+}
+
+export async function pgGetEmailActivation(uid: string): Promise<Record<string, any> | null> {
+  if (!uid || !hasDatabaseUrl()) return null;
+  const res = await query('SELECT * FROM email_activations WHERE uid = $1 LIMIT 1', [uid]);
+  if (res.rows.length === 0) return null;
+  const r = res.rows[0];
+  const data = r.data && typeof r.data === 'object' ? r.data : {};
+  return {
+    ...data,
+    uid: String(r.uid),
+    email: String(r.email || data.email || ''),
+    tokenHash: String(r.token_hash || data.tokenHash || ''),
+    expiresAtMs: Number(r.expires_at_ms || data.expiresAtMs || 0),
+    ...(r.used_at ? { usedAt: new Date(r.used_at).toISOString() } : data.usedAt ? { usedAt: String(data.usedAt) } : {}),
+    createdAt: r.created_at ? new Date(r.created_at).toISOString() : data.createdAt || new Date().toISOString(),
+  };
+}
+
+export async function pgUpsertEmailActivation(rec: Record<string, any>): Promise<void> {
+  if (!rec?.uid || !hasDatabaseUrl()) return;
+  await query(
+    `INSERT INTO email_activations (uid, email, token_hash, expires_at_ms, used_at, data, created_at)
+     VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)
+     ON CONFLICT (uid) DO UPDATE SET
+       email = EXCLUDED.email,
+       token_hash = EXCLUDED.token_hash,
+       expires_at_ms = EXCLUDED.expires_at_ms,
+       used_at = COALESCE(EXCLUDED.used_at, email_activations.used_at),
+       data = EXCLUDED.data`,
+    [
+      String(rec.uid),
+      String(rec.email || ''),
+      String(rec.tokenHash || ''),
+      toInt(rec.expiresAtMs, 0),
+      toTimestampOrNull(rec.usedAt),
+      JSON.stringify(rec),
+      toTimestampOrNull(rec.createdAt) || new Date().toISOString(),
+    ]
+  );
+}
+
+export async function pgMarkEmailActivationVerifiedAndActivateUser(input: {
+  uid: string;
+  activationRecord: Record<string, any>;
+  nextStatus: string;
+  verifiedAt?: string;
+}): Promise<{ user: Record<string, any>; activation: Record<string, any> }> {
+  const now = input.verifiedAt || new Date().toISOString();
+  const uid = String(input.uid);
+  const rec = input.activationRecord;
+
+  return withTransaction(async (client) => {
+    const existingActRes = await client.query('SELECT * FROM email_activations WHERE uid = $1 FOR UPDATE', [uid]);
+    const existingUserRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [uid]);
+
+    const existingAct = existingActRes.rows[0];
+    const existingActData = existingAct?.data && typeof existingAct.data === 'object' ? existingAct.data : {};
+    const finalUsedAt = existingAct?.used_at
+      ? new Date(existingAct.used_at).toISOString()
+      : existingActData.usedAt
+      ? String(existingActData.usedAt)
+      : now;
+
+    const updatedAct = {
+      ...existingActData,
+      ...rec,
+      uid,
+      usedAt: finalUsedAt,
+    };
+
+    await client.query(
+      `INSERT INTO email_activations (uid, email, token_hash, expires_at_ms, used_at, data, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)
+       ON CONFLICT (uid) DO UPDATE SET
+         email = EXCLUDED.email,
+         used_at = COALESCE(email_activations.used_at, EXCLUDED.used_at),
+         data = email_activations.data || EXCLUDED.data`,
+      [
+        uid,
+        String(updatedAct.email || ''),
+        String(updatedAct.tokenHash || existingAct?.token_hash || ''),
+        toInt(updatedAct.expiresAtMs ?? existingAct?.expires_at_ms, 0),
+        finalUsedAt,
+        JSON.stringify(updatedAct),
+        toTimestampOrNull(updatedAct.createdAt) || now,
+      ]
+    );
+
+    const existingUser = existingUserRes.rows.length > 0 ? mapUserRow(existingUserRes.rows[0]) : null;
+    const preservedStatus =
+      existingUser?.status === 'banned' || existingUser?.status === 'suspended'
+        ? existingUser.status
+        : existingUser?.status === 'active'
+        ? 'active'
+        : input.nextStatus || 'active';
+
+    const verifiedUser: Record<string, any> = {
+      ...(existingUser || {}),
+      uid,
+      username: existingUser?.username || rec.username || `user_${uid.slice(0, 6)}`,
+      fullName: existingUser?.fullName || rec.fullName || 'Pengguna Shortlinku',
+      email: existingUser?.email || rec.email || '',
+      phone: existingUser?.phone || rec.phone || '',
+      country: existingUser?.country || rec.country || 'Indonesia',
+      role: existingUser?.role || rec.role || 'publisher',
+      status: preservedStatus,
+      smtpEmailVerified: true,
+      emailVerified: true,
+      emailVerifiedAt: existingUser?.emailVerifiedAt || finalUsedAt,
+      deletionStatus: existingUser?.deletionStatus || 'none',
+      referralCode: existingUser?.referralCode || uid.slice(0, 8).toUpperCase(),
+      availableBalance: Number(existingUser?.availableBalance || 0),
+      pendingBalance: Number(existingUser?.pendingBalance || 0),
+      totalPaid: Number(existingUser?.totalPaid || 0),
+      totalEarnings: Number(existingUser?.totalEarnings || 0),
+      advertiserBalance: Number(existingUser?.advertiserBalance || 0),
+      sessionEpoch: Number(existingUser?.sessionEpoch || 1),
+      createdAt: existingUser?.createdAt || now,
+      updatedAt: now,
+    };
+
+    await pgUpsertUser(verifiedUser, client);
+    const freshUserRes = await client.query('SELECT * FROM users WHERE uid = $1', [uid]);
+    return {
+      user: freshUserRes.rows.length > 0 ? mapUserRow(freshUserRes.rows[0]) : verifiedUser,
+      activation: updatedAct,
+    };
+  });
+}
+
 

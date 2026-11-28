@@ -595,7 +595,18 @@ function AppRouter() {
             navigate('login');
           }}
           onRetryCheck={async () => {
-            await refreshAccount();
+            const result = await refreshAccount();
+            if (result && (result.smtpEmailVerified || result.emailVerified) && !result.restrictedStatus) {
+              clearRestriction();
+              notify('success', 'Email Anda telah terverifikasi! Selamat datang di dashboard Shortlinku.');
+              const target =
+                result.role === 'advertiser' ||
+                (result.role === 'both' && result.activeWorkspace === 'advertiser')
+                  ? 'advertiser'
+                  : 'dashboard';
+              navigate(target);
+            }
+            return result;
           }}
           onResendActivation={resendVerification}
           onCancelDeletion={async () => {

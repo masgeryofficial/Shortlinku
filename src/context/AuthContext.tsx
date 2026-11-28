@@ -79,6 +79,7 @@ export interface EmailVerificationDeliveryInfo {
 
 export interface ResendVerificationResult {
   ok: boolean;
+  alreadyVerified?: boolean;
   previewUrl?: string;
   detail?: string;
   smtpMode?: string;
@@ -89,6 +90,9 @@ export interface ResendVerificationResult {
 export interface RefreshAccountResult {
   emailVerified: boolean;
   smtpEmailVerified: boolean;
+  role?: UserProfile['role'];
+  activeWorkspace?: UserProfile['activeWorkspace'];
+  restrictedStatus?: AccountRestrictionInfo['status'] | null;
   syncError?: string;
 }
 
@@ -319,17 +323,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return { role: finalProfile.role, isAdmin: false, restricted: notice };
       }
 
-      let smtpEmailVerified = Boolean(user.emailVerified || finalProfile.smtpEmailVerified);
+      let smtpEmailVerified = Boolean(
+        user.emailVerified ||
+          finalProfile.smtpEmailVerified ||
+          finalProfile.emailVerified ||
+          finalProfile.emailVerifiedAt
+      );
       if (!isProtectedSuperAdmin && !user.emailVerified) {
         try {
           const idToken = await user.getIdToken();
           const statusRes = await fetch('/api/registration/activation-status', {
             headers: { Authorization: `Bearer ${idToken}` },
+            cache: 'no-store',
           });
           if (statusRes.ok) {
             const statusJson = await statusRes.json().catch(() => null);
-            if (typeof statusJson?.smtpEmailVerified === 'boolean') {
-              smtpEmailVerified = statusJson.smtpEmailVerified;
+            if (statusJson?.smtpEmailVerified || statusJson?.emailVerified || statusJson?.firebaseEmailVerified) {
+              smtpEmailVerified = true;
             }
             const nextDeliveryStatus: EmailVerificationDeliveryInfo['status'] = smtpEmailVerified
               ? 'verified'
@@ -366,8 +376,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         });
       }
 
-      if (smtpEmailVerified && !finalProfile.smtpEmailVerified) {
-        finalProfile = { ...finalProfile, smtpEmailVerified: true };
+      if (smtpEmailVerified && (!finalProfile.smtpEmailVerified || !finalProfile.emailVerified)) {
+        finalProfile = { ...finalProfile, smtpEmailVerified: true, emailVerified: true };
       }
 
       if (settings.requireEmailSmtpVerification && !isProtectedSuperAdmin && !user.emailVerified) {
@@ -432,7 +442,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       setRestrictedAccountNotice(null);
 
-      if (user.emailVerified) {
+      if (user.emailVerified || smtpEmailVerified) {
         try {
           const syncRes = await syncPublisherClicksAndEarnings(user.uid);
           if (syncRes.addedEarnings > 0) {
@@ -479,7 +489,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const syncedPrivate: UserPrivate = {
         ...priv,
         email: priv.email || user.email || '',
-        emailVerified: Boolean(user.emailVerified),
+        emailVerified: Boolean(user.emailVerified || smtpEmailVerified),
       };
       setProfile(syncedProfile);
       setPrivateInfo(syncedPrivate);
@@ -812,8 +822,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     });
     const data = await resp.json().catch(() => null);
 
+    if (resp.ok && data?.alreadyVerified) {
+      setVerificationSyncError(null);
+      setEmailVerificationDelivery({
+        status: 'verified',
+        recipient: data?.recipient || auth.currentUser.email || '',
+        detail: 'Email Anda sudah terverifikasi sebelumnya.',
+        smtpEmailVerified: true,
+        firebaseEmailVerified: Boolean(auth.currentUser.emailVerified),
+      });
+      await refreshAccount();
+      return {
+        ok: true,
+        alreadyVerified: true,
+        detail: 'Email akun Anda sudah aktif dan terverifikasi. Mengarahkan ke dashboard...',
+        recipient: data?.recipient || auth.currentUser.email || undefined,
+      };
+    }
+
     let firebaseFallbackError = '';
-    if (!auth.currentUser.emailVerified) {
+    if (!auth.currentUser.emailVerified && !platformSettings.requireEmailSmtpVerification) {
       try {
         await sendEmailVerification(auth.currentUser);
       } catch (fbErr: any) {
@@ -847,7 +875,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     setVerificationSyncError(null);
     setEmailVerificationDelivery({
-      status: data?.alreadyVerified ? 'verified' : 'sent',
+      status: 'sent',
       smtpMode: data?.smtpMode,
       smtpHost: data?.smtpHost,
       smtpFrom: data?.smtpFrom,
@@ -915,26 +943,42 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const refreshAccount = async (opts?: { keepInDashboard?: boolean }): Promise<RefreshAccountResult | void> => {
     let emailVerified = false;
     let smtpEmailVerified = false;
+    let role: UserProfile['role'] | undefined;
+    let activeWorkspace: UserProfile['activeWorkspace'] | undefined;
+    let restrictedStatus: AccountRestrictionInfo['status'] | null = null;
     let syncError: string | undefined;
 
     if (auth.currentUser) {
       try {
         await auth.currentUser.reload();
-        await auth.currentUser.getIdToken(true);
+        const freshToken = await auth.currentUser.getIdToken(true);
         emailVerified = Boolean(auth.currentUser.emailVerified);
-        await loadAccountData(auth.currentUser, opts);
+
+        const stRes = await fetch('/api/registration/activation-status', {
+          headers: { Authorization: `Bearer ${freshToken}` },
+          cache: 'no-store',
+        }).catch(() => null);
+        if (stRes && stRes.ok) {
+          const stJson = await stRes.json().catch(() => null);
+          smtpEmailVerified = Boolean(
+            emailVerified || stJson?.smtpEmailVerified || stJson?.emailVerified || stJson?.firebaseEmailVerified
+          );
+          if (stJson?.role) role = stJson.role as UserProfile['role'];
+          if (stJson?.activeWorkspace) activeWorkspace = stJson.activeWorkspace as UserProfile['activeWorkspace'];
+        }
+
+        const loadRes = await loadAccountData(auth.currentUser, opts);
+        if (loadRes?.role) role = loadRes.role;
+        restrictedStatus = loadRes?.restricted?.status ?? null;
+        if (!loadRes?.restricted) {
+          smtpEmailVerified = true;
+        }
         const latestProf = await getUserProfileDoc(auth.currentUser.uid).catch(() => null);
-        smtpEmailVerified = Boolean(emailVerified || latestProf?.smtpEmailVerified);
-        if (!smtpEmailVerified) {
-          const freshToken = await auth.currentUser.getIdToken().catch(() => '');
-          if (freshToken) {
-            const stRes = await fetch('/api/registration/activation-status', {
-              headers: { Authorization: `Bearer ${freshToken}` },
-            }).catch(() => null);
-            if (stRes && stRes.ok) {
-              const stJson = await stRes.json().catch(() => null);
-              smtpEmailVerified = Boolean(stJson?.smtpEmailVerified || stJson?.firebaseEmailVerified);
-            }
+        if (latestProf) {
+          if (latestProf.role) role = latestProf.role;
+          if (latestProf.activeWorkspace) activeWorkspace = latestProf.activeWorkspace;
+          if (latestProf.smtpEmailVerified || latestProf.emailVerified) {
+            smtpEmailVerified = true;
           }
         }
       } catch (err: any) {
@@ -945,7 +989,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     const settings = await getPlatformSettings({ force: true }).catch(() => platformSettings);
     setPlatformSettings(settings);
-    return { emailVerified, smtpEmailVerified, syncError };
+    return { emailVerified, smtpEmailVerified, role, activeWorkspace, restrictedStatus, syncError };
   };
 
   const cancelPendingAccountDeletion = async () => {
