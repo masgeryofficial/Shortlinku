@@ -83,6 +83,15 @@ export interface ExtensionDeps {
   adminTokenSecret?: string;
   generateSlug: (len?: number) => string;
   verifyAdminToken?: (token: string | undefined) => { u?: string; username?: string; role: string; exp?: number } | null;
+  onEmailEvent?: (event: {
+    templateKey: string;
+    to?: string;
+    userId?: string;
+    isAdmin?: boolean;
+    vars: Record<string, string>;
+    dedupKey?: string;
+    dedupTtlMinutes?: number;
+  }) => void;
 }
 
 const DEFAULT_ADMIN_ROLES = [
@@ -202,6 +211,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     adminTokenSecret,
     generateSlug,
     verifyAdminToken,
+    onEmailEvent,
   } = deps;
 
   const effectiveTokenSecret =
@@ -2473,6 +2483,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const pubShare = isEventValid ? Number((advertiserCost * (revSharePct / 100)).toFixed(6)) : 0;
     const platformProfit = isEventValid ? Number(Math.max(0, advertiserCost - pubShare).toFixed(6)) : 0;
 
+    const prevCmpStatus = String(campaign.status || 'active');
     const settlement = await pgDb.txProcessAdExchangeSettlement({
       unitId: unit.id,
       campaignId: campaign.id,
@@ -2497,6 +2508,42 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     if (settlement.pubUser) {
       pubUser = settlement.pubUser;
       platformStore.users[settlement.pubUser.uid] = settlement.pubUser;
+    }
+    if (settlement.campaign && campaign.advertiserId) {
+      const nextCmpStatus = String(settlement.campaign.status || '');
+      const cmpLabel = String(campaign.name || campaign.title || campaign.id);
+      if (prevCmpStatus === 'active' && nextCmpStatus === 'paused' && advertiserCost > 0) {
+        const advBal = Number(settlement.advUser?.advertiserBalance ?? 0);
+        onEmailEvent?.({
+          templateKey: 'adv_insufficient_balance',
+          userId: String(campaign.advertiserId),
+          dedupKey: `adv_insuff_${campaign.id}_${new Date().toISOString().slice(0, 13)}`,
+          dedupTtlMinutes: 360,
+          vars: {
+            campaignId: String(campaign.id),
+            campaignName: cmpLabel,
+            currentBalanceUsd: `$${advBal.toFixed(2)}`,
+            requiredAmountUsd: `$${Number(advertiserCost).toFixed(4)}`,
+            occurredAt: new Date().toLocaleString('id-ID'),
+          },
+        });
+      } else if (prevCmpStatus !== 'completed' && nextCmpStatus === 'completed') {
+        onEmailEvent?.({
+          templateKey: 'adv_campaign_completed',
+          userId: String(campaign.advertiserId),
+          dedupKey: `adv_cmp_done_${campaign.id}`,
+          dedupTtlMinutes: 1440,
+          vars: {
+            campaignId: String(campaign.id),
+            campaignName: cmpLabel,
+            spentBudgetUsd: `$${Number(settlement.campaign.spentBudget || 0).toFixed(2)}`,
+            totalBudgetUsd: `$${Number(settlement.campaign.totalBudget || 0).toFixed(2)}`,
+            impressions: Number(settlement.campaign.impressions || 0).toLocaleString('id-ID'),
+            validClicks: Number(settlement.campaign.validClicks || 0).toLocaleString('id-ID'),
+            completedAt: new Date().toLocaleString('id-ID'),
+          },
+        });
+      }
     }
     for (const le of settlement.ledgerEntries || []) {
       platformStore.walletTransactions.unshift(le);
@@ -3499,6 +3546,21 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     if (platformStore.contactMessages.length > 500) platformStore.contactMessages.length = 500;
     scheduleSaveStore();
     broadcastRealtime('admin', 'notification:new', { title: `Pesan Kontak: ${item.subject}`, from: item.email });
+    onEmailEvent?.({
+      templateKey: 'admin_user_report',
+      isAdmin: true,
+      dedupKey: `admin_contact_${item.id}`,
+      dedupTtlMinutes: 60,
+      vars: {
+        ticketId: item.id,
+        senderName: item.name,
+        senderEmail: item.email,
+        subject: item.subject,
+        category: 'Form Kontak Publik',
+        messageSummary: item.message.slice(0, 350),
+        reportedAt: new Date().toLocaleString('id-ID'),
+      },
+    });
     res.json({ ok: true, id: item.id });
   });
 
@@ -3624,6 +3686,22 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     broadcastRealtime('admin', 'notification:new', {
       title: `Tiket Bantuan Baru: ${subject}`,
       ticketId: id,
+    });
+    const reporterUser = platformStore.users?.[userActor.uid];
+    onEmailEvent?.({
+      templateKey: 'admin_user_report',
+      isAdmin: true,
+      dedupKey: `admin_tkt_${id}`,
+      dedupTtlMinutes: 60,
+      vars: {
+        ticketId: id,
+        senderName: String(reporterUser?.fullName || reporterUser?.username || userActor.email || 'Pengguna'),
+        senderEmail: String(reporterUser?.email || userActor.email || '-'),
+        subject,
+        category: ticket.category,
+        messageSummary: message.slice(0, 350),
+        reportedAt: new Date().toLocaleString('id-ID'),
+      },
     });
     res.json({ ticket: enriched });
   });
@@ -3994,6 +4072,20 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       platformStore.walletTransactions.unshift(result.tx);
       scheduleSaveStore();
       broadcastRealtime(`user:${uid}`, 'wallet:updated', { promoCreditBalance: result.dbUser.promoCreditBalance });
+      onEmailEvent?.({
+        templateKey: 'adv_promo_credit_confirmed',
+        userId: uid,
+        dedupKey: `adv_promo_${result.tx.id}`,
+        dedupTtlMinutes: 1440,
+        vars: {
+          transactionId: String(result.tx.id),
+          creditAmountUsd: `$${numAmt.toFixed(2)}`,
+          promoCreditUsd: `$${numAmt.toFixed(2)}`,
+          newPromoBalanceUsd: `$${Number(result.dbUser.promoCreditBalance || 0).toFixed(2)}`,
+          note: String(note || 'Bonus saldo kredit iklan resmi dari Admin Shortlinku'),
+          confirmedAt: new Date().toLocaleString('id-ID'),
+        },
+      });
       res.json({ ok: true, transaction: result.tx, promoCreditBalance: result.dbUser.promoCreditBalance });
     } catch (err: any) {
       if (err?.message === 'USER_NOT_FOUND') return res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
@@ -4438,6 +4530,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         advertiserCost = Number(Number(campaign.bidRate || 0.05).toFixed(6));
       }
 
+      const prevGateStatus = String(campaign.status || 'active');
       try {
         const txRes = await pgDb.txProcessMonetizedGateSpend({
           campaignId: cid,
@@ -4459,6 +4552,41 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         if (txRes.ledgerEntry) {
           platformStore.walletTransactions.unshift(txRes.ledgerEntry);
           if (platformStore.walletTransactions.length > 1000) platformStore.walletTransactions.length = 1000;
+        }
+        if (txRes.campaign && campaign.advertiserId) {
+          const nextGateStatus = String(txRes.campaign.status || '');
+          const cmpLabel = String(campaign.name || campaign.title || cid);
+          if (prevGateStatus === 'active' && nextGateStatus === 'paused' && advertiserCost > 0) {
+            onEmailEvent?.({
+              templateKey: 'adv_insufficient_balance',
+              userId: String(campaign.advertiserId),
+              dedupKey: `adv_insuff_${cid}_${new Date().toISOString().slice(0, 13)}`,
+              dedupTtlMinutes: 360,
+              vars: {
+                campaignId: cid,
+                campaignName: cmpLabel,
+                currentBalanceUsd: `$${Number(txRes.advUser?.advertiserBalance ?? 0).toFixed(2)}`,
+                requiredAmountUsd: `$${Number(advertiserCost).toFixed(4)}`,
+                occurredAt: new Date().toLocaleString('id-ID'),
+              },
+            });
+          } else if (prevGateStatus !== 'completed' && nextGateStatus === 'completed') {
+            onEmailEvent?.({
+              templateKey: 'adv_campaign_completed',
+              userId: String(campaign.advertiserId),
+              dedupKey: `adv_cmp_done_${cid}`,
+              dedupTtlMinutes: 1440,
+              vars: {
+                campaignId: cid,
+                campaignName: cmpLabel,
+                spentBudgetUsd: `$${Number(txRes.campaign.spentBudget || 0).toFixed(2)}`,
+                totalBudgetUsd: `$${Number(txRes.campaign.totalBudget || 0).toFixed(2)}`,
+                impressions: Number(txRes.campaign.impressions || 0).toLocaleString('id-ID'),
+                validClicks: Number(txRes.campaign.validClicks || 0).toLocaleString('id-ID'),
+                completedAt: new Date().toLocaleString('id-ID'),
+              },
+            });
+          }
         }
       } catch {
         // Fallback in-memory counter sync if campaign wasn't persisted yet
@@ -4985,6 +5113,21 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     scheduleSaveStore();
     broadcastRealtime('admin', 'fraud:alert', alertItem);
     broadcastRealtime('admin', 'ad:report_created', report);
+    onEmailEvent?.({
+      templateKey: 'admin_campaign_reported',
+      isAdmin: true,
+      dedupKey: `admin_adrpt_${id}`,
+      dedupTtlMinutes: 60,
+      vars: {
+        reportId: id,
+        campaignId: report.campaignId,
+        campaignName: report.campaignTitle,
+        reportCategory: report.reason,
+        reportReason: report.details || report.reason,
+        reporterInfo: report.reporterType === 'logged_in' ? `User ${reporterUid}` : 'Pengunjung Tamu',
+        reportedAt: new Date(now).toLocaleString('id-ID'),
+      },
+    });
     res.json({ ok: true, report, disclosure });
   });
 
@@ -5206,6 +5349,40 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       await pgDb.pgUpsertNotification(notifDoc).catch(() => {});
       broadcastRealtime(`user:${advertiserId}`, 'notification:new', notifDoc);
       broadcastRealtime(`user:${advertiserId}`, 'campaign:updated', cmp || { id: report.campaignId, status: nextAdStatus });
+
+      if (act === 'disable_ad' || act === 'pause_campaign') {
+        onEmailEvent?.({
+          templateKey: 'adv_campaign_paused',
+          userId: advertiserId,
+          vars: {
+            campaignId: String(report.campaignId),
+            campaignName: cmpLabel,
+            pauseReason: `${report.reason}${noteText ? ` (${noteText})` : ''}`,
+            pausedAt: new Date(now).toLocaleString('id-ID'),
+          },
+        });
+      } else if (act === 'enable_ad') {
+        onEmailEvent?.({
+          templateKey: 'adv_campaign_resumed',
+          userId: advertiserId,
+          vars: {
+            campaignId: String(report.campaignId),
+            campaignName: cmpLabel,
+            resumedAt: new Date(now).toLocaleString('id-ID'),
+          },
+        });
+      } else if (act === 'suspend_advertiser') {
+        onEmailEvent?.({
+          templateKey: 'account_suspension',
+          userId: advertiserId,
+          vars: {
+            accountStatus: 'SUSPENDED (Moderasi Admin)',
+            suspendDays: '30',
+            suspendedUntil: 'Menunggu Peninjauan Admin',
+            reason: noteText || `Pelanggaran kebijakan iklan (${report.reason}).`,
+          },
+        });
+      }
     }
 
     const audId = idGen('aud');

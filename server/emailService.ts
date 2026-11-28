@@ -1,8 +1,36 @@
+import crypto from 'node:crypto';
 import nodemailer from 'nodemailer';
+import {
+  DEFAULT_EMAIL_TEMPLATES,
+  EMAIL_TEMPLATE_KEYS,
+  EMAIL_TEMPLATE_META_MAP,
+  createDefaultEmailTemplates,
+  getTemplateDefaultDesign,
+  isV2ShortlinkuTemplateHtml,
+  type AdminEmailTemplatesConfig,
+} from './emailTemplatesCatalog.ts';
+import type { EmailTemplateConfig, EmailTemplateType } from '../src/lib/emailTemplateMeta.ts';
+import {
+  pgEnqueueEmail,
+  pgGetDueEmailQueue,
+  pgGetEmailPreference,
+  pgHasRecentDedupEmail,
+  pgUpdateEmailQueue,
+} from './db.ts';
+
+export {
+  DEFAULT_EMAIL_TEMPLATES,
+  EMAIL_TEMPLATE_KEYS,
+  EMAIL_TEMPLATE_META_MAP,
+  createDefaultEmailTemplates,
+  getTemplateDefaultDesign,
+  isV2ShortlinkuTemplateHtml,
+};
+export type { EmailTemplateType, EmailTemplateConfig, AdminEmailTemplatesConfig };
 
 export type SmtpSecurityMode = 'ssl' | 'tls' | 'none';
 export type SmtpActiveMode = 'custom_hosting' | 'custom_env' | 'auto_ethereal';
-export type EmailDeliveryStatus = 'sent' | 'smtp_not_configured' | 'failed';
+export type EmailDeliveryStatus = 'sent' | 'smtp_not_configured' | 'failed' | 'skipped';
 
 export interface AutoSmtpConfig {
   host: string;
@@ -45,26 +73,9 @@ export interface EmailSendResult {
   previewUrl?: string;
   messageId?: string;
   smtpMode?: SmtpActiveMode;
+  queueId?: string;
+  dedupSkipped?: boolean;
 }
-
-export type EmailTemplateType =
-  | 'welcome'
-  | 'password_reset'
-  | 'account_suspension'
-  | 'publisher_payout_proof'
-  | 'password_email_change'
-  | 'advertiser_invoice'
-  | 'advertiser_payment_proof'
-  | 'suspicious_device'
-  | 'suspicious_login';
-
-export interface EmailTemplateConfig {
-  subject: string;
-  html: string;
-  updatedAt?: string;
-}
-
-export type AdminEmailTemplatesConfig = Record<EmailTemplateType, EmailTemplateConfig>;
 
 export interface EmailAttemptLogInput {
   templateType?: string;
@@ -78,315 +89,41 @@ export interface EmailAttemptLogInput {
   timestamp: string;
 }
 
-export const DEFAULT_EMAIL_TEMPLATES: AdminEmailTemplatesConfig = {
-  welcome: {
-    subject: 'Selamat Datang di {{siteName}} — Akun Publisher Anda Telah Siap!',
-    html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #0f172a; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 14px; overflow: hidden; box-shadow: 0 4px 12px rgba(15,23,42,0.05);">
-  <!-- Header with Brand Logo -->
-  <div style="background: #0f172a; color: #ffffff; padding: 22px 28px; border-bottom: 1px solid #1e293b;">
-    <table role="presentation" style="width: 100%; border-collapse: collapse;">
-      <tr>
-        <td style="vertical-align: middle;">
-          <span style="display: inline-block; width: 34px; height: 34px; line-height: 34px; text-align: center; border-radius: 9px; background: linear-gradient(135deg, #2563eb, #7c3aed); color: #ffffff; font-weight: 800; font-size: 16px;">S</span>
-          <span style="display: inline-block; vertical-align: middle; margin-left: 10px; color: #ffffff; font-weight: 800; font-size: 17px; letter-spacing: 0.05em;">{{siteName}}</span>
-        </td>
-        <td style="vertical-align: middle; text-align: right;">
-          <span style="font-size: 11px; color: #93c5fd; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em;">Publisher Network</span>
-        </td>
-      </tr>
-    </table>
-  </div>
-
-  <!-- Hero Banner Section -->
-  <div style="background: linear-gradient(135deg, #1e40af 0%, #2563eb 50%, #7c3aed 100%); color: #ffffff; padding: 36px 28px; text-align: center;">
-    <div style="font-size: 36px; margin-bottom: 12px;">🚀</div>
-    <h1 style="margin: 0 0 10px; font-size: 22px; font-weight: 800; letter-spacing: -0.02em;">Selamat Datang di {{siteName}}!</h1>
-    <p style="margin: 0; font-size: 14px; color: #bfdbfe; max-width: 440px; margin-left: auto; margin-right: auto; line-height: 1.5;">
-      Platform monetisasi link dan lalu lintas web terdepan dengan tarif CPM tertinggi &amp; pencairan tercepat.
-    </p>
-  </div>
-
-  <!-- Main Content -->
-  <div style="padding: 32px 28px; background: #ffffff; line-height: 1.6; font-size: 14px; color: #334155;">
-    <p style="margin: 0 0 14px; font-size: 15px; color: #0f172a;">
-      Halo <strong>{{fullName}}</strong> (@{{username}}),
-    </p>
-    <p style="margin: 0 0 18px;">
-      Terima kasih telah bergabung dengan <strong>{{siteName}}</strong> sebagai <strong>Publisher</strong>. Akun Anda dengan email <strong>{{email}}</strong> telah aktif sepenuhnya dan siap menghasilkan pendapatan setiap hari.
-    </p>
-
-    <!-- Info Card / Benefits Box -->
-    <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 20px; margin-bottom: 24px;">
-      <h3 style="margin: 0 0 12px; font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: #1e40af;">
-        Keuntungan Eksklusif Publisher {{siteName}}
-      </h3>
-      <table role="presentation" style="width: 100%; border-collapse: collapse; font-size: 13px; color: #475569;">
-        <tr>
-          <td style="padding: 6px 0; vertical-align: top; width: 24px; color: #2563eb; font-weight: 700;">✓</td>
-          <td style="padding: 6px 0; vertical-align: top;"><strong>Tarif CPM Kompetitif:</strong> Pendapatan maksimal dari setiap kunjungan trafik global.</td>
-        </tr>
-        <tr>
-          <td style="padding: 6px 0; vertical-align: top; width: 24px; color: #2563eb; font-weight: 700;">✓</td>
-          <td style="padding: 6px 0; vertical-align: top;"><strong>Statistik Real-Time:</strong> Laporan klik, impresi, dan analitik performa link akurat.</td>
-        </tr>
-        <tr>
-          <td style="padding: 6px 0; vertical-align: top; width: 24px; color: #2563eb; font-weight: 700;">✓</td>
-          <td style="padding: 6px 0; vertical-align: top;"><strong>Pencairan Cepat:</strong> Penarikan dana mudah melalui Bank Transfer, e-Wallet, atau Crypto.</td>
-        </tr>
-      </table>
-    </div>
-
-    <!-- CTA Button -->
-    <div style="margin: 28px 0; text-align: center;">
-      <a href="{{loginUrl}}" style="display: inline-block; background: #2563eb; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 14px; padding: 13px 30px; border-radius: 9px; box-shadow: 0 4px 10px rgba(37,99,235,0.25);">
-        Buka Dashboard Publisher
-      </a>
-    </div>
-
-    <p style="margin: 0; font-size: 13px; color: #64748b; text-align: center;">
-      Butuh bantuan atau panduan? Hubungi tim support kami di <a href="mailto:{{contactEmail}}" style="color: #2563eb; text-decoration: underline;">{{contactEmail}}</a>.
-    </p>
-  </div>
-
-  <!-- Footer -->
-  <div style="padding: 20px 28px; background: #f8fafc; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b; text-align: center; line-height: 1.5;">
-    <p style="margin: 0 0 8px; font-weight: 600; color: #0f172a;">© {{siteName}} · All rights reserved.</p>
-    <p style="margin: 0;">
-      <a href="{{siteName}}/pusat-bantuan" style="color: #2563eb; text-decoration: none; margin: 0 8px;">Pusat Bantuan</a> ·
-      <a href="{{siteName}}/privacy" style="color: #2563eb; text-decoration: none; margin: 0 8px;">Kebijakan Privasi</a> ·
-      <a href="{{siteName}}/terms" style="color: #2563eb; text-decoration: none; margin: 0 8px;">Syarat &amp; Ketentuan</a>
-    </p>
-    <p style="margin: 10px 0 0; font-size: 11px; color: #94a3b8;">
-      Email ini dikirim otomatis oleh sistem notifikasi {{siteName}}. Jangan membalas email ini secara langsung.
-    </p>
-  </div>
-</div>`,
-  },
-  password_reset: {
-    subject: 'Pemberitahuan Reset Kata Sandi — {{siteName}}',
-    html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-  <div style="background: #1e3a8a; color: #ffffff; padding: 22px 24px;">
-    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #bfdbfe;">{{siteName}} Account Security</p>
-    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Permintaan Reset Kata Sandi</h1>
-  </div>
-  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong>,</p>
-    <p style="margin: 0 0 14px;">
-      Kami menerima permintaan untuk mengatur ulang kata sandi akun <strong>{{siteName}}</strong> yang terdaftar dengan email <strong>{{email}}</strong> pada {{requestedAt}}.
-    </p>
-    <p style="margin: 0 0 16px;">
-      Silakan periksa tautan pemulihan kata sandi di kotak masuk Anda atau klik tombol di bawah ini untuk masuk kembali ke akun Anda setelah memperbarui kata sandi:
-    </p>
-    <div style="margin: 22px 0; text-align: center;">
-      <a href="{{resetUrl}}" style="display: inline-block; background: #1d4ed8; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 14px; padding: 12px 24px; border-radius: 8px;">
-        Buka Halaman Login &amp; Keamanan
-      </a>
-    </div>
-    <p style="margin: 0; padding: 12px; background: #fef3c7; border: 1px solid #fde68a; border-radius: 8px; font-size: 12px; color: #92400e;">
-      Jika Anda tidak merasa meminta reset kata sandi, segera amankan akun Anda dan hubungi {{contactEmail}}.
-    </p>
-  </div>
-  <div style="padding: 14px 24px; background: #f8fafc; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b;">
-    Notifikasi keamanan otomatis dari {{siteName}}.
-  </div>
-</div>`,
-  },
-  account_suspension: {
-    subject: 'Pemberitahuan Penangguhan Akun ({{suspendDays}} Hari) — {{siteName}}',
-    html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-  <div style="background: #991b1b; color: #ffffff; padding: 22px 24px;">
-    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #fecaca;">{{siteName}} Moderation Alert</p>
-    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Akun Anda Ditangguhkan Sementara</h1>
-  </div>
-  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
-    <p style="margin: 0 0 14px;">
-      Akses akun <strong>{{siteName}}</strong> Anda (<strong>{{email}}</strong>) saat ini ditangguhkan (<em>suspend</em>) selama <strong>{{suspendDays}} hari</strong> hingga <strong>{{suspendedUntil}}</strong>.
-    </p>
-    <div style="margin: 0 0 16px; padding: 12px 14px; background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; font-size: 13px; color: #7f1d1d;">
-      <strong>Alasan Penangguhan:</strong><br/>{{reason}}
-    </div>
-    <p style="margin: 0; font-size: 13px; color: #475569;">
-      Selama masa penangguhan, Anda tidak dapat masuk ke dashboard. Akun akan otomatis aktif kembali setelah masa suspend berakhir, atau Anda dapat menghubungi tim dukungan di <strong>{{contactEmail}}</strong>.
-    </p>
-  </div>
-  <div style="padding: 14px 24px; background: #f8fafc; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b;">
-    Pemberitahuan moderasi resmi dari {{siteName}}.
-  </div>
-</div>`,
-  },
-  publisher_payout_proof: {
-    subject: 'Bukti Pembayaran Publisher (#{{withdrawalId}}) — {{siteName}}',
-    html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-  <div style="background: #065f46; color: #ffffff; padding: 22px 24px;">
-    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #a7f3d0;">{{siteName}} Publisher Payout</p>
-    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Bukti Pembayaran Penarikan Dana</h1>
-  </div>
-  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
-    <p style="margin: 0 0 16px;">
-      Penarikan dana Publisher Anda telah berhasil <strong>dibayarkan</strong>. Berikut rincian bukti pembayaran resmi Anda:
-    </p>
-    <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13px;">
-      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">ID Penarikan</td><td style="padding: 9px 12px; font-weight: 700; text-align: right; font-family: monospace; border-bottom: 1px solid #e2e8f0;">{{withdrawalId}}</td></tr>
-      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Nominal Pencairan</td><td style="padding: 9px 12px; font-weight: 700; color: #059669; text-align: right; border-bottom: 1px solid #e2e8f0;">{{amountUsd}} ({{amountIdr}})</td></tr>
-      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Metode &amp; Rekening</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{method}} · {{accountName}} ({{accountNumber}})</td></tr>
-      <tr><td style="padding: 9px 12px; color: #475569;">Tanggal Dibayar</td><td style="padding: 9px 12px; font-weight: 600; text-align: right;">{{paidAt}}</td></tr>
-    </table>
-    <p style="margin: 0 0 12px; padding: 10px 12px; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px; font-size: 12px; color: #065f46;">
-      <strong>Catatan Admin:</strong> {{adminNote}}<br/>
-      <strong>Referensi Bukti:</strong> {{receiptUrl}}
-    </p>
-    <p style="margin: 0; font-size: 12px; color: #64748b;">
-      Pertanyaan terkait pencairan dapat dikirim ke <strong>{{contactEmail}}</strong>.
-    </p>
-  </div>
-  <div style="padding: 14px 24px; background: #f8fafc; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b;">
-    Bukti transaksi otomatis dari layanan keuangan {{siteName}}.
-  </div>
-</div>`,
-  },
-  password_email_change: {
-    subject: 'Pemberitahuan Perubahan {{changeType}} Akun — {{siteName}}',
-    html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-  <div style="background: #1e3a8a; color: #ffffff; padding: 22px 24px;">
-    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #bfdbfe;">{{siteName}} Security Notice</p>
-    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Perubahan {{changeType}} Akun Anda</h1>
-  </div>
-  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
-    <p style="margin: 0 0 14px;">
-      Kami mencatat adanya pembaruan <strong>{{changeType}}</strong> pada akun <strong>{{siteName}}</strong> Anda ({{email}}).
-    </p>
-    <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13px;">
-      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Jenis Perubahan</td><td style="padding: 9px 12px; font-weight: 700; text-align: right; border-bottom: 1px solid #e2e8f0;">{{changeType}}</td></tr>
-      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Email Terkait</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{newEmail}}</td></tr>
-      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Perangkat &amp; IP</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{deviceInfo}} ({{ipMasked}})</td></tr>
-      <tr><td style="padding: 9px 12px; color: #475569;">Waktu Perubahan</td><td style="padding: 9px 12px; font-weight: 600; text-align: right;">{{changedAt}}</td></tr>
-    </table>
-    <div style="margin: 18px 0; text-align: center;">
-      <a href="{{securityUrl}}" style="display: inline-block; background: #1d4ed8; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Periksa Keamanan Akun</a>
-    </div>
-    <p style="margin: 0; padding: 11px 12px; background: #fef3c7; border: 1px solid #fde68a; border-radius: 8px; font-size: 12px; color: #92400e;">
-      Jika Anda tidak melakukan perubahan ini, segera pulihkan akun Anda atau hubungi <strong>{{contactEmail}}</strong>.
-    </p>
-  </div>
-</div>`,
-  },
-  advertiser_invoice: {
-    subject: 'Tagihan Pembayaran Advertiser (#{{invoiceId}}) — {{siteName}}',
-    html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-  <div style="background: #0f172a; color: #ffffff; padding: 22px 24px;">
-    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #93c5fd;">{{siteName}} Advertiser Billing</p>
-    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Tagihan Pembayaran Top-Up Saldo</h1>
-  </div>
-  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong>,</p>
-    <p style="margin: 0 0 14px;">
-      Invoice top-up saldo Advertiser Anda telah berhasil dibuat. Silakan selesaikan pembayaran sesuai rincian tagihan berikut:
-    </p>
-    <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13px;">
-      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Nomor Invoice</td><td style="padding: 9px 12px; font-weight: 700; text-align: right; font-family: monospace; border-bottom: 1px solid #e2e8f0;">{{invoiceId}}</td></tr>
-      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Jumlah Tagihan</td><td style="padding: 9px 12px; font-weight: 700; color: #1d4ed8; text-align: right; border-bottom: 1px solid #e2e8f0;">{{amountIdr}} ({{amountUsd}})</td></tr>
-      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Metode Pembayaran</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{method}} · {{channel}}</td></tr>
-      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Kode / Tautan Bayar</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; word-break: break-all; border-bottom: 1px solid #e2e8f0;">{{paymentCode}}</td></tr>
-      <tr><td style="padding: 9px 12px; color: #475569;">Tanggal Terbit</td><td style="padding: 9px 12px; font-weight: 600; text-align: right;">{{createdAt}}</td></tr>
-    </table>
-    <div style="margin: 18px 0; text-align: center;">
-      <a href="{{billingUrl}}" style="display: inline-block; background: #1d4ed8; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Buka Saldo &amp; Invoice</a>
-    </div>
-    <p style="margin: 0; font-size: 12px; color: #64748b;">Hubungi {{contactEmail}} jika membutuhkan bantuan pembayaran.</p>
-  </div>
-</div>`,
-  },
-  advertiser_payment_proof: {
-    subject: 'Bukti Pembayaran Tagihan Advertiser (#{{invoiceId}}) — {{siteName}}',
-    html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-  <div style="background: #065f46; color: #ffffff; padding: 22px 24px;">
-    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #a7f3d0;">{{siteName}} Payment Receipt</p>
-    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Bukti Tagihan Pembayaran Lunas</h1>
-  </div>
-  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong>,</p>
-    <p style="margin: 0 0 14px;">
-      Terima kasih! Pembayaran tagihan Advertiser Anda telah berhasil dikonfirmasi dan saldo iklan telah dikreditkan ke akun Anda.
-    </p>
-    <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13px;">
-      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Nomor Invoice</td><td style="padding: 9px 12px; font-weight: 700; text-align: right; font-family: monospace; border-bottom: 1px solid #e2e8f0;">{{invoiceId}}</td></tr>
-      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Total Dibayar</td><td style="padding: 9px 12px; font-weight: 700; color: #059669; text-align: right; border-bottom: 1px solid #e2e8f0;">{{amountIdr}} (+{{amountUsd}})</td></tr>
-      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Metode &amp; Referensi</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{method}} ({{channel}}) · {{referenceCode}}</td></tr>
-      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Saldo Iklan Saat Ini</td><td style="padding: 9px 12px; font-weight: 700; text-align: right; border-bottom: 1px solid #e2e8f0;">{{newBalanceUsd}}</td></tr>
-      <tr><td style="padding: 9px 12px; color: #475569;">Tanggal Pelunasan</td><td style="padding: 9px 12px; font-weight: 600; text-align: right;">{{paidAt}}</td></tr>
-    </table>
-    <div style="margin: 18px 0; text-align: center;">
-      <a href="{{billingUrl}}" style="display: inline-block; background: #059669; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Lihat Riwayat Invoice</a>
-    </div>
-    <p style="margin: 0; font-size: 12px; color: #64748b;">Bukti pembayaran resmi dari {{siteName}} ({{contactEmail}}).</p>
-  </div>
-</div>`,
-  },
-  suspicious_device: {
-    subject: 'Peringatan Aktivitas Perangkat Mencurigakan — {{siteName}}',
-    html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-  <div style="background: #b45309; color: #ffffff; padding: 22px 24px;">
-    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #fde68a;">{{siteName}} Anti-Fraud Guard</p>
-    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Aktivitas Perangkat Mencurigakan Terdeteksi</h1>
-  </div>
-  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
-    <p style="margin: 0 0 14px;">
-      Sistem keamanan kami mendeteksi aktivitas perangkat yang tidak wajar atau mencurigakan pada akun/tautan Anda:
-    </p>
-    <div style="margin: 0 0 16px; padding: 12px 14px; background: #fffbeb; border: 1px solid #fcd34d; border-radius: 8px; font-size: 13px; color: #78350f;">
-      <strong>Detail Deteksi:</strong><br/>{{reason}}
-    </div>
-    <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13px;">
-      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Perangkat / Client</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{deviceInfo}}</td></tr>
-      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Alamat IP &amp; Lokasi</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{ipMasked}} · {{country}}</td></tr>
-      <tr><td style="padding: 9px 12px; color: #475569;">Waktu Terdeteksi</td><td style="padding: 9px 12px; font-weight: 600; text-align: right;">{{detectedAt}}</td></tr>
-    </table>
-    <div style="margin: 18px 0; text-align: center;">
-      <a href="{{securityUrl}}" style="display: inline-block; background: #b45309; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Tinjau Sesi Perangkat</a>
-    </div>
-    <p style="margin: 0; font-size: 12px; color: #64748b;">Segera cabut perangkat asing atau hubungi {{contactEmail}}.</p>
-  </div>
-</div>`,
-  },
-  suspicious_login: {
-    subject: 'Peringatan Aktivitas Masuk yang Mencurigakan — {{siteName}}',
-    html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-  <div style="background: #991b1b; color: #ffffff; padding: 22px 24px;">
-    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #fecaca;">{{siteName}} Login Security Alert</p>
-    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Aktivitas Masuk dari Perangkat/Lokasi Baru</h1>
-  </div>
-  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
-    <p style="margin: 0 0 14px;">
-      Kami mendeteksi aktivitas masuk (<em>login</em>) baru pada akun <strong>{{email}}</strong> dari perangkat, browser, atau lokasi yang belum pernah digunakan sebelumnya:
-    </p>
-    <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13px;">
-      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Perangkat &amp; OS</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{deviceInfo}} · {{os}}</td></tr>
-      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Browser</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{browser}}</td></tr>
-      <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Alamat IP &amp; Negara</td><td style="padding: 9px 12px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;">{{ipMasked}} · {{country}}</td></tr>
-      <tr><td style="padding: 9px 12px; color: #475569;">Waktu Masuk</td><td style="padding: 9px 12px; font-weight: 600; text-align: right;">{{loginAt}}</td></tr>
-    </table>
-    <div style="margin: 18px 0; text-align: center;">
-      <a href="{{securityUrl}}" style="display: inline-block; background: #dc2626; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Amankan Akun &amp; Cabut Sesi</a>
-    </div>
-    <p style="margin: 0; padding: 11px 12px; background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; font-size: 12px; color: #7f1d1d;">
-      Jika bukan Anda yang masuk, segera ubah kata sandi, aktifkan 2FA, dan hubungi <strong>{{contactEmail}}</strong>.
-    </p>
-  </div>
-</div>`,
-  },
-};
+export function isValidEmailAddress(email: string): boolean {
+  const s = String(email || '').trim();
+  return s.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
+}
 
 export function escapeHtmlText(str: string): string {
   return String(str || '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function sanitizeSafeUrl(rawUrl: string, fallbackBase = 'https://shortlinku.app'): string {
+  const trimmed = String(rawUrl || '').trim();
+  const cleanBase = String(fallbackBase || 'https://shortlinku.app').replace(/\/+$/, '');
+  if (!trimmed) return cleanBase;
+  if (/^\//.test(trimmed) && !trimmed.startsWith('//')) {
+    return `${cleanBase}${trimmed}`;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:' || parsed.protocol === 'mailto:') {
+      return parsed.toString();
+    }
+  } catch {
+    // Reject invalid/unsafe protocols such as javascript:, data:, vbscript:
+  }
+  return cleanBase;
+}
+
+export function sanitizeHexColor(raw: string | undefined, fallback = '#2563eb'): string {
+  const s = String(raw || '').trim();
+  return /^#[0-9a-fA-F]{6}$/.test(s) ? s : fallback;
 }
 
 export function htmlToPlainText(html: string): string {
@@ -401,18 +138,47 @@ export function htmlToPlainText(html: string): string {
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
+    .replace(/&#39;/g, "'")
     .replace(/[ \t]+/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
 
+const URL_VAR_KEYS = new Set([
+  'logoUrl',
+  'bannerUrl',
+  'ctaUrl',
+  'loginUrl',
+  'dashboardUrl',
+  'activationUrl',
+  'resetUrl',
+  'securityUrl',
+  'billingUrl',
+  'receiptUrl',
+  'helpUrl',
+  'privacyUrl',
+  'termsUrl',
+  'preferencesUrl',
+  'unsubscribeUrl',
+  'destinationUrl',
+  'shortUrl',
+  'originalUrl',
+]);
+
 export function renderEmailTemplate(
   template: EmailTemplateConfig,
-  vars: Record<string, string>
+  vars: Record<string, string>,
+  fallbackBase = 'https://shortlinku.app'
 ): { subject: string; html: string; text: string } {
+  const cleanBase = String(fallbackBase || 'https://shortlinku.app').replace(/\/+$/, '');
   const replaceTokens = (raw: string, escapeValues: boolean): string =>
     String(raw || '').replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_match, key) => {
-      const val = vars[key] ?? '';
+      let val = vars[key] ?? '';
+      if (URL_VAR_KEYS.has(key) && val) {
+        val = sanitizeSafeUrl(val, cleanBase);
+      } else if (key === 'primaryColor') {
+        val = sanitizeHexColor(val, '#2563eb');
+      }
       return escapeValues ? escapeHtmlText(val) : val;
     });
 
@@ -428,6 +194,39 @@ export function wrapBrandedEmailHtml(innerHtml: string, siteName = 'SHORTLINKU')
     return raw;
   }
   const safeBrand = escapeHtmlText(siteName.toUpperCase());
+  const isV2 = isV2ShortlinkuTemplateHtml(raw);
+
+  if (isV2) {
+    return `<!DOCTYPE html>
+<html lang="id" xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+  <meta name="color-scheme" content="light" />
+  <meta name="supported-color-schemes" content="light" />
+  <title>${safeBrand}</title>
+  <style>
+    @media only screen and (max-width: 620px) {
+      .sl-wrap { padding: 12px 6px !important; }
+      table[data-shortlinku-template-v2="1"] { width: 100% !important; max-width: 100% !important; border-radius: 10px !important; }
+      img { max-width: 100% !important; }
+      a { box-sizing: border-box !important; }
+    }
+  </style>
+</head>
+<body style="margin:0;padding:0;background-color:#f1f5f9;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;">
+  <table data-shortlinku-email-shell="1" role="presentation" cellpadding="0" cellspacing="0" width="100%" class="sl-wrap" style="width:100%;background-color:#f1f5f9;padding:24px 12px;">
+    <tr>
+      <td align="center">
+        ${raw}
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+  }
+
   return `<!DOCTYPE html>
 <html lang="id">
 <head>
@@ -446,12 +245,12 @@ export function wrapBrandedEmailHtml(innerHtml: string, siteName = 'SHORTLINKU')
 </head>
 <body style="margin:0;padding:0;background-color:#f1f5f9;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;">
   <div data-shortlinku-email-shell="1" class="sl-email-outer" style="background-color:#f1f5f9;padding:24px 12px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
-    <div class="sl-email-card" style="max-width:580px;margin:0 auto;background:#ffffff;border-radius:14px;overflow:hidden;border:1px solid #e2e8f0;">
+    <div class="sl-email-card" style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:14px;overflow:hidden;border:1px solid #e2e8f0;">
       <div class="sl-email-brandbar" style="background:#0f172a;padding:14px 22px;border-bottom:1px solid #1e293b;">
         <table role="presentation" style="width:100%;border-collapse:collapse;">
           <tr>
             <td style="vertical-align:middle;">
-              <span style="display:inline-block;vertical-align:middle;width:30px;height:30px;line-height:30px;text-align:center;border-radius:8px;background:linear-gradient(135deg,#2563eb,#7c3aed);color:#ffffff;font-weight:800;font-size:15px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">S</span>
+              <span style="display:inline-block;vertical-align:middle;width:30px;height:30px;line-height:30px;text-align:center;border-radius:8px;background:#2563eb;color:#ffffff;font-weight:800;font-size:15px;">S</span>
               <span style="display:inline-block;vertical-align:middle;margin-left:9px;color:#ffffff;font-weight:800;font-size:15px;letter-spacing:0.06em;">${safeBrand}</span>
             </td>
             <td style="vertical-align:middle;text-align:right;">
@@ -503,17 +302,52 @@ export function createSystemEmailService(deps: {
   getAutoConfig: () => AutoSmtpConfig | null | undefined;
   setAutoConfig: (cfg: AutoSmtpConfig) => void;
   getSiteName: () => string;
+  getContactEmail?: () => string;
+  getBaseUrl?: () => string;
   getEmailTemplates?: () => Partial<AdminEmailTemplatesConfig> | null | undefined;
+  buildUnsubscribeUrl?: (email: string) => string;
   onEmailAttempt?: (entry: EmailAttemptLogInput) => void;
+  onPermanentDeliveryFailure?: (info: {
+    templateKey: string;
+    recipient: string;
+    detail: string;
+    smtpHost: string;
+  }) => void;
 }) {
   let pendingAutoSmtpPromise: Promise<AutoSmtpConfig | null> | null = null;
+  const memoryDedupCache = new Map<string, number>();
 
-  function resolveTemplate(type: EmailTemplateType): EmailTemplateConfig {
+  function getEffectiveBaseUrl(overrideBaseUrl?: string): string {
+    const raw = String(
+      overrideBaseUrl || deps.getBaseUrl?.() || process.env.APP_URL || 'https://shortlinku.app'
+    ).trim();
+    return raw.replace(/\/+$/, '');
+  }
+
+  function resolveTemplate(type: EmailTemplateType, draftTemplate?: Partial<EmailTemplateConfig>): EmailTemplateConfig {
     const custom = deps.getEmailTemplates?.()?.[type];
     const fallback = DEFAULT_EMAIL_TEMPLATES[type];
+    const baseDesign = {
+      ...(fallback.designConfig || {}),
+      ...(custom?.designConfig || {}),
+      ...(draftTemplate?.designConfig || {}),
+    };
     return {
-      subject: String(custom?.subject || '').trim() || fallback.subject,
-      html: String(custom?.html || '').trim() || fallback.html,
+      subject:
+        String(draftTemplate?.subject || '').trim() ||
+        String(custom?.subject || '').trim() ||
+        fallback.subject,
+      html:
+        String(draftTemplate?.html || '').trim() ||
+        String(custom?.html || '').trim() ||
+        fallback.html,
+      enabled:
+        draftTemplate?.enabled !== undefined
+          ? draftTemplate.enabled !== false
+          : custom?.enabled !== undefined
+          ? custom.enabled !== false
+          : true,
+      designConfig: baseDesign,
       updatedAt: custom?.updatedAt,
     };
   }
@@ -644,7 +478,6 @@ export function createSystemEmailService(deps: {
     if (customCfg) return customCfg;
 
     if (draftSmtp?.mode === 'custom') {
-      // Explicit draft custom testing with missing fields should not silently fall back
       return null;
     }
 
@@ -765,9 +598,7 @@ export function createSystemEmailService(deps: {
               from: refreshed.from,
               mode: 'auto_ethereal',
             };
-            const retryTransporter = nodemailer.createTransport(
-              buildNodemailerTransportOptions(retryCfg)
-            );
+            const retryTransporter = nodemailer.createTransport(buildNodemailerTransportOptions(retryCfg));
             await retryTransporter.verify();
             return {
               ok: true,
@@ -804,12 +635,58 @@ export function createSystemEmailService(deps: {
     text: string;
     draftSmtp?: Partial<AdminSmtpConfig>;
     templateType?: string;
+    dedupKey?: string;
+    dedupTtlMinutes?: number;
+    skipQueueOnFailure?: boolean;
   }): Promise<EmailSendResult> {
+    const cleanRecipient = String(params.to || '').trim();
+    const templateType = String(params.templateType || 'system');
+
+    if (!isValidEmailAddress(cleanRecipient)) {
+      return {
+        status: 'failed',
+        detail: `Alamat email penerima tidak valid: "${cleanRecipient || '-'}"`,
+      };
+    }
+
+    // Deduplication protection
+    const dedupTtl = Math.max(1, Number(params.dedupTtlMinutes || 15));
+    if (params.dedupKey) {
+      const memLast = memoryDedupCache.get(params.dedupKey) || 0;
+      if (Date.now() - memLast < dedupTtl * 60 * 1000) {
+        return {
+          status: 'skipped',
+          detail: `Email duplikat dilewati (${params.dedupKey}).`,
+          dedupSkipped: true,
+        };
+      }
+      try {
+        const dbDup = await pgHasRecentDedupEmail(params.dedupKey, dedupTtl);
+        if (dbDup) {
+          memoryDedupCache.set(params.dedupKey, Date.now());
+          return {
+            status: 'skipped',
+            detail: `Email duplikat dilewati dari riwayat antrean (${params.dedupKey}).`,
+            dedupSkipped: true,
+          };
+        }
+      } catch {
+        // Non-fatal if DB lookup unavailable
+      }
+      memoryDedupCache.set(params.dedupKey, Date.now());
+      if (memoryDedupCache.size > 2000) {
+        const cutoff = Date.now() - 60 * 60 * 1000;
+        for (const [k, ts] of memoryDedupCache.entries()) {
+          if (ts < cutoff) memoryDedupCache.delete(k);
+        }
+      }
+    }
+
     const emitLog = (res: EmailSendResult) => {
       try {
         deps.onEmailAttempt?.({
-          templateType: params.templateType || 'system',
-          recipient: params.to,
+          templateType,
+          recipient: cleanRecipient,
           subject: params.subject,
           status: res.status === 'sent' ? 'success' : 'failed',
           detail: res.detail,
@@ -836,12 +713,13 @@ export function createSystemEmailService(deps: {
     }
 
     const brandedHtml = wrapBrandedEmailHtml(params.html, deps.getSiteName() || 'SHORTLINKU');
+    const queueId = `eq_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
 
     const attemptSend = async (cfg: ResolvedSmtpTransportConfig) => {
       const transporter = nodemailer.createTransport(buildNodemailerTransportOptions(cfg));
       return await transporter.sendMail({
         from: cfg.from,
-        to: params.to,
+        to: cleanRecipient,
         subject: params.subject,
         text: params.text,
         html: brandedHtml,
@@ -853,12 +731,28 @@ export function createSystemEmailService(deps: {
       const rawPreview = nodemailer.getTestMessageUrl(info);
       const previewUrl =
         typeof rawPreview === 'string' && rawPreview.startsWith('http') ? rawPreview : undefined;
+      if (params.dedupKey) {
+        void pgEnqueueEmail({
+          id: queueId,
+          templateKey: templateType,
+          recipient: cleanRecipient,
+          subject: params.subject,
+          html: brandedHtml,
+          textBody: params.text,
+          dedupKey: params.dedupKey,
+          status: 'sent',
+          attempts: 1,
+          maxAttempts: 3,
+          sentAt: new Date().toISOString(),
+        }).catch(() => {});
+      }
       return emitLog({
         status: 'sent',
-        detail: `Terkirim melalui ${smtpCfg.host}:${smtpCfg.port} (${smtpCfg.security.toUpperCase()}) ke ${params.to}`,
+        detail: `Terkirim melalui ${smtpCfg.host}:${smtpCfg.port} (${smtpCfg.security.toUpperCase()}) ke ${cleanRecipient}`,
         previewUrl,
         messageId: info.messageId || undefined,
         smtpMode: smtpCfg.mode,
+        queueId,
       });
     } catch (firstErr: any) {
       if (smtpCfg.mode === 'auto_ethereal') {
@@ -883,28 +777,212 @@ export function createSystemEmailService(deps: {
                 : undefined;
             return emitLog({
               status: 'sent',
-              detail: `Terkirim melalui ${refreshed.host} ke ${params.to}`,
+              detail: `Terkirim melalui ${refreshed.host} ke ${cleanRecipient}`,
               previewUrl,
               messageId: retryInfo.messageId || undefined,
               smtpMode: 'auto_ethereal',
+              queueId,
             });
           } catch (retryErr: any) {
+            const errMsg = retryErr?.message || 'SMTP delivery failed.';
+            if (!params.skipQueueOnFailure && !params.draftSmtp) {
+              void pgEnqueueEmail({
+                id: queueId,
+                templateKey: templateType,
+                recipient: cleanRecipient,
+                subject: params.subject,
+                html: brandedHtml,
+                textBody: params.text,
+                dedupKey: params.dedupKey,
+                status: 'pending',
+                attempts: 1,
+                maxAttempts: 3,
+                lastError: errMsg,
+                nextAttemptAt: new Date(Date.now() + 2 * 60 * 1000).toISOString(),
+              }).catch(() => {});
+            }
             return emitLog({
               status: 'failed',
-              detail: retryErr?.message || 'SMTP delivery failed.',
+              detail: errMsg,
               smtpMode: 'auto_ethereal',
+              queueId,
             });
           }
         }
       }
+      const errMsg = firstErr?.message || 'SMTP delivery failed.';
+      if (!params.skipQueueOnFailure && !params.draftSmtp) {
+        void pgEnqueueEmail({
+          id: queueId,
+          templateKey: templateType,
+          recipient: cleanRecipient,
+          subject: params.subject,
+          html: brandedHtml,
+          textBody: params.text,
+          dedupKey: params.dedupKey,
+          status: 'pending',
+          attempts: 1,
+          maxAttempts: 3,
+          lastError: errMsg,
+          nextAttemptAt: new Date(Date.now() + 2 * 60 * 1000).toISOString(),
+        }).catch(() => {});
+      }
       return emitLog({
         status: 'failed',
-        detail: firstErr?.message || 'SMTP delivery failed.',
+        detail: errMsg,
         smtpMode: smtpCfg.mode,
+        queueId,
       });
     }
   }
 
+  async function processRetryQueue(): Promise<number> {
+    const dueItems = await pgGetDueEmailQueue(15).catch(() => []);
+    if (dueItems.length === 0) return 0;
+    const smtpCfg = await resolveActiveSmtpConfig();
+    if (!smtpCfg) return 0;
+
+    let processed = 0;
+    for (const item of dueItems) {
+      processed += 1;
+      try {
+        const transporter = nodemailer.createTransport(buildNodemailerTransportOptions(smtpCfg));
+        const info = await transporter.sendMail({
+          from: smtpCfg.from,
+          to: item.recipient,
+          subject: item.subject,
+          text: item.textBody,
+          html: item.html,
+        });
+        await pgUpdateEmailQueue({
+          id: item.id,
+          status: 'sent',
+          attempts: item.attempts + 1,
+          sentAt: new Date().toISOString(),
+        }).catch(() => {});
+        deps.onEmailAttempt?.({
+          templateType: item.templateKey,
+          recipient: item.recipient,
+          subject: item.subject,
+          status: 'success',
+          detail: `Terkirim ulang (retry #${item.attempts + 1}) via ${smtpCfg.host}`,
+          smtpMode: smtpCfg.mode,
+          messageId: info.messageId || undefined,
+          timestamp: new Date().toISOString(),
+        });
+      } catch (err: any) {
+        const nextAttempts = item.attempts + 1;
+        const exhausted = nextAttempts >= item.maxAttempts;
+        const errMsg = err?.message || 'SMTP retry failed';
+        await pgUpdateEmailQueue({
+          id: item.id,
+          status: exhausted ? 'failed' : 'pending',
+          attempts: nextAttempts,
+          lastError: errMsg,
+          nextAttemptAt: new Date(Date.now() + nextAttempts * 5 * 60 * 1000).toISOString(),
+        }).catch(() => {});
+
+        if (exhausted && item.templateKey !== 'admin_email_delivery_failed') {
+          deps.onPermanentDeliveryFailure?.({
+            templateKey: item.templateKey,
+            recipient: item.recipient,
+            detail: errMsg,
+            smtpHost: `${smtpCfg.host}:${smtpCfg.port}`,
+          });
+        }
+      }
+    }
+    return processed;
+  }
+
+  async function sendTemplatedEmail(
+    type: EmailTemplateType,
+    params: {
+      to: string;
+      vars?: Record<string, string>;
+      baseUrl?: string;
+      dedupKey?: string;
+      dedupTtlMinutes?: number;
+      draftTemplate?: Partial<EmailTemplateConfig>;
+      draftSmtp?: Partial<AdminSmtpConfig>;
+      skipPromoOptOutCheck?: boolean;
+      skipEnabledCheck?: boolean;
+    }
+  ): Promise<EmailSendResult> {
+    const meta = EMAIL_TEMPLATE_META_MAP[type];
+    const tpl = resolveTemplate(type, params.draftTemplate);
+
+    if (!params.skipEnabledCheck && tpl.enabled === false) {
+      return {
+        status: 'skipped',
+        detail: `Template '${type}' sedang dinonaktifkan oleh Admin.`,
+      };
+    }
+
+    const cleanTo = String(params.to || '').trim();
+    if (!isValidEmailAddress(cleanTo)) {
+      return {
+        status: 'failed',
+        detail: `Alamat email tidak valid: ${cleanTo}`,
+      };
+    }
+
+    if (meta?.isPromotional && !params.skipPromoOptOutCheck) {
+      const pref = await pgGetEmailPreference(cleanTo).catch(() => null);
+      if (pref?.promoOptOut) {
+        return {
+          status: 'skipped',
+          detail: `Pengguna ${cleanTo} memilih berhenti berlangganan email promo/pengumuman.`,
+        };
+      }
+    }
+
+    const baseUrl = getEffectiveBaseUrl(params.baseUrl);
+    const defaultDesign = getTemplateDefaultDesign(type, baseUrl);
+    const design = tpl.designConfig || {};
+    const siteName = deps.getSiteName() || 'SHORTLINKU';
+    const contactEmail = deps.getContactEmail?.() || 'support@shortlinku.app';
+
+    const resolvedVars: Record<string, string> = {
+      siteName,
+      contactEmail,
+      year: String(new Date().getFullYear()),
+      logoUrl: sanitizeSafeUrl(design.logoUrl || defaultDesign.logoUrl, baseUrl),
+      bannerUrl: sanitizeSafeUrl(design.bannerUrl || defaultDesign.bannerUrl, baseUrl),
+      primaryColor: sanitizeHexColor(design.primaryColor || defaultDesign.primaryColor, defaultDesign.primaryColor),
+      helpUrl: `${baseUrl}/pusat-bantuan`,
+      privacyUrl: `${baseUrl}/privacy`,
+      termsUrl: `${baseUrl}/terms`,
+      preferencesUrl: `${baseUrl}/${meta?.roleGroup === 'advertiser' ? 'advertiser/dashboard/pengaturan-akun' : meta?.roleGroup === 'admin' ? 'admin/dashboard' : 'dashboard/pengaturan-akun'}`,
+      unsubscribeUrl: deps.buildUnsubscribeUrl
+        ? deps.buildUnsubscribeUrl(cleanTo)
+        : `${baseUrl}/api/email/unsubscribe?email=${encodeURIComponent(cleanTo)}`,
+      ctaText: String(params.vars?.ctaText || design.ctaText || defaultDesign.ctaText),
+      ctaUrl: sanitizeSafeUrl(String(params.vars?.ctaUrl || design.ctaUrl || defaultDesign.ctaUrl), baseUrl),
+      ...(params.vars || {}),
+    };
+
+    // Ensure common aliases resolve gracefully even when callers pass only one
+    if (!resolvedVars.loginUrl) resolvedVars.loginUrl = `${baseUrl}/login`;
+    if (!resolvedVars.dashboardUrl) resolvedVars.dashboardUrl = resolvedVars.ctaUrl;
+    if (!resolvedVars.billingUrl) resolvedVars.billingUrl = `${baseUrl}/advertiser/dashboard/saldo-invoice`;
+    if (!resolvedVars.securityUrl) resolvedVars.securityUrl = resolvedVars.preferencesUrl;
+
+    const rendered = renderEmailTemplate(tpl, resolvedVars, baseUrl);
+    return sendEmail({
+      to: cleanTo,
+      subject: rendered.subject,
+      html: rendered.html,
+      text: rendered.text,
+      draftSmtp: params.draftSmtp,
+      templateType: type,
+      dedupKey: params.dedupKey,
+      dedupTtlMinutes: params.dedupTtlMinutes,
+      skipQueueOnFailure: Boolean(params.draftSmtp || params.draftTemplate),
+    });
+  }
+
+  // --- Convenience Typed Helpers (backward compatible + full 65-template routing) ---
   async function sendRegistrationActivationEmail(params: {
     to: string;
     fullName: string;
@@ -912,63 +990,22 @@ export function createSystemEmailService(deps: {
     role: string;
     activationUrl: string;
     expiresHours?: number;
+    baseUrl?: string;
   }): Promise<EmailSendResult> {
-    const siteName = deps.getSiteName() || 'Shortlinku';
-    const safeSite = escapeHtmlText(siteName);
-    const safeName = escapeHtmlText(params.fullName || params.username || 'Pengguna');
-    const safeUsername = escapeHtmlText(params.username);
-    const safeRole = escapeHtmlText(String(params.role || 'publisher').toUpperCase());
-    const safeUrl = escapeHtmlText(params.activationUrl);
-    const expiresHours = params.expiresHours || 24;
-
-    const subject = `Aktivasi Akun Anda — ${siteName}`;
-    const html = `
-      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-        <div style="background: #0f172a; color: #ffffff; padding: 22px 24px;">
-          <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #93c5fd;">${safeSite} Account Activation</p>
-          <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Verifikasi Alamat Email &amp; Aktivasi Akun</h1>
-        </div>
-        <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-          <p style="margin: 0 0 12px;">Halo <strong>${safeName}</strong>,</p>
-          <p style="margin: 0 0 14px;">
-            Terima kasih telah mendaftar di <strong>${safeSite}</strong> (@${safeUsername} · Role: ${safeRole}).
-            Klik tombol di bawah ini untuk memverifikasi alamat email dan mengaktifkan akun Anda:
-          </p>
-          <div style="margin: 22px 0; text-align: center;">
-            <a href="${safeUrl}" style="display: inline-block; background: #1d4ed8; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 14px; padding: 12px 24px; border-radius: 8px;">
-              Aktivasi Akun Sekarang
-            </a>
-          </div>
-          <p style="margin: 0 0 10px; font-size: 12px; color: #475569;">
-            Atau salin dan buka tautan berikut di browser Anda (berlaku selama ${expiresHours} jam):
-          </p>
-          <p style="margin: 0 0 16px; padding: 10px 12px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-family: monospace; font-size: 11px; word-break: break-all; color: #1e293b;">
-            ${safeUrl}
-          </p>
-          <p style="margin: 0; font-size: 12px; color: #64748b;">
-            Jika Anda tidak merasa mendaftar di ${safeSite}, Anda dapat mengabaikan email ini dengan aman.
-          </p>
-        </div>
-        <div style="padding: 14px 24px; background: #f8fafc; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b;">
-          Dikirim otomatis melalui sistem email SMTP resmi ${safeSite}.
-        </div>
-      </div>
-    `;
-
-    const text = [
-      `Aktivasi Akun ${siteName}`,
-      '',
-      `Halo ${params.fullName || params.username},`,
-      `Silakan buka tautan berikut untuk memverifikasi email dan mengaktifkan akun Anda (berlaku ${expiresHours} jam):`,
-      params.activationUrl,
-    ].join('\n');
-
-    return sendEmail({
+    const isAdv = String(params.role || '').toLowerCase() === 'advertiser';
+    const tplKey: EmailTemplateType = isAdv ? 'adv_email_verification' : 'pub_email_verification';
+    return sendTemplatedEmail(tplKey, {
       to: params.to,
-      subject,
-      html,
-      text,
-      templateType: 'activation',
+      baseUrl: params.baseUrl,
+      vars: {
+        fullName: params.fullName || params.username || 'Pengguna',
+        username: params.username || 'user',
+        email: params.to,
+        role: String(params.role || 'publisher').toUpperCase(),
+        activationUrl: params.activationUrl,
+        ctaUrl: params.activationUrl,
+        expiresHours: String(params.expiresHours || 24),
+      },
     });
   }
 
@@ -979,31 +1016,28 @@ export function createSystemEmailService(deps: {
     role: string;
     loginUrl: string;
     contactEmail?: string;
+    baseUrl?: string;
     draftTemplate?: Partial<EmailTemplateConfig>;
     draftSmtp?: Partial<AdminSmtpConfig>;
   }): Promise<EmailSendResult> {
-    const siteName = deps.getSiteName() || 'Shortlinku';
-    const baseTpl = resolveTemplate('welcome');
-    const tpl: EmailTemplateConfig = {
-      subject: String(params.draftTemplate?.subject || '').trim() || baseTpl.subject,
-      html: String(params.draftTemplate?.html || '').trim() || baseTpl.html,
-    };
-    const rendered = renderEmailTemplate(tpl, {
-      siteName,
-      fullName: params.fullName || params.username || 'Pengguna',
-      username: params.username || 'user',
-      email: params.to,
-      role: String(params.role || 'publisher').toUpperCase(),
-      loginUrl: params.loginUrl,
-      contactEmail: params.contactEmail || 'support@shortlinku.app',
-    });
-    return sendEmail({
+    const isAdv = String(params.role || '').toLowerCase() === 'advertiser';
+    const tplKey: EmailTemplateType = isAdv && !params.draftTemplate ? 'adv_welcome' : 'welcome';
+    return sendTemplatedEmail(tplKey, {
       to: params.to,
-      subject: rendered.subject,
-      html: rendered.html,
-      text: rendered.text,
+      baseUrl: params.baseUrl,
+      draftTemplate: params.draftTemplate,
       draftSmtp: params.draftSmtp,
-      templateType: 'welcome',
+      dedupKey: !params.draftTemplate ? `welcome:${params.to.toLowerCase()}:${tplKey}` : undefined,
+      dedupTtlMinutes: 1440,
+      vars: {
+        fullName: params.fullName || params.username || 'Pengguna',
+        username: params.username || 'user',
+        email: params.to,
+        role: String(params.role || 'publisher').toUpperCase(),
+        loginUrl: params.loginUrl,
+        ctaUrl: params.loginUrl,
+        ...(params.contactEmail ? { contactEmail: params.contactEmail } : {}),
+      },
     });
   }
 
@@ -1012,31 +1046,29 @@ export function createSystemEmailService(deps: {
     fullName: string;
     resetUrl: string;
     requestedAt?: string;
+    ipMasked?: string;
+    role?: string;
     contactEmail?: string;
+    baseUrl?: string;
     draftTemplate?: Partial<EmailTemplateConfig>;
     draftSmtp?: Partial<AdminSmtpConfig>;
   }): Promise<EmailSendResult> {
-    const siteName = deps.getSiteName() || 'Shortlinku';
-    const baseTpl = resolveTemplate('password_reset');
-    const tpl: EmailTemplateConfig = {
-      subject: String(params.draftTemplate?.subject || '').trim() || baseTpl.subject,
-      html: String(params.draftTemplate?.html || '').trim() || baseTpl.html,
-    };
-    const rendered = renderEmailTemplate(tpl, {
-      siteName,
-      fullName: params.fullName || params.to.split('@')[0] || 'Pengguna',
-      email: params.to,
-      resetUrl: params.resetUrl,
-      requestedAt: params.requestedAt || new Date().toLocaleString('id-ID'),
-      contactEmail: params.contactEmail || 'support@shortlinku.app',
-    });
-    return sendEmail({
+    const isAdv = String(params.role || '').toLowerCase() === 'advertiser';
+    const tplKey: EmailTemplateType = isAdv && !params.draftTemplate ? 'adv_password_reset' : 'password_reset';
+    return sendTemplatedEmail(tplKey, {
       to: params.to,
-      subject: rendered.subject,
-      html: rendered.html,
-      text: rendered.text,
+      baseUrl: params.baseUrl,
+      draftTemplate: params.draftTemplate,
       draftSmtp: params.draftSmtp,
-      templateType: 'password_reset',
+      vars: {
+        fullName: params.fullName || params.to.split('@')[0] || 'Pengguna',
+        email: params.to,
+        resetUrl: params.resetUrl,
+        ctaUrl: params.resetUrl,
+        requestedAt: params.requestedAt || new Date().toLocaleString('id-ID'),
+        ipMasked: params.ipMasked || '-',
+        ...(params.contactEmail ? { contactEmail: params.contactEmail } : {}),
+      },
     });
   }
 
@@ -1047,39 +1079,35 @@ export function createSystemEmailService(deps: {
     suspendDays: number;
     suspendedUntil: string;
     reason: string;
+    accountStatus?: string;
     contactEmail?: string;
+    baseUrl?: string;
     draftTemplate?: Partial<EmailTemplateConfig>;
     draftSmtp?: Partial<AdminSmtpConfig>;
   }): Promise<EmailSendResult> {
-    const siteName = deps.getSiteName() || 'Shortlinku';
-    const baseTpl = resolveTemplate('account_suspension');
-    const tpl: EmailTemplateConfig = {
-      subject: String(params.draftTemplate?.subject || '').trim() || baseTpl.subject,
-      html: String(params.draftTemplate?.html || '').trim() || baseTpl.html,
-    };
     const untilFormatted = params.suspendedUntil
       ? new Date(params.suspendedUntil).toLocaleString('id-ID', {
           dateStyle: 'full',
           timeStyle: 'short',
         })
-      : `${params.suspendDays} hari ke depan`;
-    const rendered = renderEmailTemplate(tpl, {
-      siteName,
-      fullName: params.fullName || params.username || 'Pengguna',
-      username: params.username || 'user',
-      email: params.to,
-      suspendDays: String(params.suspendDays || 7),
-      suspendedUntil: untilFormatted,
-      reason: params.reason || 'Pelanggaran kebijakan platform Shortlinku.',
-      contactEmail: params.contactEmail || 'support@shortlinku.app',
-    });
-    return sendEmail({
+      : params.suspendDays > 0
+      ? `${params.suspendDays} hari ke depan`
+      : 'Berlaku Saat Ini';
+    return sendTemplatedEmail('account_suspension', {
       to: params.to,
-      subject: rendered.subject,
-      html: rendered.html,
-      text: rendered.text,
+      baseUrl: params.baseUrl,
+      draftTemplate: params.draftTemplate,
       draftSmtp: params.draftSmtp,
-      templateType: 'account_suspension',
+      vars: {
+        fullName: params.fullName || params.username || 'Pengguna',
+        username: params.username || 'user',
+        email: params.to,
+        accountStatus: params.accountStatus || `SUSPENDED (${params.suspendDays || 7} Hari)`,
+        suspendDays: String(params.suspendDays || 0),
+        suspendedUntil: untilFormatted,
+        reason: params.reason || 'Pembaruan status moderasi akun Shortlinku.',
+        ...(params.contactEmail ? { contactEmail: params.contactEmail } : {}),
+      },
     });
   }
 
@@ -1097,38 +1125,32 @@ export function createSystemEmailService(deps: {
     paidAt?: string;
     adminNote?: string;
     contactEmail?: string;
+    baseUrl?: string;
     draftTemplate?: Partial<EmailTemplateConfig>;
     draftSmtp?: Partial<AdminSmtpConfig>;
   }): Promise<EmailSendResult> {
-    const siteName = deps.getSiteName() || 'Shortlinku';
-    const baseTpl = resolveTemplate('publisher_payout_proof');
-    const tpl: EmailTemplateConfig = {
-      subject: String(params.draftTemplate?.subject || '').trim() || baseTpl.subject,
-      html: String(params.draftTemplate?.html || '').trim() || baseTpl.html,
-    };
-    const rendered = renderEmailTemplate(tpl, {
-      siteName,
-      fullName: params.fullName || params.username || 'Publisher',
-      username: params.username || 'publisher',
-      email: params.to,
-      withdrawalId: params.withdrawalId,
-      amountUsd: params.amountUsd,
-      amountIdr: params.amountIdr,
-      method: params.method,
-      accountName: params.accountName,
-      accountNumber: params.accountNumber,
-      receiptUrl: params.receiptUrl || 'Terverifikasi oleh Keuangan Platform',
-      paidAt: params.paidAt || new Date().toLocaleString('id-ID'),
-      adminNote: params.adminNote || 'Pembayaran penarikan dana telah selesai diproses.',
-      contactEmail: params.contactEmail || 'support@shortlinku.app',
-    });
-    return sendEmail({
+    return sendTemplatedEmail('publisher_payout_proof', {
       to: params.to,
-      subject: rendered.subject,
-      html: rendered.html,
-      text: rendered.text,
+      baseUrl: params.baseUrl,
+      draftTemplate: params.draftTemplate,
       draftSmtp: params.draftSmtp,
-      templateType: 'publisher_payout_proof',
+      dedupKey: !params.draftTemplate ? `payout_proof:${params.withdrawalId}` : undefined,
+      dedupTtlMinutes: 1440,
+      vars: {
+        fullName: params.fullName || params.username || 'Publisher',
+        username: params.username || 'publisher',
+        email: params.to,
+        withdrawalId: params.withdrawalId,
+        amountUsd: params.amountUsd,
+        amountIdr: params.amountIdr,
+        method: params.method,
+        accountName: params.accountName,
+        accountNumber: params.accountNumber,
+        receiptUrl: params.receiptUrl || 'Terverifikasi oleh Keuangan Platform',
+        paidAt: params.paidAt || new Date().toLocaleString('id-ID'),
+        adminNote: params.adminNote || 'Pembayaran penarikan dana telah selesai diproses.',
+        ...(params.contactEmail ? { contactEmail: params.contactEmail } : {}),
+      },
     });
   }
 
@@ -1142,36 +1164,42 @@ export function createSystemEmailService(deps: {
     ipMasked?: string;
     deviceInfo?: string;
     securityUrl: string;
+    role?: string;
     contactEmail?: string;
+    baseUrl?: string;
     draftTemplate?: Partial<EmailTemplateConfig>;
     draftSmtp?: Partial<AdminSmtpConfig>;
   }): Promise<EmailSendResult> {
-    const siteName = deps.getSiteName() || 'Shortlinku';
-    const baseTpl = resolveTemplate('password_email_change');
-    const tpl: EmailTemplateConfig = {
-      subject: String(params.draftTemplate?.subject || '').trim() || baseTpl.subject,
-      html: String(params.draftTemplate?.html || '').trim() || baseTpl.html,
-    };
-    const rendered = renderEmailTemplate(tpl, {
-      siteName,
-      fullName: params.fullName || params.username || 'Pengguna',
-      username: params.username || 'user',
-      email: params.to,
-      changeType: params.changeType || 'Kata Sandi & Email',
-      newEmail: params.newEmail || params.to,
-      changedAt: params.changedAt || new Date().toLocaleString('id-ID'),
-      ipMasked: params.ipMasked || '-',
-      deviceInfo: params.deviceInfo || 'Perangkat Terverifikasi',
-      securityUrl: params.securityUrl,
-      contactEmail: params.contactEmail || 'support@shortlinku.app',
-    });
-    return sendEmail({
+    const isAdv = String(params.role || '').toLowerCase() === 'advertiser';
+    const isPurePassword = String(params.changeType || '').toLowerCase() === 'kata sandi';
+    const tplKey: EmailTemplateType = params.draftTemplate
+      ? 'password_email_change'
+      : isAdv
+      ? isPurePassword
+        ? 'adv_password_changed'
+        : 'adv_account_updated'
+      : isPurePassword
+      ? 'pub_password_changed'
+      : 'password_email_change';
+
+    return sendTemplatedEmail(tplKey, {
       to: params.to,
-      subject: rendered.subject,
-      html: rendered.html,
-      text: rendered.text,
+      baseUrl: params.baseUrl,
+      draftTemplate: params.draftTemplate,
       draftSmtp: params.draftSmtp,
-      templateType: 'password_email_change',
+      vars: {
+        fullName: params.fullName || params.username || 'Pengguna',
+        username: params.username || 'user',
+        email: params.to,
+        changeType: params.changeType || 'Kata Sandi & Email',
+        newEmail: params.newEmail || params.to,
+        changedAt: params.changedAt || new Date().toLocaleString('id-ID'),
+        ipMasked: params.ipMasked || '-',
+        deviceInfo: params.deviceInfo || 'Perangkat Terverifikasi',
+        securityUrl: params.securityUrl,
+        ctaUrl: params.securityUrl,
+        ...(params.contactEmail ? { contactEmail: params.contactEmail } : {}),
+      },
     });
   }
 
@@ -1187,36 +1215,31 @@ export function createSystemEmailService(deps: {
     createdAt?: string;
     billingUrl: string;
     contactEmail?: string;
+    baseUrl?: string;
     draftTemplate?: Partial<EmailTemplateConfig>;
     draftSmtp?: Partial<AdminSmtpConfig>;
   }): Promise<EmailSendResult> {
-    const siteName = deps.getSiteName() || 'Shortlinku';
-    const baseTpl = resolveTemplate('advertiser_invoice');
-    const tpl: EmailTemplateConfig = {
-      subject: String(params.draftTemplate?.subject || '').trim() || baseTpl.subject,
-      html: String(params.draftTemplate?.html || '').trim() || baseTpl.html,
-    };
-    const rendered = renderEmailTemplate(tpl, {
-      siteName,
-      fullName: params.fullName || 'Advertiser',
-      email: params.to,
-      invoiceId: params.invoiceId,
-      amountIdr: params.amountIdr,
-      amountUsd: params.amountUsd,
-      method: params.method.toUpperCase(),
-      channel: params.channel,
-      paymentCode: params.paymentCode || 'Lihat detail pada halaman Saldo & Invoice',
-      createdAt: params.createdAt || new Date().toLocaleString('id-ID'),
-      billingUrl: params.billingUrl,
-      contactEmail: params.contactEmail || 'support@shortlinku.app',
-    });
-    return sendEmail({
+    return sendTemplatedEmail('advertiser_invoice', {
       to: params.to,
-      subject: rendered.subject,
-      html: rendered.html,
-      text: rendered.text,
+      baseUrl: params.baseUrl,
+      draftTemplate: params.draftTemplate,
       draftSmtp: params.draftSmtp,
-      templateType: 'advertiser_invoice',
+      dedupKey: !params.draftTemplate ? `adv_invoice:${params.invoiceId}` : undefined,
+      dedupTtlMinutes: 60,
+      vars: {
+        fullName: params.fullName || 'Advertiser',
+        email: params.to,
+        invoiceId: params.invoiceId,
+        amountIdr: params.amountIdr,
+        amountUsd: params.amountUsd,
+        method: params.method.toUpperCase(),
+        channel: params.channel,
+        paymentCode: params.paymentCode || 'Lihat detail pada halaman Saldo & Invoice',
+        createdAt: params.createdAt || new Date().toLocaleString('id-ID'),
+        billingUrl: params.billingUrl,
+        ctaUrl: params.billingUrl,
+        ...(params.contactEmail ? { contactEmail: params.contactEmail } : {}),
+      },
     });
   }
 
@@ -1233,37 +1256,32 @@ export function createSystemEmailService(deps: {
     newBalanceUsd?: string;
     billingUrl: string;
     contactEmail?: string;
+    baseUrl?: string;
     draftTemplate?: Partial<EmailTemplateConfig>;
     draftSmtp?: Partial<AdminSmtpConfig>;
   }): Promise<EmailSendResult> {
-    const siteName = deps.getSiteName() || 'Shortlinku';
-    const baseTpl = resolveTemplate('advertiser_payment_proof');
-    const tpl: EmailTemplateConfig = {
-      subject: String(params.draftTemplate?.subject || '').trim() || baseTpl.subject,
-      html: String(params.draftTemplate?.html || '').trim() || baseTpl.html,
-    };
-    const rendered = renderEmailTemplate(tpl, {
-      siteName,
-      fullName: params.fullName || 'Advertiser',
-      email: params.to,
-      invoiceId: params.invoiceId,
-      amountIdr: params.amountIdr,
-      amountUsd: params.amountUsd,
-      method: params.method.toUpperCase(),
-      channel: params.channel,
-      referenceCode: params.referenceCode || params.invoiceId,
-      paidAt: params.paidAt || new Date().toLocaleString('id-ID'),
-      newBalanceUsd: params.newBalanceUsd || params.amountUsd,
-      billingUrl: params.billingUrl,
-      contactEmail: params.contactEmail || 'support@shortlinku.app',
-    });
-    return sendEmail({
+    return sendTemplatedEmail('advertiser_payment_proof', {
       to: params.to,
-      subject: rendered.subject,
-      html: rendered.html,
-      text: rendered.text,
+      baseUrl: params.baseUrl,
+      draftTemplate: params.draftTemplate,
       draftSmtp: params.draftSmtp,
-      templateType: 'advertiser_payment_proof',
+      dedupKey: !params.draftTemplate ? `adv_paid:${params.invoiceId}` : undefined,
+      dedupTtlMinutes: 1440,
+      vars: {
+        fullName: params.fullName || 'Advertiser',
+        email: params.to,
+        invoiceId: params.invoiceId,
+        amountIdr: params.amountIdr,
+        amountUsd: params.amountUsd,
+        method: params.method.toUpperCase(),
+        channel: params.channel,
+        referenceCode: params.referenceCode || params.invoiceId,
+        paidAt: params.paidAt || new Date().toLocaleString('id-ID'),
+        newBalanceUsd: params.newBalanceUsd || params.amountUsd,
+        billingUrl: params.billingUrl,
+        ctaUrl: params.billingUrl,
+        ...(params.contactEmail ? { contactEmail: params.contactEmail } : {}),
+      },
     });
   }
 
@@ -1278,35 +1296,28 @@ export function createSystemEmailService(deps: {
     detectedAt?: string;
     securityUrl: string;
     contactEmail?: string;
+    baseUrl?: string;
     draftTemplate?: Partial<EmailTemplateConfig>;
     draftSmtp?: Partial<AdminSmtpConfig>;
   }): Promise<EmailSendResult> {
-    const siteName = deps.getSiteName() || 'Shortlinku';
-    const baseTpl = resolveTemplate('suspicious_device');
-    const tpl: EmailTemplateConfig = {
-      subject: String(params.draftTemplate?.subject || '').trim() || baseTpl.subject,
-      html: String(params.draftTemplate?.html || '').trim() || baseTpl.html,
-    };
-    const rendered = renderEmailTemplate(tpl, {
-      siteName,
-      fullName: params.fullName || params.username || 'Pengguna',
-      username: params.username || 'user',
-      email: params.to,
-      reason: params.reason || 'Terdeteksi aktivitas perangkat mencurigakan / traffic tidak wajar.',
-      deviceInfo: params.deviceInfo || 'Unknown Device',
-      ipMasked: params.ipMasked || '-',
-      country: params.country || 'ID',
-      detectedAt: params.detectedAt || new Date().toLocaleString('id-ID'),
-      securityUrl: params.securityUrl,
-      contactEmail: params.contactEmail || 'support@shortlinku.app',
-    });
-    return sendEmail({
+    return sendTemplatedEmail('suspicious_device', {
       to: params.to,
-      subject: rendered.subject,
-      html: rendered.html,
-      text: rendered.text,
+      baseUrl: params.baseUrl,
+      draftTemplate: params.draftTemplate,
       draftSmtp: params.draftSmtp,
-      templateType: 'suspicious_device',
+      vars: {
+        fullName: params.fullName || params.username || 'Pengguna',
+        username: params.username || 'user',
+        email: params.to,
+        reason: params.reason || 'Terdeteksi aktivitas perangkat mencurigakan / traffic tidak wajar.',
+        deviceInfo: params.deviceInfo || 'Unknown Device',
+        ipMasked: params.ipMasked || '-',
+        country: params.country || 'ID',
+        detectedAt: params.detectedAt || new Date().toLocaleString('id-ID'),
+        securityUrl: params.securityUrl,
+        ctaUrl: params.securityUrl,
+        ...(params.contactEmail ? { contactEmail: params.contactEmail } : {}),
+      },
     });
   }
 
@@ -1321,84 +1332,58 @@ export function createSystemEmailService(deps: {
     country: string;
     loginAt?: string;
     securityUrl: string;
+    role?: string;
     contactEmail?: string;
+    baseUrl?: string;
     draftTemplate?: Partial<EmailTemplateConfig>;
     draftSmtp?: Partial<AdminSmtpConfig>;
   }): Promise<EmailSendResult> {
-    const siteName = deps.getSiteName() || 'Shortlinku';
-    const baseTpl = resolveTemplate('suspicious_login');
-    const tpl: EmailTemplateConfig = {
-      subject: String(params.draftTemplate?.subject || '').trim() || baseTpl.subject,
-      html: String(params.draftTemplate?.html || '').trim() || baseTpl.html,
-    };
-    const rendered = renderEmailTemplate(tpl, {
-      siteName,
-      fullName: params.fullName || params.username || 'Pengguna',
-      username: params.username || 'user',
-      email: params.to,
-      deviceInfo: params.deviceInfo || 'Desktop',
-      browser: params.browser || 'Browser',
-      os: params.os || 'OS',
-      ipMasked: params.ipMasked || '-',
-      country: params.country || 'ID',
-      loginAt: params.loginAt || new Date().toLocaleString('id-ID'),
-      securityUrl: params.securityUrl,
-      contactEmail: params.contactEmail || 'support@shortlinku.app',
-    });
-    return sendEmail({
+    const isAdv = String(params.role || '').toLowerCase() === 'advertiser';
+    const tplKey: EmailTemplateType = isAdv && !params.draftTemplate ? 'adv_new_login' : 'suspicious_login';
+    return sendTemplatedEmail(tplKey, {
       to: params.to,
-      subject: rendered.subject,
-      html: rendered.html,
-      text: rendered.text,
+      baseUrl: params.baseUrl,
+      draftTemplate: params.draftTemplate,
       draftSmtp: params.draftSmtp,
-      templateType: 'suspicious_login',
+      vars: {
+        fullName: params.fullName || params.username || 'Pengguna',
+        username: params.username || 'user',
+        email: params.to,
+        deviceInfo: params.deviceInfo || 'Desktop',
+        browser: params.browser || 'Browser',
+        os: params.os || 'OS',
+        ipMasked: params.ipMasked || '-',
+        country: params.country || 'ID',
+        loginAt: params.loginAt || new Date().toLocaleString('id-ID'),
+        securityUrl: params.securityUrl,
+        ctaUrl: params.securityUrl,
+        ...(params.contactEmail ? { contactEmail: params.contactEmail } : {}),
+      },
     });
   }
 
-  async function sendPublisherLowBalanceAlertEmail(params: {
+  async function sendAdvertiserLowBalanceAlertEmail(params: {
     to: string;
     fullName: string;
-    username: string;
-    availableBalanceUsd: string;
-    minWithdrawalUsd: string;
-    dashboardUrl: string;
-    contactEmail?: string;
+    currentBalanceUsd: string;
+    thresholdUsd: string;
+    billingUrl: string;
+    isTest?: boolean;
+    baseUrl?: string;
     draftSmtp?: Partial<AdminSmtpConfig>;
   }): Promise<EmailSendResult> {
-    const siteName = deps.getSiteName() || 'Shortlinku';
-    const safeSite = escapeHtmlText(siteName);
-    const safeName = escapeHtmlText(params.fullName || params.username || 'Publisher');
-    const safeBal = escapeHtmlText(params.availableBalanceUsd);
-    const safeMin = escapeHtmlText(params.minWithdrawalUsd);
-    const safeDash = escapeHtmlText(params.dashboardUrl);
-    const safeContact = escapeHtmlText(params.contactEmail || 'support@shortlinku.app');
-    const subject = `Pemberitahuan Saldo Publisher Rendah (${safeBal}) — ${siteName}`;
-    const html = `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #0f172a;">
-      <div style="background: #1e293b; color: #ffffff; padding: 20px 24px;">
-        <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #93c5fd;">${safeSite} Publisher Wallet</p>
-        <h1 style="margin: 6px 0 0; font-size: 18px; font-weight: 700;">Info Saldo Tersedia Publisher</h1>
-      </div>
-      <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-        <p style="margin: 0 0 12px;">Halo <strong>${safeName}</strong> (@${escapeHtmlText(params.username || 'publisher')}),</p>
-        <p style="margin: 0 0 14px;">Saldo tersedia Publisher Anda saat ini berada di bawah batas minimum penarikan (${safeMin}).</p>
-        <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13px;">
-          <tr><td style="padding: 9px 12px; color: #475569; border-bottom: 1px solid #e2e8f0;">Saldo Tersedia</td><td style="padding: 9px 12px; font-weight: 700; color: #b45309; text-align: right; border-bottom: 1px solid #e2e8f0;">${safeBal}</td></tr>
-          <tr><td style="padding: 9px 12px; color: #475569;">Minimum Penarikan</td><td style="padding: 9px 12px; font-weight: 700; text-align: right;">${safeMin}</td></tr>
-        </table>
-        <div style="margin: 18px 0; text-align: center;">
-          <a href="${safeDash}" style="display: inline-block; background: #1d4ed8; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Buka Dashboard Publisher</a>
-        </div>
-        <p style="margin: 0; font-size: 12px; color: #64748b;">Butuh bantuan? Hubungi ${safeContact}.</p>
-      </div>
-    </div>`;
-    const text = `Info Saldo Publisher ${siteName}: Saldo tersedia Anda saat ini ${params.availableBalanceUsd} (Minimum penarikan ${params.minWithdrawalUsd}). Buka: ${params.dashboardUrl}`;
-    return sendEmail({
+    return sendTemplatedEmail('adv_low_balance', {
       to: params.to,
-      subject,
-      html,
-      text,
+      baseUrl: params.baseUrl,
       draftSmtp: params.draftSmtp,
-      templateType: 'publisher_low_balance',
+      skipEnabledCheck: Boolean(params.isTest),
+      vars: {
+        fullName: params.fullName || 'Advertiser',
+        currentBalanceUsd: params.currentBalanceUsd,
+        thresholdUsd: params.thresholdUsd,
+        billingUrl: params.billingUrl,
+        ctaUrl: params.billingUrl,
+      },
     });
   }
 
@@ -1411,6 +1396,8 @@ export function createSystemEmailService(deps: {
     getPublicStatus,
     verifyConnection,
     sendEmail,
+    processRetryQueue,
+    sendTemplatedEmail,
     sendRegistrationActivationEmail,
     sendWelcomeEmail,
     sendPasswordResetNotificationEmail,
@@ -1421,7 +1408,7 @@ export function createSystemEmailService(deps: {
     sendAdvertiserPaymentProofEmail,
     sendSuspiciousDeviceAlertEmail,
     sendSuspiciousLoginAlertEmail,
-    sendPublisherLowBalanceAlertEmail,
+    sendAdvertiserLowBalanceAlertEmail,
   };
 }
 

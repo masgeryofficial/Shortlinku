@@ -33,6 +33,10 @@ import {
   RefreshCw,
   Star,
   MessageSquareQuote,
+  Monitor,
+  Smartphone,
+  Palette,
+  Power,
 } from 'lucide-react';
 import { auth } from '../../lib/firebase';
 import { getAdminAuthHeaders, writeAuditLog } from '../../lib/dbService';
@@ -44,6 +48,14 @@ import {
   formatUsdClean,
   generateId,
 } from '../../lib/defaults';
+import {
+  EMAIL_LOGO_FILE,
+  EMAIL_TEMPLATE_KEYS,
+  EMAIL_TEMPLATE_META_LIST,
+  EMAIL_TEMPLATE_META_MAP,
+  buildSampleTemplateVariables,
+  type EmailTemplateRoleGroup,
+} from '../../lib/emailTemplateMeta';
 import { VerificationBadge } from '../VerificationBadge';
 import { SupportLiveChatPanel } from '../SupportLiveChatPanel';
 import {
@@ -232,174 +244,38 @@ export function AdminExtraTabs({
     paypal: false,
   });
 
-  // Email Templates & Email Logs state
-  const FALLBACK_EMAIL_TEMPLATES: AdminEmailTemplatesConfig = {
-    welcome: {
-      subject: 'Selamat Datang di {{siteName}}, {{fullName}}!',
-      html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-  <div style="background: #0f172a; color: #ffffff; padding: 22px 24px;">
-    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #93c5fd;">{{siteName}} Welcome</p>
-    <h1 style="margin: 6px 0 0; font-size: 20px; font-weight: 700;">Selamat Datang di {{siteName}}!</h1>
-  </div>
-  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
-    <p style="margin: 0 0 14px;">Akun <strong>{{role}}</strong> Anda telah aktif dan siap digunakan.</p>
-    <div style="margin: 22px 0; text-align: center;">
-      <a href="{{loginUrl}}" style="display: inline-block; background: #1d4ed8; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 14px; padding: 12px 24px; border-radius: 8px;">Masuk ke Dashboard</a>
-    </div>
-  </div>
-  <div style="padding: 14px 24px; background: #f8fafc; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b;">Dikirim oleh {{siteName}}</div>
-</div>`,
-    },
-    password_reset: {
-      subject: 'Pemberitahuan Reset Kata Sandi — {{siteName}}',
-      html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-  <div style="background: #1e3a8a; color: #ffffff; padding: 22px 24px;">
-    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #bfdbfe;">{{siteName}} Security</p>
-    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Permintaan Reset Kata Sandi</h1>
-  </div>
-  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong>,</p>
-    <p style="margin: 0 0 14px;">Permintaan reset kata sandi untuk <strong>{{email}}</strong> diterima pada {{requestedAt}}.</p>
-    <div style="margin: 22px 0; text-align: center;">
-      <a href="{{resetUrl}}" style="display: inline-block; background: #1d4ed8; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 14px; padding: 12px 24px; border-radius: 8px;">Buka Halaman Login &amp; Keamanan</a>
-    </div>
-  </div>
-</div>`,
-    },
-    account_suspension: {
-      subject: 'Pemberitahuan Penangguhan Akun ({{suspendDays}} Hari) — {{siteName}}',
-      html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-  <div style="background: #991b1b; color: #ffffff; padding: 22px 24px;">
-    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #fecaca;">{{siteName}} Moderation Alert</p>
-    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Akun Anda Ditangguhkan Sementara</h1>
-  </div>
-  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
-    <p style="margin: 0 0 14px;">Akun Anda ditangguhkan selama <strong>{{suspendDays}} hari</strong> hingga <strong>{{suspendedUntil}}</strong>.</p>
-    <p style="margin: 0;"><strong>Alasan:</strong> {{reason}}</p>
-  </div>
-</div>`,
-    },
-    publisher_payout_proof: {
-      subject: 'Bukti Pembayaran Penarikan Dana Publisher #{{payoutId}} — {{siteName}}',
-      html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-  <div style="background: #065f46; color: #ffffff; padding: 22px 24px;">
-    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #a7f3d0;">{{siteName}} Publisher Payout Receipt</p>
-    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Bukti Pembayaran Publisher</h1>
-  </div>
-  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
-    <p style="margin: 0 0 14px;">Penarikan dana Publisher Anda telah berhasil dibayarkan oleh tim keuangan {{siteName}}.</p>
-    <table style="width: 100%; border-collapse: collapse; font-size: 13px; background: #f8fafc; border: 1px solid #e2e8f0;">
-      <tr><td style="padding: 8px 12px; color: #64748b;">ID Penarikan</td><td style="padding: 8px 12px; font-weight: 700;">#{{payoutId}}</td></tr>
-      <tr><td style="padding: 8px 12px; color: #64748b;">Nominal</td><td style="padding: 8px 12px; font-weight: 700; color: #047857;">{{amountUsd}} ({{amountIdr}})</td></tr>
-      <tr><td style="padding: 8px 12px; color: #64748b;">Metode</td><td style="padding: 8px 12px;">{{method}}</td></tr>
-      <tr><td style="padding: 8px 12px; color: #64748b;">Penerima</td><td style="padding: 8px 12px;">{{accountName}} ({{accountNumber}})</td></tr>
-      <tr><td style="padding: 8px 12px; color: #64748b;">Waktu Bayar</td><td style="padding: 8px 12px;">{{paidAt}}</td></tr>
-    </table>
-    <div style="margin: 20px 0; text-align: center;">
-      <a href="{{receiptUrl}}" style="display: inline-block; background: #047857; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Lihat Bukti Pembayaran</a>
-    </div>
-  </div>
-</div>`,
-    },
-    password_email_change: {
-      subject: 'Pemberitahuan Keamanan: Perubahan {{changeType}} Akun — {{siteName}}',
-      html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-  <div style="background: #1e40af; color: #ffffff; padding: 22px 24px;">
-    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #bfdbfe;">{{siteName}} Account Security</p>
-    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Perubahan Kata Sandi / Email Akun</h1>
-  </div>
-  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
-    <p style="margin: 0 0 14px;">Sistem mencatat pembaruan <strong>{{changeType}}</strong> pada akun {{siteName}} Anda pada {{changedAt}}.</p>
-    <p style="margin: 0 0 10px;">Email sebelumnya: <strong>{{oldEmail}}</strong> · Email terbaru: <strong>{{newEmail}}</strong></p>
-    <div style="margin: 20px 0; text-align: center;">
-      <a href="{{securityUrl}}" style="display: inline-block; background: #1d4ed8; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Periksa Keamanan Akun</a>
-    </div>
-  </div>
-</div>`,
-    },
-    advertiser_invoice: {
-      subject: 'Tagihan Pembayaran Advertiser #{{invoiceId}} ({{amountIdr}}) — {{siteName}}',
-      html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-  <div style="background: #0f172a; color: #ffffff; padding: 22px 24px;">
-    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #93c5fd;">{{siteName}} Advertiser Billing</p>
-    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Tagihan Pembayaran Advertiser</h1>
-  </div>
-  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
-    <p style="margin: 0 0 14px;">Tagihan top-up saldo iklan Advertiser Anda telah diterbitkan pada {{createdAt}}.</p>
-    <table style="width: 100%; border-collapse: collapse; font-size: 13px; background: #f8fafc; border: 1px solid #e2e8f0;">
-      <tr><td style="padding: 8px 12px; color: #64748b;">No. Invoice</td><td style="padding: 8px 12px; font-weight: 700;">#{{invoiceId}}</td></tr>
-      <tr><td style="padding: 8px 12px; color: #64748b;">Total Tagihan</td><td style="padding: 8px 12px; font-weight: 700;">{{amountIdr}} ({{amountUsd}})</td></tr>
-      <tr><td style="padding: 8px 12px; color: #64748b;">Metode / Channel</td><td style="padding: 8px 12px;">{{method}} · {{channel}}</td></tr>
-      <tr><td style="padding: 8px 12px; color: #64748b;">Kode Bayar / VA</td><td style="padding: 8px 12px; font-family: monospace;">{{paymentCode}}</td></tr>
-    </table>
-    <div style="margin: 20px 0; text-align: center;">
-      <a href="{{invoiceUrl}}" style="display: inline-block; background: #1d4ed8; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Bayar Tagihan Sekarang</a>
-    </div>
-  </div>
-</div>`,
-    },
-    advertiser_payment_proof: {
-      subject: 'Bukti Tagihan Pembayaran Advertiser #{{invoiceId}} Lunas — {{siteName}}',
-      html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-  <div style="background: #065f46; color: #ffffff; padding: 22px 24px;">
-    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #a7f3d0;">{{siteName}} Payment Receipt</p>
-    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Bukti Pembayaran Tagihan Advertiser</h1>
-  </div>
-  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
-    <p style="margin: 0 0 14px;">Pembayaran tagihan top-up Advertiser <strong>#{{invoiceId}}</strong> sebesar <strong>{{amountIdr}} ({{amountUsd}})</strong> telah diverifikasi lunas pada {{paidAt}}.</p>
-    <div style="margin: 20px 0; text-align: center;">
-      <a href="{{invoiceUrl}}" style="display: inline-block; background: #047857; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Buka Billing Advertiser</a>
-    </div>
-  </div>
-</div>`,
-    },
-    suspicious_device: {
-      subject: 'Peringatan Aktivitas Perangkat Mencurigakan — {{siteName}}',
-      html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-  <div style="background: #b45309; color: #ffffff; padding: 22px 24px;">
-    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #fde68a;">{{siteName}} Anti-Fraud Guard</p>
-    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Aktivitas Perangkat Mencurigakan Terdeteksi</h1>
-  </div>
-  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
-    <p style="margin: 0 0 14px;">Sistem mendeteksi aktivitas perangkat tidak wajar pada {{detectedAt}} ({{deviceName}} · {{os}} · {{browser}} · {{ipMasked}}).</p>
-    <p style="margin: 0 0 14px;"><strong>Indikasi:</strong> {{reason}}</p>
-    <div style="margin: 20px 0; text-align: center;">
-      <a href="{{securityUrl}}" style="display: inline-block; background: #b45309; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Tinjau Perangkat Aktif</a>
-    </div>
-  </div>
-</div>`,
-    },
-    suspicious_login: {
-      subject: 'Peringatan Aktivitas Masuk Mencurigakan ({{country}}) — {{siteName}}',
-      html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
-  <div style="background: #991b1b; color: #ffffff; padding: 22px 24px;">
-    <p style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #fecaca;">{{siteName}} Login Security Alert</p>
-    <h1 style="margin: 6px 0 0; font-size: 19px; font-weight: 700;">Aktivitas Masuk yang Mencurigakan</h1>
-  </div>
-  <div style="padding: 24px; background: #ffffff; line-height: 1.6; font-size: 14px;">
-    <p style="margin: 0 0 12px;">Halo <strong>{{fullName}}</strong> (@{{username}}),</p>
-    <p style="margin: 0 0 14px;">Terdeteksi upaya masuk baru pada {{loginAt}} dari perangkat <strong>{{deviceName}} ({{os}} · {{browser}})</strong> di <strong>{{country}}</strong> (IP: {{ipMasked}}).</p>
-    <p style="margin: 0 0 14px;"><strong>Catatan Keamanan:</strong> {{reason}}</p>
-    <div style="margin: 20px 0; text-align: center;">
-      <a href="{{securityUrl}}" style="display: inline-block; background: #991b1b; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 22px; border-radius: 8px;">Amankan Akun Sekarang</a>
-    </div>
-  </div>
-</div>`,
-    },
+  // Email Templates & Email Logs state (65 Templates across Publisher, Advertiser, Admin)
+  const buildFallbackEmailTemplates = (): AdminEmailTemplatesConfig => {
+    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app';
+    return EMAIL_TEMPLATE_META_LIST.reduce((acc, meta) => {
+      acc[meta.key] = {
+        subject: `${meta.label} — {{siteName}}`,
+        html: `<div style="max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"><div style="background:#0f172a;padding:18px 24px;color:#ffffff;"><img src="{{logoUrl}}" alt="{{siteName}}" height="32" style="display:block;max-height:32px;" /></div><img src="{{bannerUrl}}" alt="${meta.label}" style="width:100%;max-height:180px;object-fit:cover;display:block;" /><div style="padding:24px;color:#0f172a;font-size:14px;line-height:1.6;"><h2 style="margin:0 0 10px;">${meta.label}</h2><p style="margin:0 0 14px;">${meta.description}</p><a href="{{ctaUrl}}" style="display:inline-block;background:{{primaryColor}};color:#ffffff;padding:11px 22px;border-radius:8px;text-decoration:none;font-weight:700;">{{ctaText}}</a></div></div>`,
+        enabled: true,
+        designConfig: {
+          logoUrl: `${origin}/email-assets/${EMAIL_LOGO_FILE}`,
+          bannerUrl: `${origin}/email-assets/${meta.bannerFile}`,
+          primaryColor: meta.primaryColor,
+          ctaText: meta.defaultCtaText,
+          ctaUrl: `${origin}${meta.defaultCtaPath}`,
+        },
+      };
+      return acc;
+    }, {} as AdminEmailTemplatesConfig);
   };
+  const FALLBACK_EMAIL_TEMPLATES = React.useMemo(() => buildFallbackEmailTemplates(), []);
   const [emailTemplates, setEmailTemplates] = useState<AdminEmailTemplatesConfig>(FALLBACK_EMAIL_TEMPLATES);
   const [defaultEmailTemplates, setDefaultEmailTemplates] = useState<AdminEmailTemplatesConfig>(FALLBACK_EMAIL_TEMPLATES);
   const [activeTemplateTab, setActiveTemplateTab] = useState<EmailTemplateType>('welcome');
+  const [templateRoleFilter, setTemplateRoleFilter] = useState<'all' | EmailTemplateRoleGroup>('all');
+  const [templateSearch, setTemplateSearch] = useState('');
+  const [previewDevice, setPreviewDevice] = useState<'desktop' | 'mobile'>('desktop');
   const [templateEditorView, setTemplateEditorView] = useState<'split' | 'code' | 'preview'>('split');
   const [savingTemplates, setSavingTemplates] = useState(false);
   const [testingTemplate, setTestingTemplate] = useState(false);
+  const [resettingTemplates, setResettingTemplates] = useState(false);
+  const [triggeringReport, setTriggeringReport] = useState(false);
+  const [uploadingAsset, setUploadingAsset] = useState<'logo' | 'banner' | null>(null);
   const [templateTestEmail, setTemplateTestEmail] = useState('');
   const [templateTestResult, setTemplateTestResult] = useState<{
     ok: boolean;
@@ -471,14 +347,24 @@ export function AdminExtraTabs({
             }
             if (data?.paymentGateways) setPaymentGateways(data.paymentGateways);
             if (data?.smtpStatus) setSmtpStatus(data.smtpStatus);
-            if (data?.emailTemplates) setEmailTemplates(data.emailTemplates);
+            if (data?.emailTemplates) {
+              setEmailTemplates((prev) => ({ ...prev, ...data.emailTemplates }));
+            }
           }
         }
         if (tplResp.ok) {
           const tplData = await tplResp.json();
           if (!cancelled) {
-            if (tplData?.emailTemplates) setEmailTemplates(tplData.emailTemplates);
-            if (tplData?.defaults) setDefaultEmailTemplates(tplData.defaults);
+            if (tplData?.defaults) {
+              setDefaultEmailTemplates((prev) => ({ ...prev, ...tplData.defaults }));
+            }
+            if (tplData?.emailTemplates) {
+              setEmailTemplates((prev) => ({
+                ...prev,
+                ...(tplData.defaults || {}),
+                ...tplData.emailTemplates,
+              }));
+            }
           }
         }
         if (!cancelled) {
@@ -1960,111 +1846,26 @@ export function AdminExtraTabs({
     </div>
   );
 
-  const EMAIL_TEMPLATE_META: Record<
-    EmailTemplateType,
-    { label: string; badge: string; description: string; placeholders: string[] }
-  > = {
-    welcome: {
-      label: 'Welcome Email',
-      badge: 'Registrasi / Aktivasi',
-      description: 'Dikirim otomatis saat pengguna menyelesaikan registrasi atau aktivasi SMTP/persetujuan Admin.',
-      placeholders: ['{{siteName}}', '{{fullName}}', '{{username}}', '{{email}}', '{{role}}', '{{loginUrl}}', '{{contactEmail}}'],
-    },
-    password_reset: {
-      label: 'Password Reset',
-      badge: 'Reset Kata Sandi',
-      description: 'Dikirim melalui SMTP saat pengguna meminta reset kata sandi pada halaman Login.',
-      placeholders: ['{{siteName}}', '{{fullName}}', '{{email}}', '{{resetUrl}}', '{{requestedAt}}', '{{contactEmail}}'],
-    },
-    account_suspension: {
-      label: 'Account Suspension',
-      badge: 'Peringatan Suspend',
-      description: 'Dikirim otomatis saat akun ditangguhkan (suspend) secara manual oleh Admin maupun oleh Anti-Fraud.',
-      placeholders: ['{{siteName}}', '{{fullName}}', '{{username}}', '{{email}}', '{{suspendDays}}', '{{suspendedUntil}}', '{{reason}}', '{{contactEmail}}'],
-    },
-    publisher_payout_proof: {
-      label: 'Bukti Pembayaran Publisher',
-      badge: 'Payout Lunas',
-      description: 'Dikirim otomatis ke Publisher ketika penarikan dana (withdrawal) berstatus Paid / Dibayarkan.',
-      placeholders: ['{{siteName}}', '{{fullName}}', '{{username}}', '{{email}}', '{{payoutId}}', '{{amountUsd}}', '{{amountIdr}}', '{{method}}', '{{accountName}}', '{{accountNumber}}', '{{paidAt}}', '{{receiptUrl}}', '{{contactEmail}}'],
-    },
-    password_email_change: {
-      label: 'Ganti Kata Sandi dan Email',
-      badge: 'Perubahan Kredensial',
-      description: 'Dikirim otomatis saat pengguna memperbarui kata sandi atau mengajukan perubahan alamat email akun.',
-      placeholders: ['{{siteName}}', '{{fullName}}', '{{username}}', '{{email}}', '{{changeType}}', '{{oldEmail}}', '{{newEmail}}', '{{changedAt}}', '{{securityUrl}}', '{{contactEmail}}'],
-    },
-    advertiser_invoice: {
-      label: 'Tagihan Pembayaran Advertiser',
-      badge: 'Invoice Top-Up',
-      description: 'Dikirim otomatis saat Advertiser menerbitkan invoice/tagihan top-up saldo iklan baru.',
-      placeholders: ['{{siteName}}', '{{fullName}}', '{{username}}', '{{email}}', '{{invoiceId}}', '{{amountIdr}}', '{{amountUsd}}', '{{method}}', '{{channel}}', '{{paymentCode}}', '{{createdAt}}', '{{invoiceUrl}}', '{{contactEmail}}'],
-    },
-    advertiser_payment_proof: {
-      label: 'Bukti Tagihan Pembayaran Advertiser',
-      badge: 'Invoice Lunas',
-      description: 'Dikirim otomatis ke Advertiser ketika pembayaran tagihan top-up diverifikasi lunas (Paid).',
-      placeholders: ['{{siteName}}', '{{fullName}}', '{{username}}', '{{email}}', '{{invoiceId}}', '{{amountIdr}}', '{{amountUsd}}', '{{method}}', '{{channel}}', '{{paidAt}}', '{{invoiceUrl}}', '{{contactEmail}}'],
-    },
-    suspicious_device: {
-      label: 'Aktivitas Perangkat Mencurigakan',
-      badge: 'Peringatan Perangkat',
-      description: 'Dikirim otomatis saat Anti-Fraud mendeteksi anomali bot, VPN/proxy, atau aktivitas perangkat mencurigakan.',
-      placeholders: ['{{siteName}}', '{{fullName}}', '{{username}}', '{{email}}', '{{deviceName}}', '{{browser}}', '{{os}}', '{{country}}', '{{ipMasked}}', '{{reason}}', '{{detectedAt}}', '{{securityUrl}}', '{{contactEmail}}'],
-    },
-    suspicious_login: {
-      label: 'Aktivitas Masuk yang Mencurigakan',
-      badge: 'Login Baru / Asing',
-      description: 'Dikirim otomatis ketika terjadi login dari perangkat, browser, OS, atau lokasi negara yang belum dikenali.',
-      placeholders: ['{{siteName}}', '{{fullName}}', '{{username}}', '{{email}}', '{{deviceName}}', '{{browser}}', '{{os}}', '{{country}}', '{{ipMasked}}', '{{reason}}', '{{loginAt}}', '{{securityUrl}}', '{{contactEmail}}'],
-    },
-  };
-
   const renderEmailTemplatePreviewHtml = (type: EmailTemplateType) => {
-    const tpl = emailTemplates[type] || defaultEmailTemplates[type];
+    const meta = EMAIL_TEMPLATE_META_MAP[type];
+    const tpl = emailTemplates[type] || defaultEmailTemplates[type] || FALLBACK_EMAIL_TEMPLATES[type];
     const origin = typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app';
+    const baseVars = buildSampleTemplateVariables(
+      origin,
+      formSettings.siteName || 'SHORTLINKU',
+      formSettings.contactEmail || 'support@shortlinku.app'
+    );
+    const design = tpl?.designConfig || {};
     const sampleVars: Record<string, string> = {
-      siteName: formSettings.siteName || 'Shortlinku',
-      fullName: 'Nadia Febriana',
-      username: 'nadia_pub',
-      email: 'publisher@example.com',
-      role: 'Publisher',
-      loginUrl: `${origin}/login`,
-      resetUrl: `${origin}/login`,
-      requestedAt: new Date().toLocaleString('id-ID'),
-      suspendDays: '7',
-      suspendedUntil: new Date(Date.now() + 7 * 86400000).toLocaleDateString('id-ID', {
-        day: '2-digit',
-        month: 'long',
-        year: 'numeric',
-      }),
-      reason: 'Terdeteksi aktivitas perangkat atau klik tidak wajar dari sesi asing.',
-      contactEmail: formSettings.contactEmail || 'support@shortlinku.app',
-      payoutId: 'WD-2026-0891',
-      amountUsd: '$25.00',
-      amountIdr: 'Rp 400.000',
-      method: 'BCA Transfer / Midtrans VA',
-      accountName: 'Nadia Febriana',
-      accountNumber: '****8841',
-      paidAt: new Date().toLocaleString('id-ID'),
-      receiptUrl: `${origin}/dashboard/withdraw`,
-      changeType: 'Kata Sandi & Alamat Email',
-      oldEmail: 'lama@example.com',
-      newEmail: 'baru@example.com',
-      changedAt: new Date().toLocaleString('id-ID'),
-      securityUrl: `${origin}/dashboard/settings`,
-      invoiceId: 'INV-2026-4412',
-      channel: 'BCA Virtual Account',
-      paymentCode: '8800123498765432',
-      createdAt: new Date().toLocaleString('id-ID'),
-      invoiceUrl: `${origin}/advertiser/billing`,
-      deviceName: 'Windows Desktop · Chrome 131',
-      browser: 'Chrome 131',
-      os: 'Windows 11',
-      country: 'Singapore (SG)',
-      ipMasked: '103.24.***.19',
-      detectedAt: new Date().toLocaleString('id-ID'),
-      loginAt: new Date().toLocaleString('id-ID'),
+      ...baseVars,
+      role: meta.roleGroup.toUpperCase(),
+      logoUrl: design.logoUrl || `${origin}/email-assets/${EMAIL_LOGO_FILE}`,
+      bannerUrl: design.bannerUrl || `${origin}/email-assets/${meta.bannerFile}`,
+      primaryColor: design.primaryColor || meta.primaryColor || '#2563eb',
+      ctaText: design.ctaText || meta.defaultCtaText,
+      ctaUrl: design.ctaUrl || `${origin}${meta.defaultCtaPath}`,
+      loginUrl: design.ctaUrl && type === 'welcome' ? design.ctaUrl : baseVars.loginUrl,
+      dashboardUrl: design.ctaUrl || baseVars.dashboardUrl,
     };
     const escapeHtml = (v: string) =>
       String(v || '')
@@ -2072,124 +1873,586 @@ export function AdminExtraTabs({
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;');
-    const renderedSubject = String(tpl.subject || '').replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_, k) => sampleVars[k] ?? '');
-    const renderedBody = String(tpl.html || '').replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_, k) => escapeHtml(sampleVars[k] ?? ''));
-    const srcDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{margin:0;padding:16px;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;}</style></head><body>${renderedBody}</body></html>`;
+    const resolveAssetUrl = (u: string) => {
+      const clean = String(u || '').trim();
+      if (!clean) return origin;
+      if (/^\//.test(clean) && !clean.startsWith('//')) return `${origin}${clean}`;
+      if (/^(https?:|mailto:)/i.test(clean)) return clean;
+      return origin;
+    };
+    const urlKeys = new Set([
+      'logoUrl',
+      'bannerUrl',
+      'ctaUrl',
+      'loginUrl',
+      'dashboardUrl',
+      'activationUrl',
+      'resetUrl',
+      'securityUrl',
+      'billingUrl',
+      'receiptUrl',
+      'helpUrl',
+      'privacyUrl',
+      'termsUrl',
+      'preferencesUrl',
+      'unsubscribeUrl',
+      'destinationUrl',
+      'shortUrl',
+      'originalUrl',
+    ]);
+    const renderedSubject = String(tpl?.subject || '').replace(
+      /\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g,
+      (_, k) => sampleVars[k] ?? ''
+    );
+    const renderedBody = String(tpl?.html || '').replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_, k) => {
+      const val = sampleVars[k] ?? '';
+      if (urlKeys.has(k)) return escapeHtml(resolveAssetUrl(val));
+      if (k === 'primaryColor') return /^#[0-9a-fA-F]{6}$/.test(val) ? val : '#2563eb';
+      return escapeHtml(val);
+    });
+    const srcDoc = `<!DOCTYPE html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><style>body{margin:0;padding:14px;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;}@media only screen and (max-width:620px){body{padding:6px!important;}table[class="email-container"],.email-container{width:100%!important;max-width:100%!important;}.stack-col{display:block!important;width:100%!important;padding-bottom:8px!important;}}</style></head><body>${renderedBody}</body></html>`;
     return { renderedSubject, srcDoc };
   };
 
+  const handleUploadTemplateAsset = async (assetType: 'logo' | 'banner', file: File | undefined) => {
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      onNotify('error', 'Pilih file gambar PNG, JPG, JPEG, atau WebP.');
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      onNotify('error', 'Ukuran gambar maksimal 2 MB.');
+      return;
+    }
+    setUploadingAsset(assetType);
+    try {
+      const imageData = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.readAsDataURL(file);
+      });
+      const headers = await getAdminAuthHeaders();
+      const resp = await fetch('/api/admin/email-templates/upload-asset', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ assetType, imageData }),
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.ok) {
+        throw new Error(data?.error || 'Gagal mengunggah aset gambar.');
+      }
+      const nextUrl = String(data.assetUrl || data.url || '');
+      const activeMeta = EMAIL_TEMPLATE_META_MAP[activeTemplateTab];
+      setEmailTemplates((prev) => {
+        const curr = prev[activeTemplateTab] || defaultEmailTemplates[activeTemplateTab] || FALLBACK_EMAIL_TEMPLATES[activeTemplateTab];
+        return {
+          ...prev,
+          [activeTemplateTab]: {
+            ...curr,
+            designConfig: {
+              ...(curr.designConfig || {}),
+              logoUrl:
+                assetType === 'logo'
+                  ? nextUrl
+                  : curr.designConfig?.logoUrl || `/email-assets/${EMAIL_LOGO_FILE}`,
+              bannerUrl:
+                assetType === 'banner'
+                  ? nextUrl
+                  : curr.designConfig?.bannerUrl || `/email-assets/${activeMeta.bannerFile}`,
+            },
+          },
+        };
+      });
+      onNotify('success', `${assetType === 'logo' ? 'Logo' : 'Banner'} email berhasil diunggah. Klik Simpan untuk menyimpan permanen.`);
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal mengunggah gambar email.');
+    } finally {
+      setUploadingAsset(null);
+    }
+  };
+
   const renderEmailTemplatesSection = () => {
-    const activeMeta = EMAIL_TEMPLATE_META[activeTemplateTab];
-    const currentTpl = emailTemplates[activeTemplateTab] || defaultEmailTemplates[activeTemplateTab];
+    const activeMeta = EMAIL_TEMPLATE_META_MAP[activeTemplateTab] || EMAIL_TEMPLATE_META_LIST[0];
+    const defaultForActive =
+      defaultEmailTemplates[activeTemplateTab] || FALLBACK_EMAIL_TEMPLATES[activeTemplateTab];
+    const currentTpl = emailTemplates[activeTemplateTab] || defaultForActive;
     const preview = renderEmailTemplatePreviewHtml(activeTemplateTab);
+    const design = currentTpl.designConfig || {};
+    const isEnabled = currentTpl.enabled !== false;
+
+    const searchQ = templateSearch.trim().toLowerCase();
+    const filteredMeta = EMAIL_TEMPLATE_META_LIST.filter((m) => {
+      if (templateRoleFilter !== 'all' && m.roleGroup !== templateRoleFilter) return false;
+      if (!searchQ) return true;
+      return (
+        m.label.toLowerCase().includes(searchQ) ||
+        m.key.toLowerCase().includes(searchQ) ||
+        m.section.toLowerCase().includes(searchQ) ||
+        m.badge.toLowerCase().includes(searchQ) ||
+        m.description.toLowerCase().includes(searchQ)
+      );
+    });
+
+    const roleCounts = {
+      all: EMAIL_TEMPLATE_META_LIST.length,
+      publisher: EMAIL_TEMPLATE_META_LIST.filter((m) => m.roleGroup === 'publisher').length,
+      advertiser: EMAIL_TEMPLATE_META_LIST.filter((m) => m.roleGroup === 'advertiser').length,
+      admin: EMAIL_TEMPLATE_META_LIST.filter((m) => m.roleGroup === 'admin').length,
+    };
+
+    const roleBadgeClasses: Record<EmailTemplateRoleGroup, string> = {
+      publisher: 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800',
+      advertiser: 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800',
+      admin: 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800',
+    };
+
+    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app';
 
     return (
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+        {/* Header Bar */}
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
           <div className="flex items-start gap-2.5">
             <div className="w-9 h-9 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-400 flex items-center justify-center shrink-0">
               <FileCode2 className="w-4.5 h-4.5" />
             </div>
             <div>
               <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                Email Templates (9 Template HTML Otomatis SMTP)
+                Email Templates ({EMAIL_TEMPLATE_KEYS.length} Template HTML Otomatis SMTP — Publisher, Advertiser &amp; Admin)
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Sesuaikan subjek &amp; konten HTML untuk notifikasi akun, pembayaran Publisher &amp; Advertiser, hingga peringatan keamanan perangkat/login.
+                Sistem email SaaS profesional lengkap tersinkron ke Neon PostgreSQL. Kelola desain visual, banner, CTA, subjek, HTML, &amp; uji kirim SMTP.
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-1.5 bg-slate-100 dark:bg-slate-800 p-1 rounded-lg self-start">
-            {(['split', 'code', 'preview'] as const).map((viewMode) => (
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-lg">
+              {(['split', 'code', 'preview'] as const).map((viewMode) => (
+                <button
+                  key={viewMode}
+                  type="button"
+                  onClick={() => setTemplateEditorView(viewMode)}
+                  className={`px-2.5 py-1 rounded text-[11px] font-semibold cursor-pointer ${
+                    templateEditorView === viewMode
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {viewMode === 'split' ? 'Split' : viewMode === 'code' ? 'HTML' : 'Preview'}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-lg">
               <button
-                key={viewMode}
                 type="button"
-                onClick={() => setTemplateEditorView(viewMode)}
-                className={`px-2.5 py-1 rounded text-[11px] font-semibold cursor-pointer ${
-                  templateEditorView === viewMode
+                onClick={() => setPreviewDevice('desktop')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold cursor-pointer ${
+                  previewDevice === 'desktop'
                     ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
                     : 'text-slate-600 dark:text-slate-300'
                 }`}
               >
-                {viewMode === 'split' ? 'Split' : viewMode === 'code' ? 'HTML' : 'Preview'}
+                <Monitor className="w-3.5 h-3.5" />
+                <span>Desktop</span>
               </button>
-            ))}
+              <button
+                type="button"
+                onClick={() => setPreviewDevice('mobile')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold cursor-pointer ${
+                  previewDevice === 'mobile'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <Smartphone className="w-3.5 h-3.5" />
+                <span>Mobile</span>
+              </button>
+            </div>
           </div>
         </div>
 
-        {/* Template Tabs */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-          {(
-            [
-              'welcome',
-              'password_reset',
-              'account_suspension',
-              'publisher_payout_proof',
-              'password_email_change',
-              'advertiser_invoice',
-              'advertiser_payment_proof',
-              'suspicious_device',
-              'suspicious_login',
-            ] as EmailTemplateType[]
-          ).map((tKey) => {
-            const meta = EMAIL_TEMPLATE_META[tKey];
-            const isSelected = activeTemplateTab === tKey;
-            return (
+        {/* Role Filter + Search */}
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'all', label: `Semua (${roleCounts.all})` },
+                { id: 'publisher', label: `Publisher (${roleCounts.publisher})` },
+                { id: 'advertiser', label: `Advertiser (${roleCounts.advertiser})` },
+                { id: 'admin', label: `Admin (${roleCounts.admin})` },
+              ] as const
+            ).map((f) => (
               <button
-                key={tKey}
+                key={f.id}
                 type="button"
-                onClick={() => {
-                  setActiveTemplateTab(tKey);
-                  setTemplateTestResult(null);
-                }}
-                className={`p-3 rounded-xl border text-left transition cursor-pointer ${
-                  isSelected
-                    ? 'border-blue-600 dark:border-blue-500 bg-blue-50/70 dark:bg-blue-950/40'
-                    : 'border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-800/40 hover:border-slate-300 dark:hover:border-slate-600'
+                onClick={() => setTemplateRoleFilter(f.id)}
+                className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                  templateRoleFilter === f.id
+                    ? 'bg-slate-900 dark:bg-blue-600 text-white border-slate-900 dark:border-blue-600'
+                    : 'bg-slate-50 dark:bg-slate-800/60 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-slate-300'
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-slate-900 dark:text-white">{meta.label}</span>
-                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 shrink-0">
-                    {meta.badge}
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 line-clamp-2">{meta.description}</p>
+                {f.label}
               </button>
-            );
-          })}
+            ))}
+          </div>
+          <div className="relative w-full md:w-72">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={templateSearch}
+              onChange={(e) => setTemplateSearch(e.target.value)}
+              placeholder="Cari nama, key, kategori..."
+              className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs"
+            />
+          </div>
+        </div>
+
+        {/* Scrollable 65-Template Grid Selector */}
+        <div className="max-h-[290px] overflow-y-auto pr-1 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2">
+          {filteredMeta.length === 0 ? (
+            <div className="col-span-full py-6 text-center text-xs text-slate-500 dark:text-slate-400 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl">
+              Tidak ada template yang cocok dengan kata kunci pencarian.
+            </div>
+          ) : (
+            filteredMeta.map((meta) => {
+              const isSelected = activeTemplateTab === meta.key;
+              const tplItem = emailTemplates[meta.key] || defaultEmailTemplates[meta.key];
+              const itemActive = tplItem?.enabled !== false;
+              return (
+                <button
+                  key={meta.key}
+                  type="button"
+                  onClick={() => {
+                    setActiveTemplateTab(meta.key);
+                    setTemplateTestResult(null);
+                  }}
+                  className={`p-3 rounded-xl border text-left transition cursor-pointer ${
+                    isSelected
+                      ? 'border-blue-600 dark:border-blue-500 bg-blue-50/70 dark:bg-blue-950/40 ring-1 ring-blue-500/30'
+                      : 'border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-800/40 hover:border-slate-300 dark:hover:border-slate-600'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1.5 mb-1">
+                    <span
+                      className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded border ${roleBadgeClasses[meta.roleGroup]}`}
+                    >
+                      {meta.roleGroup}
+                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <span
+                        className={`text-[9px] font-semibold px-1.5 py-0.5 rounded ${
+                          itemActive
+                            ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {itemActive ? 'Aktif' : 'Off'}
+                      </span>
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+                        {meta.badge}
+                      </span>
+                    </div>
+                  </div>
+                  <p className="text-xs font-bold text-slate-900 dark:text-white truncate">{meta.label}</p>
+                  <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                    {meta.section} · <span className="font-mono">{meta.key}</span>
+                  </p>
+                </button>
+              );
+            })
+          )}
+        </div>
+
+        {/* Active Template Controls + Reset Actions */}
+        <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/50 flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded border ${roleBadgeClasses[activeMeta.roleGroup]}`}
+              >
+                {activeMeta.roleGroup}
+              </span>
+              <span className="text-xs font-bold text-slate-900 dark:text-white">{activeMeta.label}</span>
+              <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">({activeMeta.key})</span>
+            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">{activeMeta.description}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                setEmailTemplates((prev) => ({
+                  ...prev,
+                  [activeTemplateTab]: {
+                    ...(prev[activeTemplateTab] || defaultForActive),
+                    enabled: !isEnabled,
+                  },
+                }))
+              }
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                isEnabled
+                  ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700'
+                  : 'bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-600'
+              }`}
+            >
+              <Power className="w-3.5 h-3.5" />
+              <span>{isEnabled ? 'Status: Aktif' : 'Status: Nonaktif'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={resettingTemplates}
+              onClick={async () => {
+                setResettingTemplates(true);
+                try {
+                  const headers = await getAdminAuthHeaders();
+                  const resp = await fetch('/api/admin/email-templates/reset', {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({ templateType: activeTemplateTab }),
+                  });
+                  const data = await resp.json().catch(() => null);
+                  if (!resp.ok || !data?.ok) {
+                    throw new Error(data?.error || 'Gagal mereset template.');
+                  }
+                  if (data?.emailTemplates) setEmailTemplates(data.emailTemplates);
+                  onNotify('success', `Template ${activeMeta.label} dikembalikan ke desain SaaS default & disimpan.`);
+                } catch (err: any) {
+                  onNotify('error', err?.message || 'Gagal mereset template.');
+                } finally {
+                  setResettingTemplates(false);
+                }
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-blue-500 cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Reset Template Ini</span>
+            </button>
+            <button
+              type="button"
+              disabled={resettingTemplates}
+              onClick={async () => {
+                setResettingTemplates(true);
+                try {
+                  const headers = await getAdminAuthHeaders();
+                  const resp = await fetch('/api/admin/email-templates/reset', {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({ all: true }),
+                  });
+                  const data = await resp.json().catch(() => null);
+                  if (!resp.ok || !data?.ok) {
+                    throw new Error(data?.error || 'Gagal mereset seluruh template.');
+                  }
+                  if (data?.emailTemplates) setEmailTemplates(data.emailTemplates);
+                  onNotify('success', `Seluruh ${EMAIL_TEMPLATE_KEYS.length} template telah direset ke default v2 & disimpan ke Neon PostgreSQL.`);
+                } catch (err: any) {
+                  onNotify('error', err?.message || 'Gagal mereset seluruh template.');
+                } finally {
+                  setResettingTemplates(false);
+                }
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 hover:bg-rose-100 cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Reset Semua ({EMAIL_TEMPLATE_KEYS.length})</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Visual Brand & Asset Customizer */}
+        <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/30 space-y-3">
+          <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
+            <Palette className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+            <span>Kustomisasi Visual, Banner, Logo &amp; Tombol CTA ({activeMeta.label})</span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                Warna Utama Brand (Hex)
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="color"
+                  value={design.primaryColor || activeMeta.primaryColor || '#2563eb'}
+                  onChange={(e) =>
+                    setEmailTemplates((prev) => ({
+                      ...prev,
+                      [activeTemplateTab]: {
+                        ...(prev[activeTemplateTab] || defaultForActive),
+                        designConfig: {
+                          ...(prev[activeTemplateTab]?.designConfig || {}),
+                          primaryColor: e.target.value,
+                        },
+                      },
+                    }))
+                  }
+                  className="w-9 h-9 rounded border border-slate-300 dark:border-slate-700 bg-white cursor-pointer"
+                />
+                <input
+                  type="text"
+                  value={design.primaryColor || activeMeta.primaryColor || '#2563eb'}
+                  onChange={(e) =>
+                    setEmailTemplates((prev) => ({
+                      ...prev,
+                      [activeTemplateTab]: {
+                        ...(prev[activeTemplateTab] || defaultForActive),
+                        designConfig: {
+                          ...(prev[activeTemplateTab]?.designConfig || {}),
+                          primaryColor: e.target.value,
+                        },
+                      },
+                    }))
+                  }
+                  className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono text-slate-900 dark:text-slate-100"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                Teks Tombol CTA
+              </label>
+              <input
+                type="text"
+                value={design.ctaText ?? activeMeta.defaultCtaText}
+                onChange={(e) =>
+                  setEmailTemplates((prev) => ({
+                    ...prev,
+                    [activeTemplateTab]: {
+                      ...(prev[activeTemplateTab] || defaultForActive),
+                      designConfig: {
+                        ...(prev[activeTemplateTab]?.designConfig || {}),
+                        ctaText: e.target.value,
+                      },
+                    },
+                  }))
+                }
+                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-slate-900 dark:text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                URL Tujuan Tombol CTA
+              </label>
+              <input
+                type="text"
+                value={design.ctaUrl ?? `${origin}${activeMeta.defaultCtaPath}`}
+                onChange={(e) =>
+                  setEmailTemplates((prev) => ({
+                    ...prev,
+                    [activeTemplateTab]: {
+                      ...(prev[activeTemplateTab] || defaultForActive),
+                      designConfig: {
+                        ...(prev[activeTemplateTab]?.designConfig || {}),
+                        ctaUrl: e.target.value,
+                      },
+                    },
+                  }))
+                }
+                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono text-slate-900 dark:text-slate-100"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                URL Logo Header Email
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={design.logoUrl ?? `/email-assets/${EMAIL_LOGO_FILE}`}
+                  onChange={(e) =>
+                    setEmailTemplates((prev) => ({
+                      ...prev,
+                      [activeTemplateTab]: {
+                        ...(prev[activeTemplateTab] || defaultForActive),
+                        designConfig: {
+                          ...(prev[activeTemplateTab]?.designConfig || {}),
+                          logoUrl: e.target.value,
+                        },
+                      },
+                    }))
+                  }
+                  className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono text-slate-900 dark:text-slate-100"
+                />
+                <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-500 cursor-pointer shrink-0">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>{uploadingAsset === 'logo' ? 'Mengunggah...' : 'Upload Logo'}</span>
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    disabled={uploadingAsset !== null}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      void handleUploadTemplateAsset('logo', f);
+                    }}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                URL Banner Hero Email
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={design.bannerUrl ?? `/email-assets/${activeMeta.bannerFile}`}
+                  onChange={(e) =>
+                    setEmailTemplates((prev) => ({
+                      ...prev,
+                      [activeTemplateTab]: {
+                        ...(prev[activeTemplateTab] || defaultForActive),
+                        designConfig: {
+                          ...(prev[activeTemplateTab]?.designConfig || {}),
+                          bannerUrl: e.target.value,
+                        },
+                      },
+                    }))
+                  }
+                  className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono text-slate-900 dark:text-slate-100"
+                />
+                <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-500 cursor-pointer shrink-0">
+                  <ImageIcon className="w-3.5 h-3.5" />
+                  <span>{uploadingAsset === 'banner' ? 'Mengunggah...' : 'Upload Banner'}</span>
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    disabled={uploadingAsset !== null}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      void handleUploadTemplateAsset('banner', f);
+                    }}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+            </div>
+          </div>
         </div>
 
         {/* Subject + Placeholder Tokens */}
         <div className="space-y-3">
           <div>
-            <div className="flex items-center justify-between gap-2 mb-1">
-              <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
-                Subjek Email ({activeMeta.label})
-              </label>
-              <button
-                type="button"
-                onClick={() => {
-                  const def = defaultEmailTemplates[activeTemplateTab];
-                  setEmailTemplates((prev) => ({
-                    ...prev,
-                    [activeTemplateTab]: { subject: def.subject, html: def.html },
-                  }));
-                  onNotify('info', `Template ${activeMeta.label} dikembalikan ke default. Klik Simpan untuk menerapkan.`);
-                }}
-                className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400 cursor-pointer"
-              >
-                <RotateCcw className="w-3 h-3" />
-                <span>Reset ke Default</span>
-              </button>
-            </div>
+            <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+              Subjek Email ({activeMeta.label})
+            </label>
             <input
               type="text"
               value={currentTpl.subject}
               onChange={(e) =>
                 setEmailTemplates((prev) => ({
                   ...prev,
-                  [activeTemplateTab]: { ...prev[activeTemplateTab], subject: e.target.value },
+                  [activeTemplateTab]: {
+                    ...(prev[activeTemplateTab] || defaultForActive),
+                    subject: e.target.value,
+                  },
                 }))
               }
               className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-lg text-xs font-medium"
@@ -2206,13 +2469,16 @@ export function AdminExtraTabs({
                   key={token}
                   type="button"
                   onClick={() =>
-                    setEmailTemplates((prev) => ({
-                      ...prev,
-                      [activeTemplateTab]: {
-                        ...prev[activeTemplateTab],
-                        html: `${prev[activeTemplateTab].html}\n${token}`,
-                      },
-                    }))
+                    setEmailTemplates((prev) => {
+                      const curr = prev[activeTemplateTab] || defaultForActive;
+                      return {
+                        ...prev,
+                        [activeTemplateTab]: {
+                          ...curr,
+                          html: `${curr.html}\n${token}`,
+                        },
+                      };
+                    })
                   }
                   className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 hover:bg-blue-100 dark:hover:bg-blue-900/50 border border-slate-200 dark:border-slate-700 text-[11px] font-mono text-slate-700 dark:text-slate-200 cursor-pointer"
                 >
@@ -2223,7 +2489,7 @@ export function AdminExtraTabs({
           </div>
         </div>
 
-        {/* HTML Editor & Live Preview */}
+        {/* HTML Editor & Responsive Desktop/Mobile Live Preview */}
         <div
           className={`grid gap-4 ${
             templateEditorView === 'split' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'
@@ -2233,15 +2499,18 @@ export function AdminExtraTabs({
             <div className="space-y-1.5">
               <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                 <Code className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-                <span>Konten HTML Template</span>
+                <span>Konten HTML Template (Inline CSS Email)</span>
               </div>
               <textarea
-                rows={13}
+                rows={18}
                 value={currentTpl.html}
                 onChange={(e) =>
                   setEmailTemplates((prev) => ({
                     ...prev,
-                    [activeTemplateTab]: { ...prev[activeTemplateTab], html: e.target.value },
+                    [activeTemplateTab]: {
+                      ...(prev[activeTemplateTab] || defaultForActive),
+                      html: e.target.value,
+                    },
                   }))
                 }
                 spellCheck={false}
@@ -2253,28 +2522,74 @@ export function AdminExtraTabs({
           {templateEditorView !== 'code' && (
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-700 dark:text-slate-300">
-                <span>Live Preview ({activeMeta.label})</span>
+                <span>
+                  Live Preview ({previewDevice === 'mobile' ? 'Mobile 375px' : 'Desktop 600px'} — {activeMeta.label})
+                </span>
                 <span className="font-normal text-slate-500 dark:text-slate-400 truncate max-w-[260px]">
                   Subjek: {preview.renderedSubject}
                 </span>
               </div>
-              <div className="rounded-lg border border-slate-300 dark:border-slate-700 overflow-hidden bg-slate-100">
+              <div className="rounded-lg border border-slate-300 dark:border-slate-700 overflow-hidden bg-slate-200/70 dark:bg-slate-950 p-2">
                 <iframe
                   title={`Preview ${activeMeta.label}`}
                   srcDoc={preview.srcDoc}
                   sandbox=""
-                  className="w-full h-[290px] border-0 bg-slate-100"
+                  className={`${
+                    previewDevice === 'mobile'
+                      ? 'w-full max-w-[375px] mx-auto block rounded-xl shadow-md border border-slate-300'
+                      : 'w-full'
+                  } h-[460px] border-0 bg-slate-100`}
                 />
               </div>
             </div>
           )}
         </div>
 
-        {/* Test Template Send */}
+        {/* Test Template Send + Trigger Scheduled Report */}
         <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 space-y-2.5">
-          <p className="text-xs font-bold text-slate-900 dark:text-white">
-            Uji Kirim Template HTML via SMTP ({activeMeta.label})
-          </p>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <p className="text-xs font-bold text-slate-900 dark:text-white">
+              Uji Kirim Template HTML via SMTP ({activeMeta.label})
+            </p>
+            <button
+              type="button"
+              disabled={triggeringReport}
+              onClick={async () => {
+                setTriggeringReport(true);
+                try {
+                  const headers = await getAdminAuthHeaders();
+                  const period =
+                    activeTemplateTab === 'pub_weekly_earnings'
+                      ? 'weekly'
+                      : activeTemplateTab === 'pub_monthly_earnings'
+                        ? 'monthly'
+                        : 'daily';
+                  const resp = await fetch('/api/admin/email-templates/trigger-reports', {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({ period }),
+                  });
+                  const data = await resp.json().catch(() => null);
+                  await loadEmailLogs();
+                  if (!resp.ok || !data?.ok) {
+                    throw new Error(data?.error || 'Gagal menjalankan laporan statistik email.');
+                  }
+                  onNotify(
+                    'success',
+                    `Laporan ${period} selesai: ${data.publisherSent || 0} Publisher & ${data.advertiserSent || 0} Advertiser terkirim.`
+                  );
+                } catch (err: any) {
+                  onNotify('error', err?.message || 'Gagal menjalankan trigger laporan email.');
+                } finally {
+                  setTriggeringReport(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-indigo-500 cursor-pointer self-start"
+            >
+              <RefreshCw className={`w-3 h-3 ${triggeringReport ? 'animate-spin' : ''}`} />
+              <span>{triggeringReport ? 'Memproses Laporan...' : 'Jalankan Laporan Berkala Sekarang'}</span>
+            </button>
+          </div>
           <div className="flex flex-col sm:flex-row gap-2">
             <input
               type="email"
@@ -2302,7 +2617,7 @@ export function AdminExtraTabs({
                     body: JSON.stringify({
                       templateType: activeTemplateTab,
                       toEmail: target,
-                      draftTemplate: emailTemplates[activeTemplateTab],
+                      draftTemplate: currentTpl,
                     }),
                   });
                   const data = await resp.json().catch(() => null);
@@ -2356,7 +2671,10 @@ export function AdminExtraTabs({
           )}
         </div>
 
-        <div className="flex justify-end pt-2 border-t border-slate-100 dark:border-slate-800">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            Menampilkan {filteredMeta.length} dari {EMAIL_TEMPLATE_KEYS.length} template (tersimpan persisten di Neon PostgreSQL).
+          </p>
           <button
             type="button"
             disabled={savingTemplates}
@@ -2374,17 +2692,20 @@ export function AdminExtraTabs({
                   throw new Error(data?.error || 'Gagal menyimpan email templates.');
                 }
                 if (data?.emailTemplates) setEmailTemplates(data.emailTemplates);
-                onNotify('success', 'Seluruh 9 Email Templates SMTP berhasil disimpan.');
+                onNotify(
+                  'success',
+                  `Seluruh ${data?.updatedCount || EMAIL_TEMPLATE_KEYS.length} Email Templates SMTP berhasil disimpan ke Neon PostgreSQL.`
+                );
               } catch (err: any) {
                 onNotify('error', err?.message || 'Gagal menyimpan email templates.');
               } finally {
                 setSavingTemplates(false);
               }
             }}
-            className="inline-flex items-center gap-1.5 px-4 py-2 bg-indigo-700 hover:bg-indigo-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg cursor-pointer"
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-indigo-700 hover:bg-indigo-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg cursor-pointer"
           >
             <Save className="w-3.5 h-3.5" />
-            <span>{savingTemplates ? 'Menyimpan...' : 'Simpan Semua Email Templates'}</span>
+            <span>{savingTemplates ? 'Menyimpan...' : `Simpan Semua (${EMAIL_TEMPLATE_KEYS.length}) Email Templates`}</span>
           </button>
         </div>
       </div>

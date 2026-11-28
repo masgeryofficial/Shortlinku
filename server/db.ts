@@ -683,6 +683,47 @@ const MIGRATION_STATEMENTS: string[] = [
     value JSONB NOT NULL DEFAULT '{}'::jsonb,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+
+  `CREATE TABLE IF NOT EXISTS email_templates (
+    template_key TEXT PRIMARY KEY,
+    role_group TEXT NOT NULL DEFAULT 'publisher',
+    category TEXT NOT NULL DEFAULT 'announcement',
+    subject TEXT NOT NULL,
+    html TEXT NOT NULL,
+    enabled BOOLEAN NOT NULL DEFAULT true,
+    design_config JSONB NOT NULL DEFAULT '{}'::jsonb,
+    version INTEGER NOT NULL DEFAULT 2,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_email_templates_role_group ON email_templates (role_group)`,
+
+  `CREATE TABLE IF NOT EXISTS email_queue (
+    id TEXT PRIMARY KEY,
+    template_key TEXT NOT NULL DEFAULT 'system',
+    recipient TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    html TEXT NOT NULL,
+    text_body TEXT NOT NULL DEFAULT '',
+    dedup_key TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    last_error TEXT DEFAULT '',
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    sent_at TIMESTAMPTZ
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_email_queue_status_next ON email_queue (status, next_attempt_at ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_email_queue_dedup ON email_queue (dedup_key, created_at DESC)`,
+
+  `CREATE TABLE IF NOT EXISTS email_preferences (
+    email TEXT PRIMARY KEY,
+    user_id TEXT DEFAULT '',
+    promo_opt_out BOOLEAN NOT NULL DEFAULT false,
+    weekly_digest_opt_out BOOLEAN NOT NULL DEFAULT false,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_email_preferences_user_id ON email_preferences (user_id)`,
 ];
 
 export async function runPostgresMigrations(): Promise<void> {
@@ -3757,6 +3798,9 @@ export async function getPostgresTableCounts(): Promise<Record<string, number>> 
     'email_logs',
     'notification_reads',
     'platform_state_kv',
+    'email_templates',
+    'email_queue',
+    'email_preferences',
   ];
   const counts: Record<string, number> = {};
   for (const tbl of tables) {
@@ -3765,3 +3809,242 @@ export async function getPostgresTableCounts(): Promise<Record<string, number>> 
   }
   return counts;
 }
+
+// --- Email Templates, Retry Queue & Opt-Out Preferences (Neon PostgreSQL) ---
+export async function pgGetAllEmailTemplates(): Promise<
+  Array<{
+    templateKey: string;
+    roleGroup: string;
+    category: string;
+    subject: string;
+    html: string;
+    enabled: boolean;
+    designConfig: Record<string, any>;
+    version: number;
+    updatedAt: string;
+  }>
+> {
+  const res = await query(
+    `SELECT template_key, role_group, category, subject, html, enabled, design_config, version, updated_at FROM email_templates ORDER BY template_key ASC`
+  );
+  return res.rows.map((r: any) => ({
+    templateKey: String(r.template_key),
+    roleGroup: String(r.role_group || 'publisher'),
+    category: String(r.category || 'announcement'),
+    subject: String(r.subject || ''),
+    html: String(r.html || ''),
+    enabled: r.enabled !== false,
+    designConfig: r.design_config && typeof r.design_config === 'object' ? r.design_config : {},
+    version: Number(r.version || 2),
+    updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
+  }));
+}
+
+export async function pgUpsertEmailTemplate(input: {
+  templateKey: string;
+  roleGroup: string;
+  category: string;
+  subject: string;
+  html: string;
+  enabled?: boolean;
+  designConfig?: Record<string, any>;
+  version?: number;
+  updatedAt?: string;
+}): Promise<void> {
+  await query(
+    `INSERT INTO email_templates (template_key, role_group, category, subject, html, enabled, design_config, version, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9)
+     ON CONFLICT (template_key) DO UPDATE SET
+       role_group = EXCLUDED.role_group,
+       category = EXCLUDED.category,
+       subject = EXCLUDED.subject,
+       html = EXCLUDED.html,
+       enabled = EXCLUDED.enabled,
+       design_config = EXCLUDED.design_config,
+       version = EXCLUDED.version,
+       updated_at = EXCLUDED.updated_at`,
+    [
+      String(input.templateKey),
+      String(input.roleGroup || 'publisher'),
+      String(input.category || 'announcement'),
+      String(input.subject || ''),
+      String(input.html || ''),
+      input.enabled !== false,
+      JSON.stringify(input.designConfig || {}),
+      Number(input.version || 2),
+      toTimestampOrNull(input.updatedAt) || new Date().toISOString(),
+    ]
+  );
+}
+
+export async function pgEnqueueEmail(input: {
+  id: string;
+  templateKey: string;
+  recipient: string;
+  subject: string;
+  html: string;
+  textBody: string;
+  dedupKey?: string;
+  status?: 'pending' | 'sent' | 'failed';
+  attempts?: number;
+  maxAttempts?: number;
+  lastError?: string;
+  nextAttemptAt?: string;
+  sentAt?: string | null;
+}): Promise<void> {
+  await query(
+    `INSERT INTO email_queue (
+       id, template_key, recipient, subject, html, text_body, dedup_key, status,
+       attempts, max_attempts, last_error, next_attempt_at, created_at, sent_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW(),$13)
+     ON CONFLICT (id) DO NOTHING`,
+    [
+      String(input.id),
+      String(input.templateKey || 'system'),
+      String(input.recipient || ''),
+      String(input.subject || ''),
+      String(input.html || ''),
+      String(input.textBody || ''),
+      String(input.dedupKey || ''),
+      String(input.status || 'pending'),
+      toInt(input.attempts, 0),
+      toInt(input.maxAttempts, 3),
+      String(input.lastError || '').slice(0, 1000),
+      toTimestampOrNull(input.nextAttemptAt) || new Date().toISOString(),
+      input.sentAt ? toTimestampOrNull(input.sentAt) : null,
+    ]
+  );
+}
+
+export async function pgUpdateEmailQueue(input: {
+  id: string;
+  status: 'pending' | 'sent' | 'failed';
+  attempts: number;
+  lastError?: string;
+  nextAttemptAt?: string;
+  sentAt?: string | null;
+}): Promise<void> {
+  await query(
+    `UPDATE email_queue
+     SET status = $2,
+         attempts = $3,
+         last_error = $4,
+         next_attempt_at = $5,
+         sent_at = $6
+     WHERE id = $1`,
+    [
+      String(input.id),
+      String(input.status),
+      toInt(input.attempts, 0),
+      String(input.lastError || '').slice(0, 1000),
+      toTimestampOrNull(input.nextAttemptAt) || new Date().toISOString(),
+      input.sentAt ? toTimestampOrNull(input.sentAt) : null,
+    ]
+  );
+}
+
+export async function pgGetDueEmailQueue(limit = 20): Promise<
+  Array<{
+    id: string;
+    templateKey: string;
+    recipient: string;
+    subject: string;
+    html: string;
+    textBody: string;
+    attempts: number;
+    maxAttempts: number;
+  }>
+> {
+  const res = await query(
+    `SELECT id, template_key, recipient, subject, html, text_body, attempts, max_attempts
+     FROM email_queue
+     WHERE status = 'pending' AND attempts < max_attempts AND next_attempt_at <= NOW()
+     ORDER BY next_attempt_at ASC
+     LIMIT $1`,
+    [Math.max(1, Math.min(100, limit))]
+  );
+  return res.rows.map((r: any) => ({
+    id: String(r.id),
+    templateKey: String(r.template_key || 'system'),
+    recipient: String(r.recipient || ''),
+    subject: String(r.subject || ''),
+    html: String(r.html || ''),
+    textBody: String(r.text_body || ''),
+    attempts: toInt(r.attempts, 0),
+    maxAttempts: toInt(r.max_attempts, 3),
+  }));
+}
+
+export async function pgHasRecentDedupEmail(dedupKey: string, withinMinutes = 30): Promise<boolean> {
+  if (!dedupKey) return false;
+  const res = await query<{ cnt: string }>(
+    `SELECT COUNT(*)::text AS cnt FROM email_queue
+     WHERE dedup_key = $1 AND status IN ('pending', 'sent')
+       AND created_at >= NOW() - ($2 || ' minutes')::interval`,
+    [dedupKey, String(Math.max(1, Math.min(10080, Math.round(withinMinutes))))]
+  );
+  return (parseInt(res.rows[0]?.cnt || '0', 10) || 0) > 0;
+}
+
+export async function pgGetEmailPreference(email: string): Promise<{
+  email: string;
+  userId: string;
+  promoOptOut: boolean;
+  weeklyDigestOptOut: boolean;
+  updatedAt: string;
+} | null> {
+  const clean = String(email || '').trim().toLowerCase();
+  if (!clean) return null;
+  const res = await query(`SELECT * FROM email_preferences WHERE email = $1 LIMIT 1`, [clean]);
+  if (res.rows.length === 0) return null;
+  const r = res.rows[0];
+  return {
+    email: String(r.email),
+    userId: String(r.user_id || ''),
+    promoOptOut: Boolean(r.promo_opt_out),
+    weeklyDigestOptOut: Boolean(r.weekly_digest_opt_out),
+    updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
+  };
+}
+
+export async function pgUpsertEmailPreference(input: {
+  email: string;
+  userId?: string;
+  promoOptOut?: boolean;
+  weeklyDigestOptOut?: boolean;
+}): Promise<{
+  email: string;
+  userId: string;
+  promoOptOut: boolean;
+  weeklyDigestOptOut: boolean;
+  updatedAt: string;
+}> {
+  const clean = String(input.email || '').trim().toLowerCase();
+  const now = new Date().toISOString();
+  const res = await query(
+    `INSERT INTO email_preferences (email, user_id, promo_opt_out, weekly_digest_opt_out, updated_at)
+     VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (email) DO UPDATE SET
+       user_id = COALESCE(NULLIF(EXCLUDED.user_id, ''), email_preferences.user_id),
+       promo_opt_out = EXCLUDED.promo_opt_out,
+       weekly_digest_opt_out = EXCLUDED.weekly_digest_opt_out,
+       updated_at = EXCLUDED.updated_at
+     RETURNING *`,
+    [
+      clean,
+      String(input.userId || ''),
+      Boolean(input.promoOptOut),
+      Boolean(input.weeklyDigestOptOut),
+      now,
+    ]
+  );
+  const r = res.rows[0];
+  return {
+    email: String(r.email),
+    userId: String(r.user_id || ''),
+    promoOptOut: Boolean(r.promo_opt_out),
+    weeklyDigestOptOut: Boolean(r.weekly_digest_opt_out),
+    updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : now,
+  };
+}
+

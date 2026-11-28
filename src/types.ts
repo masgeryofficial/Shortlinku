@@ -1011,22 +1011,21 @@ export interface AdminSmtpIntegrationConfig {
   updatedAt?: string;
 }
 
-export type EmailTemplateType =
-  | 'welcome'
-  | 'password_reset'
-  | 'account_suspension'
-  | 'publisher_payout_proof'
-  | 'password_email_change'
-  | 'advertiser_invoice'
-  | 'advertiser_payment_proof'
-  | 'suspicious_device'
-  | 'suspicious_login';
+import type {
+  EmailTemplateType,
+  EmailTemplateRoleGroup,
+  EmailTemplateCategory,
+  EmailTemplateDesignConfig,
+  EmailTemplateConfig,
+} from './lib/emailTemplateMeta';
 
-export interface EmailTemplateConfig {
-  subject: string;
-  html: string;
-  updatedAt?: string;
-}
+export type {
+  EmailTemplateType,
+  EmailTemplateRoleGroup,
+  EmailTemplateCategory,
+  EmailTemplateDesignConfig,
+  EmailTemplateConfig,
+};
 
 export type AdminEmailTemplatesConfig = Record<EmailTemplateType, EmailTemplateConfig>;
 
