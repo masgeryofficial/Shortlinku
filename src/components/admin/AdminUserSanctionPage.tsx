@@ -15,6 +15,7 @@ type SanctionAction =
   | 'suspend_7'
   | 'suspend_14'
   | 'suspend_30'
+  | 'suspend_custom'
   | 'ban_temporary'
   | 'ban_permanent'
   | 'reactivate';
@@ -52,8 +53,14 @@ export const AdminUserSanctionPage: React.FC<AdminUserSanctionPageProps> = ({
     const d = new Date(Date.now() + 30 * 86400000);
     return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
   });
+  const [customDays, setCustomDays] = useState<string>('10');
   const [confirmPermanentModal, setConfirmPermanentModal] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  const parsedCustomDays = useMemo(() => {
+    const n = Math.trunc(Number(customDays || 0));
+    return Number.isFinite(n) ? n : 0;
+  }, [customDays]);
 
   const computedEndPreview = useMemo(() => {
     if (action === 'ban_permanent') return 'Permanen (Tidak Berakhir Otomatis)';
@@ -64,9 +71,23 @@ export const AdminUserSanctionPage: React.FC<AdminUserSanctionPageProps> = ({
       const endMs = customEndAt ? new Date(customEndAt).getTime() : baseMs + 30 * 86400000;
       return Number.isNaN(endMs) ? '-' : new Date(endMs).toLocaleString('id-ID');
     }
-    const days = action === 'suspend_30' ? 30 : action === 'suspend_14' ? 14 : 7;
+    const days =
+      action === 'suspend_custom'
+        ? Math.max(1, Math.min(365, parsedCustomDays || 1))
+        : action === 'suspend_30'
+        ? 30
+        : action === 'suspend_14'
+        ? 14
+        : 7;
     return new Date(baseMs + days * 86400000).toLocaleString('id-ID');
-  }, [action, customStartAt, customEndAt]);
+  }, [action, customStartAt, customEndAt, parsedCustomDays]);
+
+  const applyTempBanPresetDays = (days: number) => {
+    const baseMs = customStartAt ? new Date(customStartAt).getTime() : Date.now();
+    const startMs = Number.isNaN(baseMs) ? Date.now() : baseMs;
+    const endDate = new Date(startMs + days * 86400000);
+    setCustomEndAt(new Date(endDate.getTime() - endDate.getTimezoneOffset() * 60000).toISOString().slice(0, 16));
+  };
 
   const executeSanction = async (targetAction: SanctionAction) => {
     const isReactivate = targetAction === 'reactivate';
@@ -74,6 +95,11 @@ export const AdminUserSanctionPage: React.FC<AdminUserSanctionPageProps> = ({
       onNotify('error', 'Kategori pelanggaran dan alasan sanksi wajib diisi.');
       return;
     }
+    if (targetAction === 'suspend_custom' && (parsedCustomDays < 1 || parsedCustomDays > 365)) {
+      onNotify('error', 'Durasi Suspend Custom harus antara 1 hingga 365 hari.');
+      return;
+    }
+    let tempBanDays: number | undefined;
     if (targetAction === 'ban_temporary') {
       const sMs = new Date(customStartAt).getTime();
       const eMs = new Date(customEndAt).getTime();
@@ -81,6 +107,7 @@ export const AdminUserSanctionPage: React.FC<AdminUserSanctionPageProps> = ({
         onNotify('error', 'Tanggal berakhir Banned Sementara harus lebih besar dari tanggal mulai.');
         return;
       }
+      tempBanDays = Math.max(1, Math.ceil((eMs - sMs) / 86400000));
     }
 
     setBusy(true);
@@ -102,6 +129,8 @@ export const AdminUserSanctionPage: React.FC<AdminUserSanctionPageProps> = ({
           evidence: evidence.trim(),
           startAt: customStartAt ? new Date(customStartAt).toISOString() : undefined,
           endAt: targetAction === 'ban_temporary' && customEndAt ? new Date(customEndAt).toISOString() : undefined,
+          ...(targetAction === 'suspend_custom' ? { customDays: parsedCustomDays, durationDays: parsedCustomDays } : {}),
+          ...(targetAction === 'ban_temporary' && tempBanDays ? { durationDays: tempBanDays } : {}),
         }),
       });
       const json = await resp.json().catch(() => null);
@@ -247,6 +276,7 @@ export const AdminUserSanctionPage: React.FC<AdminUserSanctionPageProps> = ({
               { id: 'suspend_7', label: 'Suspend 7 Hari', desc: 'Penangguhan akses sementara 7 hari.' },
               { id: 'suspend_14', label: 'Suspend 14 Hari', desc: 'Penangguhan akses sementara 14 hari.' },
               { id: 'suspend_30', label: 'Suspend 30 Hari', desc: 'Penangguhan akses sementara 30 hari.' },
+              { id: 'suspend_custom', label: 'Suspend Custom Hari', desc: 'Atur durasi suspend khusus (1–365 hari).' },
               { id: 'ban_temporary', label: 'Banned Sementara', desc: 'Pemblokiran akun dengan rentang waktu kustom.' },
               { id: 'ban_permanent', label: 'Banned Permanen', desc: 'Pemblokiran penuh permanen dengan konfirmasi ganda.' },
             ].map((opt) => (
@@ -270,39 +300,97 @@ export const AdminUserSanctionPage: React.FC<AdminUserSanctionPageProps> = ({
         </div>
 
         {/* Date Configuration & Expiry Preview */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
-          <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-              Tanggal Mulai
-            </label>
-            <input
-              type="datetime-local"
-              value={customStartAt}
-              onChange={(e) => setCustomStartAt(e.target.value)}
-              className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 rounded-lg text-xs"
-            />
-          </div>
+        <div className="space-y-4 p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+          {action === 'suspend_custom' && (
+            <div className="space-y-2">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                <div className="sm:w-48">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Durasi Suspend (1–365 Hari) *
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={365}
+                    value={customDays}
+                    onChange={(e) => setCustomDays(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 rounded-lg text-xs font-mono tabular-nums"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 pt-1 sm:pt-5">
+                  {[3, 5, 10, 21, 45, 60, 90].map((d) => (
+                    <button
+                      key={d}
+                      type="button"
+                      onClick={() => setCustomDays(String(d))}
+                      className={`px-2.5 py-1 rounded border text-[11px] font-mono tabular-nums cursor-pointer ${
+                        parsedCustomDays === d
+                          ? 'border-amber-600 bg-amber-100 dark:bg-amber-950/60 text-amber-900 dark:text-amber-200 font-semibold'
+                          : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200'
+                      }`}
+                    >
+                      {d} Hari
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
           {action === 'ban_temporary' && (
+            <div className="space-y-1.5">
+              <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                Preset Durasi Cepat Banned Sementara:
+              </p>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[3, 7, 14, 30, 60, 90].map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => applyTempBanPresetDays(d)}
+                    className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-amber-600 text-slate-700 dark:text-slate-200 text-[11px] font-mono tabular-nums cursor-pointer"
+                  >
+                    {d} Hari
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Tanggal Berakhir (Banned Sementara)
+                Tanggal Mulai
               </label>
               <input
                 type="datetime-local"
-                value={customEndAt}
-                onChange={(e) => setCustomEndAt(e.target.value)}
-                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 rounded-lg text-xs"
+                value={customStartAt}
+                onChange={(e) => setCustomStartAt(e.target.value)}
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 rounded-lg text-xs font-mono tabular-nums"
               />
             </div>
-          )}
-          <div className={action === 'ban_temporary' ? '' : 'sm:col-span-2'}>
-            <p className="text-xs font-medium text-slate-700 dark:text-slate-300 mb-1 flex items-center gap-1">
-              <Clock className="w-3.5 h-3.5 text-amber-600" />
-              <span>Estimasi Berakhirnya Sanksi</span>
-            </p>
-            <p className="px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono font-semibold text-slate-900 dark:text-white">
-              {computedEndPreview}
-            </p>
+            {action === 'ban_temporary' && (
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Tanggal Berakhir (Banned Sementara)
+                </label>
+                <input
+                  type="datetime-local"
+                  value={customEndAt}
+                  onChange={(e) => setCustomEndAt(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 rounded-lg text-xs font-mono tabular-nums"
+                />
+              </div>
+            )}
+            <div className={action === 'ban_temporary' ? '' : 'sm:col-span-2'}>
+              <p className="text-xs font-medium text-slate-700 dark:text-slate-300 mb-1 flex items-center gap-1">
+                <Clock className="w-3.5 h-3.5 text-amber-600" />
+                <span>Estimasi Berakhirnya Sanksi</span>
+              </p>
+              <p className="px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
+                {computedEndPreview}
+              </p>
+            </div>
           </div>
         </div>
 

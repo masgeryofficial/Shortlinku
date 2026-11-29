@@ -50,6 +50,7 @@ import {
 } from '../../lib/defaults';
 import {
   EMAIL_LOGO_FILE,
+  EMAIL_WELCOME_LOGO_FILE,
   EMAIL_TEMPLATE_KEYS,
   EMAIL_TEMPLATE_META_LIST,
   EMAIL_TEMPLATE_META_MAP,
@@ -246,6 +247,9 @@ export function AdminExtraTabs({
   });
 
   // Email Templates & Email Logs state (65 Templates across Publisher, Advertiser, Admin)
+  const getDefaultLogoFile = (type: EmailTemplateType) =>
+    type === 'welcome' ? EMAIL_WELCOME_LOGO_FILE : EMAIL_LOGO_FILE;
+
   const buildFallbackEmailTemplates = (): AdminEmailTemplatesConfig => {
     const origin = typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app';
     return EMAIL_TEMPLATE_META_LIST.reduce((acc, meta) => {
@@ -254,7 +258,7 @@ export function AdminExtraTabs({
         html: `<div style="max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"><div style="background:#0f172a;padding:18px 24px;color:#ffffff;"><img src="{{logoUrl}}" alt="{{siteName}}" height="32" style="display:block;height:32px;width:auto;border:0;outline:none;text-decoration:none;" /></div><img src="{{bannerUrl}}" alt="${meta.label}" width="600" style="display:block;width:100%;max-width:600px;height:auto;border:0;outline:none;text-decoration:none;" /><div style="padding:24px;color:#0f172a;font-size:14px;line-height:1.6;"><h2 style="margin:0 0 10px;">${meta.label}</h2><p style="margin:0 0 14px;">${meta.description}</p><a href="{{ctaUrl}}" style="display:inline-block;background:{{primaryColor}};color:#ffffff;padding:11px 22px;border-radius:8px;text-decoration:none;font-weight:700;">{{ctaText}}</a></div></div>`,
         enabled: true,
         designConfig: {
-          logoUrl: `${origin}/email-assets/${EMAIL_LOGO_FILE}`,
+          logoUrl: `${origin}/email-assets/${getDefaultLogoFile(meta.key)}`,
           bannerUrl: `${origin}/email-assets/${meta.bannerFile}`,
           primaryColor: meta.primaryColor,
           ctaText: meta.defaultCtaText,
@@ -1946,7 +1950,7 @@ export function AdminExtraTabs({
     const sampleVars: Record<string, string> = {
       ...baseVars,
       role: meta.roleGroup.toUpperCase(),
-      logoUrl: resolveEditorAssetUrl(design.logoUrl, `/email-assets/${EMAIL_LOGO_FILE}`),
+      logoUrl: resolveEditorAssetUrl(design.logoUrl, `/email-assets/${getDefaultLogoFile(type)}`),
       bannerUrl: resolveEditorAssetUrl(design.bannerUrl, `/email-assets/${meta.bannerFile}`),
       primaryColor: design.primaryColor || meta.primaryColor || '#2563eb',
       ctaText: design.ctaText || meta.defaultCtaText,
@@ -2042,7 +2046,7 @@ export function AdminExtraTabs({
               logoUrl:
                 assetType === 'logo'
                   ? nextUrl
-                  : resolveEditorAssetUrl(curr.designConfig?.logoUrl, `/email-assets/${EMAIL_LOGO_FILE}`),
+                  : resolveEditorAssetUrl(curr.designConfig?.logoUrl, `/email-assets/${getDefaultLogoFile(activeTemplateTab)}`),
               bannerUrl:
                 assetType === 'banner'
                   ? nextUrl
@@ -2449,13 +2453,15 @@ export function AdminExtraTabs({
               </label>
               <div className="flex items-center gap-2">
                 <img
-                  src={resolveEditorAssetUrl(design.logoUrl, `/email-assets/${EMAIL_LOGO_FILE}`)}
+                  src={resolveEditorAssetUrl(design.logoUrl, `/email-assets/${getDefaultLogoFile(activeTemplateTab)}`)}
                   alt="Logo Email"
-                  className="w-8 h-8 rounded border border-slate-300 dark:border-slate-700 bg-slate-900 object-contain shrink-0"
+                  className={`w-8 h-8 rounded border border-slate-300 dark:border-slate-700 object-contain shrink-0 ${
+                    activeTemplateTab === 'welcome' ? 'bg-white' : 'bg-slate-900'
+                  }`}
                 />
                 <input
                   type="text"
-                  value={resolveEditorAssetUrl(design.logoUrl, `/email-assets/${EMAIL_LOGO_FILE}`)}
+                  value={resolveEditorAssetUrl(design.logoUrl, `/email-assets/${getDefaultLogoFile(activeTemplateTab)}`)}
                   onChange={(e) =>
                     setEmailTemplates((prev) => ({
                       ...prev,

@@ -1,5 +1,6 @@
 export type UserRole = 'publisher' | 'advertiser' | 'both' | 'admin' | 'super_admin';
 export type UserStatus = 'active' | 'pending' | 'suspended' | 'banned';
+export type AccountLifecycleStatus = 'active' | 'deactivated' | 'deletion_pending' | 'deleted';
 export type SuspendDays = 7 | 14 | 30;
 export type BanType = 'temporary' | 'permanent' | '';
 export type DeletionStatus = 'none' | 'pending_deletion' | 'deleted';
@@ -111,9 +112,14 @@ export interface UserProfile {
   violationCount?: number;
   sanctionsHistory?: UserSanctionRecord[];
   deletionStatus?: DeletionStatus;
+  accountStatus?: AccountLifecycleStatus;
   deletionRequestedAt?: string;
+  deletionScheduledAt?: string;
   scheduledDeletionAt?: string;
   scheduledDeletionMs?: number;
+  deactivatedAt?: string;
+  reactivatedAt?: string;
+  deletionCancelledAt?: string;
   deletedAt?: string;
   deletionReason?: string;
   referralCode: string;
@@ -162,6 +168,75 @@ export interface UserProfile {
   emailVerifiedAt?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export type AccountSanctionType = 'suspend_temporary' | 'ban_temporary' | 'ban_permanent';
+export type AccountSanctionStatus = 'active' | 'expired' | 'revoked' | 'appealed_approved';
+export type AccountAppealStatus = 'pending' | 'under_review' | 'approved' | 'rejected' | 'closed';
+
+export interface AccountSanctionRecord {
+  id: string;
+  userId: string;
+  sanctionType: AccountSanctionType;
+  sanctionStatus: AccountSanctionStatus;
+  durationDays: number;
+  reason: string;
+  violationCategory?: string;
+  evidence?: string;
+  issuedBy: string;
+  issuedSource: 'admin' | 'auto_system';
+  startedAt: string;
+  expiresAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AppealEvidenceFile {
+  url: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+}
+
+export interface AccountAppealHistoryItem {
+  id: string;
+  appealId: string;
+  action: string;
+  fromStatus?: string;
+  toStatus?: string;
+  note?: string;
+  actorId: string;
+  actorRole: string;
+  createdAt: string;
+}
+
+export interface AccountAppealRecord {
+  id: string;
+  ticketNumber: string;
+  userId: string;
+  sanctionId: string;
+  publisherName?: string;
+  publisherEmail?: string;
+  sanctionType?: AccountSanctionType;
+  sanctionDurationDays?: number;
+  sanctionReason?: string;
+  sanctionStartedAt?: string;
+  sanctionExpiresAt?: string;
+  sanctionIssuedSource?: string;
+  subject: string;
+  appealReason: string;
+  evidenceUrls: AppealEvidenceFile[];
+  appealStatus: AccountAppealStatus;
+  needsMoreInfo?: boolean;
+  infoRequestMessage?: string;
+  publisherReply?: string;
+  publisherReplyAt?: string;
+  adminNotes?: string;
+  reviewedBy?: string;
+  submittedAt: string;
+  reviewedAt?: string;
+  updatedAt: string;
+  history?: AccountAppealHistoryItem[];
 }
 
 export interface UserPrivate {

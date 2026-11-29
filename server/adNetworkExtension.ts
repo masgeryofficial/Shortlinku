@@ -624,16 +624,41 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
   async function resolveAdUnitForServing(unitId: string): Promise<Record<string, any> | null> {
     if (!unitId) return null;
-    const mem = platformStore.publisherAdUnits?.[unitId];
-    if (mem) return mem;
-
-    const uRes = await pgDb.query('SELECT * FROM ad_units WHERE id = $1 LIMIT 1', [unitId]).catch(() => ({ rows: [] }));
-    if (uRes.rows.length > 0) {
-      const hydrated = pgDb.mapAdUnitRow(uRes.rows[0]);
-      platformStore.publisherAdUnits[unitId] = hydrated;
-      return hydrated;
+    let unit = platformStore.publisherAdUnits?.[unitId] || null;
+    if (!unit) {
+      const uRes = await pgDb.query('SELECT * FROM ad_units WHERE id = $1 LIMIT 1', [unitId]).catch(() => ({ rows: [] }));
+      if (uRes.rows.length > 0) {
+        unit = pgDb.mapAdUnitRow(uRes.rows[0]);
+        platformStore.publisherAdUnits[unitId] = unit;
+      }
     }
-    return null;
+    if (!unit) return null;
+    const ownerId = String(unit.userId || '').trim();
+    if (ownerId) {
+      let owner = platformStore.users?.[ownerId];
+      if (!owner) {
+        const oRes = await pgDb.query('SELECT * FROM users WHERE uid = $1 LIMIT 1', [ownerId]).catch(() => ({ rows: [] }));
+        if (oRes.rows.length > 0) {
+          owner = pgDb.mapUserRow(oRes.rows[0]);
+          platformStore.users[ownerId] = owner;
+        }
+      }
+      if (owner) {
+        const acSt = String(owner.accountStatus || 'active');
+        const modSt = String(owner.status || 'active');
+        if (
+          acSt === 'deactivated' ||
+          acSt === 'deletion_pending' ||
+          acSt === 'deleted' ||
+          owner.deletionStatus === 'deleted' ||
+          modSt === 'suspended' ||
+          modSt === 'banned'
+        ) {
+          return null;
+        }
+      }
+    }
+    return unit;
   }
 
   function applySdkCors(res: Response) {
@@ -2863,13 +2888,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       if (params.eventType === 'impression' && (model === 'cpm' || model === 'vcpm')) {
         advertiserCost = Number((bidRate / 1000).toFixed(6));
       } else if (params.eventType === 'click' && (model === 'cpc' || model === 'cpa' || model === 'fixed')) {
-        advertiserCost = Number((bidRate * 0.1).toFixed(6));
-      } else if (params.eventType === 'impression') {
-        advertiserCost = Number((0.15 / 1000).toFixed(6));
-      } else {
-        const { earnedAmount } = await computeEarnedAmount(visitor.country, visitor.device, true, revSharePct);
-        advertiserCost = Number((earnedAmount / (revSharePct / 100)).toFixed(6));
+        advertiserCost = Number(bidRate.toFixed(6));
       }
+      // Strictly $0 cost when impression occurs on CPC campaign or click occurs on CPM campaign
     }
 
     const pubShare = isEventValid ? Number((advertiserCost * (revSharePct / 100)).toFixed(6)) : 0;

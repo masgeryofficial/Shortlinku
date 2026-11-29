@@ -1,4 +1,5 @@
 import {
+  EMAIL_LOGO_FILE,
   EMAIL_TEMPLATE_META_LIST,
   EMAIL_TEMPLATE_META_MAP,
   EMAIL_TEMPLATE_KEYS,
@@ -110,8 +111,24 @@ export function buildShortlinkuEmailHtml(spec: {
          Email transaksional &amp; keamanan ini dikirim otomatis oleh sistem {{siteName}}. Mohon tidak membalas email ini secara langsung.
        </p>`;
 
-  return `<table data-shortlinku-template-v2="1" data-template-key="${spec.templateKey}" role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;max-width:600px;margin:0 auto;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0f172a;">
-  <!-- Header Brand Resmi Shortlinku -->
+  const headerRowHtml =
+    spec.templateKey === 'welcome'
+      ? `  <!-- Header Brand Resmi Shortlinku -->
+  <tr>
+    <td data-welcome-brand-header="1" style="background-color:#ffffff;padding:16px 24px;border-bottom:1px solid #e2e8f0;">
+      <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;border-collapse:collapse;">
+        <tr>
+          <td style="vertical-align:middle;">
+            <img src="{{logoUrl}}" alt="{{siteName}}" width="168" style="display:block;width:168px;max-width:100%;height:auto;border:0;outline:none;text-decoration:none;" />
+          </td>
+          <td style="vertical-align:middle;text-align:right;">
+            <span style="display:inline-block;padding:5px 11px;border-radius:6px;background-color:#eff6ff;border:1px solid #bfdbfe;color:#1d4ed8;font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;">${spec.roleTag}</span>
+          </td>
+        </tr>
+      </table>
+    </td>
+  </tr>`
+      : `  <!-- Header Brand Resmi Shortlinku -->
   <tr>
     <td style="background-color:#0f172a;padding:16px 24px;border-bottom:1px solid #1e293b;">
       <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;border-collapse:collapse;">
@@ -126,7 +143,10 @@ export function buildShortlinkuEmailHtml(spec: {
         </tr>
       </table>
     </td>
-  </tr>
+  </tr>`;
+
+  return `<table data-shortlinku-template-v2="1" data-template-key="${spec.templateKey}" role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;max-width:600px;margin:0 auto;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0f172a;">
+${headerRowHtml}
 
   <!-- Banner Ilustrasi Kategori -->
   <tr>
@@ -1478,6 +1498,27 @@ export function upgradeEmailTemplateImgHtml(html: string): string {
     'style="display:block;width:100%;max-width:600px;height:auto;max-height:210px;object-fit:cover;border:0;"',
     'style="display:block;width:100%;max-width:600px;height:auto;border:0;outline:none;text-decoration:none;"'
   );
+  if (
+    out.includes('data-template-key="welcome"') &&
+    !out.includes('data-welcome-brand-header="1"') &&
+    !out.includes('data-shortlinku-custom="1"')
+  ) {
+    out = out.replace(
+      /<td style="background-color:#0f172a;padding:16px 24px;border-bottom:1px solid #1e293b;">[\s\S]*?<\/tr>\s*<\/table>\s*<\/td>/,
+      `<td data-welcome-brand-header="1" style="background-color:#ffffff;padding:16px 24px;border-bottom:1px solid #e2e8f0;">
+      <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;border-collapse:collapse;">
+        <tr>
+          <td style="vertical-align:middle;">
+            <img src="{{logoUrl}}" alt="{{siteName}}" width="168" style="display:block;width:168px;max-width:100%;height:auto;border:0;outline:none;text-decoration:none;" />
+          </td>
+          <td style="vertical-align:middle;text-align:right;">
+            <span style="display:inline-block;padding:5px 11px;border-radius:6px;background-color:#eff6ff;border:1px solid #bfdbfe;color:#1d4ed8;font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;">Publisher Network</span>
+          </td>
+        </tr>
+      </table>
+    </td>`
+    );
+  }
   return out;
 }
 
@@ -1489,7 +1530,7 @@ export function createDefaultEmailTemplates(baseUrl = 'https://shortlinku.app'):
   for (const meta of EMAIL_TEMPLATE_META_LIST) {
     const spec = TEMPLATE_SPECS[meta.key];
     const designConfig: EmailTemplateDesignConfig = {
-      logoUrl: `${cleanBase}/email-assets/shortlinku-logo.png`,
+      logoUrl: `${cleanBase}/email-assets/${meta.logoFile || EMAIL_LOGO_FILE}`,
       bannerUrl: `${cleanBase}/email-assets/${meta.bannerFile}`,
       primaryColor: meta.primaryColor,
       ctaText: spec.ctaText === '{{ctaText}}' || !spec.ctaText ? meta.defaultCtaText : spec.ctaText,
@@ -1534,7 +1575,7 @@ export function getTemplateDefaultDesign(key: EmailTemplateType, baseUrl: string
   const meta = EMAIL_TEMPLATE_META_MAP[key];
   const cleanBase = cleanEmailBaseUrl(baseUrl);
   return {
-    logoUrl: `${cleanBase}/email-assets/shortlinku-logo.png`,
+    logoUrl: `${cleanBase}/email-assets/${meta.logoFile || EMAIL_LOGO_FILE}`,
     bannerUrl: `${cleanBase}/email-assets/${meta.bannerFile}`,
     primaryColor: meta.primaryColor,
     accentColor: meta.primaryColor,

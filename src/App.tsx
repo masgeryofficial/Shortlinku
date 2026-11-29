@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { AuthProvider, useAuth } from './context/AuthContext';
+import { AccountRestrictionInfo, AuthProvider, useAuth } from './context/AuthContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { LanguageProvider } from './context/LanguageContext';
 import { CurrencyProvider, useCurrency } from './context/CurrencyContext';
@@ -20,6 +20,7 @@ import { VerifyEmailPage } from './components/VerifyEmailPage';
 import { TopProgressBar } from './components/TopProgressBar';
 import { ToastContainer, ToastMessage } from './components/ToastBar';
 import { generateId } from './lib/defaults';
+import { requestAppealEmailLink, resolveEmailAppealToken } from './lib/dbService';
 
 type ViewName =
   | 'landing'
@@ -45,6 +46,7 @@ type ViewName =
   | 'payment-proofs'
   | 'whythisad'
   | 'verify-email'
+  | 'appeal'
   | 'go'
   | 'direct-go';
 
@@ -86,6 +88,7 @@ function parseRoute(pathname: string, historyState?: any): ParsedRoute {
   if (clean === '/login') return { view: 'login' };
   if (clean === '/register') return { view: 'register' };
   if (clean === '/verify-email') return { view: 'verify-email' };
+  if (clean === '/appeal') return { view: 'appeal' };
   if (clean === '/publisher' || clean.startsWith('/publisher/')) {
     return { view: 'dashboard', param: clean.slice(10).replace(/^\/+|\/+$/g, '') };
   }
@@ -181,6 +184,10 @@ const PUBLIC_PAGE_TITLES: Partial<Record<ViewName, { title: string; desc: string
     title: 'Aktivasi Email Akun',
     desc: 'Verifikasi tautan aktivasi pendaftaran akun Shortlinku.',
   },
+  appeal: {
+    title: 'Portal Pengajuan Banding Akun',
+    desc: 'Portal resmi untuk mengajukan banding sanksi Suspend Sementara, Banned Sementara, maupun Banned Permanen.',
+  },
 };
 
 function AppRouter() {
@@ -191,9 +198,11 @@ function AppRouter() {
     platformSettings,
     restrictedAccountNotice,
     clearRestriction,
+    setExternalRestrictionNotice,
     maintenanceKickNotice,
     clearMaintenanceKickNotice,
     cancelPendingAccountDeletion,
+    reactivateDeactivatedAccount,
     resendVerification,
     logout,
     refreshAccount,
@@ -204,6 +213,11 @@ function AppRouter() {
     parseRoute(window.location.pathname, window.history.state)
   );
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [appealTokenLoading, setAppealTokenLoading] = useState(false);
+  const [appealTokenError, setAppealTokenError] = useState<string | null>(null);
+  const [appealRecoveryEmail, setAppealRecoveryEmail] = useState('');
+  const [appealRecoveryBusy, setAppealRecoveryBusy] = useState(false);
+  const [appealRecoveryMsg, setAppealRecoveryMsg] = useState<string | null>(null);
 
   const referralFromQuery = new URLSearchParams(window.location.search).get('ref') || undefined;
 
@@ -216,6 +230,62 @@ function AppRouter() {
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
+
+  useEffect(() => {
+    if (route.view !== 'appeal') return;
+    const token = new URLSearchParams(window.location.search).get('token')?.trim() || '';
+    if (!token) {
+      if (!restrictedAccountNotice) {
+        setAppealTokenError('Tautan banding tidak lengkap atau token akses portal banding tidak ditemukan.');
+      }
+      return;
+    }
+    let active = true;
+    setAppealTokenLoading(true);
+    setAppealTokenError(null);
+    resolveEmailAppealToken(token)
+      .then((res) => {
+        if (!active) return;
+        const r = res.restriction || {};
+        const suspendedMs =
+          Number(r.suspendedUntilMs || 0) || (r.suspendedUntil ? new Date(r.suspendedUntil).getTime() : 0);
+        const bannedMs =
+          Number(r.bannedUntilMs || 0) || (r.bannedUntil ? new Date(r.bannedUntil).getTime() : 0);
+        const notice: AccountRestrictionInfo = {
+          uid: String(r.uid || ''),
+          username: String(r.username || ''),
+          fullName: String(r.fullName || ''),
+          email: String(r.email || ''),
+          status: r.status === 'suspended' ? 'suspended' : 'banned',
+          suspendDays: Number(r.suspendDays || 0) || undefined,
+          suspendedAt: r.suspendedAt ? String(r.suspendedAt) : undefined,
+          suspendedUntil: r.suspendedUntil ? String(r.suspendedUntil) : undefined,
+          suspendedUntilMs: suspendedMs || undefined,
+          banType: r.banType === 'permanent' ? 'permanent' : 'temporary',
+          bannedAt: r.bannedAt ? String(r.bannedAt) : undefined,
+          bannedUntil: r.bannedUntil ? String(r.bannedUntil) : undefined,
+          bannedUntilMs: bannedMs || undefined,
+          sanctionType: r.sanctionType ? String(r.sanctionType) : undefined,
+          violationCategory: r.violationCategory ? String(r.violationCategory) : undefined,
+          reason: String(r.reason || ''),
+          moderationSource: r.source === 'auto_system' || r.moderationSource === 'auto_system' ? 'auto_system' : 'admin',
+          appealAccessToken: res.appealAccessToken,
+          activeSanction: res.activeSanction,
+          appeals: res.appeals,
+        };
+        setExternalRestrictionNotice(notice);
+      })
+      .catch((err: any) => {
+        if (!active) return;
+        setAppealTokenError(err?.message || 'Tautan portal banding tidak valid atau telah kedaluwarsa.');
+      })
+      .finally(() => {
+        if (active) setAppealTokenLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [route.view, setExternalRestrictionNotice]);
 
   // Sync global SEO metadata, canonical URL, OpenGraph, Twitter Card, JSON-LD, & favicon
   useEffect(() => {
@@ -434,6 +504,7 @@ function AppRouter() {
       'payment-proofs': '/bukti-pembayaran',
       whythisad: '/whythisad',
       'verify-email': '/verify-email',
+      appeal: '/appeal',
       go: '/go',
       'direct-go': '/direct-go',
     };
@@ -547,28 +618,67 @@ function AppRouter() {
     );
   }
 
-  const activeRestriction =
+  const activeRestriction: AccountRestrictionInfo | null =
     restrictedAccountNotice ||
-    (profile && profile.deletionStatus === 'deleted' && profile.role !== 'super_admin'
+    (profile &&
+    (profile.deletionStatus === 'deleted' || profile.accountStatus === 'deleted') &&
+    profile.role !== 'super_admin'
       ? {
           uid: profile.uid,
           username: profile.username,
+          fullName: profile.fullName,
           email: profile.email || firebaseUser?.email || '',
           status: 'deleted' as const,
+          accountStatus: 'deleted' as const,
           deletedAt: profile.deletedAt,
           reason: profile.deletionReason,
         }
-      : profile && (profile.status === 'pending' || profile.status === 'suspended' || profile.status === 'banned') && profile.role !== 'super_admin'
+      : profile && profile.accountStatus === 'deactivated' && profile.role !== 'super_admin'
       ? {
           uid: profile.uid,
           username: profile.username,
+          fullName: profile.fullName,
+          email: profile.email || firebaseUser?.email || '',
+          status: 'deactivated' as const,
+          accountStatus: 'deactivated' as const,
+          deactivatedAt: profile.deactivatedAt,
+          reason:
+            'Akun Anda saat ini dinonaktifkan sementara. Seluruh saldo dan data tetap aman serta dapat diaktifkan kembali kapan saja.',
+        }
+      : profile &&
+        (profile.deletionStatus === 'pending_deletion' || profile.accountStatus === 'deletion_pending') &&
+        profile.role !== 'super_admin'
+      ? {
+          uid: profile.uid,
+          username: profile.username,
+          fullName: profile.fullName,
+          email: profile.email || firebaseUser?.email || '',
+          status: 'pending_deletion' as const,
+          accountStatus: 'deletion_pending' as const,
+          deletionRequestedAt: profile.deletionRequestedAt,
+          scheduledDeletionAt: profile.scheduledDeletionAt || profile.deletionScheduledAt,
+          scheduledDeletionMs: profile.scheduledDeletionMs,
+          reason: profile.deletionReason,
+        }
+      : profile &&
+        (profile.status === 'pending' || profile.status === 'suspended' || profile.status === 'banned') &&
+        profile.role !== 'super_admin'
+      ? {
+          uid: profile.uid,
+          username: profile.username,
+          fullName: profile.fullName,
           email: profile.email || firebaseUser?.email || '',
           status: profile.status as 'pending' | 'suspended' | 'banned',
           suspendDays: profile.suspendDays || 7,
+          suspendedAt: profile.suspendedAt,
           suspendedUntil: profile.suspendedUntil,
           suspendedUntilMs: profile.suspendedUntilMs,
           banType: profile.banType || 'temporary',
           bannedAt: profile.bannedAt,
+          bannedUntil: profile.bannedUntil,
+          bannedUntilMs: profile.bannedUntilMs,
+          sanctionType: profile.sanctionType,
+          violationCategory: profile.violationCategory,
           reason: profile.moderationReason,
           moderationSource: profile.moderationSource || 'admin',
         }
@@ -614,9 +724,84 @@ function AppRouter() {
             notify('success', 'Penghapusan akun dibatalkan. Akun Anda aktif kembali dan dapat digunakan seperti biasa.');
             navigate(profile?.role === 'advertiser' ? 'advertiser' : 'dashboard');
           }}
+          onReactivateAccount={async () => {
+            await reactivateDeactivatedAccount();
+            notify('success', 'Akun berhasil diaktifkan kembali! Seluruh fitur, tautan, dan saldo Anda kembali aktif.');
+            navigate(profile?.role === 'advertiser' ? 'advertiser' : 'dashboard');
+          }}
         />
         <ToastContainer toasts={toasts} onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))} />
       </>
+    );
+  }
+
+  if (route.view === 'appeal') {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col items-center justify-center p-4">
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl max-w-md w-full p-6 space-y-4">
+          <h1 className="text-lg font-bold text-slate-900 dark:text-white">
+            Portal Pengajuan Banding Akun
+          </h1>
+          {appealTokenLoading ? (
+            <p className="text-xs text-slate-600 dark:text-slate-300">
+              Memverifikasi tautan akses portal banding Anda...
+            </p>
+          ) : (
+            <>
+              <p className="text-xs text-red-700 dark:text-red-300 leading-relaxed">
+                {appealTokenError ||
+                  'Tautan banding tidak ditemukan atau sudah kedaluwarsa. Masukkan email akun Anda untuk menerima tautan akses portal banding baru.'}
+              </p>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!appealRecoveryEmail.trim()) return;
+                  setAppealRecoveryBusy(true);
+                  setAppealRecoveryMsg(null);
+                  try {
+                    const res = await requestAppealEmailLink(appealRecoveryEmail);
+                    setAppealRecoveryMsg(res.message);
+                  } catch (err: any) {
+                    setAppealRecoveryMsg(err?.message || 'Gagal mengirim tautan portal banding.');
+                  } finally {
+                    setAppealRecoveryBusy(false);
+                  }
+                }}
+                className="space-y-3"
+              >
+                <input
+                  type="email"
+                  required
+                  value={appealRecoveryEmail}
+                  onChange={(e) => setAppealRecoveryEmail(e.target.value)}
+                  placeholder="Email terdaftar akun Anda"
+                  className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                />
+                {appealRecoveryMsg && (
+                  <p className="text-xs text-blue-700 dark:text-blue-300">{appealRecoveryMsg}</p>
+                )}
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => navigate('login')}
+                    className="px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                  >
+                    Ke Halaman Login
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={appealRecoveryBusy}
+                    className="px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-60"
+                  >
+                    {appealRecoveryBusy ? 'Mengirim...' : 'Kirim Tautan Banding'}
+                  </button>
+                </div>
+              </form>
+            </>
+          )}
+        </div>
+        <ToastContainer toasts={toasts} onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))} />
+      </div>
     );
   }
 

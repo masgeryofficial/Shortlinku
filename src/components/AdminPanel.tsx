@@ -43,6 +43,7 @@ import {
   Flag,
   Pause,
   Play,
+  Scale,
 } from 'lucide-react';
 import {
   Area,
@@ -111,6 +112,7 @@ import { AdminUserTrafficPage } from './admin/AdminUserTrafficPage';
 import { AdminUserEditPage } from './admin/AdminUserEditPage';
 import { AdminUserBadgePage } from './admin/AdminUserBadgePage';
 import { AdminUserSanctionPage } from './admin/AdminUserSanctionPage';
+import { AccountAppealsTab } from './admin/AccountAppealsTab';
 import { QuickHelpWidget } from './QuickHelpWidget';
 import {
   AdminLoginLogItem,
@@ -133,6 +135,7 @@ const ADMIN_MENU: { id: AdminTab; label: string; icon: React.ComponentType<{ cla
   { id: 'withdrawals', label: 'Withdrawals', icon: Wallet },
   { id: 'websites', label: 'Websites', icon: Globe },
   { id: 'fraud_appeals', label: 'Fraud & Banding', icon: ShieldBan },
+  { id: 'account_appeals', label: 'Manajemen Banding Akun', icon: Scale },
   { id: 'rbac_premium', label: 'RBAC & Paket Premium', icon: UserCog },
   { id: 'analytics', label: 'Analytics & Reports', icon: BarChart3 },
   { id: 'notifications', label: 'Notifications', icon: Bell },
@@ -2213,7 +2216,7 @@ export function AdminPanel({
                                   ) : u.role === 'publisher' ? (
                                     <p className="text-[10px] text-slate-400 mt-0.5">Belum Verifikasi Badge</p>
                                   ) : null}
-                                  {u.deletionStatus === 'deleted' ? (
+                                  {u.deletionStatus === 'deleted' || u.accountStatus === 'deleted' ? (
                                     <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-red-100 text-red-900 border border-red-300">
                                       DIHAPUS PERMANEN
                                     </span>
@@ -2221,7 +2224,9 @@ export function AdminPanel({
                                     <>
                                       <span
                                         className={`inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
-                                          u.status === 'active'
+                                          u.accountStatus === 'deactivated'
+                                            ? 'bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-600'
+                                            : u.status === 'active'
                                             ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400'
                                             : u.status === 'pending'
                                             ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border border-blue-200 dark:border-blue-800'
@@ -2232,7 +2237,9 @@ export function AdminPanel({
                                             : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
                                         }`}
                                       >
-                                        {u.status === 'pending'
+                                        {u.accountStatus === 'deactivated'
+                                          ? 'NONAKTIF SEMENTARA'
+                                          : u.status === 'pending'
                                           ? 'MENUNGGU PERSETUJUAN'
                                           : u.status === 'suspended'
                                           ? `SUSPEND · ${u.suspendDays || 7} HARI`
@@ -2244,9 +2251,23 @@ export function AdminPanel({
                                           ? 'AKTIF'
                                           : u.status}
                                       </span>
-                                      {u.deletionStatus === 'pending_deletion' && (
-                                        <p className="text-[10px] font-mono font-bold text-red-700 dark:text-red-400 mt-0.5">
-                                          PROSES HAPUS 30 HARI
+                                      {u.accountStatus === 'deactivated' && u.deactivatedAt && (
+                                        <p className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-0.5">
+                                          Nonaktif: {new Date(u.deactivatedAt).toLocaleDateString('id-ID')}
+                                        </p>
+                                      )}
+                                      {(u.deletionStatus === 'pending_deletion' ||
+                                        u.accountStatus === 'deletion_pending') && (
+                                        <p className="text-[10px] font-mono tabular-nums font-bold text-red-700 dark:text-red-400 mt-0.5">
+                                          MENUNGGU HAPUS PERMANEN
+                                          {u.deletionRequestedAt
+                                            ? ` · Ajukan ${new Date(u.deletionRequestedAt).toLocaleDateString('id-ID')}`
+                                            : ''}
+                                          {u.deletionScheduledAt || u.scheduledDeletionAt
+                                            ? ` · Jadwal ${new Date(
+                                                u.deletionScheduledAt || u.scheduledDeletionAt || ''
+                                              ).toLocaleDateString('id-ID')}`
+                                            : ''}
                                         </p>
                                       )}
                                     </>
@@ -3223,6 +3244,16 @@ export function AdminPanel({
               users={users}
               onRefresh={async () => {
                 await refreshAccount();
+                await loadAdminData();
+              }}
+              onNotify={onNotify}
+            />
+          )}
+
+          {/* MANAJEMEN BANDING AKUN */}
+          {tab === 'account_appeals' && (
+            <AccountAppealsTab
+              onRefreshUsers={async () => {
                 await loadAdminData();
               }}
               onNotify={onNotify}

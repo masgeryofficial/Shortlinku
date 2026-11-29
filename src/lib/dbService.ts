@@ -1,9 +1,13 @@
 import { User } from 'firebase/auth';
 import {
+  AccountAppealRecord,
+  AccountLifecycleStatus,
+  AccountSanctionRecord,
   AdCampaign,
   AdSenseIntegration,
   AdvertiserTopup,
   ApiKey,
+  AppealEvidenceFile,
   Article,
   AuditLog,
   CountryCpmRate,
@@ -559,7 +563,7 @@ export async function requestAccountDeletion(
   scheduledDeletionMs: number;
   deletionReason: string;
 }> {
-  const idToken = await firebaseUser.getIdToken();
+  const idToken = await firebaseUser.getIdToken(true);
   const cleanReason = String(reason || 'Permintaan penghapusan akun oleh pengguna Publisher').trim().slice(0, 500);
 
   const resp = await fetch('/api/account/deletion/request', {
@@ -579,7 +583,7 @@ export async function requestAccountDeletion(
   const nowMs = Date.now();
   const deletionRequestedAt = data.deletionRequestedAt || new Date(nowMs).toISOString();
   const scheduledDeletionMs = Number(data.scheduledDeletionMs || nowMs + ACCOUNT_DELETION_GRACE_MS);
-  const scheduledDeletionAt = data.scheduledDeletionAt || new Date(scheduledDeletionMs).toISOString();
+  const scheduledDeletionAt = data.scheduledDeletionAt || data.deletionScheduledAt || new Date(scheduledDeletionMs).toISOString();
 
   await upsertClientNotification({
     userId: firebaseUser.uid,
@@ -600,7 +604,7 @@ export async function requestAccountDeletion(
 }
 
 export async function cancelAccountDeletion(firebaseUser: User): Promise<void> {
-  const idToken = await firebaseUser.getIdToken();
+  const idToken = await firebaseUser.getIdToken(true);
   const resp = await fetch('/api/account/deletion/cancel', {
     method: 'POST',
     headers: {
@@ -623,12 +627,75 @@ export async function cancelAccountDeletion(firebaseUser: User): Promise<void> {
   }).catch(() => {});
 }
 
+export async function deactivatePublisherAccount(
+  firebaseUser: User,
+  reason?: string
+): Promise<{
+  accountStatus: AccountLifecycleStatus;
+  deactivatedAt: string;
+  user?: UserProfile;
+}> {
+  const idToken = await firebaseUser.getIdToken(true);
+  const cleanReason = String(reason || 'Penonaktifan akun sementara oleh pemilik akun.').trim().slice(0, 500);
+  const resp = await fetch('/api/account/deactivate', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({ reason: cleanReason }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.error || 'Gagal menonaktifkan akun sementara.');
+  }
+  invalidatePublisherOverviewCache(firebaseUser.uid);
+  return {
+    accountStatus: (data.accountStatus || 'deactivated') as AccountLifecycleStatus,
+    deactivatedAt: String(data.deactivatedAt || new Date().toISOString()),
+    user: data.user as UserProfile | undefined,
+  };
+}
+
+export async function reactivatePublisherAccount(
+  firebaseUser: User
+): Promise<{
+  accountStatus: AccountLifecycleStatus;
+  reactivatedAt: string;
+  user?: UserProfile;
+}> {
+  const idToken = await firebaseUser.getIdToken(true);
+  const resp = await fetch('/api/account/reactivate', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.error || 'Gagal mengaktifkan kembali akun.');
+  }
+  invalidatePublisherOverviewCache(firebaseUser.uid);
+  return {
+    accountStatus: (data.accountStatus || 'active') as AccountLifecycleStatus,
+    reactivatedAt: String(data.reactivatedAt || new Date().toISOString()),
+    user: data.user as UserProfile | undefined,
+  };
+}
+
+export interface SyncedUserModerationProfile extends UserProfile {
+  _appealAccessToken?: string;
+  _activeSanction?: AccountSanctionRecord | null;
+  _appeals?: AccountAppealRecord[];
+}
+
 export async function checkAndSyncUserModerationStatus(
   firebaseUser: User,
   profile: UserProfile
-): Promise<UserProfile> {
-  let current = { ...profile };
-  if (current.deletionStatus === 'deleted') {
+): Promise<SyncedUserModerationProfile> {
+  let current: SyncedUserModerationProfile = { ...profile };
+  if (current.deletionStatus === 'deleted' || current.accountStatus === 'deleted') {
     return current;
   }
 
@@ -644,9 +711,10 @@ export async function checkAndSyncUserModerationStatus(
       });
       if (resp.ok) {
         const srv = await resp.json();
-        if (srv.deletionStatus === 'deleted') {
+        if (srv.deletionStatus === 'deleted' || srv.accountStatus === 'deleted') {
           return {
             ...current,
+            accountStatus: 'deleted',
             deletionStatus: 'deleted',
             deletedAt: srv.deletedAt || current.deletedAt,
             deletionReason: srv.deletionReason || current.deletionReason,
@@ -660,6 +728,10 @@ export async function checkAndSyncUserModerationStatus(
         current = {
           ...current,
           status: srv.status || current.status,
+          accountStatus: (srv.accountStatus || current.accountStatus || 'active') as AccountLifecycleStatus,
+          deactivatedAt: srv.deactivatedAt ?? current.deactivatedAt,
+          reactivatedAt: srv.reactivatedAt ?? current.reactivatedAt,
+          deletionCancelledAt: srv.deletionCancelledAt ?? current.deletionCancelledAt,
           suspendDays: srv.suspendDays ?? current.suspendDays,
           suspendedAt: srv.suspendedAt ?? current.suspendedAt,
           suspendedUntil: srv.suspendedUntil ?? current.suspendedUntil,
@@ -668,12 +740,15 @@ export async function checkAndSyncUserModerationStatus(
           bannedUntil: srv.bannedUntil ?? current.bannedUntil,
           bannedUntilMs: Number(srv.bannedUntilMs ?? current.bannedUntilMs ?? 0),
           banType: srv.banType ?? current.banType,
+          sanctionType: srv.sanctionType ?? current.sanctionType,
+          violationCategory: srv.violationCategory ?? current.violationCategory,
           moderationReason: srv.moderationReason ?? current.moderationReason,
           moderationSource: srv.moderationSource ?? current.moderationSource,
           violationCount: Number(srv.violationCount ?? current.violationCount ?? 0),
           deletionStatus: srv.deletionStatus || current.deletionStatus,
           deletionRequestedAt: srv.deletionRequestedAt ?? current.deletionRequestedAt,
-          scheduledDeletionAt: srv.scheduledDeletionAt ?? current.scheduledDeletionAt,
+          deletionScheduledAt: srv.deletionScheduledAt ?? srv.scheduledDeletionAt ?? current.deletionScheduledAt,
+          scheduledDeletionAt: srv.scheduledDeletionAt ?? srv.deletionScheduledAt ?? current.scheduledDeletionAt,
           scheduledDeletionMs: Number(srv.scheduledDeletionMs ?? current.scheduledDeletionMs ?? 0),
           deletionReason: srv.deletionReason ?? current.deletionReason,
           identityVerified: srv.identityVerified !== undefined ? Boolean(srv.identityVerified) : current.identityVerified,
@@ -682,6 +757,9 @@ export async function checkAndSyncUserModerationStatus(
           identityVerificationId: srv.identityVerificationId ?? current.identityVerificationId,
           identityReviewedByType: srv.identityReviewedByType ?? current.identityReviewedByType,
           identityRejectionReason: srv.identityRejectionReason ?? current.identityRejectionReason,
+          _appealAccessToken: typeof srv.appealAccessToken === 'string' ? srv.appealAccessToken : undefined,
+          _activeSanction: (srv.activeSanction as AccountSanctionRecord | null) ?? undefined,
+          _appeals: Array.isArray(srv.appeals) ? (srv.appeals as AccountAppealRecord[]) : undefined,
         };
       }
     }
@@ -714,6 +792,146 @@ export async function reportUserViolation(
     // ignore network failure
   }
   return { status: 'active' };
+}
+
+async function getAppealPortalHeaders(appealAccessToken?: string): Promise<Record<string, string>> {
+  const headers = await getUserBearerHeaders();
+  if (appealAccessToken) {
+    headers['x-appeal-token'] = appealAccessToken;
+  }
+  return headers;
+}
+
+export async function fetchMyAccountAppeals(appealAccessToken?: string): Promise<{
+  activeSanction: AccountSanctionRecord | null;
+  appeals: AccountAppealRecord[];
+  userSummary?: {
+    uid: string;
+    fullName: string;
+    username: string;
+    email: string;
+    status: string;
+    accountStatus: AccountLifecycleStatus;
+  };
+}> {
+  const headers = await getAppealPortalHeaders(appealAccessToken);
+  const resp = await fetch('/api/account-appeals/my-context', { headers, cache: 'no-store' });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.error || 'Gagal memuat status pengajuan banding akun.');
+  }
+  return {
+    activeSanction: (data.activeSanction as AccountSanctionRecord | null) || null,
+    appeals: Array.isArray(data.appeals) ? (data.appeals as AccountAppealRecord[]) : [],
+    userSummary: data.userSummary,
+  };
+}
+
+export async function uploadAppealEvidenceFile(
+  dataUrl: string,
+  fileName: string,
+  appealAccessToken?: string
+): Promise<AppealEvidenceFile> {
+  const headers = await getAppealPortalHeaders(appealAccessToken);
+  const resp = await fetch('/api/account-appeals/upload-evidence', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ fileName, dataUrl }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.file) {
+    throw new Error(data?.error || 'Gagal mengunggah dokumen bukti banding.');
+  }
+  return data.file as AppealEvidenceFile;
+}
+
+export async function submitAccountAppeal(
+  payload: {
+    subject: string;
+    appealReason: string;
+    evidenceUrls: AppealEvidenceFile[];
+    truthConfirmed: boolean;
+  },
+  appealAccessToken?: string
+): Promise<{ appeal: AccountAppealRecord; appeals: AccountAppealRecord[] }> {
+  const headers = await getAppealPortalHeaders(appealAccessToken);
+  const resp = await fetch('/api/account-appeals', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.appeal) {
+    throw new Error(data?.error || 'Gagal mengirim pengajuan banding akun.');
+  }
+  return {
+    appeal: data.appeal as AccountAppealRecord,
+    appeals: Array.isArray(data.appeals) ? (data.appeals as AccountAppealRecord[]) : [data.appeal as AccountAppealRecord],
+  };
+}
+
+export async function replyAccountAppeal(
+  appealId: string,
+  replyText: string,
+  extraEvidence: AppealEvidenceFile[] = [],
+  appealAccessToken?: string
+): Promise<{ appeal: AccountAppealRecord; appeals: AccountAppealRecord[] }> {
+  const headers = await getAppealPortalHeaders(appealAccessToken);
+  const resp = await fetch(`/api/account-appeals/${encodeURIComponent(appealId)}/reply`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ replyText, extraEvidence }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.appeal) {
+    throw new Error(data?.error || 'Gagal mengirim informasi tambahan banding.');
+  }
+  return {
+    appeal: data.appeal as AccountAppealRecord,
+    appeals: Array.isArray(data.appeals) ? (data.appeals as AccountAppealRecord[]) : [data.appeal as AccountAppealRecord],
+  };
+}
+
+export async function requestAppealEmailLink(email: string): Promise<{ ok: boolean; message: string }> {
+  const resp = await fetch('/api/account-appeals/request-email-link', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: email.trim().toLowerCase() }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.error || 'Gagal mengirim tautan portal banding ke email.');
+  }
+  return {
+    ok: true,
+    message: String(
+      data?.message ||
+        'Jika alamat email tersebut memiliki sanksi Suspend atau Banned aktif, tautan portal banding telah dikirim ke email Anda.'
+    ),
+  };
+}
+
+export async function resolveEmailAppealToken(token: string): Promise<{
+  appealAccessToken: string;
+  activeSanction: AccountSanctionRecord | null;
+  appeals: AccountAppealRecord[];
+  restriction: any;
+}> {
+  const resp = await fetch('/api/account-appeals/resolve-email-token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: token.trim() }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.restriction) {
+    throw new Error(data?.error || 'Tautan banding tidak valid atau telah kedaluwarsa.');
+  }
+  return {
+    appealAccessToken: String(data.appealAccessToken || ''),
+    activeSanction: (data.activeSanction as AccountSanctionRecord | null) || null,
+    appeals: Array.isArray(data.appeals) ? (data.appeals as AccountAppealRecord[]) : [],
+    restriction: data.restriction,
+  };
 }
 
 export async function syncPublisherClicksAndEarnings(uid: string): Promise<{

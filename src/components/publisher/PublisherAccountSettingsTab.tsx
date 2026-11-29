@@ -43,6 +43,7 @@ import {
 import { auth, googleAuthProvider } from '../../lib/firebase';
 import {
   cancelAccountDeletion,
+  deactivatePublisherAccount,
   requestAccountDeletion,
   updateUserProfileDoc,
   writeAuditLog,
@@ -176,10 +177,12 @@ export function PublisherAccountSettingsTab({
   });
   const [savingNotifPrefs, setSavingNotifPrefs] = useState(false);
 
-  // Account deletion + Export data states
+  // Account deletion & temporary deactivation + Export data states
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [deleteMode, setDeleteMode] = useState<'permanent' | 'deactivate' | null>(null);
   const [deleteStep, setDeleteStep] = useState<1 | 2>(1);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deactivateConfirmed, setDeactivateConfirmed] = useState(false);
   const [deleteReason, setDeleteReason] = useState('');
   const [deleteReauthPassword, setDeleteReauthPassword] = useState('');
   const [showDeleteReauthPw, setShowDeleteReauthPw] = useState(false);
@@ -1995,146 +1998,104 @@ export function PublisherAccountSettingsTab({
             </button>
           </div>
 
-          {/* Penghapusan Akun (30 Hari Grace Period -> Permanen) */}
-          <div className="bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900 rounded-xl p-6 space-y-4">
-            <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 flex items-center justify-center shrink-0">
-                {profile.deletionStatus === 'pending_deletion' ? (
-                  <Clock className="w-5 h-5 text-amber-700 dark:text-amber-400" />
-                ) : (
-                  <AlertTriangle className="w-5 h-5 text-red-700 dark:text-red-400" />
-                )}
-              </div>
+          {/* Penghapusan & Penonaktifan Akun */}
+          {profile.deletionStatus === 'pending_deletion' || profile.accountStatus === 'deletion_pending' ? (
+            <div className="bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 rounded-xl p-6 space-y-4">
               <div>
-                <p className="text-[11px] font-bold uppercase text-red-700 dark:text-red-400">
-                  {profile.deletionStatus === 'pending_deletion'
-                    ? 'Proses Penghapusan 30 Hari Aktif'
-                    : 'Zona Berbahaya · Penghapusan Akun'}
+                <p className="text-[11px] font-bold uppercase text-amber-700 dark:text-amber-400">
+                  Proses Penghapusan 30 Hari Aktif
                 </p>
                 <h3 className="text-base font-bold text-slate-900 dark:text-white mt-0.5">
                   Penghapusan &amp; Penonaktifan Akun
                 </h3>
               </div>
-            </div>
-
-            {profile.deletionStatus === 'pending_deletion' ? (
-              (() => {
+              {(() => {
                 const targetMs =
                   Number(profile.scheduledDeletionMs || 0) ||
-                  (profile.scheduledDeletionAt ? new Date(profile.scheduledDeletionAt).getTime() : 0);
+                  (profile.scheduledDeletionAt ? new Date(profile.scheduledDeletionAt).getTime() : 0) ||
+                  (profile.deletionScheduledAt ? new Date(profile.deletionScheduledAt).getTime() : 0);
                 const msLeft = Math.max(0, targetMs - Date.now());
                 const daysLeft = Math.max(0, Math.ceil(msLeft / 86400000));
                 return (
-                  <div className="space-y-4">
-                    <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-950 dark:text-amber-100 space-y-2 leading-relaxed">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="text-xs text-slate-600 dark:text-slate-300 space-y-1">
                       <p>
-                        Akun Anda saat ini berada dalam <strong>masa proses penghapusan selama 30 hari</strong> (sisa waktu sekitar{' '}
-                        <strong>{daysLeft} hari</strong>).
-                      </p>
-                      <p>
-                        Jika tidak dibatalkan sebelum{' '}
-                        <strong>
-                          {targetMs > 0
-                            ? formatUserDateTime(targetMs, {
-                                timezone,
-                                preferredDateFormat: dateFormat,
-                                preferredTimeFormat: timeFormat,
-                              })
-                            : 'batas waktu berakhir'}
+                        Sisa masa proses penghapusan:{' '}
+                        <strong className="font-mono tabular-nums text-slate-900 dark:text-white">
+                          {daysLeft} hari
                         </strong>
-                        , maka seluruh penghasilan, saldo Publisher/Advertiser, tautan Short Link &amp; Direct Link, website, dan data akun akan{' '}
-                        <strong>terhapus secara permanen</strong> dan akun <strong>tidak dapat kembali aktif maupun digunakan lagi</strong>.
+                        {targetMs > 0
+                          ? ` (${formatUserDateTime(targetMs, {
+                              timezone,
+                              preferredDateFormat: dateFormat,
+                              preferredTimeFormat: timeFormat,
+                            })})`
+                          : ''}
                       </p>
+                      {profile.deletionReason && <p>Alasan: {profile.deletionReason}</p>}
                     </div>
-
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="text-xs text-slate-600 dark:text-slate-300">
-                        <p>
-                          Diajukan pada:{' '}
-                          <span className="font-mono font-semibold text-slate-900 dark:text-white">
-                            {profile.deletionRequestedAt
-                              ? formatUserDateTime(profile.deletionRequestedAt, {
-                                  timezone,
-                                  preferredDateFormat: dateFormat,
-                                  preferredTimeFormat: timeFormat,
-                                })
-                              : '-'}
-                          </span>
-                        </p>
-                        {profile.deletionReason && <p className="mt-0.5">Alasan: {profile.deletionReason}</p>}
-                      </div>
-                      <button
-                        type="button"
-                        disabled={cancelingDeletion}
-                        onClick={async () => {
-                          if (!auth.currentUser) {
-                            onNotify('error', 'Sesi login tidak ditemukan. Silakan masuk ulang.');
-                            return;
-                          }
-                          setCancelingDeletion(true);
-                          try {
-                            await cancelAccountDeletion(auth.currentUser);
-                            await onRefresh({ keepInDashboard: true });
-                            onNotify(
-                              'success',
-                              'Penghapusan akun dibatalkan. Akun Anda aktif kembali dan dapat diakses seperti biasa.'
-                            );
-                          } catch (err: any) {
-                            onNotify('error', err?.message || 'Gagal membatalkan penghapusan akun.');
-                            await onRefresh();
-                          } finally {
-                            setCancelingDeletion(false);
-                          }
-                        }}
-                        className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-60"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        <span>
-                          {cancelingDeletion ? 'Membatalkan...' : 'Batalkan Penghapusan Akun'}
-                        </span>
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      disabled={cancelingDeletion}
+                      onClick={async () => {
+                        if (!auth.currentUser) {
+                          onNotify('error', 'Sesi login tidak ditemukan. Silakan masuk ulang.');
+                          return;
+                        }
+                        setCancelingDeletion(true);
+                        try {
+                          await cancelAccountDeletion(auth.currentUser);
+                          await onRefresh({ keepInDashboard: true });
+                          onNotify(
+                            'success',
+                            'Penghapusan akun dibatalkan. Akun Anda aktif kembali dan dapat diakses seperti biasa.'
+                          );
+                        } catch (err: any) {
+                          onNotify('error', err?.message || 'Gagal membatalkan penghapusan akun.');
+                          await onRefresh();
+                        } finally {
+                          setCancelingDeletion(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-60 shrink-0"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>
+                        {cancelingDeletion ? 'Membatalkan...' : 'Batalkan Penghapusan Akun'}
+                      </span>
+                    </button>
                   </div>
                 );
-              })()
-            ) : (
-              <div className="space-y-4">
-                <div className="p-4 rounded-xl bg-red-50/70 dark:bg-red-950/30 border border-red-100 dark:border-red-900 text-xs text-red-950 dark:text-red-200 space-y-1.5 leading-relaxed">
-                  <p>
-                    Pengajuan penghapusan akun memberikan <strong>waktu proses selama 30 hari</strong> sebelum penghapusan permanen dijalankan.
-                  </p>
-                  <ul className="list-disc pl-4 space-y-1">
-                    <li>
-                      Selama masa proses 30 hari, Anda dapat <strong>membatalkan penghapusan</strong> kapan saja agar akun tetap aktif dan bisa diakses kembali.
-                    </li>
-                    <li>
-                      Setelah melewati 30 hari, <strong>seluruh penghasilan ({formatUsdClean(profile.availableBalance)} tersedia / {formatUsdClean(profile.totalEarnings)} total)</strong>, Short Link, Direct Link, Website, AdSense, API Key, dan profil Anda akan <strong>terhapus permanen</strong>.
-                    </li>
-                    <li>
-                      Akun yang sudah dihapus permanen <strong>tidak bisa kembali aktif maupun digunakan lagi</strong>.
-                    </li>
-                  </ul>
-                </div>
-
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDeleteStep(1);
-                      setDeleteConfirmText('');
-                      setDeleteReason('');
-                      setDeleteReauthPassword('');
-                      setDeleteModalOpen(true);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-red-700 hover:bg-red-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Hapus Akun</span>
-                  </button>
-                </div>
+              })()}
+            </div>
+          ) : (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <p className="text-[11px] font-bold uppercase text-slate-500 dark:text-slate-400">
+                  Penghapusan Akun
+                </p>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white mt-0.5">
+                  Penghapusan &amp; Penonaktifan Akun
+                </h3>
               </div>
-            )}
-          </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setDeleteMode(null);
+                  setDeleteStep(1);
+                  setDeleteConfirmText('');
+                  setDeactivateConfirmed(false);
+                  setDeleteReason('');
+                  setDeleteReauthPassword('');
+                  setDeleteModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-red-700 hover:bg-red-800 text-white text-xs font-semibold rounded-lg cursor-pointer shrink-0 self-start sm:self-auto"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Hapus Akun</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -2203,15 +2164,24 @@ export function PublisherAccountSettingsTab({
         </div>
       )}
 
-      {/* Modal Multi-Step Konfirmasi & Re-Auth Penghapusan Akun (30 Hari) */}
+      {/* Modal Pilihan & Re-Auth: Hapus Akun Permanen vs Nonaktifkan Sementara */}
       {deleteModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+          onClick={() => !deletingBusy && setDeleteModalOpen(false)}
+        >
           <form
+            onClick={(e) => e.stopPropagation()}
             onSubmit={async (e) => {
               e.preventDefault();
+              if (!deleteMode) return;
               if (deleteStep === 1) {
-                if (deleteConfirmText.trim().toUpperCase() !== 'HAPUS AKUN') {
+                if (deleteMode === 'permanent' && deleteConfirmText.trim().toUpperCase() !== 'HAPUS AKUN') {
                   onNotify('error', 'Ketik "HAPUS AKUN" untuk melanjutkan ke verifikasi keamanan.');
+                  return;
+                }
+                if (deleteMode === 'deactivate' && !deactivateConfirmed) {
+                  onNotify('error', 'Centang konfirmasi penonaktifan akun sementara terlebih dahulu.');
                   return;
                 }
                 setDeleteStep(2);
@@ -2233,21 +2203,32 @@ export function PublisherAccountSettingsTab({
                 } else {
                   await reauthenticateWithPopup(user, googleAuthProvider);
                 }
-                const res = await requestAccountDeletion(user, deleteReason);
-                setDeleteModalOpen(false);
-                await onRefresh({ keepInDashboard: true });
-                onNotify(
-                  'info',
-                  `Proses penghapusan akun 30 hari dimulai hingga ${new Date(
-                    res.scheduledDeletionAt
-                  ).toLocaleDateString('id-ID')}. Anda masih dapat membatalkannya sebelum tanggal tersebut.`
-                );
+
+                if (deleteMode === 'deactivate') {
+                  await deactivatePublisherAccount(user, deleteReason);
+                  setDeleteModalOpen(false);
+                  await onRefresh();
+                  onNotify(
+                    'info',
+                    'Akun Anda berhasil dinonaktifkan sementara. Seluruh saldo dan data tetap aman serta dapat diaktifkan kembali kapan saja.'
+                  );
+                } else {
+                  const res = await requestAccountDeletion(user, deleteReason);
+                  setDeleteModalOpen(false);
+                  await onRefresh({ keepInDashboard: true });
+                  onNotify(
+                    'info',
+                    `Proses penghapusan akun 30 hari dimulai hingga ${new Date(
+                      res.scheduledDeletionAt
+                    ).toLocaleDateString('id-ID')}. Anda masih dapat membatalkannya sebelum tanggal tersebut.`
+                  );
+                }
               } catch (err: any) {
                 const code = err?.code || '';
                 if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
                   onNotify('error', 'Kata sandi verifikasi tidak sesuai.');
                 } else if (code !== 'auth/popup-closed-by-user') {
-                  onNotify('error', err?.message || 'Gagal mengajukan penghapusan akun.');
+                  onNotify('error', err?.message || 'Gagal memproses permintaan pengelolaan akun.');
                 }
               } finally {
                 setDeletingBusy(false);
@@ -2256,11 +2237,16 @@ export function PublisherAccountSettingsTab({
             className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl max-w-md w-full p-6 space-y-4"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-red-800 dark:text-red-400">
-                Konfirmasi Penghapusan Akun (Langkah {deleteStep}/2)
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                {!deleteMode
+                  ? 'Pilih Tindakan Pengelolaan Akun'
+                  : deleteMode === 'deactivate'
+                  ? `Nonaktifkan Akun Sementara (${deleteStep}/2)`
+                  : `Hapus Akun Permanen (${deleteStep}/2)`}
               </h3>
               <button
                 type="button"
+                disabled={deletingBusy}
                 onClick={() => setDeleteModalOpen(false)}
                 className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
               >
@@ -2268,7 +2254,111 @@ export function PublisherAccountSettingsTab({
               </button>
             </div>
 
-            {deleteStep === 1 ? (
+            {!deleteMode ? (
+              <div className="space-y-3">
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  Tentukan apakah Anda ingin menonaktifkan akun untuk sementara waktu atau mengajukan penghapusan akun permanen.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeleteMode('deactivate');
+                    setDeleteStep(1);
+                    setDeactivateConfirmed(false);
+                  }}
+                  className="w-full text-left p-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-600 hover:bg-blue-50/40 dark:hover:bg-blue-950/30 transition cursor-pointer space-y-1"
+                >
+                  <p className="text-sm font-bold text-slate-900 dark:text-white">
+                    Nonaktifkan Akun Sementara
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Akses dashboard &amp; layanan ditangguhkan sementara. Seluruh saldo, shortlink, website, dan data tetap aman tersimpan dan dapat diaktifkan kembali kapan saja saat login.
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeleteMode('permanent');
+                    setDeleteStep(1);
+                    setDeleteConfirmText('');
+                  }}
+                  className="w-full text-left p-4 rounded-xl border border-red-200 dark:border-red-900 hover:border-red-600 hover:bg-red-50/50 dark:hover:bg-red-950/30 transition cursor-pointer space-y-1"
+                >
+                  <p className="text-sm font-bold text-red-700 dark:text-red-400">
+                    Hapus Akun Permanen
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Memulai masa tenggang 30 hari sebelum seluruh saldo, shortlink, website, API key, dan data akun dihapus permanen tanpa bisa dipulihkan kembali.
+                  </p>
+                </button>
+                <div className="flex justify-end pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setDeleteModalOpen(false)}
+                    className="px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                  >
+                    Tutup
+                  </button>
+                </div>
+              </div>
+            ) : deleteStep === 1 && deleteMode === 'deactivate' ? (
+              <>
+                <div className="p-3.5 rounded-lg bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-xs text-blue-950 dark:text-blue-200 space-y-1.5 leading-relaxed">
+                  <p>
+                    Saat akun dinonaktifkan sementara:
+                  </p>
+                  <p>
+                    • Saldo (<strong>{formatUsdClean(profile.availableBalance)}</strong>), Short Link, Direct Link, Website, AdSense, dan API Key Anda <strong>tidak akan dihapus</strong>.
+                  </p>
+                  <p>
+                    • Anda dapat mengaktifkan kembali akun kapan saja hanya dengan masuk kembali ke akun ini.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Alasan Penonaktifan Sementara (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={300}
+                    value={deleteReason}
+                    onChange={(e) => setDeleteReason(e.target.value)}
+                    placeholder="Contoh: Sedang istirahat atau tidak aktif sementara"
+                    className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs bg-white dark:bg-slate-800 dark:text-slate-100"
+                  />
+                </div>
+
+                <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={deactivateConfirmed}
+                    onChange={(e) => setDeactivateConfirmed(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300"
+                  />
+                  <span>
+                    Saya memahami akun akan langsung terkunci sementara hingga saya mengaktifkannya kembali.
+                  </span>
+                </label>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setDeleteMode(null)}
+                    className="px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                  >
+                    Kembali
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={!deactivateConfirmed}
+                    className="px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    Lanjut Verifikasi Keamanan
+                  </button>
+                </div>
+              </>
+            ) : deleteStep === 1 ? (
               <>
                 <div className="p-3.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 text-xs text-red-950 dark:text-red-200 space-y-1.5">
                   <p>
@@ -2313,10 +2403,10 @@ export function PublisherAccountSettingsTab({
                 <div className="flex justify-end gap-2 pt-2">
                   <button
                     type="button"
-                    onClick={() => setDeleteModalOpen(false)}
+                    onClick={() => setDeleteMode(null)}
                     className="px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
                   >
-                    Batal
+                    Kembali
                   </button>
                   <button
                     type="submit"
@@ -2333,7 +2423,9 @@ export function PublisherAccountSettingsTab({
                   <p className="font-bold">Re-Autentikasi Diperlukan</p>
                   <p>
                     {hasPasswordProvider
-                      ? 'Masukkan kata sandi akun Anda untuk mengonfirmasi pengajuan penghapusan akun.'
+                      ? `Masukkan kata sandi akun Anda untuk mengonfirmasi ${
+                          deleteMode === 'deactivate' ? 'penonaktifan sementara' : 'pengajuan penghapusan permanen'
+                        } akun.`
                       : 'Klik tombol konfirmasi untuk memverifikasi identitas Anda melalui popup Google.'}
                   </p>
                 </div>
@@ -2350,7 +2442,7 @@ export function PublisherAccountSettingsTab({
                         value={deleteReauthPassword}
                         onChange={(e) => setDeleteReauthPassword(e.target.value)}
                         placeholder="Masukkan kata sandi Anda"
-                        className="w-full pl-3.5 pr-10 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-red-600"
+                        className="w-full pl-3.5 pr-10 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
                       />
                       <button
                         type="button"
@@ -2366,6 +2458,7 @@ export function PublisherAccountSettingsTab({
                 <div className="flex justify-end gap-2 pt-2">
                   <button
                     type="button"
+                    disabled={deletingBusy}
                     onClick={() => setDeleteStep(1)}
                     className="px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
                   >
@@ -2374,10 +2467,16 @@ export function PublisherAccountSettingsTab({
                   <button
                     type="submit"
                     disabled={deletingBusy || (hasPasswordProvider && !deleteReauthPassword)}
-                    className="px-4 py-2 bg-red-700 hover:bg-red-800 text-white rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50"
+                    className={`px-4 py-2 text-white rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50 ${
+                      deleteMode === 'deactivate' ? 'bg-blue-700 hover:bg-blue-800' : 'bg-red-700 hover:bg-red-800'
+                    }`}
                   >
                     {deletingBusy
                       ? 'Memverifikasi...'
+                      : deleteMode === 'deactivate'
+                      ? hasPasswordProvider
+                        ? 'Verifikasi & Nonaktifkan Akun'
+                        : 'Verifikasi Google & Nonaktifkan'
                       : hasPasswordProvider
                       ? 'Verifikasi & Mulai Hapus 30 Hari'
                       : 'Verifikasi Google & Hapus 30 Hari'}

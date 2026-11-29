@@ -18,6 +18,7 @@ import {
   ensureUserDocuments,
   getPlatformSettings,
   getUserProfileDoc,
+  reactivatePublisherAccount,
   syncPublisherClicksAndEarnings,
   UserSyncDiagnostics,
 } from '../lib/dbService';
@@ -25,18 +26,41 @@ import { ADMIN_EMAIL, DEFAULT_PLATFORM_SETTINGS } from '../lib/defaults';
 import { getCurrentDeviceSessionId, getOrCreateDeviceSessionId, rotateDeviceSessionId } from '../lib/deviceSession';
 import { syncBlockedAdsForUser } from '../lib/adFeedback';
 import { useRealtimeSocket } from '../lib/useRealtimeSocket';
-import { BanType, PlatformSettings, UserPrivate, UserProfile } from '../types';
+import {
+  AccountAppealRecord,
+  AccountLifecycleStatus,
+  AccountSanctionRecord,
+  BanType,
+  PlatformSettings,
+  UserPrivate,
+  UserProfile,
+} from '../types';
 
 export interface AccountRestrictionInfo {
   uid: string;
   username: string;
+  fullName?: string;
   email: string;
-  status: 'pending_email_verification' | 'pending' | 'suspended' | 'banned' | 'pending_deletion' | 'deleted';
+  status:
+    | 'pending_email_verification'
+    | 'pending'
+    | 'deactivated'
+    | 'suspended'
+    | 'banned'
+    | 'pending_deletion'
+    | 'deleted';
+  accountStatus?: AccountLifecycleStatus;
+  deactivatedAt?: string;
   suspendDays?: number;
+  suspendedAt?: string;
   suspendedUntil?: string;
   suspendedUntilMs?: number;
   banType?: BanType;
   bannedAt?: string;
+  bannedUntil?: string;
+  bannedUntilMs?: number;
+  sanctionType?: string;
+  violationCategory?: string;
   deletionRequestedAt?: string;
   scheduledDeletionAt?: string;
   scheduledDeletionMs?: number;
@@ -44,6 +68,9 @@ export interface AccountRestrictionInfo {
   reason?: string;
   moderationSource?: 'admin' | 'auto_system' | '';
   activationPreviewUrl?: string;
+  appealAccessToken?: string;
+  activeSanction?: AccountSanctionRecord | null;
+  appeals?: AccountAppealRecord[];
 }
 
 interface AuthResultInfo {
@@ -107,6 +134,7 @@ interface AuthContextValue {
   isAdmin: boolean;
   restrictedAccountNotice: AccountRestrictionInfo | null;
   clearRestriction: () => void;
+  setExternalRestrictionNotice: (notice: AccountRestrictionInfo | null) => void;
   maintenanceKickNotice: string | null;
   clearMaintenanceKickNotice: () => void;
   firestoreQuotaExceeded: boolean;
@@ -131,6 +159,7 @@ interface AuthContextValue {
   sendResetEmail: (email: string) => Promise<void>;
   resendVerification: () => Promise<ResendVerificationResult | void>;
   cancelPendingAccountDeletion: () => Promise<void>;
+  reactivateDeactivatedAccount: () => Promise<void>;
   logout: () => Promise<void>;
   refreshAccount: (opts?: { keepInDashboard?: boolean }) => Promise<RefreshAccountResult | void>;
 }
@@ -273,13 +302,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       const nowMs = Date.now();
 
-      const isPermanentlyDeleted = !isProtectedSuperAdmin && finalProfile.deletionStatus === 'deleted';
+      const isPermanentlyDeleted =
+        !isProtectedSuperAdmin &&
+        (finalProfile.deletionStatus === 'deleted' || finalProfile.accountStatus === 'deleted');
       if (isPermanentlyDeleted) {
         const notice: AccountRestrictionInfo = {
           uid: user.uid,
           username: finalProfile.username,
+          fullName: finalProfile.fullName,
           email: user.email || priv.email || '',
           status: 'deleted',
+          accountStatus: 'deleted',
           deletedAt: finalProfile.deletedAt || new Date(nowMs).toISOString(),
           reason:
             finalProfile.deletionReason ||
@@ -295,6 +328,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const suspendedUntilMs =
         Number(finalProfile.suspendedUntilMs || 0) ||
         (finalProfile.suspendedUntil ? new Date(finalProfile.suspendedUntil).getTime() : 0);
+      const bannedUntilMs =
+        Number(finalProfile.bannedUntilMs || 0) ||
+        (finalProfile.bannedUntil ? new Date(finalProfile.bannedUntil).getTime() : 0);
 
       const isActiveSuspend =
         !isProtectedSuperAdmin &&
@@ -306,20 +342,49 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         const notice: AccountRestrictionInfo = {
           uid: user.uid,
           username: finalProfile.username,
+          fullName: finalProfile.fullName,
           email: user.email || priv.email || '',
           status: isBanned ? 'banned' : 'suspended',
+          accountStatus: finalProfile.accountStatus,
           suspendDays: finalProfile.suspendDays || 7,
+          suspendedAt: finalProfile.suspendedAt || '',
           suspendedUntil: finalProfile.suspendedUntil || (suspendedUntilMs ? new Date(suspendedUntilMs).toISOString() : ''),
           suspendedUntilMs: suspendedUntilMs || undefined,
           banType: finalProfile.banType === 'permanent' ? 'permanent' : 'temporary',
           bannedAt: finalProfile.bannedAt || '',
+          bannedUntil: finalProfile.bannedUntil || (bannedUntilMs ? new Date(bannedUntilMs).toISOString() : ''),
+          bannedUntilMs: bannedUntilMs || undefined,
+          sanctionType: finalProfile.sanctionType || '',
+          violationCategory: finalProfile.violationCategory || '',
           reason: finalProfile.moderationReason || '',
           moderationSource: finalProfile.moderationSource || 'admin',
+          appealAccessToken: finalProfile._appealAccessToken,
+          activeSanction: finalProfile._activeSanction ?? null,
+          appeals: finalProfile._appeals ?? [],
         };
         setRestrictedAccountNotice(notice);
         setProfile(null);
         setPrivateInfo(null);
         await signOut(auth).catch(() => {});
+        return { role: finalProfile.role, isAdmin: false, restricted: notice };
+      }
+
+      const isDeactivated = !isProtectedSuperAdmin && finalProfile.accountStatus === 'deactivated';
+      if (isDeactivated) {
+        const notice: AccountRestrictionInfo = {
+          uid: user.uid,
+          username: finalProfile.username,
+          fullName: finalProfile.fullName,
+          email: user.email || priv.email || '',
+          status: 'deactivated',
+          accountStatus: 'deactivated',
+          deactivatedAt: finalProfile.deactivatedAt || '',
+          reason:
+            'Akun Anda saat ini dinonaktifkan sementara. Seluruh saldo, tautan, website, dan data tetap aman dan dapat diaktifkan kembali kapan saja.',
+        };
+        setRestrictedAccountNotice(notice);
+        setProfile(finalProfile);
+        setPrivateInfo(priv);
         return { role: finalProfile.role, isAdmin: false, restricted: notice };
       }
 
@@ -418,18 +483,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       const scheduledDeletionMs =
         Number(finalProfile.scheduledDeletionMs || 0) ||
-        (finalProfile.scheduledDeletionAt ? new Date(finalProfile.scheduledDeletionAt).getTime() : 0);
-      const isPendingDeletion = !isProtectedSuperAdmin && finalProfile.deletionStatus === 'pending_deletion';
+        (finalProfile.scheduledDeletionAt ? new Date(finalProfile.scheduledDeletionAt).getTime() : 0) ||
+        (finalProfile.deletionScheduledAt ? new Date(finalProfile.deletionScheduledAt).getTime() : 0);
+      const isPendingDeletion =
+        !isProtectedSuperAdmin &&
+        (finalProfile.deletionStatus === 'pending_deletion' || finalProfile.accountStatus === 'deletion_pending');
 
       if (isPendingDeletion && !effectiveOpts?.keepInDashboard) {
         const notice: AccountRestrictionInfo = {
           uid: user.uid,
           username: finalProfile.username,
+          fullName: finalProfile.fullName,
           email: user.email || priv.email || '',
           status: 'pending_deletion',
+          accountStatus: 'deletion_pending',
           deletionRequestedAt: finalProfile.deletionRequestedAt || '',
           scheduledDeletionAt:
             finalProfile.scheduledDeletionAt ||
+            finalProfile.deletionScheduledAt ||
             (scheduledDeletionMs ? new Date(scheduledDeletionMs).toISOString() : ''),
           scheduledDeletionMs: scheduledDeletionMs || undefined,
           reason: finalProfile.deletionReason || '',
@@ -1006,6 +1077,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const reactivateDeactivatedAccount = async () => {
+    if (!auth.currentUser) {
+      throw new Error('Sesi autentikasi tidak ditemukan. Silakan masuk ulang.');
+    }
+    try {
+      await reactivatePublisherAccount(auth.currentUser);
+      setRestrictedAccountNotice(null);
+      await refreshAccount({ keepInDashboard: true });
+    } catch (err) {
+      await refreshAccount().catch(() => {});
+      throw err;
+    }
+  };
+
   const isFirebaseAdmin = Boolean(
     firebaseUser &&
       firebaseUser.emailVerified &&
@@ -1013,7 +1098,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         ((profile?.role === 'admin' || profile?.role === 'super_admin') &&
           profile?.status !== 'suspended' &&
           profile?.status !== 'banned' &&
-          profile?.deletionStatus !== 'deleted'))
+          profile?.deletionStatus !== 'deleted' &&
+          profile?.accountStatus !== 'deleted'))
   );
 
   const isAdmin = Boolean(isFirebaseAdmin || adminPanelSession);
@@ -1032,6 +1118,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         isAdmin,
         restrictedAccountNotice,
         clearRestriction,
+        setExternalRestrictionNotice: setRestrictedAccountNotice,
         maintenanceKickNotice,
         clearMaintenanceKickNotice,
         firestoreQuotaExceeded,
@@ -1047,6 +1134,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         sendResetEmail,
         resendVerification,
         cancelPendingAccountDeletion,
+        reactivateDeactivatedAccount,
         logout,
         refreshAccount,
       }}

@@ -242,6 +242,38 @@ export const AdminUserEditPage: React.FC<AdminUserEditPageProps> = ({
                 <option value="banned">Banned</option>
               </select>
             </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Status Lifecycle Akun
+              </label>
+              <div className="px-3.5 py-2 border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 rounded-lg text-xs text-slate-700 dark:text-slate-200 space-y-0.5">
+                <p className="font-semibold">
+                  {user.accountStatus === 'deleted' || user.deletionStatus === 'deleted'
+                    ? 'Dihapus Permanen'
+                    : user.accountStatus === 'deletion_pending' || user.deletionStatus === 'pending_deletion'
+                    ? 'Menunggu Hapus Permanen (30 Hari)'
+                    : user.accountStatus === 'deactivated'
+                    ? 'Nonaktif Sementara'
+                    : 'Aktif'}
+                </p>
+                {user.deactivatedAt && user.accountStatus === 'deactivated' && (
+                  <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    Nonaktif sejak: {new Date(user.deactivatedAt).toLocaleString('id-ID')}
+                  </p>
+                )}
+                {user.deletionRequestedAt &&
+                  (user.accountStatus === 'deletion_pending' || user.deletionStatus === 'pending_deletion') && (
+                    <p className="text-[11px] font-mono tabular-nums text-amber-700 dark:text-amber-300">
+                      Diajukan: {new Date(user.deletionRequestedAt).toLocaleDateString('id-ID')}
+                      {user.deletionScheduledAt || user.scheduledDeletionAt
+                        ? ` · Jadwal: ${new Date(
+                            user.deletionScheduledAt || user.scheduledDeletionAt || ''
+                          ).toLocaleDateString('id-ID')}`
+                        : ''}
+                    </p>
+                  )}
+              </div>
+            </div>
           </div>
         </div>
 

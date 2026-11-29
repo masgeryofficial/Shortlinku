@@ -13,6 +13,7 @@ export type AdminTab =
   | 'withdrawals'
   | 'websites'
   | 'fraud_appeals'
+  | 'account_appeals'
   | 'rbac_premium'
   | 'analytics'
   | 'notifications'
@@ -39,6 +40,7 @@ export const ADMIN_TAB_SUBPATHS: Record<AdminTab, string> = {
   withdrawals: 'withdrawal',
   websites: 'websites',
   fraud_appeals: 'fraud-monitor',
+  account_appeals: 'banding-akun',
   rbac_premium: 'paket-premium',
   analytics: 'analytics-reports',
   notifications: 'notification',
@@ -79,6 +81,8 @@ const SUBPATH_TO_ADMIN_TAB: Record<string, AdminTab> = {
   websites: 'websites',
   'fraud-monitor': 'fraud_appeals',
   'fraud-appeals': 'fraud_appeals',
+  'banding-akun': 'account_appeals',
+  'account-appeals': 'account_appeals',
   'paket-premium': 'rbac_premium',
   'rbac-premium': 'rbac_premium',
   'analytics-reports': 'analytics',

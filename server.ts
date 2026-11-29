@@ -61,6 +61,22 @@ import {
   pgUpsertUser,
   pgUpsertUserProfileSafe,
   pgUpsertWebsite,
+  txDeactivateUserAccount,
+  txReactivateDeactivatedAccount,
+  txRequestAccountDeletion,
+  txCancelAccountDeletion,
+  pgGetDueDeletionAccountIds,
+  txFinalizePermanentAccountDeletion,
+  pgInsertAccountSanction,
+  pgRevokeActiveSanctionsForUser,
+  pgGetActiveSanctionForUser,
+  pgGetUserSanctions,
+  pgCreateAccountAppeal,
+  pgGetUserAppeals,
+  pgListAccountAppealsAdmin,
+  pgGetAccountAppealById,
+  txSubmitPublisherAppealReply,
+  txAdminProcessAccountAppeal,
   query as pgQuery,
   queryCanonicalPublicStats,
   runPostgresMigrations,
@@ -101,6 +117,7 @@ import {
 } from './server/emailService.ts';
 import {
   EMAIL_TEMPLATE_META_LIST,
+  EMAIL_WELCOME_LOGO_FILE,
   buildSampleTemplateVariables,
 } from './src/lib/emailTemplateMeta.ts';
 import {
@@ -133,6 +150,9 @@ const KYC_UPLOAD_DIR = path.resolve(__dirname, 'uploads', 'kyc');
 fs.mkdirSync(KYC_UPLOAD_DIR, { recursive: true });
 const THEME_UPLOAD_DIR = path.resolve(__dirname, 'uploads', 'themes');
 fs.mkdirSync(THEME_UPLOAD_DIR, { recursive: true });
+const APPEAL_EVIDENCE_UPLOAD_DIR = path.resolve(__dirname, 'uploads', 'appeals');
+fs.mkdirSync(APPEAL_EVIDENCE_UPLOAD_DIR, { recursive: true });
+const MAX_APPEAL_EVIDENCE_BYTES = 5 * 1024 * 1024;
 const EMAIL_ASSETS_DIR = path.resolve(__dirname, 'public', 'email-assets');
 fs.mkdirSync(EMAIL_ASSETS_DIR, { recursive: true });
 const MAX_AVATAR_BYTES = 130 * 1024 * 1024; // Mendukung upload foto profil hingga 100 MB+ (batas aman 130 MB)
@@ -1128,9 +1148,19 @@ async function getResolvedNotificationsForUser(
   return resolved.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
 }
 
+function decodeJwtPayloadUnsafe(token: string): Record<string, any> | null {
+  try {
+    const parts = String(token || '').split('.');
+    if (parts.length < 2) return null;
+    return JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+}
+
 async function verifyFirebaseTokenDetails(
   idToken: string
-): Promise<{ uid: string; email: string; emailVerified: boolean } | null> {
+): Promise<{ uid: string; email: string; emailVerified: boolean; authTime: number } | null> {
   if (!idToken) return null;
   try {
     const resp = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${API_KEY}`, {
@@ -1142,10 +1172,13 @@ async function verifyFirebaseTokenDetails(
     const data: any = await resp.json();
     const u = data?.users?.[0];
     if (!u?.localId) return null;
+    const payload = decodeJwtPayloadUnsafe(idToken);
+    const authTimeSec = Number(payload?.auth_time || Math.floor(Number(u.lastLoginAt || 0) / 1000)) || 0;
     return {
       uid: String(u.localId),
       email: String(u.email || ''),
       emailVerified: Boolean(u.emailVerified),
+      authTime: authTimeSec,
     };
   } catch {
     return null;
@@ -2029,9 +2062,14 @@ function applyAutoModeration(uid: string, reason: string, severe = false) {
 
   if (autoEnabled && autoBanOn && (nextViolations >= banThreshold || (severe && user.status === 'suspended'))) {
     const banMode = cfg.autoBanMode === 'permanent' ? 'permanent' : 'temporary';
+    const tempBanDays = Math.max(3, Math.min(90, Number(cfg.autoBanDays || 30)));
+    const tempUntilMs = banMode === 'temporary' ? nowMs + tempBanDays * 86400000 : 0;
+    const tempUntilIso = tempUntilMs ? new Date(tempUntilMs).toISOString() : '';
     user.status = 'banned';
     user.banType = banMode;
     user.bannedAt = nowIso;
+    user.bannedUntil = tempUntilIso;
+    user.bannedUntilMs = tempUntilMs;
     user.moderationReason = reason;
     user.moderationSource = 'auto_system';
     const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
@@ -2045,6 +2083,17 @@ function applyAutoModeration(uid: string, reason: string, severe = false) {
       details: `${reason} (pelanggaran=${nextViolations})`,
       createdAt: nowIso,
     };
+    void pgInsertAccountSanction({
+      userId: uid,
+      sanctionType: banMode === 'permanent' ? 'ban_permanent' : 'ban_temporary',
+      durationDays: banMode === 'permanent' ? 0 : tempBanDays,
+      reason,
+      violationCategory: 'Sistem Keamanan Otomatis',
+      issuedBy: 'auto_moderation_system',
+      issuedSource: 'auto_system',
+      startedAt: nowIso,
+      expiresAt: tempUntilIso || undefined,
+    }).catch(() => {});
     if (user.email) {
       onAutoSuspendAlert?.({
         uid,
@@ -2052,14 +2101,14 @@ function applyAutoModeration(uid: string, reason: string, severe = false) {
         fullName: String(user.fullName || user.username || 'Pengguna'),
         username: String(user.username || 'user'),
         suspendDays: 0,
-        suspendedUntil: banMode === 'permanent' ? 'Permanen' : 'Sementara',
+        suspendedUntil: banMode === 'permanent' ? 'Permanen' : tempUntilIso || 'Sementara',
         accountStatus: banMode === 'permanent' ? 'BANNED PERMANEN' : 'BANNED SEMENTARA',
         reason,
       });
     }
   } else if (autoEnabled && autoSuspendOn && user.status === 'active' && nextViolations >= suspendThreshold) {
     const rawDays = Number(cfg.autoSuspendDays || 7);
-    const days = [7, 14, 30].includes(rawDays) ? rawDays : Math.min(30, Math.max(7, rawDays));
+    const days = [7, 14, 30].includes(rawDays) ? rawDays : Math.min(365, Math.max(1, rawDays));
     const untilMs = nowMs + days * 86400000;
     user.status = 'suspended';
     user.suspendDays = days;
@@ -2079,6 +2128,17 @@ function applyAutoModeration(uid: string, reason: string, severe = false) {
       details: `${reason} (pelanggaran=${nextViolations}, aktif kembali ${user.suspendedUntil})`,
       createdAt: nowIso,
     };
+    void pgInsertAccountSanction({
+      userId: uid,
+      sanctionType: 'suspend_temporary',
+      durationDays: days,
+      reason,
+      violationCategory: 'Sistem Keamanan Otomatis',
+      issuedBy: 'auto_moderation_system',
+      issuedSource: 'auto_system',
+      startedAt: nowIso,
+      expiresAt: user.suspendedUntil,
+    }).catch(() => {});
     if (user.email) {
       onAutoSuspendAlert?.({
         uid,
@@ -2298,18 +2358,88 @@ function finalizePermanentAccountDeletion(uid: string, emailHint?: string, reaso
   return platformStore.deletedAccounts[uid];
 }
 
-function sweepExpiredAccountDeletions() {
-  const nowMs = Date.now();
-  for (const [uid, u] of Object.entries(platformStore.users)) {
-    if (
-      u &&
-      u.deletionStatus === 'pending_deletion' &&
-      Number(u.scheduledDeletionMs || 0) > 0 &&
-      nowMs >= Number(u.scheduledDeletionMs)
-    ) {
-      finalizePermanentAccountDeletion(uid, u.email, u.deletionReason);
+let isDeletionSweepRunning = false;
+
+async function sweepExpiredAccountDeletions() {
+  if (isDeletionSweepRunning) return;
+  isDeletionSweepRunning = true;
+  try {
+    const dueUids = new Map<string, { email: string; reason: string }>();
+    if (hasDatabaseUrl()) {
+      const pgDue = await pgGetDueDeletionAccountIds(25).catch(() => []);
+      for (const row of pgDue) {
+        dueUids.set(row.uid, { email: row.email, reason: row.reason });
+      }
+    }
+    const nowMs = Date.now();
+    for (const [uid, u] of Object.entries(platformStore.users)) {
+      if (
+        u &&
+        (u.accountStatus === 'deletion_pending' || u.deletionStatus === 'pending_deletion') &&
+        Number(u.scheduledDeletionMs || (u.deletionScheduledAt ? new Date(u.deletionScheduledAt).getTime() : 0)) > 0 &&
+        nowMs >= Number(u.scheduledDeletionMs || new Date(u.deletionScheduledAt).getTime())
+      ) {
+        dueUids.set(uid, { email: String(u.email || ''), reason: String(u.deletionReason || '') });
+      }
+    }
+    for (const [uid, info] of dueUids.entries()) {
+      if (hasDatabaseUrl()) {
+        const pgResult = await txFinalizePermanentAccountDeletion(uid, info.reason).catch(() => ({
+          executed: false,
+          user: undefined,
+        }));
+        if (pgResult.user) {
+          platformStore.users[uid] = pgResult.user;
+        }
+      }
+      finalizePermanentAccountDeletion(uid, info.email, info.reason);
+      if (hasDatabaseUrl()) {
+        await Promise.all([
+          pgUpsertKv('deleted_accounts', platformStore.deletedAccounts || {}).catch(() => {}),
+          pgUpsertKv('deleted_email_hashes', platformStore.deletedEmailHashes || {}).catch(() => {}),
+        ]);
+      }
+    }
+  } finally {
+    isDeletionSweepRunning = false;
+  }
+}
+
+async function resolveAuthoritativeUserRecord(uid: string): Promise<Record<string, any> | null> {
+  if (!uid) return null;
+  if (hasDatabaseUrl()) {
+    try {
+      const res = await pgQuery(`SELECT * FROM users WHERE uid = $1 LIMIT 1`, [uid]);
+      if (res.rows.length > 0) {
+        const mapped = mapUserRow(res.rows[0]);
+        platformStore.users[uid] = { ...(platformStore.users[uid] || {}), ...mapped };
+        return platformStore.users[uid];
+      }
+    } catch {
+      // fallback to RAM cache
     }
   }
+  return platformStore.users[uid] || null;
+}
+
+function getEffectiveLifecycleStatus(u: Record<string, any> | null | undefined): 'active' | 'deactivated' | 'deletion_pending' | 'deleted' {
+  if (!u) return 'active';
+  const ac = String(u.accountStatus || '');
+  const del = String(u.deletionStatus || '');
+  if (ac === 'deleted' || del === 'deleted') return 'deleted';
+  if (ac === 'deletion_pending' || del === 'pending_deletion') return 'deletion_pending';
+  if (ac === 'deactivated') return 'deactivated';
+  return 'active';
+}
+
+async function isOwnerAccountHidden(ownerId: string): Promise<boolean> {
+  if (!ownerId || ownerId === 'guest') return false;
+  const user = await resolveAuthoritativeUserRecord(ownerId);
+  if (!user) return false;
+  const lc = getEffectiveLifecycleStatus(user);
+  if (lc === 'deactivated' || lc === 'deletion_pending' || lc === 'deleted') return true;
+  if (user.status === 'banned' || user.status === 'suspended') return true;
+  return false;
 }
 
 function generateSlug(len = 6): string {
@@ -2327,6 +2457,7 @@ const RESERVED_PREFIXES = new Set([
   'go',
   'direct',
   'direct-go',
+  'appeal',
   'login',
   'register',
   'dashboard',
@@ -4016,6 +4147,31 @@ async function startServer() {
 
   const ALL_EMAIL_TEMPLATE_KEYS: EmailTemplateType[] = EMAIL_TEMPLATE_KEYS;
 
+  function upgradeTemplateDesignAssets(
+    tKey: EmailTemplateType,
+    rawDesign: Record<string, any> | undefined,
+    baseUrl: string,
+    defaultDesign: Required<EmailTemplateConfig['designConfig']>
+  ) {
+    let rawLogo = String(rawDesign?.logoUrl || '').trim();
+    let rawBanner = String(rawDesign?.bannerUrl || '').trim();
+    if (tKey === 'welcome') {
+      if (!rawLogo || /\/email-assets\/shortlinku-logo\.png$/i.test(rawLogo)) {
+        rawLogo = `${baseUrl}/email-assets/${EMAIL_WELCOME_LOGO_FILE}`;
+      }
+      if (!rawBanner || /\/email-assets\/banner-welcome-publisher\.jpg$/i.test(rawBanner)) {
+        rawBanner = `${baseUrl}/email-assets/banner-welcome-publisher.png`;
+      }
+    }
+    return {
+      ...(defaultDesign || {}),
+      ...(rawDesign || {}),
+      logoUrl: normalizeEmailAssetUrl(rawLogo, baseUrl, defaultDesign?.logoUrl || ''),
+      bannerUrl: normalizeEmailAssetUrl(rawBanner, baseUrl, defaultDesign?.bannerUrl || ''),
+      ctaUrl: normalizeEmailLinkUrl(rawDesign?.ctaUrl, baseUrl, defaultDesign?.ctaUrl || baseUrl),
+    };
+  }
+
   function ensureIntegrationsStore(): PlatformIntegrationsConfig {
     const defaults = getDefaultIntegrationsConfig();
     const baseUrl = resolveAppBaseUrl();
@@ -4045,13 +4201,7 @@ async function startServer() {
           subject: defEntry.subject,
           html: defEntry.html,
           enabled: existing?.enabled !== false,
-          designConfig: {
-            ...defaultDesign,
-            ...(existing?.designConfig || {}),
-            logoUrl: normalizeEmailAssetUrl(existing?.designConfig?.logoUrl, baseUrl, defaultDesign.logoUrl),
-            bannerUrl: normalizeEmailAssetUrl(existing?.designConfig?.bannerUrl, baseUrl, defaultDesign.bannerUrl),
-            ctaUrl: normalizeEmailLinkUrl(existing?.designConfig?.ctaUrl, baseUrl, defaultDesign.ctaUrl),
-          },
+          designConfig: upgradeTemplateDesignAssets(tKey, existing?.designConfig, baseUrl, defaultDesign),
           updatedAt: defEntry.updatedAt,
         };
       } else {
@@ -4059,13 +4209,7 @@ async function startServer() {
           subject: String(existing.subject || '').trim() || defEntry.subject,
           html: upgradeEmailTemplateImgHtml(existingHtml),
           enabled: existing.enabled !== false,
-          designConfig: {
-            ...defaultDesign,
-            ...(existing.designConfig || {}),
-            logoUrl: normalizeEmailAssetUrl(existing.designConfig?.logoUrl, baseUrl, defaultDesign.logoUrl),
-            bannerUrl: normalizeEmailAssetUrl(existing.designConfig?.bannerUrl, baseUrl, defaultDesign.bannerUrl),
-            ctaUrl: normalizeEmailLinkUrl(existing.designConfig?.ctaUrl, baseUrl, defaultDesign.ctaUrl),
-          },
+          designConfig: upgradeTemplateDesignAssets(tKey, existing.designConfig, baseUrl, defaultDesign),
           updatedAt: existing.updatedAt || defEntry.updatedAt,
         };
       }
@@ -4124,13 +4268,7 @@ async function startServer() {
         let chosen: EmailTemplateConfig;
         if (pgRow && isV2ShortlinkuTemplateHtml(pgRow.html)) {
           const rawDesign = pgRow.designConfig || {};
-          const normDesign = {
-            ...defaultDesign,
-            ...rawDesign,
-            logoUrl: normalizeEmailAssetUrl(rawDesign.logoUrl, baseUrl, defaultDesign.logoUrl),
-            bannerUrl: normalizeEmailAssetUrl(rawDesign.bannerUrl, baseUrl, defaultDesign.bannerUrl),
-            ctaUrl: normalizeEmailLinkUrl(rawDesign.ctaUrl, baseUrl, defaultDesign.ctaUrl),
-          };
+          const normDesign = upgradeTemplateDesignAssets(tKey, rawDesign, baseUrl, defaultDesign);
           const normHtml = upgradeEmailTemplateImgHtml(pgRow.html);
           chosen = {
             subject: String(pgRow.subject || '').trim() || defEntry.subject,
@@ -4413,7 +4551,9 @@ async function startServer() {
                 COALESCE(SUM(c.earned_amount), 0) AS earned_usd
          FROM users u
          LEFT JOIN link_clicks c ON c.owner_id = u.uid AND c.created_at >= NOW() - INTERVAL '24 hours'
-         WHERE u.status = 'active' AND u.role IN ('publisher', 'both')
+         WHERE u.status = 'active'
+           AND COALESCE(u.account_status, 'active') = 'active'
+           AND u.role IN ('publisher', 'both')
          GROUP BY u.uid
          HAVING COUNT(c.id) FILTER (WHERE c.is_valid = true) > 0
          LIMIT 50`
@@ -4897,34 +5037,41 @@ async function startServer() {
         const pgByKey = Object.fromEntries(pgRows.map((r) => [r.templateKey, r]));
         for (const k of ALL_EMAIL_TEMPLATE_KEYS) {
           const row = pgByKey[k];
+          const meta = EMAIL_TEMPLATE_META_MAP[k];
           const defDesign = getTemplateDefaultDesign(k, baseUrl);
           if (row && isV2ShortlinkuTemplateHtml(row.html)) {
             const rawDesign = row.designConfig || {};
+            const normDesign = upgradeTemplateDesignAssets(k, rawDesign, baseUrl, defDesign);
+            const normHtml = upgradeEmailTemplateImgHtml(row.html);
             merged[k] = {
               subject: String(row.subject || '').trim() || defaultsForReq[k].subject,
-              html: upgradeEmailTemplateImgHtml(row.html),
+              html: normHtml,
               enabled: row.enabled !== false,
-              designConfig: {
-                ...defDesign,
-                ...rawDesign,
-                logoUrl: normalizeEmailAssetUrl(rawDesign.logoUrl, baseUrl, defDesign.logoUrl),
-                bannerUrl: normalizeEmailAssetUrl(rawDesign.bannerUrl, baseUrl, defDesign.bannerUrl),
-                ctaUrl: normalizeEmailLinkUrl(rawDesign.ctaUrl, baseUrl, defDesign.ctaUrl),
-              },
+              designConfig: normDesign,
               updatedAt: row.updatedAt || defaultsForReq[k].updatedAt,
             };
+            if (
+              normHtml !== row.html ||
+              normDesign.logoUrl !== rawDesign.logoUrl ||
+              normDesign.bannerUrl !== rawDesign.bannerUrl
+            ) {
+              void pgUpsertEmailTemplate({
+                templateKey: k,
+                roleGroup: meta.roleGroup,
+                category: meta.category,
+                subject: merged[k].subject,
+                html: merged[k].html,
+                enabled: merged[k].enabled !== false,
+                designConfig: normDesign,
+                version: 2,
+              }).catch(() => {});
+            }
           } else {
             const cur = merged[k] || defaultsForReq[k];
             merged[k] = {
               ...cur,
               html: upgradeEmailTemplateImgHtml(cur.html),
-              designConfig: {
-                ...defDesign,
-                ...(cur.designConfig || {}),
-                logoUrl: normalizeEmailAssetUrl(cur.designConfig?.logoUrl, baseUrl, defDesign.logoUrl),
-                bannerUrl: normalizeEmailAssetUrl(cur.designConfig?.bannerUrl, baseUrl, defDesign.bannerUrl),
-                ctaUrl: normalizeEmailLinkUrl(cur.designConfig?.ctaUrl, baseUrl, defDesign.ctaUrl),
-              },
+              designConfig: upgradeTemplateDesignAssets(k, cur.designConfig, baseUrl, defDesign),
             };
           }
         }
@@ -7251,8 +7398,12 @@ async function startServer() {
     if (!target) {
       return res.status(404).json({ error: 'Profil pengguna tidak ditemukan.' });
     }
-    if (target.status === 'suspended' || target.status === 'banned' || target.deletionStatus === 'deleted') {
-      return res.status(403).json({ error: 'Akun sedang dibatasi dan tidak dapat mengaktifkan akses Advertiser.' });
+    if (
+      target.status === 'suspended' ||
+      target.status === 'banned' ||
+      getEffectiveLifecycleStatus(target) !== 'active'
+    ) {
+      return res.status(403).json({ error: 'Akun sedang dibatasi atau dinonaktifkan dan tidak dapat mengaktifkan akses Advertiser.' });
     }
 
     const nextRole = target.role === 'admin' || target.role === 'super_admin' ? target.role : 'both';
@@ -7292,6 +7443,32 @@ async function startServer() {
     }
 
     const uid = tokenUser.uid;
+    await sweepExpiredAccountDeletions();
+    const existingSyncUser = await resolveAuthoritativeUserRecord(uid);
+    const existingLc = getEffectiveLifecycleStatus(existingSyncUser);
+    if (isAccountPermanentlyDeleted(uid, tokenUser.email) || existingLc === 'deleted') {
+      return res.status(403).json({
+        error: 'Akun ini telah dihapus secara permanen dan tidak dapat diaktifkan kembali maupun digunakan.',
+        deleted: true,
+        accountStatus: 'deleted',
+      });
+    }
+    if (existingLc === 'deactivated' || existingLc === 'deletion_pending') {
+      return res.status(403).json({
+        error:
+          existingLc === 'deactivated'
+            ? 'Akun Anda sedang dinonaktifkan sementara. Aktifkan kembali akun untuk mengakses dashboard.'
+            : 'Akun Anda sedang dalam jadwal penghapusan permanen.',
+        accountStatus: existingLc,
+      });
+    }
+    if (existingSyncUser?.status === 'suspended' || existingSyncUser?.status === 'banned') {
+      return res.status(403).json({
+        error: 'Akun sedang dalam status pembatasan.',
+        status: existingSyncUser.status,
+      });
+    }
+
     const {
       profile,
       privateInfo,
@@ -7304,13 +7481,6 @@ async function startServer() {
     } = req.body || {};
 
     if (profile && typeof profile === 'object' && (!profile.uid || profile.uid === uid)) {
-      sweepExpiredAccountDeletions();
-      if (isAccountPermanentlyDeleted(uid, tokenUser.email)) {
-        return res.status(403).json({
-          error: 'Akun ini telah dihapus secara permanen dan tidak dapat diaktifkan kembali maupun digunakan.',
-          deleted: true,
-        });
-      }
 
       const safeUser = await pgUpsertUserProfileSafe(uid, profile, {
         email: privateInfo?.email || tokenUser.email || undefined,
@@ -7639,9 +7809,35 @@ async function startServer() {
     }
   });
 
-  app.get('/api/publisher/overview', async (req: Request, res: Response) => {
+  async function resolveOperationalUser(req: Request, res: Response) {
     const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    if (!tokenUser) {
+      res.status(401).json({ error: 'Token pengguna tidak valid.' });
+      return null;
+    }
+    const authUser = await resolveAuthoritativeUserRecord(tokenUser.uid);
+    const lc = getEffectiveLifecycleStatus(authUser);
+    if (isAccountPermanentlyDeleted(tokenUser.uid, tokenUser.email) || lc === 'deleted') {
+      res.status(403).json({ error: 'Akun telah dihapus permanen.', accountStatus: 'deleted' });
+      return null;
+    }
+    if (lc === 'deactivated' || lc === 'deletion_pending') {
+      res.status(403).json({
+        error: lc === 'deactivated' ? 'Akun sedang dinonaktifkan sementara.' : 'Akun sedang dalam jadwal penghapusan permanen.',
+        accountStatus: lc,
+      });
+      return null;
+    }
+    if (authUser?.status === 'suspended' || authUser?.status === 'banned') {
+      res.status(403).json({ error: 'Akun sedang dibatasi dan tidak dapat melakukan aksi ini.', status: authUser.status });
+      return null;
+    }
+    return tokenUser;
+  }
+
+  app.get('/api/publisher/overview', async (req: Request, res: Response) => {
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     try {
       const [uRes, slRes, dlRes, wRes, adsRes, wdRes, clkRes, akRes, kycRes, cpmRates, settings] = await Promise.all([
@@ -7720,8 +7916,8 @@ async function startServer() {
   });
 
   app.post('/api/publisher/sync-earnings', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     try {
       const result = await txReconcileUncreditedClicks(uid);
@@ -7756,8 +7952,8 @@ async function startServer() {
   });
 
   app.post('/api/publisher/short-links', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const body = req.body || {};
     const rawUrl = String(body.originalUrl || '').trim();
@@ -7827,8 +8023,8 @@ async function startServer() {
   });
 
   app.put('/api/publisher/short-links/:id', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const id = String(req.params.id || '').trim();
     const existingRes = await pgQuery('SELECT * FROM short_links WHERE id = $1 LIMIT 1', [id]);
@@ -7870,8 +8066,8 @@ async function startServer() {
   });
 
   app.delete('/api/publisher/short-links/:id', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const id = String(req.params.id || '').trim();
     const delRes = await pgQuery('DELETE FROM short_links WHERE id = $1 AND user_id = $2 RETURNING id', [id, uid]);
@@ -7882,8 +8078,8 @@ async function startServer() {
   });
 
   app.post('/api/publisher/direct-links', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const body = req.body || {};
     const rawUrl = String(body.destinationUrl || '').trim();
@@ -7924,8 +8120,8 @@ async function startServer() {
   });
 
   app.put('/api/publisher/direct-links/:id', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const id = String(req.params.id || '').trim();
     const existingRes = await pgQuery('SELECT * FROM direct_links WHERE id = $1 LIMIT 1', [id]);
@@ -7951,8 +8147,8 @@ async function startServer() {
   });
 
   app.delete('/api/publisher/direct-links/:id', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const id = String(req.params.id || '').trim();
     const delRes = await pgQuery('DELETE FROM direct_links WHERE id = $1 AND user_id = $2 RETURNING id', [id, uid]);
@@ -7963,8 +8159,8 @@ async function startServer() {
   });
 
   app.post('/api/publisher/websites', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const body = req.body || {};
     const rawUrl = String(body.url || body.domain || '').trim();
@@ -8001,8 +8197,8 @@ async function startServer() {
   });
 
   app.put('/api/publisher/websites/:id', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const id = String(req.params.id || '').trim();
     const existingRes = await pgQuery('SELECT * FROM websites WHERE id = $1 LIMIT 1', [id]);
@@ -8029,8 +8225,8 @@ async function startServer() {
   });
 
   app.delete('/api/publisher/websites/:id', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const id = String(req.params.id || '').trim();
     const delRes = await pgQuery('DELETE FROM websites WHERE id = $1 AND user_id = $2 RETURNING id', [id, uid]);
@@ -8041,8 +8237,8 @@ async function startServer() {
   });
 
   app.post('/api/publisher/adsense', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const body = req.body || {};
     const now = new Date().toISOString();
@@ -8110,8 +8306,8 @@ async function startServer() {
   });
 
   app.patch('/api/publisher/adsense/:id/toggle', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const id = String(req.params.id || '').trim();
     const curRes = await pgQuery('SELECT * FROM adsense_integrations WHERE id = $1 AND user_id = $2', [id, uid]);
@@ -8128,8 +8324,8 @@ async function startServer() {
   });
 
   app.delete('/api/publisher/adsense/:id', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const id = String(req.params.id || '').trim();
     const delRes = await pgQuery('DELETE FROM adsense_integrations WHERE id = $1 AND user_id = $2 RETURNING id', [id, uid]);
@@ -8140,8 +8336,8 @@ async function startServer() {
   });
 
   app.post('/api/publisher/withdrawals', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const body = req.body || {};
     const settings = await getLivePlatformSettings();
@@ -8230,8 +8426,8 @@ async function startServer() {
   }
 
   app.get('/api/publisher/api-keys', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const rows = (await pgQuery(
       'SELECT id, user_id, name, key_prefix, rate_limit_per_min, status, requests_count, created_at FROM api_keys WHERE user_id = $1 ORDER BY created_at DESC',
@@ -8252,8 +8448,8 @@ async function startServer() {
   });
 
   app.post('/api/publisher/api-keys', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const name = String(req.body?.name || 'API Key').trim().slice(0, 80);
     // Keep exact keyId pattern key_<ts>_<hex> required by v1Auth parser!
@@ -8290,8 +8486,8 @@ async function startServer() {
   });
 
   app.delete('/api/publisher/api-keys/:id', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const id = String(req.params.id || '').trim();
     const delRes = await pgQuery('DELETE FROM api_keys WHERE id = $1 AND user_id = $2 RETURNING id', [id, uid]);
@@ -9833,13 +10029,284 @@ Tugas evaluasi:
     });
   });
 
+  function signAppealAccessToken(payload: {
+    typ: 'appeal_portal' | 'appeal_email';
+    uid: string;
+    sanctionId: string;
+    epoch: number;
+    exp: number;
+  }): string {
+    const raw = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    const sig = crypto.createHmac('sha256', `${ADMIN_TOKEN_SECRET}:appeal-portal`).update(raw).digest('base64url');
+    return `${raw}.${sig}`;
+  }
+
+  function verifyAppealAccessToken(token: string | undefined): {
+    typ: 'appeal_portal' | 'appeal_email';
+    uid: string;
+    sanctionId: string;
+    epoch: number;
+    exp: number;
+  } | null {
+    if (!token || !token.includes('.')) return null;
+    const [raw, sig] = String(token).split('.');
+    if (!raw || !sig) return null;
+    const expected = crypto.createHmac('sha256', `${ADMIN_TOKEN_SECRET}:appeal-portal`).update(raw).digest('base64url');
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    try {
+      const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
+      if (!parsed?.uid || !parsed?.exp || Number(parsed.exp) < Date.now()) return null;
+      if (parsed.typ !== 'appeal_portal' && parsed.typ !== 'appeal_email') return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  async function ensureActiveSanctionRecordForUser(uid: string, userObj: Record<string, any>) {
+    if (!hasDatabaseUrl()) return null;
+    let activeSanction = await pgGetActiveSanctionForUser(uid).catch(() => null);
+    if (activeSanction) return activeSanction;
+    if (userObj.status !== 'suspended' && userObj.status !== 'banned') return null;
+    const sType =
+      userObj.status === 'suspended'
+        ? 'suspend_temporary'
+        : userObj.banType === 'permanent'
+          ? 'ban_permanent'
+          : 'ban_temporary';
+    const startedAt =
+      sType === 'suspend_temporary'
+        ? userObj.suspendedAt || userObj.updatedAt || new Date().toISOString()
+        : userObj.bannedAt || userObj.updatedAt || new Date().toISOString();
+    const expiresAt =
+      sType === 'suspend_temporary'
+        ? userObj.suspendedUntil || undefined
+        : sType === 'ban_temporary'
+          ? userObj.bannedUntil || undefined
+          : undefined;
+    const durationDays =
+      sType === 'suspend_temporary'
+        ? Number(userObj.suspendDays || 7)
+        : sType === 'ban_temporary' && expiresAt
+          ? Math.max(1, Math.round((new Date(expiresAt).getTime() - new Date(startedAt).getTime()) / 86400000))
+          : 0;
+    activeSanction = await pgInsertAccountSanction({
+      userId: uid,
+      sanctionType: sType,
+      durationDays,
+      reason: String(userObj.moderationReason || 'Pelanggaran kebijakan platform Shortlinku.'),
+      violationCategory: String(userObj.violationCategory || 'Moderasi Akun'),
+      evidence: String(userObj.sanctionEvidence || ''),
+      issuedBy: String(userObj.moderationSource === 'auto_system' ? 'auto_moderation_system' : 'admin'),
+      issuedSource: userObj.moderationSource === 'auto_system' ? 'auto_system' : 'admin',
+      startedAt,
+      expiresAt,
+    }).catch(() => null);
+    return activeSanction;
+  }
+
+  async function verifyAppealCaller(req: Request): Promise<{
+    uid: string;
+    user: Record<string, any>;
+    sanctionIdHint?: string;
+  } | null> {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const appealToken = String(req.headers['x-appeal-token'] || req.query?.appealToken || '').trim();
+
+    let uid = '';
+    let sanctionIdHint = '';
+    if (idToken) {
+      const fb = await verifyFirebaseTokenDetails(idToken);
+      if (fb) uid = fb.uid;
+    }
+    if (!uid && appealToken) {
+      const parsed = verifyAppealAccessToken(appealToken);
+      if (parsed) {
+        uid = parsed.uid;
+        sanctionIdHint = parsed.sanctionId || '';
+      }
+    }
+    if (!uid) return null;
+    const user = await resolveAuthoritativeUserRecord(uid);
+    if (!user) return null;
+    if (getEffectiveLifecycleStatus(user) === 'deleted' || isAccountPermanentlyDeleted(uid, user.email)) {
+      return null;
+    }
+    return { uid, user, sanctionIdHint };
+  }
+
+  function formatModerationSanctionText(sType?: string): string {
+    if (sType === 'suspend_temporary') return 'Suspend Sementara';
+    if (sType === 'ban_temporary') return 'Banned Sementara';
+    if (sType === 'ban_permanent') return 'Banned Permanen';
+    return 'Pembatasan Akun';
+  }
+
+  app.post('/api/account/deactivate', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+
+    const authAgeSec = Math.floor(Date.now() / 1000) - Number(tokenUser.authTime || 0);
+    if (!tokenUser.authTime || authAgeSec > 600) {
+      return res.status(401).json({
+        code: 'REAUTH_REQUIRED',
+        error: 'Demi keamanan akun, lakukan konfirmasi ulang kata sandi atau autentikasi akun sebelum menonaktifkan akun.',
+      });
+    }
+
+    await sweepExpiredAccountDeletions();
+    const uid = tokenUser.uid;
+    if (isAccountPermanentlyDeleted(uid, tokenUser.email)) {
+      return res.status(403).json({ error: 'Akun ini sudah dihapus permanen.', deleted: true });
+    }
+
+    const existing = await resolveAuthoritativeUserRecord(uid);
+    if (existing?.role === 'super_admin' || tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()) {
+      return res.status(403).json({ error: 'Akun super_admin tidak dapat dinonaktifkan melalui pengaturan mandiri.' });
+    }
+
+    const reason = String(req.body?.reason || 'Penonaktifan akun sementara oleh pemilik akun.').trim().slice(0, 500);
+    try {
+      const updatedUser = hasDatabaseUrl()
+        ? await txDeactivateUserAccount(uid, reason)
+        : {
+            ...(existing || { uid, email: tokenUser.email }),
+            accountStatus: 'deactivated',
+            deactivatedAt: new Date().toISOString(),
+            deactivationReason: reason,
+            updatedAt: new Date().toISOString(),
+          };
+      if (!updatedUser) {
+        return res.status(404).json({ error: 'Profil pengguna tidak ditemukan.' });
+      }
+      platformStore.users[uid] = { ...(platformStore.users[uid] || {}), ...updatedUser };
+
+      const nowIso = new Date().toISOString();
+      const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const audEntry = {
+        id: audId,
+        actorId: uid,
+        actorRole: String(updatedUser.role || 'publisher'),
+        action: 'ACCOUNT_TEMPORARILY_DEACTIVATED',
+        targetType: 'user',
+        targetId: uid,
+        details: reason,
+        createdAt: nowIso,
+      };
+      platformStore.auditLogs[audId] = audEntry;
+      upsertPlatformNotification({
+        id: `ntf_deact_${Date.now().toString(36)}`,
+        userId: uid,
+        type: 'warning',
+        title: 'Akun Dinonaktifkan Sementara',
+        message: 'Akun Shortlinku Anda telah dinonaktifkan sementara. Seluruh saldo & data tetap aman dan dapat diaktifkan kembali kapan saja saat login.',
+        createdAt: nowIso,
+        roleContext: 'both',
+        category: 'security',
+      });
+      await pgInsertAuditLog(audEntry).catch(() => {});
+      saveStoreNow();
+
+      return res.json({
+        ok: true,
+        accountStatus: 'deactivated',
+        deactivatedAt: updatedUser.deactivatedAt || nowIso,
+        user: updatedUser,
+      });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Gagal menonaktifkan akun sementara.' });
+    }
+  });
+
+  app.post('/api/account/reactivate', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const tokenUser = await verifyFirebaseTokenDetails(idToken);
+    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+
+    await sweepExpiredAccountDeletions();
+    const uid = tokenUser.uid;
+    if (isAccountPermanentlyDeleted(uid, tokenUser.email)) {
+      return res.status(403).json({ error: 'Akun telah dihapus permanen dan tidak dapat diaktifkan kembali.', deleted: true });
+    }
+
+    try {
+      const updatedUser: Record<string, any> | null = hasDatabaseUrl()
+        ? await txReactivateDeactivatedAccount(uid)
+        : (() => {
+            const cur = platformStore.users[uid];
+            if (!cur) return null;
+            const next: Record<string, any> = {
+              ...cur,
+              accountStatus: 'active',
+              reactivatedAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            };
+            delete next.deactivationReason;
+            return next;
+          })();
+      if (!updatedUser) {
+        return res.status(404).json({ error: 'Data akun tidak ditemukan.' });
+      }
+      platformStore.users[uid] = { ...(platformStore.users[uid] || {}), ...updatedUser };
+
+      const nowIso = new Date().toISOString();
+      const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const audEntry = {
+        id: audId,
+        actorId: uid,
+        actorRole: String(updatedUser.role || 'publisher'),
+        action: 'ACCOUNT_REACTIVATED',
+        targetType: 'user',
+        targetId: uid,
+        details: 'Pemilik akun mengaktifkan kembali akun yang sebelumnya dinonaktifkan sementara.',
+        createdAt: nowIso,
+      };
+      platformStore.auditLogs[audId] = audEntry;
+      upsertPlatformNotification({
+        id: `ntf_react_${Date.now().toString(36)}`,
+        userId: uid,
+        type: 'system',
+        title: 'Akun Berhasil Diaktifkan Kembali',
+        message: 'Selamat datang kembali! Seluruh fitur, shortlink, website, dan saldo akun Anda kini aktif kembali sepenuhnya.',
+        createdAt: nowIso,
+        roleContext: 'both',
+        category: 'security',
+      });
+      await pgInsertAuditLog(audEntry).catch(() => {});
+      saveStoreNow();
+
+      return res.json({
+        ok: true,
+        accountStatus: 'active',
+        reactivatedAt: updatedUser.reactivatedAt || nowIso,
+        user: updatedUser,
+      });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Gagal mengaktifkan kembali akun.' });
+    }
+  });
+
   app.post('/api/account/deletion/request', async (req: Request, res: Response) => {
     const authHeader = String(req.headers['authorization'] || '');
     const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     const tokenUser = await verifyFirebaseTokenDetails(idToken);
     if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
 
-    sweepExpiredAccountDeletions();
+    const authAgeSec = Math.floor(Date.now() / 1000) - Number(tokenUser.authTime || 0);
+    if (!tokenUser.authTime || authAgeSec > 600) {
+      return res.status(401).json({
+        code: 'REAUTH_REQUIRED',
+        error: 'Demi keamanan, verifikasi ulang identitas Anda sebelum mengajukan penghapusan akun permanen.',
+      });
+    }
+
+    await sweepExpiredAccountDeletions();
     const uid = tokenUser.uid;
     if (isAccountPermanentlyDeleted(uid, tokenUser.email)) {
       return res.status(403).json({
@@ -9848,59 +10315,71 @@ Tugas evaluasi:
       });
     }
 
-    const pgRes = await pgQuery('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]).catch(() => ({ rows: [] }));
-    const pgUser = pgRes.rows.length > 0 ? mapUserRow(pgRes.rows[0]) : {};
-    const existing = { ...(platformStore.users[uid] || {}), ...pgUser };
-    if (existing?.role === 'super_admin' || tokenUser.email === SUPER_ADMIN_EMAIL) {
+    const existing = await resolveAuthoritativeUserRecord(uid);
+    if (existing?.role === 'super_admin' || tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()) {
       return res.status(403).json({
         error: 'Akun super_admin tidak dapat dihapus melalui permintaan mandiri.',
       });
     }
 
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
-    const scheduledMs = nowMs + ACCOUNT_DELETION_GRACE_MS;
-    const scheduledIso = new Date(scheduledMs).toISOString();
-    const reason = String(req.body?.reason || 'Permintaan penghapusan akun oleh pengguna Publisher').trim().slice(0, 500);
+    const reason = String(req.body?.reason || 'Permintaan penghapusan akun permanen oleh Publisher').trim().slice(0, 500);
+    try {
+      const updatedUser: Record<string, any> | null = hasDatabaseUrl()
+        ? await txRequestAccountDeletion(uid, reason, ACCOUNT_DELETION_GRACE_DAYS)
+        : (() => {
+            const nowMs = Date.now();
+            const nowIso = new Date(nowMs).toISOString();
+            const scheduledMs = nowMs + ACCOUNT_DELETION_GRACE_MS;
+            const scheduledIso = new Date(scheduledMs).toISOString();
+            return {
+              ...(existing || {}),
+              uid,
+              email: existing?.email || tokenUser.email || '',
+              accountStatus: 'deletion_pending',
+              deletionStatus: 'pending_deletion',
+              deletionRequestedAt: nowIso,
+              deletionScheduledAt: scheduledIso,
+              scheduledDeletionAt: scheduledIso,
+              scheduledDeletionMs: scheduledMs,
+              deletionReason: reason,
+              updatedAt: nowIso,
+            };
+          })();
+      if (!updatedUser) {
+        return res.status(404).json({ error: 'Data pengguna tidak ditemukan.' });
+      }
+      platformStore.users[uid] = { ...(platformStore.users[uid] || {}), ...updatedUser };
 
-    const updatedUser = {
-      ...existing,
-      uid,
-      email: existing.email || tokenUser.email || '',
-      deletionStatus: 'pending_deletion',
-      deletionRequestedAt: nowIso,
-      scheduledDeletionAt: scheduledIso,
-      scheduledDeletionMs: scheduledMs,
-      deletionReason: reason,
-      updatedAt: nowIso,
-    };
-    platformStore.users[uid] = updatedUser;
-    await pgUpsertUser(updatedUser).catch(() => {});
+      const nowIso = new Date().toISOString();
+      const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const audEntry = {
+        id: audId,
+        actorId: uid,
+        actorRole: updatedUser.role || 'publisher',
+        action: 'ACCOUNT_DELETION_REQUESTED',
+        targetType: 'user',
+        targetId: uid,
+        details: `Jadwal penghapusan permanen 30 hari (${updatedUser.deletionScheduledAt || updatedUser.scheduledDeletionAt}): ${reason}`,
+        createdAt: nowIso,
+      };
+      platformStore.auditLogs[audId] = audEntry;
+      await pgInsertAuditLog(audEntry).catch(() => {});
+      saveStoreNow();
 
-    const audId = `aud_${nowMs.toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
-    const audEntry = {
-      id: audId,
-      actorId: uid,
-      actorRole: existing?.role || 'publisher',
-      action: 'ACCOUNT_DELETION_REQUESTED',
-      targetType: 'user',
-      targetId: uid,
-      details: `Jadwal penghapusan permanen 30 hari (${scheduledIso}): ${reason}`,
-      createdAt: nowIso,
-    };
-    platformStore.auditLogs[audId] = audEntry;
-    await pgInsertAuditLog(audEntry).catch(() => {});
-    scheduleSaveStore();
-
-    return res.json({
-      ok: true,
-      deletionStatus: 'pending_deletion',
-      deletionRequestedAt: nowIso,
-      scheduledDeletionAt: scheduledIso,
-      scheduledDeletionMs: scheduledMs,
-      deletionReason: reason,
-      graceDays: ACCOUNT_DELETION_GRACE_DAYS,
-    });
+      return res.json({
+        ok: true,
+        accountStatus: 'deletion_pending',
+        deletionStatus: 'pending_deletion',
+        deletionRequestedAt: updatedUser.deletionRequestedAt || nowIso,
+        deletionScheduledAt: updatedUser.deletionScheduledAt || updatedUser.scheduledDeletionAt || '',
+        scheduledDeletionAt: updatedUser.scheduledDeletionAt || updatedUser.deletionScheduledAt || '',
+        scheduledDeletionMs: Number(updatedUser.scheduledDeletionMs || 0),
+        deletionReason: reason,
+        graceDays: ACCOUNT_DELETION_GRACE_DAYS,
+      });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Gagal menjadwalkan penghapusan akun.' });
+    }
   });
 
   app.post('/api/account/deletion/cancel', async (req: Request, res: Response) => {
@@ -9909,7 +10388,7 @@ Tugas evaluasi:
     const tokenUser = await verifyFirebaseTokenDetails(idToken);
     if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
 
-    sweepExpiredAccountDeletions();
+    await sweepExpiredAccountDeletions();
     const uid = tokenUser.uid;
     if (isAccountPermanentlyDeleted(uid, tokenUser.email)) {
       return res.status(403).json({
@@ -9918,54 +10397,57 @@ Tugas evaluasi:
       });
     }
 
-    const pgRes = await pgQuery('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]).catch(() => ({ rows: [] }));
-    const pgUser = pgRes.rows.length > 0 ? mapUserRow(pgRes.rows[0]) : {};
-    const existing = { ...(platformStore.users[uid] || {}), ...pgUser };
-    if (
-      existing?.deletionStatus === 'pending_deletion' &&
-      Number(existing?.scheduledDeletionMs || 0) > 0 &&
-      Date.now() >= Number(existing.scheduledDeletionMs)
-    ) {
-      finalizePermanentAccountDeletion(uid, tokenUser.email, existing.deletionReason);
-      return res.status(403).json({
-        error: 'Masa proses penghapusan 30 hari telah selesai. Akun sudah dihapus permanen.',
-        deleted: true,
+    try {
+      const updatedUser: Record<string, any> | null = hasDatabaseUrl()
+        ? await txCancelAccountDeletion(uid)
+        : (() => {
+            const cur = platformStore.users[uid];
+            if (!cur) return null;
+            return {
+              ...cur,
+              accountStatus: 'active',
+              deletionStatus: 'none',
+              deletionRequestedAt: '',
+              deletionScheduledAt: '',
+              scheduledDeletionAt: '',
+              scheduledDeletionMs: 0,
+              deletionReason: '',
+              deletionCancelledAt: new Date().toISOString(),
+              reactivatedAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            };
+          })();
+      if (!updatedUser) {
+        return res.status(404).json({ error: 'Data pengguna tidak ditemukan.' });
+      }
+      platformStore.users[uid] = { ...(platformStore.users[uid] || {}), ...updatedUser };
+
+      const nowIso = new Date().toISOString();
+      const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const audEntry = {
+        id: audId,
+        actorId: uid,
+        actorRole: updatedUser.role || 'publisher',
+        action: 'ACCOUNT_DELETION_CANCELED',
+        targetType: 'user',
+        targetId: uid,
+        details: 'Pengguna membatalkan penghapusan akun dalam masa tenggang 30 hari. Akun aktif kembali.',
+        createdAt: nowIso,
+      };
+      platformStore.auditLogs[audId] = audEntry;
+      await pgInsertAuditLog(audEntry).catch(() => {});
+      saveStoreNow();
+
+      return res.json({
+        ok: true,
+        accountStatus: 'active',
+        deletionStatus: 'none',
+        deletionCancelledAt: updatedUser.deletionCancelledAt || nowIso,
+        user: updatedUser,
       });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Gagal membatalkan penghapusan akun.' });
     }
-
-    const nowIso = new Date().toISOString();
-    const updatedUser = {
-      ...existing,
-      uid,
-      deletionStatus: 'none',
-      deletionRequestedAt: '',
-      scheduledDeletionAt: '',
-      scheduledDeletionMs: 0,
-      deletionReason: '',
-      updatedAt: nowIso,
-    };
-    platformStore.users[uid] = updatedUser;
-    await pgUpsertUser(updatedUser).catch(() => {});
-
-    const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
-    const audEntry = {
-      id: audId,
-      actorId: uid,
-      actorRole: existing?.role || 'publisher',
-      action: 'ACCOUNT_DELETION_CANCELED',
-      targetType: 'user',
-      targetId: uid,
-      details: 'Pengguna membatalkan penghapusan akun dalam masa tenggang 30 hari. Akun aktif kembali.',
-      createdAt: nowIso,
-    };
-    platformStore.auditLogs[audId] = audEntry;
-    await pgInsertAuditLog(audEntry).catch(() => {});
-    scheduleSaveStore();
-
-    return res.json({
-      ok: true,
-      deletionStatus: 'none',
-    });
   });
 
   app.post('/api/moderation/check-status', async (req: Request, res: Response) => {
@@ -9974,36 +10456,45 @@ Tugas evaluasi:
     const tokenUser = await verifyFirebaseTokenDetails(idToken);
     if (!tokenUser) return res.status(401).json({ error: 'Token tidak valid.' });
 
-    sweepExpiredAccountDeletions();
+    await sweepExpiredAccountDeletions();
     const uid = tokenUser.uid;
     if (isAccountPermanentlyDeleted(uid, tokenUser.email)) {
       const rec = platformStore.deletedAccounts?.[uid];
       return res.json({
         status: 'active',
+        accountStatus: 'deleted',
         deletionStatus: 'deleted',
         deletedAt: rec?.deletedAt || new Date().toISOString(),
         deletionReason: rec?.reason || 'Akun telah dihapus permanen.',
       });
     }
 
-    const pgRes = await pgQuery('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]).catch(() => ({ rows: [] }));
-    const pgUser = pgRes.rows.length > 0 ? mapUserRow(pgRes.rows[0]) : null;
-    const storeUser = platformStore.users[uid];
-    let target = pgUser ? { ...(storeUser || {}), ...pgUser } : storeUser;
-    if (target) platformStore.users[uid] = target;
+    const target = await resolveAuthoritativeUserRecord(uid);
     if (!target) {
-      return res.json({ status: 'active', autoReactivated: false, deletionStatus: 'none' });
+      return res.json({ status: 'active', accountStatus: 'active', autoReactivated: false, deletionStatus: 'none' });
     }
 
     const nowMs = Date.now();
+    const lc = getEffectiveLifecycleStatus(target);
+    if (lc === 'deleted') {
+      return res.json({
+        status: target.status || 'active',
+        accountStatus: 'deleted',
+        deletionStatus: 'deleted',
+        deletedAt: target.deletedAt || new Date(nowMs).toISOString(),
+        deletionReason: target.deletionReason || '',
+      });
+    }
     if (
-      target.deletionStatus === 'pending_deletion' &&
+      lc === 'deletion_pending' &&
       Number(target.scheduledDeletionMs || 0) > 0 &&
       nowMs >= Number(target.scheduledDeletionMs)
     ) {
-      const rec = finalizePermanentAccountDeletion(uid, tokenUser.email, target.deletionReason);
+      await sweepExpiredAccountDeletions();
+      const rec = platformStore.deletedAccounts?.[uid];
       return res.json({
         status: target.status || 'active',
+        accountStatus: 'deleted',
         deletionStatus: 'deleted',
         deletedAt: rec?.deletedAt || new Date(nowMs).toISOString(),
         deletionReason: rec?.reason || '',
@@ -10033,7 +10524,10 @@ Tugas evaluasi:
       target.moderationReason = '';
       target.updatedAt = new Date(nowMs).toISOString();
       platformStore.users[uid] = target;
-      await pgUpsertUser(target).catch(() => {});
+      await Promise.all([
+        pgUpsertUser(target).catch(() => {}),
+        pgRevokeActiveSanctionsForUser(uid, 'expired').catch(() => {}),
+      ]);
       autoReactivated = true;
 
       const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
@@ -10052,8 +10546,28 @@ Tugas evaluasi:
       scheduleSaveStore();
     }
 
+    let activeSanction: any = null;
+    let appeals: any[] = [];
+    let appealAccessToken = '';
+
+    if (target.status === 'suspended' || target.status === 'banned') {
+      activeSanction = await ensureActiveSanctionRecordForUser(uid, target);
+      appeals = await pgGetUserAppeals(uid).catch(() => []);
+      appealAccessToken = signAppealAccessToken({
+        typ: 'appeal_portal',
+        uid,
+        sanctionId: String(activeSanction?.id || ''),
+        epoch: Number(target.sessionEpoch || 1),
+        exp: Date.now() + 2 * 60 * 60 * 1000,
+      });
+    }
+
     return res.json({
       status: target.status || 'active',
+      accountStatus: getEffectiveLifecycleStatus(target),
+      deactivatedAt: target.deactivatedAt || '',
+      reactivatedAt: target.reactivatedAt || '',
+      deletionCancelledAt: target.deletionCancelledAt || '',
       autoReactivated,
       suspendDays: target.suspendDays || 0,
       suspendedAt: target.suspendedAt || '',
@@ -10077,11 +10591,549 @@ Tugas evaluasi:
       violationCount: Number(target.violationCount || 0),
       deletionStatus: target.deletionStatus || 'none',
       deletionRequestedAt: target.deletionRequestedAt || '',
-      scheduledDeletionAt: target.scheduledDeletionAt || '',
+      deletionScheduledAt: target.deletionScheduledAt || target.scheduledDeletionAt || '',
+      scheduledDeletionAt: target.scheduledDeletionAt || target.deletionScheduledAt || '',
       scheduledDeletionMs: Number(target.scheduledDeletionMs || 0),
       deletedAt: target.deletedAt || '',
       deletionReason: target.deletionReason || '',
+      fullName: target.fullName || '',
+      username: target.username || '',
+      email: target.email || tokenUser.email || '',
+      appealAccessToken,
+      activeSanction,
+      appeals,
     });
+  });
+
+  // 0b3. Account Appeals Portal & Admin Appeals Management (Limited Access Without Dashboard)
+  app.post('/api/account-appeals/request-email-link', async (req: Request, res: Response) => {
+    const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+    if (!isValidEmailAddress(cleanEmail)) {
+      return res.status(400).json({ error: 'Masukkan alamat email akun yang valid.' });
+    }
+    try {
+      if (hasDatabaseUrl()) {
+        const uRes = await pgQuery(`SELECT * FROM users WHERE LOWER(email) = $1 LIMIT 1`, [cleanEmail]);
+        if (uRes.rows.length > 0) {
+          const usr = mapUserRow(uRes.rows[0]);
+          const lc = getEffectiveLifecycleStatus(usr);
+          if (lc !== 'deleted' && (usr.status === 'suspended' || usr.status === 'banned')) {
+            const activeSanction = await ensureActiveSanctionRecordForUser(usr.uid, usr);
+            const emailToken = signAppealAccessToken({
+              typ: 'appeal_email',
+              uid: usr.uid,
+              sanctionId: String(activeSanction?.id || ''),
+              epoch: Number(usr.sessionEpoch || 1),
+              exp: Date.now() + 24 * 60 * 60 * 1000,
+            });
+            const baseUrl = resolveAppBaseUrl(req);
+            const appealUrl = `${baseUrl}/appeal?token=${encodeURIComponent(emailToken)}`;
+            const safeName = escapeHtmlText(String(usr.fullName || usr.username || 'Publisher'));
+            const siteName = escapeHtmlText(String(platformStore.settings?.siteName || 'Shortlinku'));
+            void sendPlatformEmail({
+              to: cleanEmail,
+              subject: `Tautan Portal Pengajuan Banding Akun — ${platformStore.settings?.siteName || 'Shortlinku'}`,
+              templateType: 'account_appeal_link',
+              dedupKey: `appeal_link_${usr.uid}`,
+              dedupTtlMinutes: 5,
+              html: `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:560px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
+                <div style="background:#0f172a;color:#fff;padding:20px 24px;">
+                  <h1 style="margin:0;font-size:18px;">Portal Pengajuan Banding Akun ${siteName}</h1>
+                </div>
+                <div style="padding:24px;color:#0f172a;font-size:14px;line-height:1.6;">
+                  <p style="margin:0 0 12px;">Halo ${safeName},</p>
+                  <p style="margin:0 0 16px;">Gunakan tautan resmi di bawah ini untuk membuka portal pengajuan banding akun atau memantau perkembangan tiket banding Anda. Tautan ini berlaku selama 24 jam.</p>
+                  <a href="${appealUrl}" style="display:inline-block;padding:12px 20px;background:#2563eb;color:#fff;text-decoration:none;border-radius:8px;font-weight:700;">Buka Portal Banding Akun</a>
+                </div>
+              </div>`,
+              text: `Halo ${usr.fullName || usr.username}, buka portal banding akun Anda melalui tautan berikut: ${appealUrl}`,
+            }).catch(() => {});
+          }
+        }
+      }
+    } catch {
+      // keep generic response
+    }
+    return res.json({
+      ok: true,
+      message:
+        'Jika alamat email tersebut memiliki sanksi Suspend atau Banned aktif, tautan portal banding telah dikirim ke kotak masuk email Anda.',
+    });
+  });
+
+  app.post('/api/account-appeals/resolve-email-token', async (req: Request, res: Response) => {
+    const rawToken = String(req.body?.token || '').trim();
+    const parsed = verifyAppealAccessToken(rawToken);
+    if (!parsed) {
+      return res.status(401).json({ error: 'Tautan banding tidak valid atau telah kedaluwarsa.' });
+    }
+    const usr = await resolveAuthoritativeUserRecord(parsed.uid);
+    if (!usr || getEffectiveLifecycleStatus(usr) === 'deleted') {
+      return res.status(403).json({ error: 'Akun tidak ditemukan atau telah dihapus permanen.' });
+    }
+    const activeSanction =
+      usr.status === 'suspended' || usr.status === 'banned'
+        ? await ensureActiveSanctionRecordForUser(usr.uid, usr)
+        : await pgGetActiveSanctionForUser(usr.uid).catch(() => null);
+    const appeals = await pgGetUserAppeals(usr.uid).catch(() => []);
+    const portalToken = signAppealAccessToken({
+      typ: 'appeal_portal',
+      uid: usr.uid,
+      sanctionId: String(activeSanction?.id || parsed.sanctionId || ''),
+      epoch: Number(usr.sessionEpoch || 1),
+      exp: Date.now() + 2 * 60 * 60 * 1000,
+    });
+    return res.json({
+      ok: true,
+      appealAccessToken: portalToken,
+      activeSanction,
+      appeals,
+      restriction: {
+        uid: usr.uid,
+        fullName: usr.fullName || '',
+        username: usr.username || '',
+        email: usr.email || '',
+        status: usr.status === 'banned' ? 'banned' : usr.status === 'suspended' ? 'suspended' : 'banned',
+        accountStatus: getEffectiveLifecycleStatus(usr),
+        suspendDays: Number(usr.suspendDays || 0),
+        suspendedAt: usr.suspendedAt || '',
+        suspendedUntil: usr.suspendedUntil || '',
+        suspendedUntilMs: Number(usr.suspendedUntilMs || 0),
+        bannedAt: usr.bannedAt || '',
+        bannedUntil: usr.bannedUntil || '',
+        bannedUntilMs: Number(usr.bannedUntilMs || 0),
+        banType: usr.banType || 'temporary',
+        sanctionType: usr.sanctionType || '',
+        violationCategory: usr.violationCategory || '',
+        reason: usr.moderationReason || activeSanction?.reason || 'Pelanggaran kebijakan platform.',
+        source: usr.moderationSource || activeSanction?.issuedSource || 'admin',
+        violationCount: Number(usr.violationCount || 0),
+        appealAccessToken: portalToken,
+        activeSanction,
+        appeals,
+      },
+    });
+  });
+
+  app.get('/api/account-appeals/my-context', async (req: Request, res: Response) => {
+    const caller = await verifyAppealCaller(req);
+    if (!caller) return res.status(401).json({ error: 'Sesi banding tidak valid atau kedaluwarsa.' });
+    const activeSanction =
+      caller.user.status === 'suspended' || caller.user.status === 'banned'
+        ? await ensureActiveSanctionRecordForUser(caller.uid, caller.user)
+        : await pgGetActiveSanctionForUser(caller.uid).catch(() => null);
+    const appeals = await pgGetUserAppeals(caller.uid).catch(() => []);
+    return res.json({
+      ok: true,
+      userSummary: {
+        uid: caller.uid,
+        fullName: caller.user.fullName || '',
+        username: caller.user.username || '',
+        email: caller.user.email || '',
+        status: caller.user.status || 'active',
+        accountStatus: getEffectiveLifecycleStatus(caller.user),
+      },
+      activeSanction,
+      appeals,
+    });
+  });
+
+  app.post('/api/account-appeals/upload-evidence', async (req: Request, res: Response) => {
+    const caller = await verifyAppealCaller(req);
+    if (!caller) return res.status(401).json({ error: 'Sesi akses banding tidak valid.' });
+
+    const { fileName, dataUrl } = req.body || {};
+    const raw = String(dataUrl || '').trim();
+    const match = raw.match(/^data:(image\/(?:png|jpeg|jpg|webp)|application\/pdf);base64,([A-Za-z0-9+/=]+)$/i);
+    if (!match) {
+      return res.status(400).json({ error: 'Format bukti harus gambar (PNG, JPG, WebP) atau dokumen PDF.' });
+    }
+    const mime = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+    const ext = mime === 'application/pdf' ? 'pdf' : mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
+    const buffer = Buffer.from(match[2], 'base64');
+    if (buffer.length === 0 || buffer.length > MAX_APPEAL_EVIDENCE_BYTES) {
+      return res.status(400).json({ error: 'Ukuran file bukti maksimal 5 MB.' });
+    }
+    const isPng = buffer.length >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;
+    const isJpg = buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+    const isWebp =
+      buffer.length >= 12 &&
+      buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buffer.subarray(8, 12).toString('ascii') === 'WEBP';
+    const isPdf = buffer.length >= 5 && buffer.subarray(0, 5).toString('ascii') === '%PDF-';
+    if (
+      (ext === 'png' && !isPng) ||
+      (ext === 'jpg' && !isJpg) ||
+      (ext === 'webp' && !isWebp) ||
+      (ext === 'pdf' && !isPdf)
+    ) {
+      return res.status(400).json({ error: 'Isi file bukti tidak valid atau rusak.' });
+    }
+
+    const safeUidPart = caller.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+    const filename = `apl_${safeUidPart}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
+    const destPath = path.resolve(APPEAL_EVIDENCE_UPLOAD_DIR, filename);
+    if (!destPath.startsWith(APPEAL_EVIDENCE_UPLOAD_DIR + path.sep)) {
+      return res.status(400).json({ error: 'Nama file bukti tidak valid.' });
+    }
+    fs.writeFileSync(destPath, buffer);
+    const cleanDisplayName = path
+      .basename(String(fileName || `bukti.${ext}`))
+      .replace(/[^a-zA-Z0-9._ -]/g, '_')
+      .slice(0, 120);
+
+    return res.json({
+      ok: true,
+      file: {
+        url: `/api/account-appeals/evidence/${filename}`,
+        name: cleanDisplayName || filename,
+        mimeType: mime,
+        sizeBytes: buffer.length,
+      },
+    });
+  });
+
+  app.get('/api/account-appeals/evidence/:filename', async (req: Request, res: Response) => {
+    const filename = path.basename(String(req.params.filename || '').trim());
+    if (!/^apl_[a-zA-Z0-9_-]+\.(png|jpg|webp|pdf)$/i.test(filename)) {
+      return res.status(400).json({ error: 'Nama file bukti tidak valid.' });
+    }
+    const adminActor = await resolveAdminActor(req);
+    if (!adminActor) {
+      const caller = await verifyAppealCaller(req);
+      const safeUidPart = caller ? caller.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) : '';
+      if (!caller || !filename.startsWith(`apl_${safeUidPart}_`)) {
+        return res.status(403).json({ error: 'Akses file bukti ditolak.' });
+      }
+    }
+    const targetPath = path.resolve(APPEAL_EVIDENCE_UPLOAD_DIR, filename);
+    if (!targetPath.startsWith(APPEAL_EVIDENCE_UPLOAD_DIR + path.sep) || !fs.existsSync(targetPath)) {
+      return res.status(404).json({ error: 'File bukti tidak ditemukan.' });
+    }
+    const ext = path.extname(filename).slice(1).toLowerCase();
+    res.setHeader(
+      'Content-Type',
+      ext === 'pdf' ? 'application/pdf' : ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg'
+    );
+    res.setHeader('Content-Security-Policy', 'sandbox');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.sendFile(targetPath);
+  });
+
+  app.post('/api/account-appeals', async (req: Request, res: Response) => {
+    const caller = await verifyAppealCaller(req);
+    if (!caller) return res.status(401).json({ error: 'Sesi pengajuan banding tidak valid atau kedaluwarsa.' });
+
+    const { subject, appealReason, evidenceUrls, truthConfirmed } = req.body || {};
+    if (truthConfirmed !== true) {
+      return res.status(400).json({ error: 'Anda wajib menyetujui pernyataan kebenaran pengajuan banding.' });
+    }
+    const cleanSubject = String(subject || '').trim().slice(0, 200);
+    const cleanReason = String(appealReason || '').trim().slice(0, 4000);
+    if (cleanSubject.length < 4) {
+      return res.status(400).json({ error: 'Subjek banding minimal 4 karakter.' });
+    }
+    if (cleanReason.length < 20) {
+      return res.status(400).json({ error: 'Alasan banding minimal 20 karakter agar dapat ditinjau Admin.' });
+    }
+
+    if (caller.user.status !== 'suspended' && caller.user.status !== 'banned') {
+      return res.status(400).json({ error: 'Akun Anda saat ini berstatus aktif dan tidak memiliki sanksi aktif untuk dibanding.' });
+    }
+
+    const activeSanction = await ensureActiveSanctionRecordForUser(caller.uid, caller.user);
+    if (!activeSanction) {
+      return res.status(404).json({ error: 'Data sanksi aktif tidak ditemukan di database.' });
+    }
+
+    const cleanEvidence = Array.isArray(evidenceUrls)
+      ? evidenceUrls
+          .filter((item: any) => item && typeof item.url === 'string' && item.url.startsWith('/api/account-appeals/evidence/'))
+          .slice(0, 5)
+          .map((item: any) => ({
+            url: String(item.url).slice(0, 300),
+            name: String(item.name || 'bukti').slice(0, 120),
+            mimeType: String(item.mimeType || 'image/png').slice(0, 64),
+            sizeBytes: Math.max(0, Number(item.sizeBytes || 0)),
+          }))
+      : [];
+
+    try {
+      const created = await pgCreateAccountAppeal({
+        userId: caller.uid,
+        sanctionId: activeSanction.id,
+        subject: cleanSubject,
+        appealReason: cleanReason,
+        evidenceUrls: cleanEvidence,
+      });
+      const appeals = await pgGetUserAppeals(caller.uid).catch(() => [created]);
+      const nowIso = new Date().toISOString();
+      const sLabel = formatModerationSanctionText(activeSanction.sanctionType);
+
+      upsertPlatformNotification({
+        id: `ntf_apl_sub_${created.id}`,
+        userId: caller.uid,
+        type: 'system',
+        title: `Pengajuan Banding Dikirim (${created.ticketNumber})`,
+        message: `Pengajuan banding Anda atas sanksi ${sLabel} telah diterima dengan nomor tiket ${created.ticketNumber} dan berstatus Menunggu Pemeriksaan.`,
+        createdAt: nowIso,
+        roleContext: 'both',
+        category: 'security',
+      });
+
+      const publisherEmail = String(caller.user.email || '').trim();
+      if (isValidEmailAddress(publisherEmail)) {
+        const siteName = escapeHtmlText(String(platformStore.settings?.siteName || 'Shortlinku'));
+        void sendPlatformEmail({
+          to: publisherEmail,
+          subject: `[${created.ticketNumber}] Pengajuan Banding Akun Diterima — ${platformStore.settings?.siteName || 'Shortlinku'}`,
+          templateType: 'account_appeal_submitted',
+          dedupKey: `apl_sub_${created.id}`,
+          dedupTtlMinutes: 60,
+          html: `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:560px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
+            <div style="background:#1e3a8a;color:#fff;padding:20px 24px;">
+              <h1 style="margin:0;font-size:18px;">Pengajuan Banding Berhasil Dikirim</h1>
+            </div>
+            <div style="padding:24px;color:#0f172a;font-size:14px;line-height:1.6;">
+              <p>Halo ${escapeHtmlText(String(caller.user.fullName || caller.user.username || 'Publisher'))},</p>
+              <p>Pengajuan banding akun Anda pada ${siteName} telah tercatat dan sedang menunggu antrean pemeriksaan tim moderasi.</p>
+              <p style="padding:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">
+                <strong>Nomor Tiket:</strong> ${escapeHtmlText(created.ticketNumber)}<br/>
+                <strong>Jenis Sanksi:</strong> ${escapeHtmlText(sLabel)}<br/>
+                <strong>Subjek:</strong> ${escapeHtmlText(created.subject)}<br/>
+                <strong>Status:</strong> Menunggu Pemeriksaan
+              </p>
+            </div>
+          </div>`,
+          text: `Pengajuan banding akun Anda telah diterima. Nomor Tiket: ${created.ticketNumber}. Status: Menunggu Pemeriksaan.`,
+        }).catch(() => {});
+      }
+
+      void sendAdminTemplatedEmail(
+        'admin_important_activity',
+        {
+          activityTitle: `Pengajuan Banding Akun Baru (${created.ticketNumber})`,
+          actorInfo: `${caller.user.fullName || caller.user.username} (${caller.user.email || caller.uid})`,
+          occurredAt: new Date(nowIso).toLocaleString('id-ID'),
+          activityDetail: `Publisher mengajukan banding atas sanksi ${sLabel}. Subjek: "${created.subject}". Periksa melalui Admin Panel -> Manajemen Banding Akun.`,
+          ctaText: 'Buka Manajemen Banding Akun',
+        },
+        { req, dedupKey: `admin_apl_${created.id}`, dedupTtlMinutes: 60 }
+      ).catch(() => {});
+
+      const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const audEntry = {
+        id: audId,
+        actorId: caller.uid,
+        actorRole: String(caller.user.role || 'publisher'),
+        action: 'ACCOUNT_APPEAL_SUBMITTED',
+        targetType: 'account_appeal',
+        targetId: created.id,
+        details: `Ticket ${created.ticketNumber} for sanction ${activeSanction.id} (${sLabel})`,
+        createdAt: nowIso,
+      };
+      platformStore.auditLogs[audId] = audEntry;
+      await pgInsertAuditLog(audEntry).catch(() => {});
+      saveStoreNow();
+
+      return res.json({
+        ok: true,
+        appeal: created,
+        appeals,
+      });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Gagal mengirim pengajuan banding akun.' });
+    }
+  });
+
+  app.post('/api/account-appeals/:id/reply', async (req: Request, res: Response) => {
+    const caller = await verifyAppealCaller(req);
+    if (!caller) return res.status(401).json({ error: 'Sesi banding tidak valid.' });
+
+    const appealId = String(req.params.id || '').trim();
+    const replyText = String(req.body?.replyText || '').trim().slice(0, 3000);
+    if (replyText.length < 5) {
+      return res.status(400).json({ error: 'Tanggapan atau penjelasan tambahan minimal 5 karakter.' });
+    }
+    const cleanEvidence = Array.isArray(req.body?.extraEvidence)
+      ? req.body.extraEvidence
+          .filter((item: any) => item && typeof item.url === 'string' && item.url.startsWith('/api/account-appeals/evidence/'))
+          .slice(0, 3)
+      : [];
+
+    try {
+      const updated = await txSubmitPublisherAppealReply({
+        appealId,
+        userId: caller.uid,
+        replyText,
+        extraEvidence: cleanEvidence,
+      });
+      const appeals = await pgGetUserAppeals(caller.uid).catch(() => [updated]);
+      const nowIso = new Date().toISOString();
+      void sendAdminTemplatedEmail(
+        'admin_important_activity',
+        {
+          activityTitle: `Tanggapan Banding dari Publisher (${updated.ticketNumber})`,
+          actorInfo: `${caller.user.fullName || caller.user.username} (${caller.user.email || caller.uid})`,
+          occurredAt: new Date(nowIso).toLocaleString('id-ID'),
+          activityDetail: `Publisher memberikan informasi tambahan untuk tiket ${updated.ticketNumber}: "${replyText.slice(0, 300)}"`,
+          ctaText: 'Tinjau Banding di Admin Panel',
+        },
+        { req, dedupKey: `admin_apl_rep_${appealId}_${Date.now()}`, dedupTtlMinutes: 5 }
+      ).catch(() => {});
+      return res.json({ ok: true, appeal: updated, appeals });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Gagal mengirim informasi tambahan.' });
+    }
+  });
+
+  app.get('/api/admin/account-appeals', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses Admin diperlukan.' });
+    const statusFilter = String(req.query?.status || '').trim();
+    try {
+      const allAppeals = await pgListAccountAppealsAdmin('');
+      const counts = {
+        all: allAppeals.length,
+        pending: allAppeals.filter((a) => a.appealStatus === 'pending').length,
+        under_review: allAppeals.filter((a) => a.appealStatus === 'under_review').length,
+        approved: allAppeals.filter((a) => a.appealStatus === 'approved').length,
+        rejected: allAppeals.filter((a) => a.appealStatus === 'rejected').length,
+        closed: allAppeals.filter((a) => a.appealStatus === 'closed').length,
+      };
+      const filtered =
+        statusFilter && statusFilter !== 'all'
+          ? allAppeals.filter((a) => a.appealStatus === statusFilter)
+          : allAppeals;
+      return res.json({ ok: true, appeals: filtered, counts });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat daftar pengajuan banding akun.' });
+    }
+  });
+
+  app.get('/api/admin/account-appeals/:id', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses Admin diperlukan.' });
+    const appealId = String(req.params.id || '').trim();
+    try {
+      const appeal = await pgGetAccountAppealById(appealId);
+      if (!appeal) return res.status(404).json({ error: 'Pengajuan banding tidak ditemukan.' });
+      const [user, userSanctions] = await Promise.all([
+        resolveAuthoritativeUserRecord(appeal.userId),
+        pgGetUserSanctions(appeal.userId).catch(() => []),
+      ]);
+      return res.json({ ok: true, appeal, user, userSanctions });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat detail pengajuan banding.' });
+    }
+  });
+
+  app.post('/api/admin/account-appeals/:id/action', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses Admin diperlukan.' });
+    const appealId = String(req.params.id || '').trim();
+    const action = String(req.body?.action || '').trim() as
+      | 'start_review'
+      | 'approve'
+      | 'reject'
+      | 'request_info'
+      | 'add_note'
+      | 'close';
+    if (!['start_review', 'approve', 'reject', 'request_info', 'add_note', 'close'].includes(action)) {
+      return res.status(400).json({ error: 'Aksi banding Admin tidak valid.' });
+    }
+    try {
+      const result = await txAdminProcessAccountAppeal({
+        appealId,
+        action,
+        adminNotes: String(req.body?.adminNotes || '').trim(),
+        infoRequestMessage: String(req.body?.infoRequestMessage || '').trim(),
+        actorId: actor.uid || actor.username,
+        actorRole: actor.actorRole,
+      });
+
+      const fullAppeal = await pgGetAccountAppealById(appealId);
+      const userId = result.appeal.userId;
+      if (result.updatedUser) {
+        platformStore.users[userId] = { ...(platformStore.users[userId] || {}), ...result.updatedUser };
+      }
+
+      const nowIso = new Date().toISOString();
+      const targetUser = result.updatedUser || (await resolveAuthoritativeUserRecord(userId));
+      const targetEmail = String(targetUser?.email || fullAppeal?.publisherEmail || '').trim();
+      const ticketNo = result.appeal.ticketNumber;
+
+      if (action === 'start_review' || action === 'approve' || action === 'reject' || action === 'request_info') {
+        const titleMap: Record<string, string> = {
+          start_review: `Banding Sedang Ditinjau (${ticketNo})`,
+          approve: `Banding Diterima — Akun Dipulihkan (${ticketNo})`,
+          reject: `Banding Ditolak (${ticketNo})`,
+          request_info: `Admin Meminta Informasi Tambahan (${ticketNo})`,
+        };
+        const msgMap: Record<string, string> = {
+          start_review: `Tim moderasi Admin telah memulai pemeriksaan pengajuan banding ${ticketNo}.`,
+          approve: `Selamat! Pengajuan banding ${ticketNo} diterima.${result.accountRestored ? ' Sanksi dicabut dan akun Anda telah aktif kembali.' : ''} Catatan Admin: ${result.appeal.adminNotes}`,
+          reject: `Mohon maaf, pengajuan banding ${ticketNo} ditolak. Status dan sisa durasi sanksi Anda tetap berlaku sesuai ketentuan awal. Alasan Admin: ${result.appeal.adminNotes}`,
+          request_info: `Admin memerlukan informasi tambahan untuk memproses banding ${ticketNo}: ${result.appeal.infoRequestMessage}`,
+        };
+
+        upsertPlatformNotification({
+          id: `ntf_apl_${action}_${appealId}_${Date.now().toString(36)}`,
+          userId,
+          type: action === 'reject' ? 'warning' : 'system',
+          title: titleMap[action],
+          message: msgMap[action],
+          createdAt: nowIso,
+          roleContext: 'both',
+          category: 'security',
+        });
+
+        if (isValidEmailAddress(targetEmail)) {
+          const siteName = String(platformStore.settings?.siteName || 'Shortlinku');
+          void sendPlatformEmail({
+            to: targetEmail,
+            subject: `[${ticketNo}] ${titleMap[action]} — ${siteName}`,
+            templateType: `account_appeal_${action}`,
+            dedupKey: `apl_${action}_${appealId}_${Date.now()}`,
+            dedupTtlMinutes: 1,
+            html: `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:560px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
+              <div style="background:${action === 'approve' ? '#065f46' : action === 'reject' ? '#991b1b' : '#1e3a8a'};color:#fff;padding:20px 24px;">
+                <h1 style="margin:0;font-size:18px;">${escapeHtmlText(titleMap[action])}</h1>
+              </div>
+              <div style="padding:24px;color:#0f172a;font-size:14px;line-height:1.6;">
+                <p>Halo ${escapeHtmlText(String(targetUser?.fullName || targetUser?.username || 'Publisher'))},</p>
+                <p>${escapeHtmlText(msgMap[action])}</p>
+              </div>
+            </div>`,
+            text: `${titleMap[action]} — ${msgMap[action]}`,
+          }).catch(() => {});
+        }
+      }
+
+      const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const audEntry = {
+        id: audId,
+        actorId: actor.uid || actor.username,
+        actorRole: actor.actorRole,
+        action: `ADMIN_APPEAL_${action.toUpperCase()}`,
+        targetType: 'account_appeal',
+        targetId: appealId,
+        details: `Ticket=${ticketNo} user=${userId} note=${result.appeal.adminNotes || result.appeal.infoRequestMessage || ''}`,
+        createdAt: nowIso,
+      };
+      platformStore.auditLogs[audId] = audEntry;
+      await pgInsertAuditLog(audEntry).catch(() => {});
+      saveStoreNow();
+
+      return res.json({
+        ok: true,
+        appeal: fullAppeal || result.appeal,
+        updatedUser: result.updatedUser || null,
+        accountRestored: result.accountRestored,
+      });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Gagal memproses aksi banding.' });
+    }
   });
 
   app.post('/api/moderation/report-violation', async (req: Request, res: Response) => {
@@ -11794,9 +12846,19 @@ Tugas evaluasi:
       evidence,
       startAt,
       endAt,
+      customDays,
+      durationDays,
     } = req.body || {};
 
-    const allowedActions = ['suspend_7', 'suspend_14', 'suspend_30', 'ban_temporary', 'ban_permanent', 'reactivate'];
+    const allowedActions = [
+      'suspend_7',
+      'suspend_14',
+      'suspend_30',
+      'suspend_custom',
+      'ban_temporary',
+      'ban_permanent',
+      'reactivate',
+    ];
     if (!allowedActions.includes(String(sanctionAction))) {
       return res.status(400).json({ error: 'Jenis sanksi tidak valid.' });
     }
@@ -11827,9 +12889,28 @@ Tugas evaluasi:
     const startMs = new Date(startIso).getTime();
     let endIso = '';
 
-    if (sanctionAction === 'suspend_7' || sanctionAction === 'suspend_14' || sanctionAction === 'suspend_30') {
-      const days = sanctionAction === 'suspend_30' ? 30 : sanctionAction === 'suspend_14' ? 14 : 7;
-      const untilMs = startMs + days * 86400000;
+    if (
+      sanctionAction === 'suspend_7' ||
+      sanctionAction === 'suspend_14' ||
+      sanctionAction === 'suspend_30' ||
+      sanctionAction === 'suspend_custom'
+    ) {
+      let days = 7;
+      if (sanctionAction === 'suspend_30') days = 30;
+      else if (sanctionAction === 'suspend_14') days = 14;
+      else if (sanctionAction === 'suspend_custom') {
+        const parsedCustom = Math.trunc(Number(customDays || durationDays || 0));
+        const parsedEnd = endAt ? new Date(endAt).getTime() : 0;
+        if (parsedCustom >= 1 && parsedCustom <= 365) {
+          days = parsedCustom;
+        } else if (parsedEnd > startMs) {
+          days = Math.max(1, Math.min(365, Math.ceil((parsedEnd - startMs) / 86400000)));
+        } else {
+          return res.status(400).json({ error: 'Durasi suspend custom harus antara 1 hingga 365 hari.' });
+        }
+      }
+      const parsedEndOverride = sanctionAction === 'suspend_custom' && endAt ? new Date(endAt).getTime() : 0;
+      const untilMs = parsedEndOverride > startMs ? parsedEndOverride : startMs + days * 86400000;
       endIso = new Date(untilMs).toISOString();
       sanctionPatch.status = 'suspended';
       sanctionPatch.suspendDays = days;
@@ -11842,15 +12923,17 @@ Tugas evaluasi:
       sanctionPatch.bannedUntilMs = 0;
       sanctionPatch.violationCount = Number(existingUser.violationCount || 0) + 1;
     } else if (sanctionAction === 'ban_temporary') {
+      const reqDays = Math.trunc(Number(durationDays || customDays || 0));
       const parsedEnd = endAt ? new Date(endAt).getTime() : 0;
-      const untilMs = parsedEnd > startMs ? parsedEnd : startMs + 30 * 86400000;
+      const effectiveDays = reqDays >= 1 && reqDays <= 3650 ? reqDays : parsedEnd > startMs ? Math.max(1, Math.ceil((parsedEnd - startMs) / 86400000)) : 30;
+      const untilMs = parsedEnd > startMs ? parsedEnd : startMs + effectiveDays * 86400000;
       endIso = new Date(untilMs).toISOString();
       sanctionPatch.status = 'banned';
       sanctionPatch.banType = 'temporary';
       sanctionPatch.bannedAt = startIso;
       sanctionPatch.bannedUntil = endIso;
       sanctionPatch.bannedUntilMs = untilMs;
-      sanctionPatch.suspendDays = 0;
+      sanctionPatch.suspendDays = effectiveDays;
       sanctionPatch.suspendedAt = '';
       sanctionPatch.suspendedUntil = '';
       sanctionPatch.suspendedUntilMs = 0;
@@ -11880,8 +12963,9 @@ Tugas evaluasi:
       sanctionPatch.moderationSource = '';
     }
 
+    const sanctionId = `snc_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
     const historyEntry = {
-      id: `snc_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+      id: sanctionId,
       action: String(sanctionAction),
       statusAfter: sanctionPatch.status,
       violationCategory: cleanCategory,
@@ -11900,6 +12984,29 @@ Tugas evaluasi:
     platformStore.users[uid] = { ...existingUser, ...sanctionPatch };
     await pgUpsertUser(platformStore.users[uid]);
 
+    let activeSanctionRecord: any = null;
+    if (isReactivate) {
+      await pgRevokeActiveSanctionsForUser(uid, 'revoked').catch(() => {});
+    } else {
+      activeSanctionRecord = await pgInsertAccountSanction({
+        id: sanctionId,
+        userId: uid,
+        sanctionType: sanctionAction.startsWith('suspend')
+          ? 'suspend_temporary'
+          : sanctionAction === 'ban_permanent'
+            ? 'ban_permanent'
+            : 'ban_temporary',
+        durationDays: Number(sanctionPatch.suspendDays || 0),
+        reason: cleanReason,
+        violationCategory: cleanCategory,
+        evidence: cleanEvidence,
+        issuedBy: String(actor.uid || actor.username || 'admin'),
+        issuedSource: 'admin',
+        startedAt: startIso,
+        expiresAt: endIso || undefined,
+      }).catch(() => null);
+    }
+
     const ntfId = `ntf_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     upsertPlatformNotification({
       id: ntfId,
@@ -11911,7 +13018,7 @@ Tugas evaluasi:
         ? `Akun Disuspend (${sanctionPatch.suspendDays} Hari)`
         : sanctionAction === 'ban_permanent'
         ? 'Akun Dibanned Permanen'
-        : 'Akun Dibanned Sementara',
+        : `Akun Dibanned Sementara (${sanctionPatch.suspendDays || 30} Hari)`,
       message: `${cleanReason}${endIso ? ` Berlaku hingga ${new Date(endIso).toLocaleDateString('id-ID')}.` : ''}`,
       createdAt: nowIso,
       roleContext: 'both',
@@ -11948,7 +13055,7 @@ Tugas evaluasi:
     platformStore.auditLogs[audId] = audEntry;
     await pgInsertAuditLog(audEntry);
     saveStoreNow();
-    return res.json({ ok: true, user: platformStore.users[uid], sanction: historyEntry });
+    return res.json({ ok: true, user: platformStore.users[uid], sanction: historyEntry, activeSanction: activeSanctionRecord });
   });
 
   const COUNTRY_NAME_TO_ISO: Record<string, string> = {
@@ -12479,6 +13586,9 @@ Tugas evaluasi:
       if (!pubLink) {
         return res.status(404).json({ found: false, error: 'Short link tidak ditemukan.' });
       }
+      if (await isOwnerAccountHidden(String(pubLink.userId || ''))) {
+        return res.status(404).json({ found: false, error: 'Tautan tidak tersedia karena akun pemilik sedang nonaktif atau dihapus.' });
+      }
       if (pubLink.status !== 'active') {
         return res.status(403).json({ found: true, status: pubLink.status, error: 'Tautan ini sedang dinonaktifkan atau diblokir.' });
       }
@@ -12607,7 +13717,7 @@ Tugas evaluasi:
 
       const slRes = await pgQuery(`SELECT * FROM short_links WHERE slug = $1 LIMIT 1`, [slug]).catch(() => ({ rows: [] }));
       const pubLink = slRes.rows.length > 0 ? mapShortLinkRow(slRes.rows[0]) : null;
-      if (!pubLink || pubLink.status !== 'active') {
+      if (!pubLink || pubLink.status !== 'active' || (await isOwnerAccountHidden(String(pubLink.userId || '')))) {
         return res.status(404).json({ error: 'Tautan tidak aktif atau tidak ditemukan.' });
       }
 
@@ -12662,7 +13772,9 @@ Tugas evaluasi:
       const code = String(req.params.code || '');
       const dlRes = await pgQuery(`SELECT * FROM direct_links WHERE code = $1 LIMIT 1`, [code]).catch(() => ({ rows: [] }));
       const pubDirect = dlRes.rows.length > 0 ? mapDirectLinkRow(dlRes.rows[0]) : null;
-      if (!pubDirect) return res.status(404).json({ found: false, error: 'Direct link tidak ditemukan.' });
+      if (!pubDirect || (await isOwnerAccountHidden(String(pubDirect.userId || '')))) {
+        return res.status(404).json({ found: false, error: 'Direct link tidak ditemukan.' });
+      }
       if (pubDirect.status !== 'active') return res.status(403).json({ found: true, status: pubDirect.status, error: 'Direct link tidak aktif.' });
       if (pubDirect.expiresAt && new Date(pubDirect.expiresAt).getTime() < Date.now()) {
         return res.status(410).json({ found: true, status: 'expired', error: 'Direct link telah kedaluwarsa.' });
@@ -12742,7 +13854,7 @@ Tugas evaluasi:
 
       const dlRes = await pgQuery(`SELECT * FROM direct_links WHERE code = $1 LIMIT 1`, [code]).catch(() => ({ rows: [] }));
       const pubDirect = dlRes.rows.length > 0 ? mapDirectLinkRow(dlRes.rows[0]) : null;
-      if (!pubDirect || pubDirect.status !== 'active') {
+      if (!pubDirect || pubDirect.status !== 'active' || (await isOwnerAccountHidden(String(pubDirect.userId || '')))) {
         return res.status(404).json({ error: 'Direct link tidak aktif atau tidak ditemukan.' });
       }
       const safety = isUrlSafe(pubDirect.destinationUrl, settings?.blockedDomains || '');
@@ -13393,6 +14505,9 @@ Tugas evaluasi:
       }
       if (!bcrypt.compareSync(rawKey, String(row.key_hash)) || !bcrypt.compareSync(rawSecret, String(row.secret_hash))) {
         return res.status(401).json({ error: 'API Key atau API Secret salah.' });
+      }
+      if (await isOwnerAccountHidden(String(row.user_id || ''))) {
+        return res.status(403).json({ error: 'Akses API ditolak karena akun pemilik sedang dinonaktifkan atau dibatasi.' });
       }
       await pgQuery(`UPDATE api_keys SET requests_count = requests_count + 1, updated_at = NOW() WHERE id = $1`, [keyId]).catch(() => {});
       (req as any).apiKeyDoc = {
@@ -14131,7 +15246,7 @@ Tugas evaluasi:
 
       const dlRes = await pgQuery(`SELECT * FROM direct_links WHERE code = $1 LIMIT 1`, [code]).catch(() => ({ rows: [] }));
       const pubDirect = dlRes.rows.length > 0 ? mapDirectLinkRow(dlRes.rows[0]) : null;
-      if (!pubDirect || pubDirect.status !== 'active') {
+      if (!pubDirect || pubDirect.status !== 'active' || (await isOwnerAccountHidden(String(pubDirect.userId || '')))) {
         return res.redirect(`/direct-go/${encodeURIComponent(code)}`);
       }
       if (pubDirect.expiresAt && new Date(pubDirect.expiresAt).getTime() < Date.now()) {
@@ -14218,6 +15333,9 @@ Tugas evaluasi:
       if (!pubLink) {
         return next();
       }
+      if (await isOwnerAccountHidden(String(pubLink.userId || ''))) {
+        return res.redirect(`/go/${encodeURIComponent(slug)}`);
+      }
 
       if (pubLink.status !== 'active' || (pubLink.expiresAt && new Date(pubLink.expiresAt).getTime() < Date.now())) {
         return res.redirect(`/go/${encodeURIComponent(slug)}`);
@@ -14273,8 +15391,10 @@ Tugas evaluasi:
     });
   }
 
-  sweepExpiredAccountDeletions();
-  const deletionSweepTimer = setInterval(sweepExpiredAccountDeletions, 60 * 1000);
+  void sweepExpiredAccountDeletions();
+  const deletionSweepTimer = setInterval(() => {
+    void sweepExpiredAccountDeletions();
+  }, 60 * 1000);
   deletionSweepTimer.unref?.();
 
   void ensureAutoSmtpConfig(false);

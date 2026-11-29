@@ -821,6 +821,94 @@ const MIGRATION_STATEMENTS: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_ad_server_logs_created_at ON ad_server_logs (created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_ad_server_logs_unit_id ON ad_server_logs (unit_id, created_at DESC)`,
+
+  // 29. Account lifecycle columns on users table (idempotent)
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS account_status TEXT NOT NULL DEFAULT 'active'`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS deletion_requested_at TIMESTAMPTZ`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS deletion_scheduled_at TIMESTAMPTZ`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS deactivated_at TIMESTAMPTZ`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS reactivated_at TIMESTAMPTZ`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS deletion_cancelled_at TIMESTAMPTZ`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ`,
+  `CREATE INDEX IF NOT EXISTS idx_users_account_status ON users (account_status)`,
+  `UPDATE users SET account_status = CASE
+      WHEN deletion_status = 'deleted' THEN 'deleted'
+      WHEN deletion_status = 'pending_deletion' THEN 'deletion_pending'
+      ELSE account_status
+    END
+    WHERE account_status = 'active' AND deletion_status IN ('pending_deletion', 'deleted')`,
+
+  // 30. account_lifecycle_logs (immutable audit log of account deactivation/reactivation/deletion)
+  `CREATE TABLE IF NOT EXISTS account_lifecycle_logs (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
+    event_type TEXT NOT NULL,
+    from_status TEXT NOT NULL DEFAULT 'active',
+    to_status TEXT NOT NULL,
+    reason TEXT DEFAULT '',
+    actor_id TEXT NOT NULL DEFAULT '',
+    actor_role TEXT NOT NULL DEFAULT 'user',
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_account_lifecycle_user ON account_lifecycle_logs (user_id, created_at DESC)`,
+
+  // 31. account_sanctions (Suspend Sementara, Banned Sementara, Banned Permanen)
+  `CREATE TABLE IF NOT EXISTS account_sanctions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
+    sanction_type TEXT NOT NULL,
+    sanction_status TEXT NOT NULL DEFAULT 'active',
+    duration_days INTEGER NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL DEFAULT '',
+    violation_category TEXT DEFAULT '',
+    evidence TEXT DEFAULT '',
+    issued_by TEXT NOT NULL DEFAULT 'system',
+    issued_source TEXT NOT NULL DEFAULT 'admin',
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_account_sanctions_user_status ON account_sanctions (user_id, sanction_status, created_at DESC)`,
+
+  // 32. account_appeals (Banding Suspend & Banned Publisher)
+  `CREATE TABLE IF NOT EXISTS account_appeals (
+    id TEXT PRIMARY KEY,
+    ticket_number TEXT NOT NULL UNIQUE,
+    user_id TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
+    sanction_id TEXT NOT NULL REFERENCES account_sanctions(id) ON DELETE CASCADE,
+    subject TEXT NOT NULL,
+    appeal_reason TEXT NOT NULL,
+    evidence_urls JSONB NOT NULL DEFAULT '[]'::jsonb,
+    appeal_status TEXT NOT NULL DEFAULT 'pending',
+    needs_more_info BOOLEAN NOT NULL DEFAULT false,
+    info_request_message TEXT DEFAULT '',
+    publisher_reply TEXT DEFAULT '',
+    publisher_reply_at TIMESTAMPTZ,
+    admin_notes TEXT DEFAULT '',
+    reviewed_by TEXT DEFAULT '',
+    submitted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    reviewed_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_account_appeals_user ON account_appeals (user_id, submitted_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_account_appeals_status ON account_appeals (appeal_status, submitted_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_account_appeals_sanction ON account_appeals (sanction_id, appeal_status)`,
+
+  // 33. account_appeal_history (immutable history of appeal status & Admin/Publisher actions)
+  `CREATE TABLE IF NOT EXISTS account_appeal_history (
+    id TEXT PRIMARY KEY,
+    appeal_id TEXT NOT NULL REFERENCES account_appeals(id) ON DELETE CASCADE,
+    action TEXT NOT NULL,
+    from_status TEXT DEFAULT '',
+    to_status TEXT DEFAULT '',
+    note TEXT DEFAULT '',
+    actor_id TEXT NOT NULL DEFAULT '',
+    actor_role TEXT NOT NULL DEFAULT 'system',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_account_appeal_history_appeal ON account_appeal_history (appeal_id, created_at ASC)`,
 ];
 
 export async function runPostgresMigrations(): Promise<void> {
@@ -897,7 +985,33 @@ export function mapUserRow(row: QueryResultRow): Record<string, any> {
     emailVerified: isVerified,
     smtpEmailVerified: isVerified,
     ...(verifiedAt ? { emailVerifiedAt: verifiedAt } : {}),
-    deletionStatus: String(row.deletion_status || 'none'),
+    deletionStatus: String(
+      row.account_status === 'deleted' || row.deletion_status === 'deleted'
+        ? 'deleted'
+        : row.account_status === 'deletion_pending' || row.deletion_status === 'pending_deletion'
+        ? 'pending_deletion'
+        : 'none'
+    ),
+    accountStatus: String(
+      row.account_status ||
+        (row.deletion_status === 'deleted'
+          ? 'deleted'
+          : row.deletion_status === 'pending_deletion'
+          ? 'deletion_pending'
+          : 'active')
+    ),
+    ...(row.deletion_requested_at ? { deletionRequestedAt: new Date(row.deletion_requested_at).toISOString() } : {}),
+    ...(row.deletion_scheduled_at
+      ? {
+          deletionScheduledAt: new Date(row.deletion_scheduled_at).toISOString(),
+          scheduledDeletionAt: new Date(row.deletion_scheduled_at).toISOString(),
+          scheduledDeletionMs: new Date(row.deletion_scheduled_at).getTime(),
+        }
+      : {}),
+    ...(row.deactivated_at ? { deactivatedAt: new Date(row.deactivated_at).toISOString() } : {}),
+    ...(row.reactivated_at ? { reactivatedAt: new Date(row.reactivated_at).toISOString() } : {}),
+    ...(row.deletion_cancelled_at ? { deletionCancelledAt: new Date(row.deletion_cancelled_at).toISOString() } : {}),
+    ...(row.deleted_at ? { deletedAt: new Date(row.deleted_at).toISOString() } : {}),
     violationCount: toInt(row.violation_count, 0),
     suspendDays: toInt(row.suspend_days, 0),
     suspendedUntilMs: Number(row.suspended_until_ms || 0),
@@ -1197,11 +1311,13 @@ export async function pgUpsertUser(u: Record<string, any>, runner: SqlRunner = g
   };
   const extra = extractExtra(normalizedUser, [
     'uid', 'username', 'email', 'fullName', 'role', 'adminSubRole', 'activeWorkspace', 'status',
-    'availableBalance', 'pendingBalance', 'totalPaid', 'totalEarnings', 'advertiserBalance',
+    'accountStatus', 'availableBalance', 'pendingBalance', 'totalPaid', 'totalEarnings', 'advertiserBalance',
     'promoCreditBalance', 'referralCode', 'referredBy', 'country', 'phone', 'avatarUrl', 'avatarDataUrl',
     'customCpmOverride', 'identityVerified', 'identityVerificationStatus', 'identityVerifiedAt',
     'identityVerificationId', 'identityReviewedByType', 'identityRejectionReason', 'emailVerified',
-    'emailVerifiedAt', 'deletionStatus', 'violationCount', 'suspendDays', 'suspendedUntilMs', 'banType',
+    'emailVerifiedAt', 'deletionStatus', 'deletionRequestedAt', 'deletionScheduledAt', 'scheduledDeletionAt',
+    'deactivatedAt', 'reactivatedAt', 'deletionCancelledAt', 'deletedAt',
+    'violationCount', 'suspendDays', 'suspendedUntilMs', 'banType',
     'moderationReason', 'sessionEpoch', 'lowBalanceThreshold', 'lowBalanceAlertEnabled',
     'premiumPlanId', 'premiumExpiresAt', 'createdAt', 'updatedAt',
   ]);
@@ -1212,25 +1328,43 @@ export async function pgUpsertUser(u: Record<string, any>, runner: SqlRunner = g
     delete extra.smtpEmailVerified;
     delete extra.emailVerifiedAt;
   }
+  const deletionStatus = String(u.deletionStatus || 'none');
+  const accountStatus = String(
+    u.accountStatus ||
+      (deletionStatus === 'deleted'
+        ? 'deleted'
+        : deletionStatus === 'pending_deletion'
+          ? 'deletion_pending'
+          : 'active')
+  );
+  const deletionRequestedAt = toTimestampOrNull(u.deletionRequestedAt);
+  const deletionScheduledAt = toTimestampOrNull(u.deletionScheduledAt || u.scheduledDeletionAt);
+  const deactivatedAt = toTimestampOrNull(u.deactivatedAt);
+  const reactivatedAt = toTimestampOrNull(u.reactivatedAt);
+  const deletionCancelledAt = toTimestampOrNull(u.deletionCancelledAt);
+  const deletedAt = toTimestampOrNull(u.deletedAt);
+
   await runner.query(
     `INSERT INTO users (
-      uid, username, email, full_name, role, admin_sub_role, active_workspace, status,
+      uid, username, email, full_name, role, admin_sub_role, active_workspace, status, account_status,
       available_balance, pending_balance, total_paid, total_earnings, advertiser_balance, promo_credit_balance,
       referral_code, referred_by, country, phone, avatar_url, avatar_data_url, custom_cpm_override,
       identity_verified, identity_verification_status, identity_verified_at, identity_verification_id,
       identity_reviewed_by_type, identity_rejection_reason, email_verified, email_verified_at, deletion_status,
+      deletion_requested_at, deletion_scheduled_at, deactivated_at, reactivated_at, deletion_cancelled_at, deleted_at,
       violation_count, suspend_days, suspended_until_ms, ban_type, moderation_reason, session_epoch,
       low_balance_threshold, low_balance_alert_enabled, premium_plan_id, premium_expires_at,
       extra_data, created_at, updated_at
     ) VALUES (
-      $1,$2,$3,$4,$5,$6,$7,$8,
-      $9,$10,$11,$12,$13,$14,
-      $15,$16,$17,$18,$19,$20,$21,
-      $22,$23,$24,$25,
-      $26,$27,$28,$29,$30,
-      $31,$32,$33,$34,$35,$36,
-      $37,$38,$39,$40,
-      $41::jsonb,$42,$43
+      $1,$2,$3,$4,$5,$6,$7,$8,$9,
+      $10,$11,$12,$13,$14,$15,
+      $16,$17,$18,$19,$20,$21,$22,
+      $23,$24,$25,$26,
+      $27,$28,$29,$30,$31,
+      $32,$33,$34,$35,$36,$37,
+      $38,$39,$40,$41,$42,$43,
+      $44,$45,$46,$47,
+      $48::jsonb,$49,$50
     )
     ON CONFLICT (uid) DO UPDATE SET
       username = EXCLUDED.username,
@@ -1240,6 +1374,7 @@ export async function pgUpsertUser(u: Record<string, any>, runner: SqlRunner = g
       admin_sub_role = EXCLUDED.admin_sub_role,
       active_workspace = EXCLUDED.active_workspace,
       status = EXCLUDED.status,
+      account_status = EXCLUDED.account_status,
       available_balance = EXCLUDED.available_balance,
       pending_balance = EXCLUDED.pending_balance,
       total_paid = EXCLUDED.total_paid,
@@ -1262,6 +1397,12 @@ export async function pgUpsertUser(u: Record<string, any>, runner: SqlRunner = g
       email_verified = (users.email_verified OR EXCLUDED.email_verified),
       email_verified_at = COALESCE(users.email_verified_at, EXCLUDED.email_verified_at),
       deletion_status = EXCLUDED.deletion_status,
+      deletion_requested_at = EXCLUDED.deletion_requested_at,
+      deletion_scheduled_at = EXCLUDED.deletion_scheduled_at,
+      deactivated_at = EXCLUDED.deactivated_at,
+      reactivated_at = EXCLUDED.reactivated_at,
+      deletion_cancelled_at = EXCLUDED.deletion_cancelled_at,
+      deleted_at = EXCLUDED.deleted_at,
       violation_count = EXCLUDED.violation_count,
       suspend_days = EXCLUDED.suspend_days,
       suspended_until_ms = EXCLUDED.suspended_until_ms,
@@ -1295,6 +1436,7 @@ export async function pgUpsertUser(u: Record<string, any>, runner: SqlRunner = g
       u.adminSubRole ? String(u.adminSubRole) : null,
       u.activeWorkspace ? String(u.activeWorkspace) : null,
       String(u.status || 'active'),
+      accountStatus,
       roundMoney(toNum(u.availableBalance, 0)),
       roundMoney(toNum(u.pendingBalance, 0)),
       roundMoney(toNum(u.totalPaid, 0)),
@@ -1316,7 +1458,13 @@ export async function pgUpsertUser(u: Record<string, any>, runner: SqlRunner = g
       u.identityRejectionReason ? String(u.identityRejectionReason) : null,
       isVerified,
       emailVerifiedAt,
-      String(u.deletionStatus || 'none'),
+      deletionStatus,
+      deletionRequestedAt,
+      deletionScheduledAt,
+      deactivatedAt,
+      reactivatedAt,
+      deletionCancelledAt,
+      deletedAt,
       toInt(u.violationCount, 0),
       toInt(u.suspendDays, 0),
       toInt(u.suspendedUntilMs, 0),
@@ -4863,6 +5011,756 @@ export async function pgGetAdminAdServerOverview(): Promise<{
     })),
   };
 }
+
+// ============================================================================
+// Account Lifecycle Transactions (Deactivate, Reactivate, Request Deletion,
+// Cancel Deletion, Scheduled Permanent Deletion Sweep)
+// ============================================================================
+
+export async function txDeactivateUserAccount(
+  uid: string,
+  reason = 'Penonaktifan sementara oleh pemilik akun.'
+): Promise<Record<string, any> | null> {
+  if (!hasDatabaseUrl()) return null;
+  return withTransaction(async (client) => {
+    const res = await client.query(`SELECT * FROM users WHERE uid = $1 FOR UPDATE`, [uid]);
+    if (res.rows.length === 0) return null;
+    const row = res.rows[0];
+    const currentAccountStatus = String(row.account_status || 'active');
+    if (currentAccountStatus === 'deleted' || row.deletion_status === 'deleted') {
+      throw new Error('Akun sudah dihapus permanen.');
+    }
+    if (String(row.role || '') === 'super_admin') {
+      throw new Error('Akun super_admin tidak dapat dinonaktifkan.');
+    }
+    const upd = await client.query(
+      `UPDATE users
+       SET account_status = 'deactivated',
+           deactivated_at = NOW(),
+           session_epoch = session_epoch + 1,
+           extra_data = jsonb_set(COALESCE(extra_data, '{}'::jsonb), '{deactivationReason}', to_jsonb($2::text), true),
+           updated_at = NOW()
+       WHERE uid = $1
+       RETURNING *`,
+      [uid, reason.slice(0, 500)]
+    );
+    await client.query(
+      `INSERT INTO account_lifecycle_logs (id, user_id, event_type, from_status, to_status, reason, actor_id, actor_role)
+       VALUES ($1, $2, 'deactivated', $3, 'deactivated', $4, $2, $5)`,
+      [genId('lfc'), uid, currentAccountStatus, reason.slice(0, 500), String(row.role || 'publisher')]
+    );
+    return mapUserRow(upd.rows[0]);
+  });
+}
+
+export async function txReactivateDeactivatedAccount(uid: string): Promise<Record<string, any> | null> {
+  if (!hasDatabaseUrl()) return null;
+  return withTransaction(async (client) => {
+    const res = await client.query(`SELECT * FROM users WHERE uid = $1 FOR UPDATE`, [uid]);
+    if (res.rows.length === 0) return null;
+    const row = res.rows[0];
+    const currentAccountStatus = String(row.account_status || 'active');
+    if (currentAccountStatus === 'deleted' || row.deletion_status === 'deleted') {
+      throw new Error('Akun telah dihapus permanen dan tidak dapat diaktifkan kembali.');
+    }
+    if (currentAccountStatus !== 'deactivated') {
+      return mapUserRow(row);
+    }
+    const upd = await client.query(
+      `UPDATE users
+       SET account_status = 'active',
+           reactivated_at = NOW(),
+           extra_data = COALESCE(extra_data, '{}'::jsonb) - 'deactivationReason',
+           updated_at = NOW()
+       WHERE uid = $1
+       RETURNING *`,
+      [uid]
+    );
+    await client.query(
+      `INSERT INTO account_lifecycle_logs (id, user_id, event_type, from_status, to_status, reason, actor_id, actor_role)
+       VALUES ($1, $2, 'reactivated', $3, 'active', 'Akun diaktifkan kembali oleh pemilik akun.', $2, $4)`,
+      [genId('lfc'), uid, currentAccountStatus, String(row.role || 'publisher')]
+    );
+    return mapUserRow(upd.rows[0]);
+  });
+}
+
+export async function txRequestAccountDeletion(
+  uid: string,
+  reason = 'Permintaan penghapusan akun permanen oleh Publisher',
+  graceDays = 30
+): Promise<Record<string, any> | null> {
+  if (!hasDatabaseUrl()) return null;
+  return withTransaction(async (client) => {
+    const res = await client.query(`SELECT * FROM users WHERE uid = $1 FOR UPDATE`, [uid]);
+    if (res.rows.length === 0) return null;
+    const row = res.rows[0];
+    const currentAccountStatus = String(row.account_status || 'active');
+    if (currentAccountStatus === 'deleted' || row.deletion_status === 'deleted') {
+      throw new Error('Akun sudah dihapus secara permanen.');
+    }
+    if (String(row.role || '') === 'super_admin') {
+      throw new Error('Akun super_admin tidak dapat dihapus melalui permintaan mandiri.');
+    }
+    const cleanReason = reason.slice(0, 500);
+    const upd = await client.query(
+      `UPDATE users
+       SET account_status = 'deletion_pending',
+           deletion_status = 'pending_deletion',
+           deletion_requested_at = NOW(),
+           deletion_scheduled_at = NOW() + ($2::int * INTERVAL '1 day'),
+           deletion_cancelled_at = NULL,
+           extra_data = COALESCE(extra_data, '{}'::jsonb) || jsonb_build_object(
+             'deletionReason', $3::text,
+             'deletionRequestedAt', to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+             'scheduledDeletionAt', to_char((NOW() + ($2::int * INTERVAL '1 day')) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+             'scheduledDeletionMs', (EXTRACT(EPOCH FROM (NOW() + ($2::int * INTERVAL '1 day'))) * 1000)::bigint
+           ),
+           updated_at = NOW()
+       WHERE uid = $1
+       RETURNING *`,
+      [uid, Math.max(1, Math.trunc(graceDays)), cleanReason]
+    );
+    await client.query(
+      `INSERT INTO account_lifecycle_logs (id, user_id, event_type, from_status, to_status, reason, actor_id, actor_role)
+       VALUES ($1, $2, 'deletion_requested', $3, 'deletion_pending', $4, $2, $5)`,
+      [genId('lfc'), uid, currentAccountStatus, cleanReason, String(row.role || 'publisher')]
+    );
+    return mapUserRow(upd.rows[0]);
+  });
+}
+
+export async function txCancelAccountDeletion(uid: string): Promise<Record<string, any> | null> {
+  if (!hasDatabaseUrl()) return null;
+  return withTransaction(async (client) => {
+    const res = await client.query(`SELECT * FROM users WHERE uid = $1 FOR UPDATE`, [uid]);
+    if (res.rows.length === 0) return null;
+    const row = res.rows[0];
+    const currentAccountStatus = String(row.account_status || 'active');
+    if (currentAccountStatus === 'deleted' || row.deletion_status === 'deleted') {
+      throw new Error('Akun ini telah dihapus permanen dan tidak dapat dipulihkan.');
+    }
+    if (
+      currentAccountStatus === 'deletion_pending' &&
+      row.deletion_scheduled_at &&
+      new Date(row.deletion_scheduled_at).getTime() <= Date.now()
+    ) {
+      throw new Error('Masa tenggang 30 hari telah berakhir. Akun segera diproses untuk penghapusan permanen.');
+    }
+    const upd = await client.query(
+      `UPDATE users
+       SET account_status = 'active',
+           deletion_status = 'none',
+           deletion_requested_at = NULL,
+           deletion_scheduled_at = NULL,
+           deletion_cancelled_at = NOW(),
+           reactivated_at = NOW(),
+           extra_data = (COALESCE(extra_data, '{}'::jsonb) - 'deletionReason' - 'deletionRequestedAt' - 'scheduledDeletionAt' - 'scheduledDeletionMs'),
+           updated_at = NOW()
+       WHERE uid = $1
+       RETURNING *`,
+      [uid]
+    );
+    await client.query(
+      `INSERT INTO account_lifecycle_logs (id, user_id, event_type, from_status, to_status, reason, actor_id, actor_role)
+       VALUES ($1, $2, 'deletion_cancelled', $3, 'active', 'Pembatalan penghapusan akun dalam masa tenggang 30 hari.', $2, $4)`,
+      [genId('lfc'), uid, currentAccountStatus, String(row.role || 'publisher')]
+    );
+    return mapUserRow(upd.rows[0]);
+  });
+}
+
+export async function pgGetDueDeletionAccountIds(limit = 25): Promise<Array<{ uid: string; email: string; reason: string }>> {
+  if (!hasDatabaseUrl()) return [];
+  const res = await query(
+    `SELECT uid, email, COALESCE(extra_data->>'deletionReason', '') AS reason
+     FROM users
+     WHERE account_status = 'deletion_pending'
+       AND deletion_scheduled_at IS NOT NULL
+       AND deletion_scheduled_at <= NOW()
+       AND role <> 'super_admin'
+     ORDER BY deletion_scheduled_at ASC
+     LIMIT $1`,
+    [Math.max(1, Math.min(100, limit))]
+  );
+  return res.rows.map((r) => ({
+    uid: String(r.uid),
+    email: String(r.email || ''),
+    reason: String(r.reason || ''),
+  }));
+}
+
+export async function txFinalizePermanentAccountDeletion(
+  uid: string,
+  reasonHint?: string
+): Promise<{ executed: boolean; user?: Record<string, any> }> {
+  if (!hasDatabaseUrl()) return { executed: false };
+  return withTransaction(async (client) => {
+    const res = await client.query(`SELECT * FROM users WHERE uid = $1 FOR UPDATE`, [uid]);
+    if (res.rows.length === 0) return { executed: false };
+    const row = res.rows[0];
+    if (row.account_status === 'deleted' || row.deletion_status === 'deleted') {
+      return { executed: false, user: mapUserRow(row) };
+    }
+    if (String(row.role || '') === 'super_admin') {
+      return { executed: false };
+    }
+
+    const availBal = toNum(row.available_balance, 0);
+    const pendBal = toNum(row.pending_balance, 0);
+    const advBal = toNum(row.advertiser_balance, 0);
+    const finalReason = String(reasonHint || row.extra_data?.deletionReason || 'Masa tunggu penghapusan 30 hari selesai').slice(0, 500);
+
+    // Record final financial closure entry in immutable wallet_ledger BEFORE clearing active wallet balances.
+    // Note: Financial tables (wallet_ledger, withdrawals, advertiser_topups) are retained for legal accounting audit.
+    if (availBal > 0 || pendBal > 0 || advBal > 0) {
+      await client.query(
+        `INSERT INTO wallet_ledger (id, user_id, wallet_type, direction, amount, balance_before, balance_after, category, ref_id, description)
+         VALUES ($1, $2, 'account_closure', 'debit', $3, $3, 0, 'account_permanent_deletion_closure', $2, $4)`,
+        [
+          genId('ldg'),
+          uid,
+          roundMoney(availBal + pendBal + advBal),
+          `Penutupan saldo permanen saat penghapusan akun (avail=${availBal.toFixed(6)}, pending=${pendBal.toFixed(6)}, adv=${advBal.toFixed(6)})`,
+        ]
+      );
+    }
+
+    // Delete Publisher operational & PII assets atomically
+    await client.query(`DELETE FROM short_links WHERE user_id = $1`, [uid]);
+    await client.query(`DELETE FROM direct_links WHERE user_id = $1`, [uid]);
+    await client.query(`DELETE FROM websites WHERE user_id = $1`, [uid]);
+    await client.query(`DELETE FROM adsense_integrations WHERE user_id = $1`, [uid]);
+    await client.query(`DELETE FROM api_keys WHERE user_id = $1`, [uid]);
+    await client.query(`DELETE FROM ad_units WHERE user_id = $1`, [uid]);
+    await client.query(`DELETE FROM identity_verifications WHERE user_id = $1`, [uid]);
+    await client.query(`DELETE FROM blocked_ads WHERE user_id = $1`, [uid]);
+    await client.query(`DELETE FROM support_tickets WHERE user_id = $1`, [uid]);
+    await client.query(`DELETE FROM user_sessions WHERE user_id = $1`, [uid]);
+    await client.query(`DELETE FROM notifications WHERE user_id = $1`, [uid]);
+
+    const upd = await client.query(
+      `UPDATE users
+       SET account_status = 'deleted',
+           deletion_status = 'deleted',
+           deleted_at = NOW(),
+           available_balance = 0,
+           pending_balance = 0,
+           advertiser_balance = 0,
+           promo_credit_balance = 0,
+           custom_cpm_override = 0,
+           avatar_url = '',
+           avatar_data_url = NULL,
+           phone = '',
+           session_epoch = session_epoch + 1,
+           extra_data = jsonb_build_object('deletionReason', $2::text, 'permanentlyDeletedAt', to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')),
+           updated_at = NOW()
+       WHERE uid = $1
+       RETURNING *`,
+      [uid, finalReason]
+    );
+
+    await client.query(
+      `INSERT INTO account_lifecycle_logs (id, user_id, event_type, from_status, to_status, reason, actor_id, actor_role)
+       VALUES ($1, $2, 'permanently_deleted', $3, 'deleted', $4, 'account_deletion_worker', 'system')`,
+      [genId('lfc'), uid, String(row.account_status || 'deletion_pending'), finalReason]
+    );
+
+    return { executed: true, user: mapUserRow(upd.rows[0]) };
+  });
+}
+
+// ============================================================================
+// Account Sanctions & Appeals (Neon PostgreSQL)
+// ============================================================================
+
+function mapAccountSanctionRow(row: QueryResultRow) {
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    sanctionType: String(row.sanction_type) as 'suspend_temporary' | 'ban_temporary' | 'ban_permanent',
+    sanctionStatus: String(row.sanction_status) as 'active' | 'expired' | 'revoked' | 'appealed_approved',
+    durationDays: toInt(row.duration_days, 0),
+    reason: String(row.reason || ''),
+    violationCategory: String(row.violation_category || ''),
+    evidence: String(row.evidence || ''),
+    issuedBy: String(row.issued_by || 'system'),
+    issuedSource: (String(row.issued_source || 'admin') === 'auto_system' ? 'auto_system' : 'admin') as 'admin' | 'auto_system',
+    startedAt: row.started_at ? new Date(row.started_at).toISOString() : new Date().toISOString(),
+    expiresAt: row.expires_at ? new Date(row.expires_at).toISOString() : undefined,
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  };
+}
+
+export async function pgInsertAccountSanction(input: {
+  id?: string;
+  userId: string;
+  sanctionType: 'suspend_temporary' | 'ban_temporary' | 'ban_permanent';
+  durationDays: number;
+  reason: string;
+  violationCategory?: string;
+  evidence?: string;
+  issuedBy: string;
+  issuedSource: 'admin' | 'auto_system';
+  startedAt: string;
+  expiresAt?: string;
+}): Promise<ReturnType<typeof mapAccountSanctionRow> | null> {
+  if (!hasDatabaseUrl()) return null;
+  const sanctionId = input.id || genId('snc');
+  return withTransaction(async (client) => {
+    // Ensure user exists in PostgreSQL before FK insert
+    await client.query(
+      `UPDATE account_sanctions SET sanction_status = 'revoked', updated_at = NOW()
+       WHERE user_id = $1 AND sanction_status = 'active'`,
+      [input.userId]
+    );
+    const ins = await client.query(
+      `INSERT INTO account_sanctions (
+        id, user_id, sanction_type, sanction_status, duration_days,
+        reason, violation_category, evidence, issued_by, issued_source,
+        started_at, expires_at, created_at, updated_at
+      ) VALUES (
+        $1, $2, $3, 'active', $4,
+        $5, $6, $7, $8, $9,
+        $10, $11, NOW(), NOW()
+      ) RETURNING *`,
+      [
+        sanctionId,
+        input.userId,
+        input.sanctionType,
+        Math.max(0, Math.trunc(input.durationDays || 0)),
+        input.reason.slice(0, 1000),
+        String(input.violationCategory || '').slice(0, 150),
+        String(input.evidence || '').slice(0, 1000),
+        input.issuedBy.slice(0, 120),
+        input.issuedSource,
+        toTimestampOrNull(input.startedAt) || new Date().toISOString(),
+        toTimestampOrNull(input.expiresAt),
+      ]
+    );
+    return mapAccountSanctionRow(ins.rows[0]);
+  });
+}
+
+export async function pgRevokeActiveSanctionsForUser(
+  userId: string,
+  newStatus: 'revoked' | 'expired' | 'appealed_approved' = 'revoked'
+): Promise<void> {
+  if (!hasDatabaseUrl()) return;
+  await query(
+    `UPDATE account_sanctions SET sanction_status = $2, updated_at = NOW()
+     WHERE user_id = $1 AND sanction_status = 'active'`,
+    [userId, newStatus]
+  );
+}
+
+export async function pgGetActiveSanctionForUser(userId: string) {
+  if (!hasDatabaseUrl()) return null;
+  const res = await query(
+    `SELECT * FROM account_sanctions
+     WHERE user_id = $1 AND sanction_status = 'active'
+     ORDER BY started_at DESC
+     LIMIT 1`,
+    [userId]
+  );
+  return res.rows.length > 0 ? mapAccountSanctionRow(res.rows[0]) : null;
+}
+
+export async function pgGetUserSanctions(userId: string) {
+  if (!hasDatabaseUrl()) return [];
+  const res = await query(
+    `SELECT * FROM account_sanctions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+    [userId]
+  );
+  return res.rows.map(mapAccountSanctionRow);
+}
+
+function mapAppealHistoryRow(row: QueryResultRow) {
+  return {
+    id: String(row.id),
+    appealId: String(row.appeal_id),
+    action: String(row.action),
+    fromStatus: row.from_status ? String(row.from_status) : undefined,
+    toStatus: row.to_status ? String(row.to_status) : undefined,
+    note: row.note ? String(row.note) : undefined,
+    actorId: String(row.actor_id || ''),
+    actorRole: String(row.actor_role || 'system'),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+  };
+}
+
+function mapAccountAppealRow(row: QueryResultRow) {
+  return {
+    id: String(row.id),
+    ticketNumber: String(row.ticket_number),
+    userId: String(row.user_id),
+    sanctionId: String(row.sanction_id),
+    publisherName: row.publisher_name ? String(row.publisher_name) : undefined,
+    publisherEmail: row.publisher_email ? String(row.publisher_email) : undefined,
+    sanctionType: row.sanction_type ? (String(row.sanction_type) as any) : undefined,
+    sanctionDurationDays: row.duration_days !== undefined ? toInt(row.duration_days, 0) : undefined,
+    sanctionReason: row.sanction_reason ? String(row.sanction_reason) : undefined,
+    sanctionStartedAt: row.sanction_started_at ? new Date(row.sanction_started_at).toISOString() : undefined,
+    sanctionExpiresAt: row.sanction_expires_at ? new Date(row.sanction_expires_at).toISOString() : undefined,
+    sanctionIssuedSource: row.sanction_issued_source ? String(row.sanction_issued_source) : undefined,
+    subject: String(row.subject || ''),
+    appealReason: String(row.appeal_reason || ''),
+    evidenceUrls: Array.isArray(row.evidence_urls) ? row.evidence_urls : [],
+    appealStatus: String(row.appeal_status || 'pending') as 'pending' | 'under_review' | 'approved' | 'rejected' | 'closed',
+    needsMoreInfo: Boolean(row.needs_more_info),
+    infoRequestMessage: String(row.info_request_message || ''),
+    publisherReply: String(row.publisher_reply || ''),
+    publisherReplyAt: row.publisher_reply_at ? new Date(row.publisher_reply_at).toISOString() : undefined,
+    adminNotes: String(row.admin_notes || ''),
+    reviewedBy: String(row.reviewed_by || ''),
+    submittedAt: row.submitted_at ? new Date(row.submitted_at).toISOString() : new Date().toISOString(),
+    reviewedAt: row.reviewed_at ? new Date(row.reviewed_at).toISOString() : undefined,
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  };
+}
+
+export async function pgCreateAccountAppeal(input: {
+  userId: string;
+  sanctionId: string;
+  subject: string;
+  appealReason: string;
+  evidenceUrls: Array<{ url: string; name: string; mimeType: string; sizeBytes: number }>;
+}) {
+  if (!hasDatabaseUrl()) throw new Error('Database Neon PostgreSQL tidak aktif.');
+  return withTransaction(async (client) => {
+    const dupCheck = await client.query(
+      `SELECT id, ticket_number FROM account_appeals
+       WHERE sanction_id = $1 AND appeal_status IN ('pending', 'under_review')
+       LIMIT 1`,
+      [input.sanctionId]
+    );
+    if (dupCheck.rows.length > 0) {
+      throw new Error(
+        `Pengajuan banding aktif sudah ada untuk sanksi ini (Tiket: ${dupCheck.rows[0].ticket_number}). Tunggu keputusan Admin sebelum mengajukan ulang.`
+      );
+    }
+
+    const id = genId('apl');
+    const ticketNumber = `BND-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto
+      .randomBytes(3)
+      .toString('hex')
+      .toUpperCase()}`;
+
+    const ins = await client.query(
+      `INSERT INTO account_appeals (
+        id, ticket_number, user_id, sanction_id, subject, appeal_reason,
+        evidence_urls, appeal_status, submitted_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'pending', NOW(), NOW())
+      RETURNING *`,
+      [
+        id,
+        ticketNumber,
+        input.userId,
+        input.sanctionId,
+        input.subject.slice(0, 200),
+        input.appealReason.slice(0, 4000),
+        JSON.stringify(input.evidenceUrls || []),
+      ]
+    );
+
+    await client.query(
+      `INSERT INTO account_appeal_history (id, appeal_id, action, from_status, to_status, note, actor_id, actor_role)
+       VALUES ($1, $2, 'APPEAL_SUBMITTED', '', 'pending', $3, $4, 'publisher')`,
+      [genId('aph'), id, input.subject.slice(0, 300), input.userId]
+    );
+
+    return mapAccountAppealRow(ins.rows[0]);
+  });
+}
+
+export async function pgGetUserAppeals(userId: string) {
+  if (!hasDatabaseUrl()) return [];
+  const res = await query(
+    `SELECT a.*,
+            u.full_name AS publisher_name,
+            u.email AS publisher_email,
+            s.sanction_type, s.duration_days, s.reason AS sanction_reason,
+            s.started_at AS sanction_started_at, s.expires_at AS sanction_expires_at, s.issued_source AS sanction_issued_source
+     FROM account_appeals a
+     JOIN users u ON u.uid = a.user_id
+     JOIN account_sanctions s ON s.id = a.sanction_id
+     WHERE a.user_id = $1
+     ORDER BY a.submitted_at DESC
+     LIMIT 30`,
+    [userId]
+  );
+  const appeals = res.rows.map(mapAccountAppealRow);
+  if (appeals.length === 0) return [];
+  const histRes = await query(
+    `SELECT * FROM account_appeal_history
+     WHERE appeal_id = ANY($1::text[])
+     ORDER BY created_at ASC`,
+    [appeals.map((a) => a.id)]
+  );
+  const histByAppeal: Record<string, any[]> = {};
+  for (const hr of histRes.rows) {
+    const item = mapAppealHistoryRow(hr);
+    histByAppeal[item.appealId] = histByAppeal[item.appealId] || [];
+    histByAppeal[item.appealId].push(item);
+  }
+  return appeals.map((a) => ({ ...a, history: histByAppeal[a.id] || [] }));
+}
+
+export async function pgListAccountAppealsAdmin(statusFilter?: string) {
+  if (!hasDatabaseUrl()) return [];
+  const cleanFilter = String(statusFilter || '').trim();
+  const hasFilter = ['pending', 'under_review', 'approved', 'rejected', 'closed'].includes(cleanFilter);
+  const res = await query(
+    `SELECT a.*,
+            u.full_name AS publisher_name,
+            u.email AS publisher_email,
+            s.sanction_type, s.duration_days, s.reason AS sanction_reason,
+            s.started_at AS sanction_started_at, s.expires_at AS sanction_expires_at, s.issued_source AS sanction_issued_source
+     FROM account_appeals a
+     JOIN users u ON u.uid = a.user_id
+     JOIN account_sanctions s ON s.id = a.sanction_id
+     ${hasFilter ? 'WHERE a.appeal_status = $1' : ''}
+     ORDER BY
+       CASE a.appeal_status WHEN 'pending' THEN 0 WHEN 'under_review' THEN 1 ELSE 2 END,
+       a.submitted_at DESC
+     LIMIT 200`,
+    hasFilter ? [cleanFilter] : []
+  );
+  const appeals = res.rows.map(mapAccountAppealRow);
+  if (appeals.length === 0) return [];
+  const histRes = await query(
+    `SELECT * FROM account_appeal_history
+     WHERE appeal_id = ANY($1::text[])
+     ORDER BY created_at ASC`,
+    [appeals.map((a) => a.id)]
+  );
+  const histByAppeal: Record<string, any[]> = {};
+  for (const hr of histRes.rows) {
+    const item = mapAppealHistoryRow(hr);
+    histByAppeal[item.appealId] = histByAppeal[item.appealId] || [];
+    histByAppeal[item.appealId].push(item);
+  }
+  return appeals.map((a) => ({ ...a, history: histByAppeal[a.id] || [] }));
+}
+
+export async function pgGetAccountAppealById(appealId: string) {
+  if (!hasDatabaseUrl()) return null;
+  const res = await query(
+    `SELECT a.*,
+            u.full_name AS publisher_name,
+            u.email AS publisher_email,
+            s.sanction_type, s.duration_days, s.reason AS sanction_reason,
+            s.started_at AS sanction_started_at, s.expires_at AS sanction_expires_at, s.issued_source AS sanction_issued_source
+     FROM account_appeals a
+     JOIN users u ON u.uid = a.user_id
+     JOIN account_sanctions s ON s.id = a.sanction_id
+     WHERE a.id = $1
+     LIMIT 1`,
+    [appealId]
+  );
+  if (res.rows.length === 0) return null;
+  const appeal = mapAccountAppealRow(res.rows[0]);
+  const histRes = await query(
+    `SELECT * FROM account_appeal_history WHERE appeal_id = $1 ORDER BY created_at ASC`,
+    [appealId]
+  );
+  return { ...appeal, history: histRes.rows.map(mapAppealHistoryRow) };
+}
+
+export async function txSubmitPublisherAppealReply(input: {
+  appealId: string;
+  userId: string;
+  replyText: string;
+  extraEvidence?: Array<{ url: string; name: string; mimeType: string; sizeBytes: number }>;
+}) {
+  if (!hasDatabaseUrl()) throw new Error('Database Neon PostgreSQL tidak aktif.');
+  return withTransaction(async (client) => {
+    const curRes = await client.query(`SELECT * FROM account_appeals WHERE id = $1 FOR UPDATE`, [input.appealId]);
+    if (curRes.rows.length === 0) throw new Error('Pengajuan banding tidak ditemukan.');
+    const cur = curRes.rows[0];
+    if (String(cur.user_id) !== input.userId) {
+      throw new Error('Anda tidak memiliki izin mengubah pengajuan banding ini.');
+    }
+    if (!['pending', 'under_review'].includes(String(cur.appeal_status))) {
+      throw new Error('Pengajuan banding ini telah selesai dan tidak dapat menerima tanggapan baru.');
+    }
+    const existingEvidence = Array.isArray(cur.evidence_urls) ? cur.evidence_urls : [];
+    const mergedEvidence = [...existingEvidence, ...(input.extraEvidence || [])].slice(0, 6);
+    const upd = await client.query(
+      `UPDATE account_appeals
+       SET publisher_reply = $2,
+           publisher_reply_at = NOW(),
+           needs_more_info = false,
+           evidence_urls = $3::jsonb,
+           updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [input.appealId, input.replyText.slice(0, 3000), JSON.stringify(mergedEvidence)]
+    );
+    await client.query(
+      `INSERT INTO account_appeal_history (id, appeal_id, action, from_status, to_status, note, actor_id, actor_role)
+       VALUES ($1, $2, 'PUBLISHER_INFO_SUBMITTED', $3, $3, $4, $5, 'publisher')`,
+      [genId('aph'), input.appealId, String(cur.appeal_status), input.replyText.slice(0, 400), input.userId]
+    );
+    return mapAccountAppealRow(upd.rows[0]);
+  });
+}
+
+export async function txAdminProcessAccountAppeal(input: {
+  appealId: string;
+  action: 'start_review' | 'approve' | 'reject' | 'request_info' | 'add_note' | 'close';
+  adminNotes: string;
+  infoRequestMessage?: string;
+  actorId: string;
+  actorRole: string;
+}): Promise<{
+  appeal: ReturnType<typeof mapAccountAppealRow>;
+  updatedUser?: Record<string, any> | null;
+  accountRestored: boolean;
+}> {
+  if (!hasDatabaseUrl()) throw new Error('Database Neon PostgreSQL tidak aktif.');
+  return withTransaction(async (client) => {
+    const apRes = await client.query(`SELECT * FROM account_appeals WHERE id = $1 FOR UPDATE`, [input.appealId]);
+    if (apRes.rows.length === 0) throw new Error('Pengajuan banding tidak ditemukan.');
+    const cur = apRes.rows[0];
+    const fromStatus = String(cur.appeal_status || 'pending');
+    const userId = String(cur.user_id);
+    const sanctionId = String(cur.sanction_id);
+    const cleanNote = String(input.adminNotes || '').trim().slice(0, 2000);
+
+    let toStatus = fromStatus;
+    let needsMoreInfo = Boolean(cur.needs_more_info);
+    let infoMsg = String(cur.info_request_message || '');
+    let setReviewed = false;
+    let accountRestored = false;
+    let updatedUser: Record<string, any> | null = null;
+    let historyAction = 'ADMIN_NOTE_ADDED';
+
+    if (input.action === 'start_review') {
+      if (['approved', 'rejected', 'closed'].includes(fromStatus)) {
+        throw new Error('Pengajuan banding sudah memiliki keputusan final.');
+      }
+      toStatus = 'under_review';
+      historyAction = 'REVIEW_STARTED';
+    } else if (input.action === 'request_info') {
+      if (['approved', 'rejected', 'closed'].includes(fromStatus)) {
+        throw new Error('Pengajuan banding sudah selesai.');
+      }
+      const msg = String(input.infoRequestMessage || cleanNote || '').trim();
+      if (!msg) throw new Error('Pesan permintaan informasi tambahan wajib diisi.');
+      toStatus = 'under_review';
+      needsMoreInfo = true;
+      infoMsg = msg.slice(0, 1000);
+      historyAction = 'INFO_REQUESTED';
+    } else if (input.action === 'approve') {
+      if (['approved', 'rejected', 'closed'].includes(fromStatus)) {
+        throw new Error('Pengajuan banding ini sudah diputuskan sebelumnya.');
+      }
+      if (!cleanNote) throw new Error('Catatan atau alasan penerimaan banding wajib diisi oleh Admin.');
+      toStatus = 'approved';
+      needsMoreInfo = false;
+      setReviewed = true;
+      historyAction = 'APPEAL_APPROVED';
+
+      await client.query(
+        `UPDATE account_sanctions
+         SET sanction_status = 'appealed_approved', updated_at = NOW()
+         WHERE id = $1`,
+        [sanctionId]
+      );
+
+      const otherActiveRes = await client.query(
+        `SELECT * FROM account_sanctions
+         WHERE user_id = $1 AND id <> $2 AND sanction_status = 'active'
+           AND (expires_at IS NULL OR expires_at > NOW())
+         ORDER BY created_at DESC LIMIT 1`,
+        [userId, sanctionId]
+      );
+
+      if (otherActiveRes.rows.length === 0) {
+        const uRes = await client.query(
+          `UPDATE users
+           SET status = 'active',
+               suspend_days = 0,
+               suspended_until_ms = 0,
+               ban_type = '',
+               moderation_reason = '',
+               extra_data = COALESCE(extra_data, '{}'::jsonb) || jsonb_build_object(
+                 'suspendedAt', '',
+                 'suspendedUntil', '',
+                 'bannedAt', '',
+                 'bannedUntil', '',
+                 'bannedUntilMs', 0,
+                 'moderationSource', ''
+               ),
+               updated_at = NOW()
+           WHERE uid = $1 AND account_status <> 'deleted' AND deletion_status <> 'deleted'
+           RETURNING *`,
+          [userId]
+        );
+        if (uRes.rows.length > 0) {
+          updatedUser = mapUserRow(uRes.rows[0]);
+          accountRestored = true;
+        }
+      }
+    } else if (input.action === 'reject') {
+      if (['approved', 'rejected', 'closed'].includes(fromStatus)) {
+        throw new Error('Pengajuan banding ini sudah diputuskan sebelumnya.');
+      }
+      if (!cleanNote) throw new Error('Alasan penolakan banding wajib diisi oleh Admin.');
+      toStatus = 'rejected';
+      needsMoreInfo = false;
+      setReviewed = true;
+      historyAction = 'APPEAL_REJECTED';
+      // Deliberately DO NOT touch or extend sanction duration on rejection!
+    } else if (input.action === 'close') {
+      toStatus = 'closed';
+      needsMoreInfo = false;
+      setReviewed = true;
+      historyAction = 'APPEAL_CLOSED';
+    } else if (input.action === 'add_note') {
+      if (!cleanNote) throw new Error('Catatan Admin tidak boleh kosong.');
+      historyAction = 'ADMIN_NOTE_ADDED';
+    }
+
+    const updAp = await client.query(
+      `UPDATE account_appeals
+       SET appeal_status = $2,
+           needs_more_info = $3,
+           info_request_message = $4,
+           admin_notes = CASE WHEN $5 <> '' THEN $5 ELSE admin_notes END,
+           reviewed_by = CASE WHEN $6 THEN $7 ELSE reviewed_by END,
+           reviewed_at = CASE WHEN $6 THEN NOW() ELSE reviewed_at END,
+           updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [input.appealId, toStatus, needsMoreInfo, infoMsg, cleanNote, setReviewed, input.actorId]
+    );
+
+    await client.query(
+      `INSERT INTO account_appeal_history (id, appeal_id, action, from_status, to_status, note, actor_id, actor_role)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [
+        genId('aph'),
+        input.appealId,
+        historyAction,
+        fromStatus,
+        toStatus,
+        cleanNote || infoMsg || `Aksi Admin: ${input.action}`,
+        input.actorId,
+        input.actorRole,
+      ]
+    );
+
+    return {
+      appeal: mapAccountAppealRow(updAp.rows[0]),
+      updatedUser,
+      accountRestored,
+    };
+  });
+}
+
 
 
 

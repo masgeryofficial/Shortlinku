@@ -113,6 +113,7 @@ export interface EmailTemplateMeta {
   description: string;
   placeholders: string[];
   bannerFile: string;
+  logoFile?: string;
   primaryColor: string;
   defaultCtaText: string;
   defaultCtaPath: string;
@@ -121,7 +122,7 @@ export interface EmailTemplateMeta {
 }
 
 export const EMAIL_BANNER_FILES: Record<EmailTemplateCategory, string> = {
-  welcome_publisher: 'banner-welcome-publisher.jpg',
+  welcome_publisher: 'banner-welcome-publisher.png',
   welcome_advertiser: 'banner-welcome-advertiser.jpg',
   payment: 'banner-payment.jpg',
   balance_earnings: 'banner-balance-earnings.jpg',
@@ -132,6 +133,7 @@ export const EMAIL_BANNER_FILES: Record<EmailTemplateCategory, string> = {
 };
 
 export const EMAIL_LOGO_FILE = 'shortlinku-logo.png';
+export const EMAIL_WELCOME_LOGO_FILE = 'shortlinku-email-logo.png';
 
 const COMMON_VARS = ['{{siteName}}', '{{logoUrl}}', '{{bannerUrl}}', '{{primaryColor}}', '{{contactEmail}}', '{{year}}', '{{unsubscribeUrl}}'];
 
@@ -149,6 +151,7 @@ export const EMAIL_TEMPLATE_META_LIST: EmailTemplateMeta[] = [
     description: 'Dikirim otomatis saat Publisher mengaktifkan atau menyelesaikan registrasi akun.',
     placeholders: [...COMMON_VARS, '{{fullName}}', '{{username}}', '{{email}}', '{{role}}', '{{loginUrl}}', '{{ctaText}}', '{{ctaUrl}}'],
     bannerFile: EMAIL_BANNER_FILES.welcome_publisher,
+    logoFile: EMAIL_WELCOME_LOGO_FILE,
     primaryColor: '#2563eb',
     defaultCtaText: 'Buka Dashboard Publisher',
     defaultCtaPath: '/dashboard',
