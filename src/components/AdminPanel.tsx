@@ -2793,18 +2793,75 @@ export function AdminPanel({
                             <td className="py-2.5 px-4 text-right font-mono tabular-nums">
                               {(u.impressions || 0).toLocaleString('id-ID')} / {(u.clicks || 0).toLocaleString('id-ID')}
                             </td>
-                            <td className="py-2.5 px-4 font-semibold uppercase">
-                              <span
-                                className={
-                                  u.status === 'active'
-                                    ? 'text-emerald-600 dark:text-emerald-400'
-                                    : 'text-amber-600 dark:text-amber-400'
-                                }
-                              >
-                                {u.status}
-                              </span>
+                            <td className="py-2.5 px-4 font-semibold uppercase space-y-0.5">
+                              <div>
+                                <span
+                                  className={
+                                    u.status === 'active'
+                                      ? 'text-emerald-600 dark:text-emerald-400'
+                                      : 'text-amber-600 dark:text-amber-400'
+                                  }
+                                >
+                                  {u.status}
+                                </span>
+                              </div>
+                              <div className="text-[10px]">
+                                <span
+                                  className={
+                                    (u.approvalStatus || 'approved') === 'approved'
+                                      ? 'text-blue-600 dark:text-blue-400'
+                                      : u.approvalStatus === 'rejected'
+                                      ? 'text-red-600 dark:text-red-400'
+                                      : 'text-amber-600 dark:text-amber-400'
+                                  }
+                                >
+                                  Review: {u.approvalStatus || 'approved'}
+                                </span>
+                              </div>
                             </td>
                             <td className="py-2.5 px-4 text-right whitespace-nowrap space-x-1.5">
+                              {(u.approvalStatus || 'approved') !== 'approved' && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const resp = await fetch(`/api/admin/ad-units/${encodeURIComponent(u.id)}/status`, {
+                                      method: 'POST',
+                                      headers: adminApiHeaders,
+                                      body: JSON.stringify({ approvalStatus: 'approved', status: 'active' }),
+                                    });
+                                    if (resp.ok) {
+                                      setAdminAdUnits((prev) =>
+                                        prev.map((it) => (it.id === u.id ? { ...it, approvalStatus: 'approved', status: 'active' } : it))
+                                      );
+                                      onNotify('success', `Ad Unit "${u.name}" disetujui & aktif.`);
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[11px] font-semibold cursor-pointer"
+                                >
+                                  <span>Approve</span>
+                                </button>
+                              )}
+                              {u.approvalStatus !== 'rejected' && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const resp = await fetch(`/api/admin/ad-units/${encodeURIComponent(u.id)}/status`, {
+                                      method: 'POST',
+                                      headers: adminApiHeaders,
+                                      body: JSON.stringify({ approvalStatus: 'rejected', status: 'paused' }),
+                                    });
+                                    if (resp.ok) {
+                                      setAdminAdUnits((prev) =>
+                                        prev.map((it) => (it.id === u.id ? { ...it, approvalStatus: 'rejected', status: 'paused' } : it))
+                                      );
+                                      onNotify('info', `Ad Unit "${u.name}" ditolak.`);
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-1 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 rounded text-[11px] font-semibold cursor-pointer"
+                                >
+                                  <span>Reject</span>
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={async () => {

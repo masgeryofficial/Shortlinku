@@ -3122,7 +3122,7 @@ export function AdminExtraTabs({
             </label>
             <label className="flex items-center gap-2 cursor-pointer">
               <input type="checkbox" checked={Boolean(formSettings.adsenseGlobalEnabled)} onChange={(e) => setFormSettings({ ...formSettings, adsenseGlobalEnabled: e.target.checked })} />
-              <span>Aktifkan Integrasi AdSense Global</span>
+              <span>Aktifkan Integrasi Google AdSense Global</span>
             </label>
             <label className="flex items-center gap-2 cursor-pointer sm:col-span-2">
               <input
@@ -3139,6 +3139,60 @@ export function AdminExtraTabs({
                 onChange={(e) => setFormSettings({ ...formSettings, autoKycApprovalEnabled: e.target.checked })}
               />
               <span>Aktifkan Persetujuan / Penolakan Verifikasi Identitas (KYC) Otomatis oleh Sistem</span>
+            </label>
+          </div>
+
+          <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
+            <div>
+              <h4 className="text-xs font-bold text-slate-900 dark:text-white">
+                Pengaturan Dual Ad Source (Shortlinku Ads &amp; Google AdSense)
+              </h4>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                Script Google AdSense resmi hanya dirender jika Publisher ID valid (format ca-pub-...) dan diverifikasi.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Prioritas Sumber Iklan</label>
+                <select
+                  value={formSettings.adSourcePriority || 'shortlinku_first'}
+                  onChange={(e) => setFormSettings({ ...formSettings, adSourcePriority: e.target.value as any })}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-lg text-xs"
+                >
+                  <option value="shortlinku_first">Shortlinku Ads Utama (Fallback AdSense)</option>
+                  <option value="google_first">Google AdSense Utama (Fallback Shortlinku)</option>
+                  <option value="shortlinku_only">Hanya Shortlinku Advertiser Ads</option>
+                  <option value="google_only">Hanya Google AdSense</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Google AdSense Publisher ID</label>
+                <input
+                  type="text"
+                  value={formSettings.googleAdSensePublisherId || ''}
+                  onChange={(e) => setFormSettings({ ...formSettings, googleAdSensePublisherId: e.target.value })}
+                  placeholder="ca-pub-0000000000000000"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-lg text-xs font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Default AdSense Slot ID</label>
+                <input
+                  type="text"
+                  value={formSettings.googleAdSenseDefaultSlotId || ''}
+                  onChange={(e) => setFormSettings({ ...formSettings, googleAdSenseDefaultSlotId: e.target.value })}
+                  placeholder="1234567890"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-lg text-xs font-mono"
+                />
+              </div>
+            </div>
+            <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(formSettings.googleAdSenseVerified)}
+                onChange={(e) => setFormSettings({ ...formSettings, googleAdSenseVerified: e.target.checked })}
+              />
+              <span>Konfirmasi akun Google AdSense aktif &amp; slot ID resmi terverifikasi (siap render script AdSense)</span>
             </label>
           </div>
         </div>

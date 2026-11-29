@@ -185,6 +185,18 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
   const { theme, toggleTheme } = useTheme();
   const { formatMoney } = useCurrency();
   const [campaigns, setCampaigns] = useState<AdCampaign[]>([]);
+  const [deliveryBreakdown, setDeliveryBreakdown] = useState<
+    Array<{
+      websiteDomain: string;
+      sourceType: string;
+      validImpressions: number;
+      invalidImpressions: number;
+      validClicks: number;
+      invalidClicks: number;
+      spentUsd: number;
+      lastServedAt?: string;
+    }>
+  >([]);
   const [topups, setTopups] = useState<AdvertiserTopup[]>([]);
   const [ledger, setLedger] = useState<WalletTransaction[]>([]);
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
@@ -359,7 +371,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     if (!opts?.silent) setLoading(true);
     try {
       const idToken = await auth.currentUser?.getIdToken().catch(() => '');
-      const [list, topupList, ticketList, notifList, ledgerResp] = await Promise.all([
+      const [list, topupList, ticketList, notifList, ledgerResp, deliveryResp] = await Promise.all([
         fetchUserCampaigns(firebaseUser.uid),
         fetchUserTopups(firebaseUser.uid),
         fetchUserTickets(firebaseUser.uid).catch(() => []),
@@ -371,7 +383,17 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
               .then((r) => (r.ok ? r.json() : null))
               .catch(() => null)
           : Promise.resolve(null),
+        idToken
+          ? fetch('/api/advertiser/delivery-insights', {
+              headers: { Authorization: `Bearer ${idToken}` },
+            })
+              .then((r) => (r.ok ? r.json() : null))
+              .catch(() => null)
+          : Promise.resolve(null),
       ]);
+      if (Array.isArray(deliveryResp?.websites)) {
+        setDeliveryBreakdown(deliveryResp.websites);
+      }
       setCampaigns((prev) => {
         if (!prev || prev.length === 0) return list;
         const prevMap = new Map(prev.map((c) => [c.id, c]));
@@ -3786,6 +3808,67 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                           </tr>
                         );
                       })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            {/* Real Publisher Delivery Breakdown from Neon PostgreSQL */}
+            <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-xs">
+              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Website Publisher Penerima Iklan
+                  </h2>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Domain publisher nyata dan halaman monetisasi yang menayangkan kampanye aktif Anda (viewable &ge; 1 detik).
+                  </p>
+                </div>
+                <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  {deliveryBreakdown.length} domain tercatat
+                </span>
+              </div>
+              {deliveryBreakdown.length === 0 ? (
+                <p className="p-5 text-xs text-slate-500 dark:text-slate-400">
+                  Belum ada penayangan terverifikasi di website publisher. Penayangan tercatat setelah iklan terlihat di viewport minimal 1 detik.
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                        <th className="py-2.5 px-4">Domain Publisher / Sumber</th>
+                        <th className="py-2.5 px-4">Tipe Penempatan</th>
+                        <th className="py-2.5 px-4 text-right">Impressions Valid</th>
+                        <th className="py-2.5 px-4 text-right">Clicks Valid</th>
+                        <th className="py-2.5 px-4 text-right">Pemakaian Saldo</th>
+                        <th className="py-2.5 px-4 text-right">Aktivitas Terakhir</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {deliveryBreakdown.map((row, idx) => (
+                        <tr key={`${row.websiteDomain}-${row.sourceType}-${idx}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                          <td className="py-2.5 px-4 font-mono text-slate-800 dark:text-slate-200">
+                            {row.websiteDomain || 'direct-link-gate'}
+                          </td>
+                          <td className="py-2.5 px-4 font-mono text-[11px] uppercase text-slate-600 dark:text-slate-300">
+                            {row.sourceType === 'direct_link_gate' ? 'Direct Link Gate' : 'Publisher Website Slot'}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-mono tabular-nums">
+                            {Number(row.validImpressions || 0).toLocaleString('id-ID')}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-mono tabular-nums">
+                            {Number(row.validClicks || 0).toLocaleString('id-ID')}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
+                            {formatMoney(Number(row.spentUsd || 0))}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                            {row.lastServedAt ? new Date(row.lastServedAt).toLocaleString('id-ID') : '-'}
+                          </td>
+                        </tr>
+                      ))}
                     </tbody>
                   </table>
                 </div>

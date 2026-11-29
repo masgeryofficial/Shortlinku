@@ -3,19 +3,14 @@ import {
   ShieldCheck,
   Lock,
   ExternalLink,
-  Clock,
   AlertCircle,
   ArrowRight,
-  ArrowDown,
   BookOpen,
   Play,
   Film,
   Info,
   X,
-  ChevronLeft,
-  ChevronRight,
   ShieldAlert,
-  CheckCircle2,
   Volume2,
   VolumeX,
   RotateCcw,
@@ -37,17 +32,16 @@ interface MonetizedGateProps {
   onBackHome: () => void;
 }
 
-const AD_TYPE_ORDER: Record<string, number> = {
-  banner: 1,
-  display: 2,
-  text: 3,
-  sponsored_link: 4,
-  interstitial: 5,
-  popup: 6,
-  video: 7,
-  image: 8,
-  native: 9,
-};
+type GateSlotPosition = 'slot_1_top' | 'slot_2_mid' | 'slot_3_pre_cta' | 'slot_4_post_cta';
+
+interface AdSourceConfig {
+  adsenseGlobalEnabled: boolean;
+  adSourcePriority: 'shortlinku_first' | 'google_first' | 'shortlinku_only' | 'google_only';
+  googleReady: boolean;
+  googleAdSensePublisherId?: string;
+  googleAdSenseDefaultSlotId?: string;
+  googleAdSenseVerified?: boolean;
+}
 
 function normalizeAdUrl(url?: string): string {
   const trimmed = String(url || '').trim();
@@ -57,12 +51,14 @@ function normalizeAdUrl(url?: string): string {
   return `https://${trimmed}`;
 }
 
-function buildAdClickUrl(ad: any, sourcePath: string): string {
+function buildAdClickUrl(ad: any, sourcePath: string, slotPosition: GateSlotPosition): string {
   const safeDest = normalizeAdUrl(ad?.destinationUrl);
   if (!ad?.id) return safeDest;
   const params = new URLSearchParams();
   if (sourcePath) params.set('source', sourcePath);
   if (ad.adType) params.set('adType', String(ad.adType));
+  params.set('slot', slotPosition);
+  if (ad.clickToken) params.set('token', String(ad.clickToken));
   if (safeDest && safeDest !== '#') params.set('to', safeDest);
   return `/api/public/ad-click/${encodeURIComponent(String(ad.id))}?${params.toString()}`;
 }
@@ -83,12 +79,13 @@ function formatVideoTime(sec: number): string {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
-function logMonetizedAdEvent(
+function logMonetizedImpression(
   ad: any,
-  eventType: 'impression' | 'click',
-  sourcePath: string
+  sourcePath: string,
+  slotPosition: GateSlotPosition,
+  viewMs: number
 ) {
-  if (!ad?.id) return;
+  if (!ad?.id || !ad?.impressionToken) return;
   try {
     void fetch('/api/public/monetized-ad-event', {
       method: 'POST',
@@ -96,189 +93,193 @@ function logMonetizedAdEvent(
       keepalive: true,
       body: JSON.stringify({
         campaignId: ad.id,
-        eventType,
+        eventType: 'impression',
         adType: ad.adType || 'banner',
         sourcePath,
+        slotPosition,
+        impressionToken: ad.impressionToken,
+        viewMs,
       }),
     }).catch(() => {});
   } catch {
-    // Ignore telemetry network errors
+    // Ignore transient network errors
   }
 }
 
 /**
- * Custom hook that automatically rotates through an advertisement list at a set interval,
- * exposes countdown & progress percentage for UI transparency, and pauses when page is hidden or paused.
+ * Google AdSense Slot Renderer — renders official <ins class="adsbygoogle"> ONLY
+ * when Admin has enabled and verified the Publisher ID & Slot ID.
  */
-function useAdRotation<T>(items: T[], intervalMs = 8000, pauseRotation = false) {
-  const [index, setIndex] = useState(0);
-  const [elapsedMs, setElapsedMs] = useState(0);
-  const [isVisible, setIsVisible] = useState(() =>
-    typeof document === 'undefined' ? true : document.visibilityState === 'visible'
-  );
-
-  useEffect(() => {
-    const handleVisibility = () => {
-      setIsVisible(document.visibilityState === 'visible');
-    };
-    document.addEventListener('visibilitychange', handleVisibility);
-    return () => document.removeEventListener('visibilitychange', handleVisibility);
-  }, []);
-
-  useEffect(() => {
-    if (items.length <= 0) {
-      setIndex(0);
-      setElapsedMs(0);
-      return;
-    }
-    if (index >= items.length) {
-      setIndex(0);
-    }
-  }, [items.length, index]);
-
-  useEffect(() => {
-    if (items.length <= 1 || !isVisible || pauseRotation) return;
-    const stepMs = 250;
-    const timer = window.setInterval(() => {
-      setElapsedMs((prev) => {
-        const next = prev + stepMs;
-        if (next >= intervalMs) {
-          setIndex((i) => (i + 1) % items.length);
-          return 0;
-        }
-        return next;
-      });
-    }, stepMs);
-    return () => window.clearInterval(timer);
-  }, [items.length, intervalMs, isVisible, pauseRotation]);
-
-  const nextAd = useCallback(() => {
-    if (items.length <= 1) return;
-    setIndex((i) => (i + 1) % items.length);
-    setElapsedMs(0);
-  }, [items.length]);
-
-  const prevAd = useCallback(() => {
-    if (items.length <= 1) return;
-    setIndex((i) => (i - 1 + items.length) % items.length);
-    setElapsedMs(0);
-  }, [items.length]);
-
-  const currentAd = items.length > 0 ? items[index % items.length] : null;
-  const secondsLeft = Math.max(1, Math.ceil((intervalMs - elapsedMs) / 1000));
-  const progressPct = Math.min(100, Math.round((elapsedMs / intervalMs) * 100));
-
-  return {
-    currentAd,
-    currentIndex: items.length > 0 ? index % items.length : 0,
-    total: items.length,
-    secondsLeft,
-    progressPct,
-    isPaused: !isVisible || pauseRotation,
-    nextAd,
-    prevAd,
-  };
-}
-
-/**
- * Visibility-aware lazy-loading wrapper using IntersectionObserver.
- * Defers off-screen ad rendering until near viewport and fires deduplicated real-time impressions.
- */
-function LazyAdSlot({
-  slotKey,
-  ad,
-  sourcePath,
-  minHeightClass = 'min-h-[88px]',
-  children,
+function GoogleAdSenseSlotCard({
+  publisherId,
+  slotId,
+  slotPosition,
 }: {
-  slotKey: string;
-  ad: any;
-  sourcePath: string;
-  minHeightClass?: string;
-  children: React.ReactNode;
+  publisherId: string;
+  slotId: string;
+  slotPosition: GateSlotPosition;
 }) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const [hasEnteredViewport, setHasEnteredViewport] = useState(false);
-  const [isInViewport, setIsInViewport] = useState(false);
-  const loggedIdsRef = useRef<Set<string>>(new Set());
+  const insRef = useRef<HTMLModElement | null>(null);
+  const [rendered, setRendered] = useState(false);
 
   useEffect(() => {
-    const node = containerRef.current;
-    if (!node) return;
-    if (typeof IntersectionObserver === 'undefined') {
-      setHasEnteredViewport(true);
-      setIsInViewport(true);
-      return;
+    if (!/^ca-pub-\d{10,20}$/.test(publisherId) || !slotId) return;
+    const scriptId = 'shortlinku-google-adsense-sdk';
+    let scriptEl = document.getElementById(scriptId) as HTMLScriptElement | null;
+    if (!scriptEl) {
+      scriptEl = document.createElement('script');
+      scriptEl.id = scriptId;
+      scriptEl.async = true;
+      scriptEl.crossOrigin = 'anonymous';
+      scriptEl.src = `https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${encodeURIComponent(publisherId)}`;
+      document.head.appendChild(scriptEl);
     }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const entry = entries[0];
-        if (!entry) return;
-        setIsInViewport(entry.isIntersecting);
-        if (entry.isIntersecting) {
-          setHasEnteredViewport(true);
-        }
-      },
-      { rootMargin: '120px 0px', threshold: 0.08 }
-    );
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, []);
 
-  useEffect(() => {
-    if (!hasEnteredViewport || !isInViewport || !ad?.id) return;
-    const key = `${slotKey}:${ad.id}`;
-    if (loggedIdsRef.current.has(key)) return;
-    loggedIdsRef.current.add(key);
-    logMonetizedAdEvent(ad, 'impression', sourcePath);
-  }, [hasEnteredViewport, isInViewport, ad, slotKey, sourcePath]);
+    const pushAd = () => {
+      try {
+        const w = window as unknown as { adsbygoogle?: unknown[] };
+        w.adsbygoogle = w.adsbygoogle || [];
+        w.adsbygoogle.push({});
+        setRendered(true);
+      } catch {
+        setRendered(false);
+      }
+    };
+
+    const tid = window.setTimeout(pushAd, 150);
+    return () => window.clearTimeout(tid);
+  }, [publisherId, slotId, slotPosition]);
 
   return (
-    <div
-      ref={containerRef}
-      className={
-        hasEnteredViewport
-          ? ''
-          : `${minHeightClass} rounded-lg bg-white dark:bg-slate-900 border border-[#dadce0] dark:border-slate-800 flex items-center justify-center`
-      }
-    >
-      {hasEnteredViewport ? (
-        children
-      ) : (
-        <span className="text-[11px] text-slate-400">Iklan</span>
-      )}
+    <div className="bg-white dark:bg-slate-900 border border-[#dadce0] dark:border-slate-800 rounded-xl overflow-hidden">
+      <div className="flex items-center justify-between gap-2 px-3 py-1 bg-[#f8f9fa] dark:bg-slate-950/60 border-b border-[#eceff1] dark:border-slate-800/80">
+        <span className="text-[11px] text-slate-500 dark:text-slate-400">
+          <strong className="text-slate-600 dark:text-slate-300">Iklan</strong> · Google AdSense
+        </span>
+        {!rendered && (
+          <span className="text-[10px] text-slate-400 font-mono">Loading</span>
+        )}
+      </div>
+      <div className="p-2 flex justify-center min-h-[90px]">
+        <ins
+          ref={insRef}
+          className="adsbygoogle"
+          style={{ display: 'block', width: '100%' }}
+          data-ad-client={publisherId}
+          data-ad-slot={slotId}
+          data-ad-format="auto"
+          data-full-width-responsive="true"
+        />
+      </div>
     </div>
   );
 }
 
 /**
- * Google AdSense-inspired frame: flat white surface, crisp 1px #dadce0 hairline border,
- * unobtrusive corner AdChoices-style controls (Iklan · ⓘ · ×) without stacked heavy headers.
+ * Viewability-gated single-ad slot:
+ * Fires 1 impression ONLY after >= 50% of the ad is continuously visible in the active tab for >= 1000ms.
  */
-function AdSenseFrame({
+function ViewableAdSlot({
+  slotPosition,
+  ad,
+  sourcePath,
+  children,
+}: {
+  slotPosition: GateSlotPosition;
+  ad: any;
+  sourcePath: string;
+  children: React.ReactNode;
+}) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const firedKeyRef = useRef<Set<string>>(new Set());
+  const inViewRef = useRef(false);
+
+  useEffect(() => {
+    const node = containerRef.current;
+    if (!node || !ad?.id || !ad?.impressionToken) return;
+    const dedupKey = `${slotPosition}:${ad.id}`;
+    if (firedKeyRef.current.has(dedupKey)) return;
+
+    let dwellTimer: number | null = null;
+    let visibleStartAt = 0;
+
+    const clearDwellTimer = () => {
+      if (dwellTimer !== null) {
+        window.clearTimeout(dwellTimer);
+        dwellTimer = null;
+      }
+      visibleStartAt = 0;
+    };
+
+    const scheduleIfVisible = () => {
+      if (firedKeyRef.current.has(dedupKey)) return;
+      if (!inViewRef.current || document.visibilityState !== 'visible') {
+        clearDwellTimer();
+        return;
+      }
+      if (dwellTimer !== null) return;
+      visibleStartAt = Date.now();
+      dwellTimer = window.setTimeout(() => {
+        dwellTimer = null;
+        if (!inViewRef.current || document.visibilityState !== 'visible') return;
+        if (firedKeyRef.current.has(dedupKey)) return;
+        const elapsed = Math.max(1000, Date.now() - visibleStartAt);
+        firedKeyRef.current.add(dedupKey);
+        logMonetizedImpression(ad, sourcePath, slotPosition, elapsed);
+      }, 1000);
+    };
+
+    const handleVisibility = () => {
+      scheduleIfVisible();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    let observer: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== 'undefined') {
+      observer = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[0];
+          if (!entry) return;
+          inViewRef.current = entry.isIntersecting && entry.intersectionRatio >= 0.5;
+          scheduleIfVisible();
+        },
+        { threshold: [0, 0.5, 0.75] }
+      );
+      observer.observe(node);
+    } else {
+      inViewRef.current = true;
+      scheduleIfVisible();
+    }
+
+    return () => {
+      clearDwellTimer();
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (observer) observer.disconnect();
+    };
+  }, [ad, slotPosition, sourcePath]);
+
+  return (
+    <div ref={containerRef} data-slot-position={slotPosition} className="w-full">
+      {children}
+    </div>
+  );
+}
+
+function SingleAdFrame({
   ad,
   label = 'Iklan',
-  progressPct,
-  hasMultiple,
-  onPrev,
-  onNext,
   onClose,
   onReport,
   children,
 }: {
   ad: any;
   label?: string;
-  progressPct?: number;
-  hasMultiple?: boolean;
-  onPrev?: () => void;
-  onNext?: () => void;
   onClose: () => void;
   onReport: (ad: any) => void;
   children: React.ReactNode;
 }) {
   return (
-    <div className="relative bg-white dark:bg-slate-900 border border-[#dadce0] dark:border-slate-800 rounded-lg overflow-hidden">
-      {/* Subtle AdChoices-style top-right controls */}
+    <div className="relative bg-white dark:bg-slate-900 border border-[#dadce0] dark:border-slate-800 rounded-xl overflow-hidden shadow-xs">
       <div className="flex items-center justify-between gap-2 px-3 py-1 bg-[#f8f9fa] dark:bg-slate-950/60 border-b border-[#eceff1] dark:border-slate-800/80">
         <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
           <span className="font-semibold text-slate-600 dark:text-slate-300">{label}</span>
@@ -286,28 +287,6 @@ function AdSenseFrame({
           <span>Shortlinku Ads</span>
         </div>
         <div className="flex items-center gap-0.5 shrink-0">
-          {hasMultiple && onPrev && onNext && (
-            <>
-              <button
-                type="button"
-                onClick={onPrev}
-                className="p-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                title="Iklan sebelumnya"
-                aria-label="Iklan sebelumnya"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={onNext}
-                className="p-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                title="Iklan berikutnya"
-                aria-label="Iklan berikutnya"
-              >
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-            </>
-          )}
           <button
             type="button"
             onClick={() => onReport(ad)}
@@ -338,42 +317,83 @@ function AdSenseFrame({
           compact
         />
       )}
-
-      {typeof progressPct === 'number' && hasMultiple && (
-        <div className="w-full h-[2px] bg-slate-100 dark:bg-slate-800">
-          <div
-            className="h-full bg-[#1a73e8] transition-all duration-200"
-            style={{ width: `${progressPct}%` }}
-          />
-        </div>
-      )}
     </div>
   );
 }
 
-/**
- * Google AdSense-style Horizontal Display Banner (728x90 / 320x100 feel)
- */
-function AdSenseBannerContent({
+function SingleDisplayAdContent({
   ad,
   sourcePath,
+  slotPosition,
+  featured = false,
 }: {
   ad: any;
   sourcePath: string;
+  slotPosition: GateSlotPosition;
+  featured?: boolean;
 }) {
   const [imgError, setImgError] = useState(false);
   const host = getAdHost(ad.destinationUrl);
+  const clickUrl = buildAdClickUrl(ad, sourcePath, slotPosition);
 
   useEffect(() => {
     setImgError(false);
   }, [ad?.id, ad?.imageUrl]);
 
+  if (featured) {
+    return (
+      <a
+        href={clickUrl}
+        target="_blank"
+        rel="noopener noreferrer sponsored"
+        className="group block hover:bg-[#f8f9fa] dark:hover:bg-slate-800/30 transition-colors"
+      >
+        {ad.imageUrl && !imgError ? (
+          <div className="w-full h-36 sm:h-48 bg-slate-100 dark:bg-slate-800 overflow-hidden">
+            <img
+              src={ad.imageUrl}
+              alt={ad.title}
+              referrerPolicy="no-referrer"
+              onError={() => setImgError(true)}
+              className="w-full h-full object-cover"
+            />
+          </div>
+        ) : (
+          <div className="w-full h-32 sm:h-40 bg-gradient-to-r from-[#1a73e8] to-[#0d47a1] text-white p-5 flex flex-col justify-center">
+            <p className="text-xs text-blue-100">{host}</p>
+            <p className="text-base sm:text-lg font-bold mt-1 line-clamp-2">{ad.title}</p>
+          </div>
+        )}
+
+        <div className="p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-sm sm:text-base font-semibold text-[#1a0dab] dark:text-blue-400 group-hover:underline line-clamp-1">
+              {ad.title}
+            </p>
+            {ad.description && (
+              <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2 mt-0.5">
+                {ad.description}
+              </p>
+            )}
+            <p className="text-[11px] text-[#006621] dark:text-emerald-400 mt-1 truncate">
+              {host}
+            </p>
+          </div>
+          <span className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 min-h-[40px] rounded-full bg-[#1a73e8] group-hover:bg-[#1557b0] text-white text-xs font-semibold shrink-0 self-start sm:self-center transition-colors">
+            <span>{ad.callToAction || 'Kunjungi'}</span>
+            <ExternalLink className="w-3.5 h-3.5" />
+          </span>
+        </div>
+      </a>
+    );
+  }
+
   return (
     <a
-      href={buildAdClickUrl(ad, sourcePath)}
+      href={clickUrl}
       target="_blank"
       rel="noopener noreferrer sponsored"
-      className="group flex flex-col sm:flex-row sm:items-center gap-3 p-3 sm:px-4 sm:py-2.5 hover:bg-[#f8f9fa] dark:hover:bg-slate-800/40 transition-colors"
+      className="group flex flex-col sm:flex-row sm:items-center gap-3 p-3 sm:px-4 sm:py-3 hover:bg-[#f8f9fa] dark:hover:bg-slate-800/40 transition-colors"
     >
       {ad.imageUrl && !imgError ? (
         <img
@@ -381,10 +401,10 @@ function AdSenseBannerContent({
           alt={ad.title}
           referrerPolicy="no-referrer"
           onError={() => setImgError(true)}
-          className="w-full sm:w-44 h-24 sm:h-[76px] object-cover rounded border border-slate-200 dark:border-slate-700 shrink-0"
+          className="w-full sm:w-44 h-24 sm:h-[78px] object-cover rounded-lg border border-slate-200 dark:border-slate-700 shrink-0"
         />
       ) : (
-        <div className="w-full sm:w-44 h-20 sm:h-[76px] rounded bg-[#1a73e8] text-white px-3 flex items-center justify-center text-center shrink-0">
+        <div className="w-full sm:w-44 h-20 sm:h-[78px] rounded-lg bg-[#1a73e8] text-white px-3 flex items-center justify-center text-center shrink-0">
           <span className="text-xs font-bold line-clamp-2">{ad.title}</span>
         </div>
       )}
@@ -403,7 +423,7 @@ function AdSenseBannerContent({
         </p>
       </div>
 
-      <span className="inline-flex items-center justify-center gap-1 px-4 py-2 min-h-[38px] rounded-full bg-[#1a73e8] group-hover:bg-[#1557b0] text-white text-xs font-semibold shrink-0 self-start sm:self-center transition-colors">
+      <span className="inline-flex items-center justify-center gap-1.5 px-4 py-2 min-h-[38px] rounded-full bg-[#1a73e8] group-hover:bg-[#1557b0] text-white text-xs font-semibold shrink-0 self-start sm:self-center transition-colors">
         <span>{ad.callToAction || 'Kunjungi'}</span>
         <ExternalLink className="w-3 h-3" />
       </span>
@@ -411,233 +431,28 @@ function AdSenseBannerContent({
   );
 }
 
-/**
- * Google AdSense-style Interstitial / Responsive Display Card
- */
-function AdSenseInterstitialContent({
+function SingleVideoAdContent({
   ad,
   sourcePath,
+  slotPosition,
+  onClose,
+  onReport,
 }: {
   ad: any;
   sourcePath: string;
-}) {
-  const [imgError, setImgError] = useState(false);
-  const host = getAdHost(ad.destinationUrl);
-
-  useEffect(() => {
-    setImgError(false);
-  }, [ad?.id, ad?.imageUrl]);
-
-  return (
-    <a
-      href={buildAdClickUrl(ad, sourcePath)}
-      target="_blank"
-      rel="noopener noreferrer sponsored"
-      className="group block hover:bg-[#f8f9fa] dark:hover:bg-slate-800/30 transition-colors"
-    >
-      {ad.imageUrl && !imgError ? (
-        <div className="w-full h-36 sm:h-48 bg-slate-100 dark:bg-slate-800 overflow-hidden">
-          <img
-            src={ad.imageUrl}
-            alt={ad.title}
-            referrerPolicy="no-referrer"
-            onError={() => setImgError(true)}
-            className="w-full h-full object-cover"
-          />
-        </div>
-      ) : (
-        <div className="w-full h-36 sm:h-44 bg-gradient-to-r from-[#1a73e8] to-[#0d47a1] text-white p-6 flex flex-col justify-center">
-          <p className="text-xs text-blue-100">{host}</p>
-          <p className="text-base sm:text-lg font-bold mt-1 line-clamp-2">{ad.title}</p>
-        </div>
-      )}
-
-      <div className="p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="min-w-0">
-          <p className="text-sm sm:text-base font-semibold text-[#1a0dab] dark:text-blue-400 group-hover:underline line-clamp-1">
-            {ad.title}
-          </p>
-          {ad.description && (
-            <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2 mt-0.5">
-              {ad.description}
-            </p>
-          )}
-          <p className="text-[11px] text-[#006621] dark:text-emerald-400 mt-1 truncate">
-            {host}
-          </p>
-        </div>
-        <span className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 min-h-[40px] rounded-full bg-[#1a73e8] group-hover:bg-[#1557b0] text-white text-xs font-semibold shrink-0 self-start sm:self-center transition-colors">
-          <span>{ad.callToAction || 'Buka'}</span>
-          <ExternalLink className="w-3.5 h-3.5" />
-        </span>
-      </div>
-    </a>
-  );
-}
-
-/**
- * Google AdSense-style Text Ads & Sponsored Links In-Article Unit
- */
-function AdSenseTextAndSponsoredUnit({
-  textAd,
-  sponsoredAd,
-  sourcePath,
-  onReport,
-  onClose,
-}: {
-  textAd: any;
-  sponsoredAd: any;
-  sourcePath: string;
-  onReport: (ad: any) => void;
-  onClose: () => void;
-}) {
-  const showDistinctSponsored = sponsoredAd && (!textAd || sponsoredAd.id !== textAd.id);
-  const primaryAd = textAd || sponsoredAd;
-  if (!primaryAd) return null;
-
-  return (
-    <div className="my-5 bg-white dark:bg-slate-900 border border-[#dadce0] dark:border-slate-800 rounded-lg overflow-hidden">
-      <div className="flex items-center justify-between gap-2 px-3 py-1 bg-[#f8f9fa] dark:bg-slate-950/60 border-b border-[#eceff1] dark:border-slate-800/80">
-        <span className="text-[11px] text-slate-500 dark:text-slate-400">
-          <strong className="text-slate-600 dark:text-slate-300">Iklan</strong> · Tautan Bersponsor
-        </span>
-        <div className="flex items-center gap-0.5">
-          <button
-            type="button"
-            onClick={() => onReport(primaryAd)}
-            className="p-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-[#00aecd] hover:text-amber-600 cursor-pointer"
-            title="Laporkan iklan"
-            aria-label="Laporkan iklan"
-          >
-            <Info className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-[#00aecd] hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-            title="Tutup blok iklan teks"
-            aria-label="Tutup blok iklan teks"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      </div>
-
-      <div
-        className={`grid grid-cols-1 ${
-          showDistinctSponsored ? 'sm:grid-cols-2 divide-y sm:divide-y-0 sm:divide-x' : ''
-        } divide-[#eceff1] dark:divide-slate-800`}
-      >
-        {textAd && (
-          <LazyAdSlot slotKey="text_slot" ad={textAd} sourcePath={sourcePath} minHeightClass="min-h-[82px]">
-            <a
-              href={buildAdClickUrl(textAd, sourcePath)}
-              target="_blank"
-              rel="noopener noreferrer sponsored"
-              className="group block p-3.5 hover:bg-[#f8f9fa] dark:hover:bg-slate-800/40 transition-colors h-full"
-            >
-              <p className="text-[11px] text-[#006621] dark:text-emerald-400 truncate">
-                Iklan · {getAdHost(textAd.destinationUrl)}
-              </p>
-              <h3 className="text-sm font-semibold text-[#1a0dab] dark:text-blue-400 group-hover:underline line-clamp-1 mt-0.5">
-                {textAd.title}
-              </h3>
-              {textAd.description && (
-                <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2 mt-1 leading-relaxed">
-                  {textAd.description}
-                </p>
-              )}
-              <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#1a73e8] dark:text-blue-400 mt-2">
-                <span>{textAd.callToAction || 'Kunjungi'}</span>
-                <ChevronRight className="w-3.5 h-3.5" />
-              </span>
-            </a>
-          </LazyAdSlot>
-        )}
-
-        {showDistinctSponsored && (
-          <LazyAdSlot
-            slotKey="sponsored_slot"
-            ad={sponsoredAd}
-            sourcePath={sourcePath}
-            minHeightClass="min-h-[82px]"
-          >
-            <a
-              href={buildAdClickUrl(sponsoredAd, sourcePath)}
-              target="_blank"
-              rel="noopener noreferrer sponsored"
-              className="group block p-3.5 hover:bg-[#f8f9fa] dark:hover:bg-slate-800/40 transition-colors h-full"
-            >
-              <p className="text-[11px] text-[#006621] dark:text-emerald-400 truncate">
-                Sponsored Link · {getAdHost(sponsoredAd.destinationUrl)}
-              </p>
-              <h3 className="text-sm font-semibold text-[#1a0dab] dark:text-blue-400 group-hover:underline line-clamp-1 mt-0.5">
-                {sponsoredAd.title}
-              </h3>
-              {sponsoredAd.description && (
-                <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2 mt-1 leading-relaxed">
-                  {sponsoredAd.description}
-                </p>
-              )}
-              <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#1a73e8] dark:text-blue-400 mt-2">
-                <span>{sponsoredAd.callToAction || 'Buka Tautan'}</span>
-                <ExternalLink className="w-3 h-3" />
-              </span>
-            </a>
-          </LazyAdSlot>
-        )}
-      </div>
-
-      {primaryAd?.id && (
-        <AdByShortlinkuFooter
-          ad={primaryAd}
-          onStopSeeingAd={(target) => onReport(target)}
-          compact
-        />
-      )}
-    </div>
-  );
-}
-
-/**
- * Dedicated Google AdSense Outstream Video Ad Player:
- * - Auto-plays when scrolled into view
- * - Full playback to completion (no forced loop) with duration readout & end state
- * - Audible playback support (unmuted when browser allows / on user gesture, plus prominent sound toggle & native controls)
- * - Random close delay unlock (3-6s) and report affordance
- * - Logs clicks ONLY on advertiser CTA/title link (never on play/pause/volume interactions)
- */
-function AdSenseVideoPlayerCard({
-  ad,
-  sourcePath,
-  hasMultiple,
-  onPrev,
-  onNext,
-  onClose,
-  onReport,
-  onPlayingChange,
-}: {
-  ad: any;
-  sourcePath: string;
-  hasMultiple?: boolean;
-  onPrev?: () => void;
-  onNext?: () => void;
+  slotPosition: GateSlotPosition;
   onClose: () => void;
   onReport: (ad: any) => void;
-  onPlayingChange?: (playing: boolean) => void;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [videoFailed, setVideoFailed] = useState(false);
-  const [muted, setMuted] = useState(false);
-  const [isPlaying, setIsPlaying] = useState(false);
+  const [muted, setMuted] = useState(true);
   const [hasEnded, setHasEnded] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
-  // Reveal close button after a randomized 3 to 6 second delay
-  const [closeWaitSeconds] = useState<number>(() => Math.floor(Math.random() * 4) + 3);
-  const [remainingClose, setRemainingClose] = useState<number>(closeWaitSeconds);
 
   const host = getAdHost(ad.destinationUrl);
+  const clickUrl = buildAdClickUrl(ad, sourcePath, slotPosition);
   const hasPlayableVideo = Boolean(ad.videoUrl && String(ad.videoUrl).trim()) && !videoFailed;
 
   useEffect(() => {
@@ -648,43 +463,12 @@ function AdSenseVideoPlayerCard({
   }, [ad?.id, ad?.videoUrl]);
 
   useEffect(() => {
-    if (remainingClose <= 0) return;
-    const tid = window.setTimeout(() => setRemainingClose((s) => Math.max(0, s - 1)), 1000);
-    return () => window.clearTimeout(tid);
-  }, [remainingClose]);
-
-  // Attempt audible autoplay first; if blocked by browser autoplay policy, fall back to muted autoplay with clear unmute button
-  useEffect(() => {
     const vid = videoRef.current;
     if (!vid || !hasPlayableVideo) return;
-    let cancelled = false;
-
-    const tryAutoPlay = async () => {
-      try {
-        vid.muted = false;
-        setMuted(false);
-        await vid.play();
-      } catch {
-        if (cancelled) return;
-        try {
-          vid.muted = true;
-          setMuted(true);
-          await vid.play();
-        } catch {
-          // User can tap play manually
-        }
-      }
-    };
-
-    void tryAutoPlay();
-    return () => {
-      cancelled = true;
-    };
+    vid.muted = true;
+    setMuted(true);
+    void vid.play().catch(() => {});
   }, [ad?.id, ad?.videoUrl, hasPlayableVideo]);
-
-  useEffect(() => {
-    onPlayingChange?.(isPlaying && !hasEnded);
-  }, [isPlaying, hasEnded, onPlayingChange]);
 
   const toggleAudio = () => {
     const vid = videoRef.current;
@@ -693,9 +477,7 @@ function AdSenseVideoPlayerCard({
     vid.muted = nextMuted;
     if (!nextMuted) {
       vid.volume = 1;
-      if (vid.paused && !hasEnded) {
-        void vid.play().catch(() => {});
-      }
+      if (vid.paused && !hasEnded) void vid.play().catch(() => {});
     }
     setMuted(nextMuted);
   };
@@ -705,16 +487,11 @@ function AdSenseVideoPlayerCard({
     if (!vid) return;
     setHasEnded(false);
     vid.currentTime = 0;
-    vid.muted = false;
-    setMuted(false);
     void vid.play().catch(() => {});
   };
 
-  const progressPct = duration > 0 ? Math.min(100, Math.round((currentTime / duration) * 100)) : 0;
-
   return (
-    <div className="bg-white dark:bg-slate-900 border border-[#dadce0] dark:border-slate-800 rounded-lg overflow-hidden">
-      {/* AdSense Top Utility Row */}
+    <div className="bg-white dark:bg-slate-900 border border-[#dadce0] dark:border-slate-800 rounded-xl overflow-hidden shadow-xs">
       <div className="flex items-center justify-between gap-2 px-3 py-1 bg-[#f8f9fa] dark:bg-slate-950/60 border-b border-[#eceff1] dark:border-slate-800/80">
         <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
           <Film className="w-3.5 h-3.5 text-[#1a73e8]" />
@@ -728,26 +505,6 @@ function AdSenseVideoPlayerCard({
           )}
         </div>
         <div className="flex items-center gap-1 shrink-0">
-          {hasMultiple && onPrev && onNext && (
-            <>
-              <button
-                type="button"
-                onClick={onPrev}
-                className="p-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-700 cursor-pointer"
-                title="Video iklan sebelumnya"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={onNext}
-                className="p-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-700 cursor-pointer"
-                title="Video iklan berikutnya"
-              >
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-            </>
-          )}
           <button
             type="button"
             onClick={() => onReport(ad)}
@@ -757,26 +514,18 @@ function AdSenseVideoPlayerCard({
           >
             <Info className="w-3.5 h-3.5" />
           </button>
-          {remainingClose > 0 ? (
-            <span className="px-2 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-[10px] font-mono text-slate-600 dark:text-slate-300 tabular-nums">
-              Tutup {remainingClose}s
-            </span>
-          ) : (
-            <button
-              type="button"
-              onClick={onClose}
-              className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-[11px] font-medium text-slate-600 dark:text-slate-300 cursor-pointer"
-              title="Tutup video iklan"
-              aria-label="Tutup video iklan"
-            >
-              <span>Tutup</span>
-              <X className="w-3.5 h-3.5" />
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-[#00aecd] hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+            title="Tutup video iklan"
+            aria-label="Tutup video iklan"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       </div>
 
-      {/* Video Canvas */}
       <div className="relative bg-black">
         {hasPlayableVideo ? (
           <>
@@ -786,54 +535,26 @@ function AdSenseVideoPlayerCard({
               poster={ad.imageUrl || undefined}
               controls
               playsInline
-              preload="auto"
-              onPlay={() => {
-                setIsPlaying(true);
-                setHasEnded(false);
-              }}
-              onPause={() => setIsPlaying(false)}
+              preload="metadata"
               onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
               onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime || 0)}
               onVolumeChange={(e) => setMuted(e.currentTarget.muted || e.currentTarget.volume === 0)}
-              onEnded={() => {
-                setIsPlaying(false);
-                setHasEnded(true);
-              }}
+              onEnded={() => setHasEnded(true)}
               onError={() => setVideoFailed(true)}
-              className="w-full aspect-video max-h-[340px] object-contain bg-black"
+              className="w-full aspect-video max-h-[320px] object-contain bg-black"
             />
-
-            {/* Floating Audio Toggle & Clickable Advertiser Pill inside Video Frame */}
             {!hasEnded && (
-              <>
-                <button
-                  type="button"
-                  onClick={toggleAudio}
-                  className={`absolute top-3 left-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold shadow-sm cursor-pointer transition-colors ${
-                    muted
-                      ? 'bg-[#1a73e8] hover:bg-[#1557b0] text-white'
-                      : 'bg-slate-900/75 hover:bg-slate-900 text-white'
-                  }`}
-                >
-                  {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-                  <span>{muted ? 'Nyalakan Suara' : 'Suara Aktif'}</span>
-                </button>
-                <a
-                  href={buildAdClickUrl(ad, sourcePath)}
-                  target="_blank"
-                  rel="noopener noreferrer sponsored"
-                  className="absolute bottom-12 right-3 inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#1a73e8]/95 hover:bg-[#1557b0] text-white text-[11px] font-semibold shadow-md transition-colors"
-                >
-                  <span>{ad.callToAction || 'Kunjungi Situs'}</span>
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-              </>
+              <button
+                type="button"
+                onClick={toggleAudio}
+                className="absolute top-3 left-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-slate-900/75 hover:bg-slate-900 text-white shadow-sm cursor-pointer"
+              >
+                {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                <span>{muted ? 'Nyalakan Suara' : 'Suara Aktif'}</span>
+              </button>
             )}
-
-            {/* End-card when video completes playback */}
             {hasEnded && (
               <div className="absolute inset-0 bg-slate-950/80 flex flex-col items-center justify-center p-4 text-center text-white gap-3">
-                <p className="text-xs font-medium text-slate-300">Video iklan selesai ditonton</p>
                 <p className="text-sm font-bold max-w-md line-clamp-2">{ad.title}</p>
                 <div className="flex flex-wrap items-center justify-center gap-2">
                   <button
@@ -845,7 +566,7 @@ function AdSenseVideoPlayerCard({
                     <span>Putar Ulang</span>
                   </button>
                   <a
-                    href={buildAdClickUrl(ad, sourcePath)}
+                    href={clickUrl}
                     target="_blank"
                     rel="noopener noreferrer sponsored"
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#1a73e8] hover:bg-[#1557b0] text-xs font-semibold text-white"
@@ -853,23 +574,13 @@ function AdSenseVideoPlayerCard({
                     <span>{ad.callToAction || 'Kunjungi Situs'}</span>
                     <ExternalLink className="w-3.5 h-3.5" />
                   </a>
-                  {hasMultiple && onNext && (
-                    <button
-                      type="button"
-                      onClick={onNext}
-                      className="inline-flex items-center gap-1 px-3.5 py-2 rounded-full bg-white/15 hover:bg-white/25 text-xs font-semibold text-white cursor-pointer"
-                    >
-                      <span>Video Berikutnya</span>
-                      <ChevronRight className="w-3.5 h-3.5" />
-                    </button>
-                  )}
                 </div>
               </div>
             )}
           </>
         ) : (
           <a
-            href={buildAdClickUrl(ad, sourcePath)}
+            href={clickUrl}
             target="_blank"
             rel="noopener noreferrer sponsored"
             className="block relative group"
@@ -879,10 +590,10 @@ function AdSenseVideoPlayerCard({
                 src={ad.imageUrl}
                 alt={ad.title}
                 referrerPolicy="no-referrer"
-                className="w-full aspect-video max-h-[300px] object-cover opacity-90 group-hover:opacity-100 transition-opacity"
+                className="w-full aspect-video max-h-[260px] object-cover opacity-90 group-hover:opacity-100 transition-opacity"
               />
             ) : (
-              <div className="w-full h-52 bg-slate-900 flex items-center justify-center">
+              <div className="w-full h-44 bg-slate-900 flex items-center justify-center">
                 <Film className="w-10 h-10 text-blue-400" />
               </div>
             )}
@@ -895,17 +606,9 @@ function AdSenseVideoPlayerCard({
         )}
       </div>
 
-      {/* Slim Playback Progress Hairline */}
-      {hasPlayableVideo && (
-        <div className="w-full h-0.5 bg-slate-200 dark:bg-slate-800">
-          <div className="h-full bg-[#1a73e8] transition-all duration-200" style={{ width: `${progressPct}%` }} />
-        </div>
-      )}
-
-      {/* AdSense Video Companion Bar */}
       <div className="p-3 sm:px-4 sm:py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <a
-          href={buildAdClickUrl(ad, sourcePath)}
+          href={clickUrl}
           target="_blank"
           rel="noopener noreferrer sponsored"
           className="min-w-0 group flex-1"
@@ -921,111 +624,15 @@ function AdSenseVideoPlayerCard({
           <p className="text-[11px] text-[#006621] dark:text-emerald-400 mt-0.5 truncate">{host}</p>
         </a>
         <a
-          href={buildAdClickUrl(ad, sourcePath)}
+          href={clickUrl}
           target="_blank"
           rel="noopener noreferrer sponsored"
-          className="inline-flex items-center justify-center gap-1.5 px-4 py-2 min-h-[40px] rounded-full bg-[#1a73e8] hover:bg-[#1557b0] text-white text-xs font-semibold shrink-0 transition-colors"
+          className="inline-flex items-center justify-center gap-1.5 px-4 py-2 min-h-[38px] rounded-full bg-[#1a73e8] hover:bg-[#1557b0] text-white text-xs font-semibold shrink-0 transition-colors"
         >
           <span>{ad.callToAction || 'Kunjungi'}</span>
           <ExternalLink className="w-3.5 h-3.5" />
         </a>
       </div>
-
-      {ad?.id && (
-        <AdByShortlinkuFooter
-          ad={ad}
-          onStopSeeingAd={(target) => onReport(target)}
-          compact
-        />
-      )}
-    </div>
-  );
-}
-
-/**
- * Unobtrusive Google AdSense Vignette / Corner Pop-up Ad
- * Logs impression once rendered and click when opened.
- */
-function AdSensePopupCard({
-  ad,
-  sourcePath,
-  onReport,
-  onDismiss,
-}: {
-  ad: any;
-  sourcePath: string;
-  onReport: (ad: any) => void;
-  onDismiss: () => void;
-}) {
-  const loggedIdRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    if (!ad?.id || loggedIdRef.current === ad.id) return;
-    loggedIdRef.current = ad.id;
-    logMonetizedAdEvent(ad, 'impression', sourcePath);
-  }, [ad, sourcePath]);
-
-  return (
-    <div className="fixed bottom-4 right-4 z-40 w-[calc(100vw-2rem)] max-w-xs sm:max-w-sm bg-white dark:bg-slate-900 border border-[#dadce0] dark:border-slate-700 rounded-lg shadow-xl overflow-hidden">
-      <div className="flex items-center justify-between px-3 py-1 bg-[#f8f9fa] dark:bg-slate-950 border-b border-[#eceff1] dark:border-slate-800">
-        <span className="text-[11px] text-slate-500 dark:text-slate-400">
-          <strong className="text-slate-600 dark:text-slate-300">Iklan Pop-up</strong> · Shortlinku
-        </span>
-        <div className="flex items-center gap-0.5">
-          <button
-            type="button"
-            onClick={() => onReport(ad)}
-            className="p-1 text-[#00aecd] hover:text-amber-600 cursor-pointer"
-            title="Laporkan Pop-up Iklan"
-            aria-label="Laporkan Pop-up Iklan"
-          >
-            <Info className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={onDismiss}
-            className="p-1 text-[#00aecd] hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-            aria-label="Tutup Pop-up Iklan"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      </div>
-
-      <a
-        href={buildAdClickUrl(ad, sourcePath)}
-        target="_blank"
-        rel="noopener noreferrer sponsored"
-        className="group flex items-center gap-3 p-3 hover:bg-[#f8f9fa] dark:hover:bg-slate-800/60 transition-colors"
-      >
-        {ad.imageUrl && (
-          <img
-            src={ad.imageUrl}
-            alt={ad.title}
-            referrerPolicy="no-referrer"
-            className="w-14 h-14 rounded object-cover border border-slate-200 dark:border-slate-700 shrink-0"
-          />
-        )}
-        <div className="min-w-0 flex-1">
-          <p className="text-xs font-semibold text-[#1a0dab] dark:text-blue-400 group-hover:underline line-clamp-1">
-            {ad.title}
-          </p>
-          {ad.description && (
-            <p className="text-[11px] text-slate-600 dark:text-slate-300 line-clamp-1 mt-0.5">
-              {ad.description}
-            </p>
-          )}
-          <div className="flex items-center justify-between gap-2 mt-1">
-            <span className="text-[10px] text-[#006621] dark:text-emerald-400 truncate">
-              {getAdHost(ad.destinationUrl)}
-            </span>
-            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#1a73e8] dark:text-blue-400 shrink-0">
-              <span>{ad.callToAction || 'Buka'}</span>
-              <ExternalLink className="w-3 h-3" />
-            </span>
-          </div>
-        </div>
-      </a>
 
       {ad?.id && (
         <AdByShortlinkuFooter
@@ -1073,10 +680,7 @@ export function MonetizedGatePage({
     return `https://${host}`;
   });
 
-  const [countdown, setCountdown] = useState(15);
   const [redirecting, setRedirecting] = useState(false);
-  const [highlightContinue, setHighlightContinue] = useState(false);
-  const continueSectionRef = useRef<HTMLDivElement | null>(null);
 
   const [articles, setArticles] = useState<Article[]>(SEEDED_ARTICLES);
   const [selectedCategory, setSelectedCategory] = useState<'Semua' | ArticleCategory>('Semua');
@@ -1085,10 +689,6 @@ export function MonetizedGatePage({
   const [closedSlots, setClosedSlots] = useState<Record<string, boolean>>({});
   const [adBlockDetected, setAdBlockDetected] = useState(false);
   const [adBlockDismissed, setAdBlockDismissed] = useState(false);
-
-  const [popupReady, setPopupReady] = useState(false);
-  const [popupDismissed, setPopupDismissed] = useState(false);
-  const [videoPlaying, setVideoPlaying] = useState(false);
 
   const [blockedCampaignIds, setBlockedCampaignIds] = useState<string[]>(() =>
     getLocalBlockedAdIds()
@@ -1228,27 +828,6 @@ export function MonetizedGatePage({
 
   const needsPassword = Boolean(meta?.hasPassword && !unlockToken);
 
-  // Show unobtrusive pop-up ad after a brief 4s dwell
-  useEffect(() => {
-    if (loading || error || !meta || needsPassword) return;
-    const tid = window.setTimeout(() => setPopupReady(true), 4000);
-    return () => window.clearTimeout(tid);
-  }, [loading, error, meta, needsPassword]);
-
-  useEffect(() => {
-    if (loading || error || !meta || needsPassword) return;
-    if (countdown <= 0) return;
-    const timer = window.setTimeout(() => setCountdown((c) => Math.max(0, c - 1)), 1000);
-    return () => window.clearTimeout(timer);
-  }, [loading, error, meta, needsPassword, countdown]);
-
-  const scrollToContinueButton = () => {
-    if (countdown > 0) return;
-    continueSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    setHighlightContinue(true);
-    window.setTimeout(() => setHighlightContinue(false), 2400);
-  };
-
   const handleVerifyPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setPwError(null);
@@ -1270,7 +849,7 @@ export function MonetizedGatePage({
   };
 
   const handleContinue = async () => {
-    if (countdown > 0 || redirecting) return;
+    if (redirecting) return;
     setRedirecting(true);
     try {
       const endpoint =
@@ -1282,6 +861,7 @@ export function MonetizedGatePage({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           unlockToken,
+          gateSessionToken: meta?.gateSessionToken || undefined,
           originalReferrer: capturedReferrer || undefined,
         }),
       });
@@ -1312,7 +892,7 @@ export function MonetizedGatePage({
     );
   }, [filteredArticles, selectedArticleId, articles]);
 
-  // Transition browser URL cleanly from /go/xxxx or /direct-go/xxxx to /artikel/judul-artikel
+  // Transition browser URL cleanly to /artikel/judul-artikel without exposing target URL
   useEffect(() => {
     if (loading || error || !meta || needsPassword || !activeArticle) return;
     const targetArticlePath = getArticlePath(activeArticle);
@@ -1330,153 +910,185 @@ export function MonetizedGatePage({
     document.title = `${activeArticle.title} — ${siteName}`;
   }, [loading, error, meta, needsPassword, activeArticle, mode, slugOrCode, platformSettings?.siteName]);
 
-  const articleParagraphs = useMemo(() => {
-    return String(activeArticle?.content || '')
-      .split(/\n\s*\n/)
-      .filter(Boolean);
-  }, [activeArticle?.content]);
-
-  const articleSplitIdx = articleParagraphs.length >= 3 ? 2 : 1;
-  const articleIntroParagraphs = articleParagraphs.slice(0, articleSplitIdx);
-  const articleRestParagraphs = articleParagraphs.slice(articleSplitIdx);
-
-  // Active ads from PostgreSQL server resolver (excluding ads blocked by this user)
+  // Active real Advertiser campaigns returned by backend (filtered for user blocks)
   const allActiveAds = useMemo(() => {
     const blockedSet = new Set(blockedCampaignIds);
-    const merged = new Map<string, any>();
-
     const serverAds = Array.isArray(meta?.ads) ? meta.ads : [];
-    for (const ad of serverAds) {
-      if (ad?.id && !blockedSet.has(String(ad.id))) {
-        merged.set(ad.id, ad);
-      }
-    }
-
-    return Array.from(merged.values()).sort((a, b) => {
-      const aCustom = String(a.id).startsWith('cmp_sa_promo_') ? 1 : 0;
-      const bCustom = String(b.id).startsWith('cmp_sa_promo_') ? 1 : 0;
-      if (aCustom !== bCustom) return aCustom - bCustom;
-      const rankA = AD_TYPE_ORDER[String(a.adType || 'banner')] ?? 50;
-      const rankB = AD_TYPE_ORDER[String(b.adType || 'banner')] ?? 50;
-      if (rankA !== rankB) return rankA - rankB;
-      return String(a.id).localeCompare(String(b.id));
-    });
+    return serverAds.filter((ad: any) => ad?.id && !blockedSet.has(String(ad.id)));
   }, [meta?.ads, blockedCampaignIds]);
 
-  // Strict per-format pools for the 6 requested AdSense formats:
-  // Banner Ads, Video Ads, Pop-up Ads, Interstitial Ads, Text Ads, Sponsored Link
-  const bannerPool = useMemo(() => {
-    const primary = allActiveAds.filter((a) => ['banner', 'display'].includes(String(a.adType || 'banner')));
-    return primary.length > 0 ? primary : allActiveAds;
-  }, [allActiveAds]);
-
-  const textPool = useMemo(() => {
-    const primary = allActiveAds.filter((a) => String(a.adType || '') === 'text');
-    if (primary.length > 0) return primary;
-    const alt = allActiveAds.filter((a) => !['video', 'popup'].includes(String(a.adType || '')) && a.id !== bannerPool[0]?.id);
-    return alt.length > 0 ? alt : [];
-  }, [allActiveAds, bannerPool]);
-
-  const sponsoredPool = useMemo(() => {
-    const primary = allActiveAds.filter((a) => String(a.adType || '') === 'sponsored_link');
-    if (primary.length > 0) return primary;
-    const alt = allActiveAds.filter(
-      (a) =>
-        !['video', 'popup'].includes(String(a.adType || '')) &&
-        a.id !== bannerPool[0]?.id &&
-        a.id !== textPool[0]?.id
-    );
-    return alt.length > 0 ? alt : [];
-  }, [allActiveAds, bannerPool, textPool]);
-
-  const videoPool = useMemo(() => {
-    const primary = allActiveAds.filter((a) => a.adType === 'video' || Boolean(a.videoUrl));
-    if (primary.length <= 1) return primary;
-    // Shuffle video pool once on load for random ad selection from advertiser database
-    const copy = [...primary];
-    for (let i = copy.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [copy[i], copy[j]] = [copy[j], copy[i]];
+  const adSourceConfig: AdSourceConfig = useMemo(() => {
+    const srv = meta?.adSourceConfig;
+    if (srv && typeof srv === 'object') {
+      return {
+        adsenseGlobalEnabled: Boolean(srv.adsenseGlobalEnabled),
+        adSourcePriority: srv.adSourcePriority || 'shortlinku_first',
+        googleReady: Boolean(srv.googleReady),
+        googleAdSensePublisherId: srv.googleAdSensePublisherId || '',
+        googleAdSenseDefaultSlotId: srv.googleAdSenseDefaultSlotId || '',
+        googleAdSenseVerified: Boolean(srv.googleAdSenseVerified),
+      };
     }
-    return copy;
-  }, [allActiveAds]);
+    const pubId = String(platformSettings?.googleAdSensePublisherId || '').trim();
+    const slotId = String(platformSettings?.googleAdSenseDefaultSlotId || '').trim();
+    const verified = Boolean(platformSettings?.googleAdSenseVerified);
+    const globalEnabled = Boolean(platformSettings?.adsenseGlobalEnabled);
+    return {
+      adsenseGlobalEnabled: globalEnabled,
+      adSourcePriority: platformSettings?.adSourcePriority || 'shortlinku_first',
+      googleReady: globalEnabled && verified && /^ca-pub-\d{10,20}$/.test(pubId) && Boolean(slotId),
+      googleAdSensePublisherId: pubId,
+      googleAdSenseDefaultSlotId: slotId,
+      googleAdSenseVerified: verified,
+    };
+  }, [meta?.adSourceConfig, platformSettings]);
 
-  const interstitialPool = useMemo(() => {
-    const primary = allActiveAds.filter((a) => String(a.adType || '') === 'interstitial');
-    if (primary.length > 0) return primary;
-    const alt = allActiveAds.filter(
-      (a) =>
-        ['display', 'banner'].includes(String(a.adType || '')) &&
-        a.id !== bannerPool[0]?.id
-    );
-    return alt.length > 0 ? alt : [];
-  }, [allActiveAds, bannerPool]);
+  // Distribute up to 4 unique active campaigns cleanly across the 4 exact slots (max 1 ad per slot)
+  const slotAssignments = useMemo(() => {
+    const empty: Record<GateSlotPosition, any | null> = {
+      slot_1_top: null,
+      slot_2_mid: null,
+      slot_3_pre_cta: null,
+      slot_4_post_cta: null,
+    };
+    if (adSourceConfig.adSourcePriority === 'google_only') {
+      return empty;
+    }
 
-  const popupPool = useMemo(() => {
-    const primary = allActiveAds.filter((a) => a.adType === 'popup');
-    if (primary.length > 0) return primary;
-    const alt = allActiveAds.filter(
-      (a) => a.id !== bannerPool[0]?.id && a.id !== interstitialPool[0]?.id
-    );
-    return alt.length > 0 ? alt : [];
-  }, [allActiveAds, bannerPool, interstitialPool]);
+    const usedIds = new Set<string>();
+    const pickMatching = (preferredTypes: string[]) => {
+      const match = allActiveAds.find(
+        (ad: any) =>
+          !usedIds.has(String(ad.id)) &&
+          preferredTypes.includes(String(ad.adType || 'banner'))
+      );
+      if (match) {
+        usedIds.add(String(match.id));
+        return match;
+      }
+      const fallback = allActiveAds.find((ad: any) => !usedIds.has(String(ad.id)));
+      if (fallback) {
+        usedIds.add(String(fallback.id));
+        return fallback;
+      }
+      return null;
+    };
 
-  const bannerRotator = useAdRotation(bannerPool, 9000);
-  const textRotator = useAdRotation(textPool, 8500);
-  const sponsoredRotator = useAdRotation(sponsoredPool, 8500);
-  // Pause video rotation while video is actively playing so visitor can watch it to completion
-  const videoRotator = useAdRotation(videoPool, 30000, videoPlaying);
-  const interstitialRotator = useAdRotation(interstitialPool, 10000);
-  const popupRotator = useAdRotation(popupPool, 12000);
+    empty.slot_1_top = pickMatching(['banner', 'display', 'image']);
+    empty.slot_2_mid = pickMatching(['native', 'text', 'sponsored_link', 'banner']);
+    empty.slot_3_pre_cta = pickMatching(['video', 'interstitial', 'display', 'banner']);
+    empty.slot_4_post_cta = pickMatching(['banner', 'display', 'native', 'text', 'sponsored_link']);
 
-  const closeSlot = (slotKey: string) => {
+    return empty;
+  }, [allActiveAds, adSourceConfig.adSourcePriority]);
+
+  const closeSlot = useCallback((slotKey: GateSlotPosition) => {
     setClosedSlots((prev) => ({ ...prev, [slotKey]: true }));
-  };
+  }, []);
 
-  const openReportModal = (ad: any, step: AdFeedbackStep = 'reasons') => {
+  const openReportModal = useCallback((ad: any, step: AdFeedbackStep = 'reasons') => {
     if (!ad) return;
     setFeedbackAd(ad);
     setFeedbackStep(step);
-  };
+  }, []);
 
-  const progressPct = Math.round(((15 - countdown) / 15) * 100);
+  const renderAdSlot = (slotPosition: GateSlotPosition, featured = false) => {
+    if (closedSlots[slotPosition]) return null;
+
+    const assignedAd = slotAssignments[slotPosition];
+    const canShowGoogle =
+      adSourceConfig.googleReady &&
+      adSourceConfig.adSourcePriority !== 'shortlinku_only' &&
+      Boolean(adSourceConfig.googleAdSensePublisherId) &&
+      Boolean(adSourceConfig.googleAdSenseDefaultSlotId);
+
+    const preferGoogleFirst =
+      adSourceConfig.adSourcePriority === 'google_only' ||
+      (adSourceConfig.adSourcePriority === 'google_first' && canShowGoogle);
+
+    if (preferGoogleFirst && canShowGoogle) {
+      return (
+        <GoogleAdSenseSlotCard
+          publisherId={adSourceConfig.googleAdSensePublisherId!}
+          slotId={adSourceConfig.googleAdSenseDefaultSlotId!}
+          slotPosition={slotPosition}
+        />
+      );
+    }
+
+    if (assignedAd) {
+      const isVideo =
+        String(assignedAd.adType || '') === 'video' || Boolean(assignedAd.videoUrl);
+      return (
+        <ViewableAdSlot
+          slotPosition={slotPosition}
+          ad={assignedAd}
+          sourcePath={sourcePath}
+        >
+          {isVideo ? (
+            <SingleVideoAdContent
+              ad={assignedAd}
+              sourcePath={sourcePath}
+              slotPosition={slotPosition}
+              onClose={() => closeSlot(slotPosition)}
+              onReport={openReportModal}
+            />
+          ) : (
+            <SingleAdFrame
+              ad={assignedAd}
+              label="Iklan"
+              onClose={() => closeSlot(slotPosition)}
+              onReport={openReportModal}
+            >
+              <SingleDisplayAdContent
+                ad={assignedAd}
+                sourcePath={sourcePath}
+                slotPosition={slotPosition}
+                featured={featured || String(assignedAd.adType || '') === 'interstitial'}
+              />
+            </SingleAdFrame>
+          )}
+        </ViewableAdSlot>
+      );
+    }
+
+    if (canShowGoogle) {
+      return (
+        <GoogleAdSenseSlotCard
+          publisherId={adSourceConfig.googleAdSensePublisherId!}
+          slotId={adSourceConfig.googleAdSenseDefaultSlotId!}
+          slotPosition={slotPosition}
+        />
+      );
+    }
+
+    // Collapse cleanly when unfilled (no empty placeholder gap)
+    return null;
+  };
 
   return (
     <div className="sl-app-shell min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
-      <header className="sl-navbar bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 py-3 sticky top-0 z-30 shadow-xs">
+      {/* Clean Top Navbar — zero destination URLs, zero timers, zero duplicate navigation */}
+      <header className="sl-navbar bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 py-3 sticky top-0 z-30">
         <div className="max-w-4xl mx-auto flex items-center justify-between gap-3">
           <BrandMark onClick={onBackHome} />
-          <div className="flex items-center gap-2 sm:gap-3">
+          <div className="flex items-center gap-2">
             {needsPassword ? (
-              <span className="inline-flex items-center gap-1.5 text-xs font-mono font-bold text-slate-500 dark:text-slate-400">
-                <Lock className="w-3.5 h-3.5" />
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                <Lock className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
                 <span>Terkunci</span>
               </span>
             ) : (
-              <button
-                type="button"
-                disabled={countdown > 0}
-                onClick={scrollToContinueButton}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-mono font-bold transition-all whitespace-nowrap ${
-                  countdown > 0
-                    ? 'bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 cursor-wait'
-                    : 'bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer shadow-xs'
-                }`}
-              >
-                <Clock className="w-3.5 h-3.5" />
-                <span>{countdown > 0 ? `${countdown} detik` : 'Scroll ke Lanjutkan'}</span>
-                {countdown === 0 && <ArrowDown className="w-3.5 h-3.5" />}
-              </button>
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                <ShieldCheck className="w-4 h-4 shrink-0" />
+                <span>Protected Redirect</span>
+              </span>
             )}
-            <span className="hidden sm:inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
-              <ShieldCheck className="w-4 h-4" />
-              Protected Redirect
-            </span>
           </div>
         </div>
       </header>
 
-      <main className="flex-1 max-w-4xl w-full mx-auto px-3.5 sm:px-6 py-5 sm:py-7 space-y-6">
+      <main className="flex-1 max-w-4xl w-full mx-auto px-3.5 sm:px-6 py-5 sm:py-7 space-y-5">
         {adBlockDetected && !adBlockDismissed && (
           <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl p-3.5 flex items-start justify-between gap-3">
             <div className="flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
@@ -1484,7 +1096,7 @@ export function MonetizedGatePage({
               <div>
                 <p className="font-bold">Ad-Blocker Terdeteksi di Peramban Anda</p>
                 <p className="mt-0.5 text-amber-800 dark:text-amber-300 leading-relaxed">
-                  Mohon pertimbangkan untuk menonaktifkan Ad-Blocker pada Shortlinku agar kreator dan publisher tetap mendapatkan dukungan penghasilan dari tayangan iklan yang aman.
+                  Mohon pertimbangkan untuk menonaktifkan Ad-Blocker agar kreator dan publisher tetap mendapatkan dukungan dari tayangan iklan yang aman.
                 </p>
               </div>
             </div>
@@ -1501,7 +1113,7 @@ export function MonetizedGatePage({
 
         {loading && (
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center">
-            <p className="text-sm text-slate-600 dark:text-slate-300">Memeriksa integritas dan keamanan tautan...</p>
+            <p className="text-sm text-slate-600 dark:text-slate-300">Memeriksa keamanan tautan...</p>
           </div>
         )}
 
@@ -1525,7 +1137,7 @@ export function MonetizedGatePage({
             {needsPassword ? (
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 sm:p-8 space-y-4 max-w-lg mx-auto">
                 <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  {mode === 'direct' ? 'Direct Link Monetization' : 'Shortlinku Safelink'} · /{slugOrCode}
+                  {mode === 'direct' ? 'Direct Link Monetization' : 'Shortlinku Safelink'}
                 </p>
                 <div className="flex items-center gap-2 text-base font-bold text-slate-900 dark:text-white">
                   <Lock className="w-4 h-4 text-blue-600" />
@@ -1551,269 +1163,128 @@ export function MonetizedGatePage({
               </div>
             ) : (
               <>
-                {/* Top Timer Card */}
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-3 shadow-xs">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div>
-                      <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                        {mode === 'direct' ? 'Direct Link Monetisasi' : 'Safelink Monetisasi'} · {meta.websiteName || meta.title || `/${slugOrCode}`}
-                      </p>
-                      <p className="text-sm font-bold text-slate-900 dark:text-white mt-0.5">
-                        {countdown > 0
-                          ? `Menyiapkan tautan tujuan dalam ${countdown} detik...`
-                          : 'Waktu tunggu selesai! Klik tombol waktu untuk langsung menuju tombol Lanjutkan.'}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={countdown > 0}
-                      onClick={scrollToContinueButton}
-                      className={`inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl font-mono text-xs sm:text-sm font-bold tabular-nums shrink-0 transition-all w-full sm:w-auto ${
-                        countdown > 0
-                          ? 'bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-200 cursor-not-allowed'
-                          : 'bg-gradient-to-r from-emerald-600 to-blue-600 hover:from-emerald-700 hover:to-blue-700 text-white shadow-md cursor-pointer'
-                      }`}
-                    >
-                      <Clock className="w-4 h-4" />
-                      <span>
-                        {countdown > 0
-                          ? `Tunggu (${countdown} Detik)`
-                          : 'Waktu Habis (0s) · Ke Tombol Lanjutkan'}
-                      </span>
-                      {countdown === 0 && <ArrowDown className="w-4 h-4" />}
-                    </button>
+                {/* SLOT 1 (slot_1_top): Di ATAS Monetization Area 1 */}
+                {renderAdSlot('slot_1_top')}
+
+                {/* MONETIZATION AREA 1: Konten Artikel Edukasi & Informasi Ringkas (Tanpa Timer / URL Tujuan) */}
+                <section aria-label="Area Konten Monetisasi" className="space-y-4">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(['Semua', ...ARTICLE_CATEGORIES] as const).map((cat) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => {
+                          setSelectedCategory(cat);
+                          const pool = articles.filter((a) => cat === 'Semua' || a.category === cat);
+                          if (pool.length > 0) {
+                            const randomPick = pool[Math.floor(Math.random() * pool.length)];
+                            setSelectedArticleId(randomPick.id);
+                          }
+                        }}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer transition-colors ${
+                          selectedCategory === cat
+                            ? 'bg-slate-900 dark:bg-blue-700 border-slate-900 dark:border-blue-700 text-white'
+                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {cat}
+                      </button>
+                    ))}
                   </div>
-                  <div className="w-full h-2 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
-                    <div
-                      className={`h-full transition-all duration-700 ${countdown === 0 ? 'bg-emerald-600' : 'bg-blue-700'}`}
-                      style={{ width: `${progressPct}%` }}
-                    />
-                  </div>
-                </div>
 
-                {/* 1. BANNER ADS (Google AdSense Top Leaderboard Style) */}
-                {bannerRotator.currentAd && !closedSlots.top_banner && (
-                  <LazyAdSlot slotKey="top_banner" ad={bannerRotator.currentAd} sourcePath={sourcePath} minHeightClass="min-h-[96px]">
-                    <AdSenseFrame
-                      ad={bannerRotator.currentAd}
-                      label="Iklan Banner"
-                      progressPct={bannerRotator.progressPct}
-                      hasMultiple={bannerRotator.total > 1}
-                      onPrev={bannerRotator.prevAd}
-                      onNext={bannerRotator.nextAd}
-                      onClose={() => closeSlot('top_banner')}
-                      onReport={openReportModal}
-                    >
-                      <AdSenseBannerContent ad={bannerRotator.currentAd} sourcePath={sourcePath} />
-                    </AdSenseFrame>
-                  </LazyAdSlot>
-                )}
-
-                {/* Article Category Selector */}
-                <div className="flex flex-wrap items-center gap-2">
-                  {(['Semua', ...ARTICLE_CATEGORIES] as const).map((cat) => (
-                    <button
-                      key={cat}
-                      type="button"
-                      onClick={() => {
-                        setSelectedCategory(cat);
-                        const pool = articles.filter((a) => cat === 'Semua' || a.category === cat);
-                        if (pool.length > 0) {
-                          const randomPick = pool[Math.floor(Math.random() * pool.length)];
-                          setSelectedArticleId(randomPick.id);
-                        }
-                      }}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer ${
-                        selectedCategory === cat
-                          ? 'bg-slate-900 dark:bg-blue-700 border-slate-900 dark:border-blue-700 text-white'
-                          : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
-                      }`}
-                    >
-                      {cat}
-                    </button>
-                  ))}
-                </div>
-
-                {/* Main Article with In-Article Text Ads & Sponsored Links */}
-                {activeArticle && (
-                  <article className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
-                    {activeArticle.imageUrl && (
-                      <div className="aspect-[16/9] max-h-[360px] w-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                        <img
-                          src={activeArticle.imageUrl}
-                          alt={activeArticle.title}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
-                        />
-                      </div>
-                    )}
-
-                    <div className="p-5 sm:p-8 space-y-4">
-                      {/* Tombol Waktu langsung di atas Judul Artikel */}
-                      <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
-                        <button
-                          type="button"
-                          disabled={countdown > 0}
-                          onClick={scrollToContinueButton}
-                          className={`inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl font-mono text-xs font-bold tabular-nums transition-all ${
-                            countdown > 0
-                              ? 'bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-200 cursor-wait'
-                              : 'bg-gradient-to-r from-emerald-600 to-blue-600 hover:from-emerald-700 hover:to-blue-700 text-white shadow-sm cursor-pointer'
-                          }`}
-                        >
-                          <Clock className="w-3.5 h-3.5 shrink-0" />
-                          <span>
-                            {countdown > 0
-                              ? `Tunggu ${countdown} detik`
-                              : 'Waktu Selesai (0s) · Menuju Tombol Lanjutkan'}
-                          </span>
-                          {countdown === 0 && <ArrowDown className="w-3.5 h-3.5 shrink-0" />}
-                        </button>
-                        <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
-                          {getArticlePath(activeArticle)}
-                        </span>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                        <span className="font-bold uppercase tracking-wide text-blue-700 dark:text-blue-400">
-                          {activeArticle.category}
-                        </span>
-                        <span>·</span>
-                        <span>{activeArticle.authorName || 'Tim Redaksi'}</span>
-                        <span>·</span>
-                        <span>
-                          {new Date(activeArticle.createdAt || Date.now()).toLocaleDateString('id-ID', {
-                            day: 'numeric',
-                            month: 'long',
-                            year: 'numeric',
-                          })}
-                        </span>
-                      </div>
-
-                      <h1 className="text-xl sm:text-3xl font-extrabold text-slate-900 dark:text-white leading-tight">
-                        {activeArticle.title}
-                      </h1>
-
-                      {activeArticle.excerpt && (
-                        <p className="text-sm sm:text-base font-medium text-slate-700 dark:text-slate-200 border-b border-slate-100 dark:border-slate-800 pb-4">
-                          {activeArticle.excerpt}
-                        </p>
-                      )}
-
-                      <div className="space-y-4 text-sm sm:text-base text-slate-700 dark:text-slate-300 leading-relaxed">
-                        {articleIntroParagraphs.map((para, i) => (
-                          <p key={`intro-${i}`}>{para}</p>
-                        ))}
-                      </div>
-
-                      {/* 2 & 3. TEXT ADS & SPONSORED LINK (Google AdSense In-Article Text Unit) */}
-                      {(textRotator.currentAd || sponsoredRotator.currentAd) && !closedSlots.text_sponsored_unit && (
-                        <AdSenseTextAndSponsoredUnit
-                          textAd={textRotator.currentAd}
-                          sponsoredAd={sponsoredRotator.currentAd}
-                          sourcePath={sourcePath}
-                          onReport={openReportModal}
-                          onClose={() => closeSlot('text_sponsored_unit')}
-                        />
-                      )}
-
-                      {articleRestParagraphs.length > 0 && (
-                        <div className="space-y-4 text-sm sm:text-base text-slate-700 dark:text-slate-300 leading-relaxed">
-                          {articleRestParagraphs.map((para, i) => (
-                            <p key={`rest-${i}`}>{para}</p>
-                          ))}
+                  {activeArticle && (
+                    <article className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-xs">
+                      {activeArticle.imageUrl && (
+                        <div className="aspect-[16/9] max-h-[340px] w-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                          <img
+                            src={activeArticle.imageUrl}
+                            alt={activeArticle.title}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
                         </div>
                       )}
-                    </div>
-                  </article>
-                )}
 
-                {/* 4. VIDEO ADS (Dedicated Google AdSense Outstream Video Ad: audible, plays until completion) */}
-                {videoRotator.currentAd && !closedSlots.video_slot && (
-                  <LazyAdSlot
-                    slotKey="video_slot"
-                    ad={videoRotator.currentAd}
-                    sourcePath={sourcePath}
-                    minHeightClass="min-h-[240px]"
-                  >
-                    <AdSenseVideoPlayerCard
-                      ad={videoRotator.currentAd}
-                      sourcePath={sourcePath}
-                      hasMultiple={videoRotator.total > 1}
-                      onPrev={videoRotator.prevAd}
-                      onNext={videoRotator.nextAd}
-                      onClose={() => closeSlot('video_slot')}
-                      onReport={openReportModal}
-                      onPlayingChange={setVideoPlaying}
-                    />
-                  </LazyAdSlot>
-                )}
+                      <div className="p-5 sm:p-8 space-y-4">
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                          <span className="font-bold uppercase tracking-wide text-blue-700 dark:text-blue-400">
+                            {activeArticle.category}
+                          </span>
+                          <span>·</span>
+                          <span>{activeArticle.authorName || 'Tim Redaksi'}</span>
+                          <span>·</span>
+                          <span>
+                            {new Date(activeArticle.createdAt || Date.now()).toLocaleDateString('id-ID', {
+                              day: 'numeric',
+                              month: 'long',
+                              year: 'numeric',
+                            })}
+                          </span>
+                        </div>
 
-                {/* 5. INTERSTITIAL ADS (Google AdSense Responsive Display Interstitial before Continue CTA) */}
-                {interstitialRotator.currentAd && !closedSlots.interstitial_slot && (
-                  <LazyAdSlot
-                    slotKey="interstitial_slot"
-                    ad={interstitialRotator.currentAd}
-                    sourcePath={sourcePath}
-                    minHeightClass="min-h-[180px]"
-                  >
-                    <AdSenseFrame
-                      ad={interstitialRotator.currentAd}
-                      label="Iklan Interstitial"
-                      progressPct={interstitialRotator.progressPct}
-                      hasMultiple={interstitialRotator.total > 1}
-                      onPrev={interstitialRotator.prevAd}
-                      onNext={interstitialRotator.nextAd}
-                      onClose={() => closeSlot('interstitial_slot')}
-                      onReport={openReportModal}
-                    >
-                      <AdSenseInterstitialContent
-                        ad={interstitialRotator.currentAd}
-                        sourcePath={sourcePath}
-                      />
-                    </AdSenseFrame>
-                  </LazyAdSlot>
-                )}
+                        <h1 className="text-xl sm:text-3xl font-extrabold text-slate-900 dark:text-white leading-tight">
+                          {activeArticle.title}
+                        </h1>
 
-                {/* CTA: Responsive Lanjutkan & Beralih ke Website Publisher */}
+                        {activeArticle.excerpt && (
+                          <p className="text-sm sm:text-base font-medium text-slate-700 dark:text-slate-200 border-b border-slate-100 dark:border-slate-800 pb-4">
+                            {activeArticle.excerpt}
+                          </p>
+                        )}
+
+                        <div className="space-y-4 text-sm sm:text-base text-slate-700 dark:text-slate-300 leading-relaxed">
+                          {String(activeArticle.content || '')
+                            .split(/\n\s*\n/)
+                            .filter(Boolean)
+                            .map((para, i) => (
+                              <p key={`p-${i}`}>{para}</p>
+                            ))}
+                        </div>
+                      </div>
+                    </article>
+                  )}
+                </section>
+
+                {/* SLOT 2 (slot_2_mid): Di BAWAH Monetization Area 1 */}
+                {renderAdSlot('slot_2_mid')}
+
+                {/* SLOT 3 (slot_3_pre_cta): Di ATAS Tombol CTA */}
+                {renderAdSlot('slot_3_pre_cta', true)}
+
+                {/* ONE CLEAN PRIMARY CTA BUTTON */}
                 <section
-                  ref={continueSectionRef}
-                  className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 flex flex-col items-center text-center gap-3 transition-all ${
-                    highlightContinue
-                      ? 'ring-4 ring-emerald-400/70 bg-emerald-50/50 dark:bg-emerald-950/30'
-                      : ''
-                  }`}
+                  aria-label="Lanjutkan ke Website Tujuan"
+                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 flex flex-col items-center text-center gap-2.5 shadow-xs"
                 >
                   <button
                     type="button"
-                    disabled={countdown > 0 || redirecting}
+                    disabled={redirecting}
                     onClick={handleContinue}
-                    className={`w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-3.5 sm:px-8 sm:py-4 rounded-xl text-xs sm:text-sm font-bold transition-all text-center shadow-sm ${
-                      countdown > 0 || redirecting
-                        ? 'bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-not-allowed'
-                        : 'bg-gradient-to-r from-blue-700 to-blue-600 hover:from-blue-800 hover:to-blue-700 text-white cursor-pointer shadow-md'
+                    className={`w-full sm:w-auto min-h-[48px] inline-flex items-center justify-center gap-2.5 px-6 py-3.5 sm:px-9 rounded-xl text-sm sm:text-base font-bold transition-all shadow-sm ${
+                      redirecting
+                        ? 'bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-wait'
+                        : 'bg-blue-700 hover:bg-blue-800 text-white cursor-pointer shadow-md'
                     }`}
                   >
                     <span>
-                      {redirecting
-                        ? 'Mengalihkan ke Website Publisher...'
-                        : countdown > 0
-                        ? `Mohon Tunggu (${countdown} detik)`
-                        : 'Lanjutkan & Beralih ke Website Publisher'}
+                      {redirecting ? 'Mengalihkan...' : 'Lanjutkan ke Website Tujuan'}
                     </span>
-                    {countdown === 0 && !redirecting && <ArrowRight className="w-4 h-4 shrink-0" />}
+                    {!redirecting && <ArrowRight className="w-4 h-4 shrink-0" />}
                   </button>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Tidak ada kewajiban mengklik iklan untuk melanjutkan ke website tujuan.
+                    Tautan telah diverifikasi aman. Tidak ada kewajiban mengklik iklan untuk melanjutkan.
                   </p>
                 </section>
 
+                {/* SLOT 4 (slot_4_post_cta): Di BAWAH Tombol CTA */}
+                {renderAdSlot('slot_4_post_cta')}
+
                 {/* Related Articles */}
                 {filteredArticles.length > 1 && (
-                  <section className="space-y-3">
+                  <section className="space-y-3 pt-2">
                     <h2 className="text-sm font-bold text-slate-800 dark:text-slate-200 flex items-center gap-2">
                       <BookOpen className="w-4 h-4 text-blue-600" />
-                      <span>Artikel Menarik Lainnya</span>
+                      <span>Artikel Lainnya</span>
                     </h2>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       {filteredArticles
@@ -1851,16 +1322,6 @@ export function MonetizedGatePage({
           </>
         )}
       </main>
-
-      {/* 6. POP-UP ADS (Google AdSense Vignette Corner Pop-up, appears after brief dwell) */}
-      {popupRotator.currentAd && popupReady && !popupDismissed && !needsPassword && (
-        <AdSensePopupCard
-          ad={popupRotator.currentAd}
-          sourcePath={sourcePath}
-          onReport={openReportModal}
-          onDismiss={() => setPopupDismissed(true)}
-        />
-      )}
 
       {/* Ad Choice / Stop Seeing This Ad / Why This Ad Flow Modal */}
       <AdFeedbackFlowModal

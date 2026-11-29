@@ -726,6 +726,101 @@ const MIGRATION_STATEMENTS: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_email_preferences_user_id ON email_preferences (user_id)`,
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMPTZ`,
   `ALTER TABLE email_activations ADD COLUMN IF NOT EXISTS used_at TIMESTAMPTZ`,
+  `ALTER TABLE ad_units ADD COLUMN IF NOT EXISTS approval_status TEXT NOT NULL DEFAULT 'approved'`,
+
+  // 15. ad_impressions (Immutable viewability-verified impression ledger with idempotency_key)
+  `CREATE TABLE IF NOT EXISTS ad_impressions (
+    id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    source_type TEXT NOT NULL DEFAULT 'publisher_slot',
+    slot_position TEXT DEFAULT '',
+    unit_id TEXT DEFAULT '',
+    website_id TEXT DEFAULT '',
+    website_domain TEXT DEFAULT '',
+    publisher_id TEXT DEFAULT '',
+    campaign_id TEXT NOT NULL,
+    advertiser_id TEXT DEFAULT '',
+    session_id TEXT DEFAULT '',
+    ip_hash TEXT DEFAULT '',
+    country TEXT NOT NULL DEFAULT 'ID',
+    device TEXT NOT NULL DEFAULT 'desktop',
+    view_ms INTEGER NOT NULL DEFAULT 0,
+    is_valid BOOLEAN NOT NULL DEFAULT true,
+    fraud_reason TEXT DEFAULT '',
+    pricing_model TEXT NOT NULL DEFAULT 'cpm',
+    advertiser_cost NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    pub_share NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    platform_profit NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_impressions_campaign_id ON ad_impressions (campaign_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_impressions_advertiser_id ON ad_impressions (advertiser_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_impressions_publisher_id ON ad_impressions (publisher_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_impressions_website_domain ON ad_impressions (LOWER(website_domain))`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_impressions_unit_id ON ad_impressions (unit_id, created_at DESC)`,
+
+  // 16. ad_clicks (Immutable verified click ledger with idempotency_key)
+  `CREATE TABLE IF NOT EXISTS ad_clicks (
+    id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    source_type TEXT NOT NULL DEFAULT 'publisher_slot',
+    slot_position TEXT DEFAULT '',
+    unit_id TEXT DEFAULT '',
+    website_id TEXT DEFAULT '',
+    website_domain TEXT DEFAULT '',
+    publisher_id TEXT DEFAULT '',
+    campaign_id TEXT NOT NULL,
+    advertiser_id TEXT DEFAULT '',
+    session_id TEXT DEFAULT '',
+    ip_hash TEXT DEFAULT '',
+    country TEXT NOT NULL DEFAULT 'ID',
+    device TEXT NOT NULL DEFAULT 'desktop',
+    is_valid BOOLEAN NOT NULL DEFAULT true,
+    fraud_reason TEXT DEFAULT '',
+    pricing_model TEXT NOT NULL DEFAULT 'cpc',
+    advertiser_cost NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    pub_share NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    platform_profit NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_clicks_campaign_id ON ad_clicks (campaign_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_clicks_advertiser_id ON ad_clicks (advertiser_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_clicks_publisher_id ON ad_clicks (publisher_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_clicks_website_domain ON ad_clicks (LOWER(website_domain))`,
+
+  // 17. direct_link_sessions (Cryptographic gate sessions binding resolve -> ad events -> complete redirect)
+  `CREATE TABLE IF NOT EXISTS direct_link_sessions (
+    id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    link_type TEXT NOT NULL DEFAULT 'short',
+    link_id TEXT NOT NULL DEFAULT '',
+    slug_or_code TEXT NOT NULL DEFAULT '',
+    owner_id TEXT NOT NULL DEFAULT '',
+    ip_hash TEXT DEFAULT '',
+    country TEXT NOT NULL DEFAULT 'ID',
+    device TEXT NOT NULL DEFAULT 'desktop',
+    status TEXT NOT NULL DEFAULT 'opened',
+    completed_at TIMESTAMPTZ,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_direct_link_sessions_slug ON direct_link_sessions (slug_or_code, created_at DESC)`,
+
+  // 18. ad_server_logs (Centralized ad decision & diagnostic log)
+  `CREATE TABLE IF NOT EXISTS ad_server_logs (
+    id TEXT PRIMARY KEY,
+    source_type TEXT NOT NULL DEFAULT 'publisher_slot',
+    unit_id TEXT DEFAULT '',
+    website_id TEXT DEFAULT '',
+    website_domain TEXT DEFAULT '',
+    campaign_id TEXT DEFAULT '',
+    decision TEXT NOT NULL DEFAULT 'filled',
+    reason TEXT DEFAULT '',
+    diagnostics_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_server_logs_created_at ON ad_server_logs (created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_server_logs_unit_id ON ad_server_logs (unit_id, created_at DESC)`,
 ];
 
 export async function runPostgresMigrations(): Promise<void> {
@@ -914,6 +1009,7 @@ export function mapAdUnitRow(row: QueryResultRow): Record<string, any> {
     size: String(row.size || 'responsive'),
     category: String(row.category || ''),
     status: String(row.status || 'active'),
+    approvalStatus: String(row.approval_status || (row.extra_data?.approvalStatus ?? 'approved')),
     embedToken: String(row.embed_token || ''),
     codeVersion: toInt(row.code_version, 1),
     impressions: toInt(row.impressions, 0),
@@ -1473,7 +1569,7 @@ export async function pgUpsertAdUnit(item: Record<string, any>, runner: SqlRunne
   if (!item?.id || !item?.userId) return;
   const extra = extractExtra(item, [
     'id', 'userId', 'websiteId', 'websiteName', 'websiteDomain', 'name', 'format', 'size',
-    'category', 'status', 'embedToken', 'codeVersion', 'impressions', 'validImpressions',
+    'category', 'status', 'approvalStatus', 'embedToken', 'codeVersion', 'impressions', 'validImpressions',
     'invalidImpressions', 'clicks', 'validClicks', 'invalidClicks', 'fillRatePct', 'earningsUsd',
     'createdAt', 'updatedAt',
   ]);
@@ -1485,10 +1581,10 @@ export async function pgUpsertAdUnit(item: Record<string, any>, runner: SqlRunne
   await runner.query(
     `INSERT INTO ad_units (
       id, user_id, website_id, website_name, website_domain, name, format, size,
-      category, status, embed_token, code_version, impressions, valid_impressions,
+      category, status, approval_status, embed_token, code_version, impressions, valid_impressions,
       invalid_impressions, clicks, valid_clicks, invalid_clicks, fill_rate_pct, earnings_usd,
       extra_data, created_at, updated_at
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21::jsonb,$22,$23)
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22::jsonb,$23,$24)
     ON CONFLICT (id) DO UPDATE SET
       website_id = COALESCE(EXCLUDED.website_id, ad_units.website_id),
       website_name = EXCLUDED.website_name,
@@ -1498,6 +1594,7 @@ export async function pgUpsertAdUnit(item: Record<string, any>, runner: SqlRunne
       size = EXCLUDED.size,
       category = EXCLUDED.category,
       status = EXCLUDED.status,
+      approval_status = EXCLUDED.approval_status,
       embed_token = COALESCE(EXCLUDED.embed_token, ad_units.embed_token),
       code_version = EXCLUDED.code_version,
       extra_data = ad_units.extra_data || EXCLUDED.extra_data,
@@ -1513,6 +1610,7 @@ export async function pgUpsertAdUnit(item: Record<string, any>, runner: SqlRunne
       String(item.size || 'responsive'),
       String(item.category || ''),
       String(item.status || 'active'),
+      String(item.approvalStatus || 'approved'),
       item.embedToken ? String(item.embedToken) : null,
       toInt(item.codeVersion, 1),
       toInt(item.impressions, 0),
@@ -2441,12 +2539,23 @@ export async function txProcessAdExchangeSettlement(params: {
   advertiserCost: number;
   pubShare: number;
   platformProfit: number;
+  idempotencyKey?: string;
+  websiteId?: string;
+  websiteDomain?: string;
+  sessionId?: string;
+  ipHash?: string;
+  country?: string;
+  device?: string;
+  viewMs?: number;
+  fraudReason?: string;
 }): Promise<{
   campaign?: Record<string, any>;
   unit?: Record<string, any>;
   advUser?: Record<string, any>;
   pubUser?: Record<string, any>;
   ledgerEntries: Record<string, any>[];
+  deduplicated?: boolean;
+  blockedReason?: string;
 }> {
   return withTransaction(async (client) => {
     const now = new Date().toISOString();
@@ -2460,8 +2569,54 @@ export async function txProcessAdExchangeSettlement(params: {
     const pubUid = String(unit.userId);
     const advUid = String(campaign.advertiserId);
     const ledgerEntries: Record<string, any>[] = [];
+    const targetTable = params.eventType === 'impression' ? 'ad_impressions' : 'ad_clicks';
+    const idemKey = String(params.idempotencyKey || `${params.eventType}:${params.unitId}:${params.campaignId}:${genId('ev')}`);
+
+    // Idempotency guard BEFORE any balance/counter mutation
+    const existingEvt = await client.query(
+      `SELECT id FROM ${targetTable} WHERE idempotency_key = $1 LIMIT 1`,
+      [idemKey]
+    );
+    if (existingEvt.rows.length > 0) {
+      return { unit, campaign, ledgerEntries: [], deduplicated: true };
+    }
+
+    const recordAuditEvent = async (validFlag: boolean, costUsd: number, shareUsd: number, profitUsd: number, reasonText: string) => {
+      await client.query(
+        `INSERT INTO ${targetTable} (
+          id, idempotency_key, source_type, slot_position, unit_id, website_id, website_domain,
+          publisher_id, campaign_id, advertiser_id, session_id, ip_hash, country, device,
+          view_ms, is_valid, fraud_reason, pricing_model, advertiser_cost, pub_share, platform_profit, created_at
+        ) VALUES ($1,$2,'publisher_slot',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+        ON CONFLICT (idempotency_key) DO NOTHING`,
+        [
+          genId(params.eventType === 'impression' ? 'aimp' : 'aclk'),
+          idemKey,
+          String(unit.format || 'display_banner'),
+          unit.id,
+          String(params.websiteId || unit.websiteId || ''),
+          String(params.websiteDomain || unit.websiteDomain || ''),
+          pubUid,
+          campaign.id,
+          advUid,
+          String(params.sessionId || ''),
+          String(params.ipHash || ''),
+          String(params.country || 'ID'),
+          String(params.device || 'desktop'),
+          toInt(params.viewMs, 0),
+          validFlag,
+          String(reasonText || ''),
+          String(campaign.pricingModel || 'cpm'),
+          roundMoney(costUsd),
+          roundMoney(shareUsd),
+          roundMoney(profitUsd),
+          now,
+        ]
+      );
+    };
 
     if (!params.isValid) {
+      await recordAuditEvent(false, 0, 0, 0, params.fraudReason || 'invalid_traffic');
       const updUnitRes = await client.query(
         `UPDATE ad_units SET
            impressions = impressions + $2,
@@ -2503,11 +2658,40 @@ export async function txProcessAdExchangeSettlement(params: {
     let nextAdv = advUid ? lockedUsers.get(advUid) : undefined;
     let nextPub = pubUid ? lockedUsers.get(pubUid) : undefined;
 
+    // Enforce total budget & daily budget caps BEFORE billing
+    const totalBudget = toNum(campaign.totalBudget, 0);
+    const currentSpent = toNum(campaign.spentBudget, 0);
+    if (totalBudget > 0 && currentSpent >= totalBudget) {
+      const completedRes = await client.query(
+        `UPDATE ad_campaigns SET status = 'completed', updated_at = $2 WHERE id = $1 RETURNING *`,
+        [params.campaignId, now]
+      );
+      await recordAuditEvent(false, 0, 0, 0, 'total_budget_exhausted');
+      return { unit: nextUnit, campaign: mapCampaignRow(completedRes.rows[0]), advUser: nextAdv, pubUser: nextPub, ledgerEntries, blockedReason: 'total_budget_exhausted' };
+    }
+
+    const dailyBudget = toNum(campaign.dailyBudget, 0);
+    if (advCost > 0 && dailyBudget > 0) {
+      const todaySpendRes = await client.query(
+        `SELECT (
+           COALESCE((SELECT SUM(advertiser_cost) FROM ad_impressions WHERE campaign_id = $1 AND is_valid = true AND created_at >= date_trunc('day', NOW())), 0) +
+           COALESCE((SELECT SUM(advertiser_cost) FROM ad_clicks WHERE campaign_id = $1 AND is_valid = true AND created_at >= date_trunc('day', NOW())), 0)
+         ) AS spent_today`,
+        [params.campaignId]
+      );
+      const spentToday = toNum(todaySpendRes.rows[0]?.spent_today, 0);
+      if (spentToday + advCost > dailyBudget + 1e-6) {
+        await recordAuditEvent(false, 0, 0, 0, 'daily_budget_reached');
+        return { unit: nextUnit, campaign: nextCmp, advUser: nextAdv, pubUser: nextPub, ledgerEntries, blockedReason: 'daily_budget_reached' };
+      }
+    }
+
     if (advCost > 0) {
       const totalAdvFunds = nextAdv
         ? roundMoney(toNum(nextAdv.promoCreditBalance, 0) + toNum(nextAdv.advertiserBalance, 0))
         : 0;
       if (!nextAdv || totalAdvFunds + 1e-9 < advCost) {
+        await recordAuditEvent(false, 0, 0, 0, 'insufficient_advertiser_balance');
         const pausedRes = await client.query(
           `UPDATE ad_campaigns SET status = 'paused', updated_at = $2 WHERE id = $1 RETURNING *`,
           [params.campaignId, now]
@@ -2518,9 +2702,12 @@ export async function txProcessAdExchangeSettlement(params: {
           advUser: nextAdv,
           pubUser: nextPub,
           ledgerEntries,
+          blockedReason: 'insufficient_advertiser_balance',
         };
       }
     }
+
+    await recordAuditEvent(true, advCost, pubShare, platformProfit, '');
 
     const uUpd = await client.query(
       `UPDATE ad_units SET
@@ -2535,8 +2722,7 @@ export async function txProcessAdExchangeSettlement(params: {
     );
     nextUnit = mapAdUnitRow(uUpd.rows[0]);
 
-    const nextSpent = roundMoney(toNum(campaign.spentBudget, 0) + advCost);
-    const totalBudget = toNum(campaign.totalBudget, 0);
+    const nextSpent = roundMoney(currentSpent + advCost);
     const nextStatus = totalBudget > 0 && nextSpent >= totalBudget ? 'completed' : campaign.status;
     const cUpd = await client.query(
       `UPDATE ad_campaigns SET
@@ -2575,7 +2761,7 @@ export async function txProcessAdExchangeSettlement(params: {
             platformFeeUsd: platformProfit,
             balanceAfterUsd: nextAdv.advertiserBalance,
             referenceId: campaign.id,
-            description: `${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} valid iklan "${campaign.name}"`,
+            description: `${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} valid iklan "${campaign.name}" (${params.websiteDomain || unit.websiteDomain || unit.name})`,
             status: 'completed',
             createdAt: now,
           },
@@ -2624,7 +2810,15 @@ export async function txProcessMonetizedGateSpend(params: {
   isValid: boolean;
   advertiserCost: number;
   sourceLabel?: string;
-}): Promise<{ campaign?: Record<string, any>; advUser?: Record<string, any>; ledgerEntry?: Record<string, any> }> {
+  idempotencyKey?: string;
+  slotPosition?: string;
+  sessionId?: string;
+  ipHash?: string;
+  country?: string;
+  device?: string;
+  viewMs?: number;
+  fraudReason?: string;
+}): Promise<{ campaign?: Record<string, any>; advUser?: Record<string, any>; ledgerEntry?: Record<string, any>; deduplicated?: boolean; blockedReason?: string }> {
   return withTransaction(async (client) => {
     const now = new Date().toISOString();
     const cRes = await client.query('SELECT * FROM ad_campaigns WHERE id = $1 FOR UPDATE', [params.campaignId]);
@@ -2632,6 +2826,71 @@ export async function txProcessMonetizedGateSpend(params: {
     const cmp = mapCampaignRow(cRes.rows[0]);
     const cost = params.isValid ? roundMoney(Math.max(0, params.advertiserCost)) : 0;
     const advId = String(cmp.advertiserId || '');
+    const targetTable = params.eventType === 'impression' ? 'ad_impressions' : 'ad_clicks';
+    const idemKey = String(params.idempotencyKey || `gate:${params.eventType}:${params.campaignId}:${genId('ev')}`);
+
+    const existingEvt = await client.query(
+      `SELECT id FROM ${targetTable} WHERE idempotency_key = $1 LIMIT 1`,
+      [idemKey]
+    );
+    if (existingEvt.rows.length > 0) {
+      return { campaign: cmp, deduplicated: true };
+    }
+
+    const recordGateAudit = async (validFlag: boolean, finalCost: number, reasonText: string) => {
+      await client.query(
+        `INSERT INTO ${targetTable} (
+          id, idempotency_key, source_type, slot_position, unit_id, website_id, website_domain,
+          publisher_id, campaign_id, advertiser_id, session_id, ip_hash, country, device,
+          view_ms, is_valid, fraud_reason, pricing_model, advertiser_cost, pub_share, platform_profit, created_at
+        ) VALUES ($1,$2,'direct_link_gate',$3,'','','direct-link-gate','',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,0,$14,$15)
+        ON CONFLICT (idempotency_key) DO NOTHING`,
+        [
+          genId(params.eventType === 'impression' ? 'gimp' : 'gclk'),
+          idemKey,
+          String(params.slotPosition || 'gate_slot'),
+          params.campaignId,
+          advId,
+          String(params.sessionId || ''),
+          String(params.ipHash || ''),
+          String(params.country || 'ID'),
+          String(params.device || 'desktop'),
+          toInt(params.viewMs, 0),
+          validFlag,
+          String(reasonText || ''),
+          String(cmp.pricingModel || 'cpm'),
+          roundMoney(finalCost),
+          now,
+        ]
+      );
+    };
+
+    const totalBudget = toNum(cmp.totalBudget, 0);
+    const currentSpent = toNum(cmp.spentBudget, 0);
+    if (params.isValid && totalBudget > 0 && currentSpent >= totalBudget) {
+      await recordGateAudit(false, 0, 'total_budget_exhausted');
+      const completedCmp = await client.query(
+        `UPDATE ad_campaigns SET status = 'completed', updated_at = $2 WHERE id = $1 RETURNING *`,
+        [params.campaignId, now]
+      );
+      return { campaign: mapCampaignRow(completedCmp.rows[0]), blockedReason: 'total_budget_exhausted' };
+    }
+
+    const dailyBudget = toNum(cmp.dailyBudget, 0);
+    if (cost > 0 && dailyBudget > 0) {
+      const todaySpendRes = await client.query(
+        `SELECT (
+           COALESCE((SELECT SUM(advertiser_cost) FROM ad_impressions WHERE campaign_id = $1 AND is_valid = true AND created_at >= date_trunc('day', NOW())), 0) +
+           COALESCE((SELECT SUM(advertiser_cost) FROM ad_clicks WHERE campaign_id = $1 AND is_valid = true AND created_at >= date_trunc('day', NOW())), 0)
+         ) AS spent_today`,
+        [params.campaignId]
+      );
+      const spentToday = toNum(todaySpendRes.rows[0]?.spent_today, 0);
+      if (spentToday + cost > dailyBudget + 1e-6) {
+        await recordGateAudit(false, 0, 'daily_budget_reached');
+        return { campaign: cmp, blockedReason: 'daily_budget_reached' };
+      }
+    }
 
     let advUser: Record<string, any> | undefined;
     if (cost > 0 && advId) {
@@ -2640,31 +2899,37 @@ export async function txProcessMonetizedGateSpend(params: {
         advUser = mapUserRow(uPreRes.rows[0]);
         const totalAdvFunds = roundMoney(toNum(advUser.promoCreditBalance, 0) + toNum(advUser.advertiserBalance, 0));
         if (totalAdvFunds + 1e-9 < cost) {
+          await recordGateAudit(false, 0, 'insufficient_advertiser_balance');
           const pausedCmp = await client.query(
             `UPDATE ad_campaigns SET status = 'paused', updated_at = $2 WHERE id = $1 RETURNING *`,
             [params.campaignId, now]
           );
-          return { campaign: mapCampaignRow(pausedCmp.rows[0]), advUser };
+          return { campaign: mapCampaignRow(pausedCmp.rows[0]), advUser, blockedReason: 'insufficient_advertiser_balance' };
         }
       }
     }
 
-    const nextSpent = roundMoney(toNum(cmp.spentBudget, 0) + cost);
-    const totalBudget = toNum(cmp.totalBudget, 0);
+    await recordGateAudit(params.isValid, cost, params.isValid ? '' : (params.fraudReason || 'invalid_traffic'));
+
+    const nextSpent = roundMoney(currentSpent + cost);
     const nextStatus = totalBudget > 0 && nextSpent >= totalBudget ? 'completed' : cmp.status;
 
     const updCmp = await client.query(
       `UPDATE ad_campaigns SET
          impressions = impressions + $2,
          valid_clicks = valid_clicks + $3,
-         spent_budget = $4,
-         status = $5,
-         updated_at = $6
+         invalid_impressions = invalid_impressions + $4,
+         invalid_clicks = invalid_clicks + $5,
+         spent_budget = $6,
+         status = $7,
+         updated_at = $8
        WHERE id = $1 RETURNING *`,
       [
         params.campaignId,
-        params.eventType === 'impression' ? 1 : 0,
+        params.eventType === 'impression' && params.isValid ? 1 : 0,
         params.eventType === 'click' && params.isValid ? 1 : 0,
+        params.eventType === 'impression' && !params.isValid ? 1 : 0,
+        params.eventType === 'click' && !params.isValid ? 1 : 0,
         nextSpent,
         nextStatus,
         now,
@@ -2694,10 +2959,10 @@ export async function txProcessMonetizedGateSpend(params: {
           roleContext: 'advertiser',
           type: 'ad_spend',
           amountUsd: -cost,
-          platformFeeUsd: 0,
+          platformFeeUsd: cost,
           balanceAfterUsd: advUser.advertiserBalance,
           referenceId: params.campaignId,
-          description: `${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} iklan "${nextCampaign.title || nextCampaign.name}" (${params.sourceLabel || 'monetized-gate'})`,
+          description: `${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} iklan "${nextCampaign.title || nextCampaign.name}" (${params.sourceLabel || 'direct-link-gate'})`,
           status: 'completed',
           createdAt: now,
         },
@@ -4265,5 +4530,339 @@ export async function pgMarkEmailActivationVerifiedAndActivateUser(input: {
     };
   });
 }
+
+// --- Direct Link Sessions & Ad Server Audit Helpers ---
+export async function pgCreateDirectLinkSession(input: {
+  id: string;
+  tokenHash: string;
+  linkType: 'short' | 'direct' | 'guest';
+  linkId: string;
+  slugOrCode: string;
+  ownerId: string;
+  ipHash: string;
+  country: string;
+  device: string;
+  expiresAt: string;
+}): Promise<void> {
+  if (!hasDatabaseUrl()) return;
+  await query(
+    `INSERT INTO direct_link_sessions (
+      id, token_hash, link_type, link_id, slug_or_code, owner_id, ip_hash, country, device, status, expires_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'opened',$10)
+    ON CONFLICT (token_hash) DO NOTHING`,
+    [
+      input.id,
+      input.tokenHash,
+      input.linkType,
+      input.linkId,
+      input.slugOrCode,
+      input.ownerId,
+      input.ipHash,
+      input.country,
+      input.device,
+      input.expiresAt,
+    ]
+  ).catch(() => {});
+}
+
+export async function pgCompleteDirectLinkSession(tokenHash: string): Promise<{
+  found: boolean;
+  expired: boolean;
+  alreadyCompleted: boolean;
+  session?: Record<string, any>;
+}> {
+  if (!tokenHash || !hasDatabaseUrl()) return { found: false, expired: false, alreadyCompleted: false };
+  const res = await query(`SELECT * FROM direct_link_sessions WHERE token_hash = $1 LIMIT 1`, [tokenHash]).catch(() => ({ rows: [] }));
+  if (res.rows.length === 0) return { found: false, expired: false, alreadyCompleted: false };
+  const row = res.rows[0];
+  const expMs = row.expires_at ? new Date(row.expires_at).getTime() : 0;
+  if (expMs > 0 && expMs < Date.now()) {
+    return { found: true, expired: true, alreadyCompleted: false };
+  }
+  const alreadyCompleted = row.status === 'completed';
+  if (!alreadyCompleted) {
+    await query(
+      `UPDATE direct_link_sessions SET status = 'completed', completed_at = NOW() WHERE token_hash = $1`,
+      [tokenHash]
+    ).catch(() => {});
+  }
+  return {
+    found: true,
+    expired: false,
+    alreadyCompleted,
+    session: {
+      id: String(row.id),
+      linkType: String(row.link_type),
+      linkId: String(row.link_id),
+      slugOrCode: String(row.slug_or_code),
+      ownerId: String(row.owner_id),
+      status: 'completed',
+    },
+  };
+}
+
+export async function pgLogAdServerDecision(input: {
+  sourceType: 'publisher_slot' | 'direct_link_gate';
+  unitId?: string;
+  websiteId?: string;
+  websiteDomain?: string;
+  campaignId?: string;
+  decision: 'filled' | 'unfilled' | 'blocked';
+  reason?: string;
+  diagnostics?: Record<string, any>;
+}): Promise<void> {
+  if (!hasDatabaseUrl()) return;
+  await query(
+    `INSERT INTO ad_server_logs (
+      id, source_type, unit_id, website_id, website_domain, campaign_id, decision, reason, diagnostics_json
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)`,
+    [
+      genId('adlog'),
+      input.sourceType,
+      String(input.unitId || ''),
+      String(input.websiteId || ''),
+      String(input.websiteDomain || ''),
+      String(input.campaignId || ''),
+      input.decision,
+      String(input.reason || ''),
+      JSON.stringify(input.diagnostics || {}),
+    ]
+  ).catch(() => {});
+}
+
+export async function pgGetCampaignTodaySpendMap(campaignIds: string[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (!hasDatabaseUrl() || campaignIds.length === 0) return out;
+  const res = await query(
+    `SELECT campaign_id, SUM(cost) AS spent_today FROM (
+       SELECT campaign_id, advertiser_cost AS cost FROM ad_impressions WHERE campaign_id = ANY($1::text[]) AND is_valid = true AND created_at >= date_trunc('day', NOW())
+       UNION ALL
+       SELECT campaign_id, advertiser_cost AS cost FROM ad_clicks WHERE campaign_id = ANY($1::text[]) AND is_valid = true AND created_at >= date_trunc('day', NOW())
+     ) t GROUP BY campaign_id`,
+    [campaignIds]
+  ).catch(() => ({ rows: [] }));
+  for (const r of res.rows) {
+    out.set(String(r.campaign_id), roundMoney(toNum(r.spent_today, 0)));
+  }
+  return out;
+}
+
+export async function pgGetAdvertiserDeliveryBreakdown(advertiserId: string): Promise<{
+  websites: Array<{
+    websiteDomain: string;
+    sourceType: string;
+    validImpressions: number;
+    invalidImpressions: number;
+    validClicks: number;
+    invalidClicks: number;
+    spentUsd: number;
+    lastServedAt: string;
+  }>;
+  recentEvents: Array<{
+    id: string;
+    eventType: 'impression' | 'click';
+    campaignId: string;
+    websiteDomain: string;
+    sourceType: string;
+    country: string;
+    device: string;
+    isValid: boolean;
+    costUsd: number;
+    createdAt: string;
+  }>;
+}> {
+  if (!hasDatabaseUrl() || !advertiserId) return { websites: [], recentEvents: [] };
+  const [siteRes, recentRes] = await Promise.all([
+    query(
+      `SELECT website_domain, source_type,
+              SUM(imp_valid)::bigint AS valid_impressions,
+              SUM(imp_invalid)::bigint AS invalid_impressions,
+              SUM(clk_valid)::bigint AS valid_clicks,
+              SUM(clk_invalid)::bigint AS invalid_clicks,
+              ROUND(SUM(cost)::numeric, 6) AS spent_usd,
+              MAX(created_at) AS last_served_at
+       FROM (
+         SELECT COALESCE(NULLIF(website_domain, ''), CASE WHEN source_type = 'direct_link_gate' THEN 'direct-link-gate' ELSE 'unknown' END) AS website_domain,
+                source_type,
+                CASE WHEN is_valid THEN 1 ELSE 0 END AS imp_valid,
+                CASE WHEN NOT is_valid THEN 1 ELSE 0 END AS imp_invalid,
+                0 AS clk_valid,
+                0 AS clk_invalid,
+                advertiser_cost AS cost,
+                created_at
+         FROM ad_impressions WHERE advertiser_id = $1
+         UNION ALL
+         SELECT COALESCE(NULLIF(website_domain, ''), CASE WHEN source_type = 'direct_link_gate' THEN 'direct-link-gate' ELSE 'unknown' END) AS website_domain,
+                source_type,
+                0 AS imp_valid,
+                0 AS imp_invalid,
+                CASE WHEN is_valid THEN 1 ELSE 0 END AS clk_valid,
+                CASE WHEN NOT is_valid THEN 1 ELSE 0 END AS clk_invalid,
+                advertiser_cost AS cost,
+                created_at
+         FROM ad_clicks WHERE advertiser_id = $1
+       ) agg
+       GROUP BY website_domain, source_type
+       ORDER BY valid_impressions DESC, valid_clicks DESC
+       LIMIT 100`,
+      [advertiserId]
+    ).catch(() => ({ rows: [] })),
+    query(
+      `SELECT id, 'impression' AS event_type, campaign_id, website_domain, source_type, country, device, is_valid, advertiser_cost AS cost_usd, created_at
+       FROM ad_impressions WHERE advertiser_id = $1
+       UNION ALL
+       SELECT id, 'click' AS event_type, campaign_id, website_domain, source_type, country, device, is_valid, advertiser_cost AS cost_usd, created_at
+       FROM ad_clicks WHERE advertiser_id = $1
+       ORDER BY created_at DESC LIMIT 60`,
+      [advertiserId]
+    ).catch(() => ({ rows: [] })),
+  ]);
+
+  return {
+    websites: siteRes.rows.map((r) => ({
+      websiteDomain: String(r.website_domain || 'unknown'),
+      sourceType: String(r.source_type || 'publisher_slot'),
+      validImpressions: toInt(r.valid_impressions, 0),
+      invalidImpressions: toInt(r.invalid_impressions, 0),
+      validClicks: toInt(r.valid_clicks, 0),
+      invalidClicks: toInt(r.invalid_clicks, 0),
+      spentUsd: roundMoney(toNum(r.spent_usd, 0)),
+      lastServedAt: r.last_served_at ? new Date(r.last_served_at).toISOString() : '',
+    })),
+    recentEvents: recentRes.rows.map((r) => ({
+      id: String(r.id),
+      eventType: r.event_type === 'click' ? 'click' : 'impression',
+      campaignId: String(r.campaign_id),
+      websiteDomain: String(r.website_domain || 'direct-link-gate'),
+      sourceType: String(r.source_type || 'publisher_slot'),
+      country: String(r.country || 'ID'),
+      device: String(r.device || 'desktop'),
+      isValid: Boolean(r.is_valid),
+      costUsd: roundMoney(toNum(r.cost_usd, 0)),
+      createdAt: r.created_at ? new Date(r.created_at).toISOString() : '',
+    })),
+  };
+}
+
+export async function pgGetPublisherDeliveryBreakdown(publisherId: string): Promise<{
+  slots: Array<{
+    unitId: string;
+    websiteDomain: string;
+    campaignId: string;
+    validImpressions: number;
+    validClicks: number;
+    earningsUsd: number;
+    lastServedAt: string;
+  }>;
+}> {
+  if (!hasDatabaseUrl() || !publisherId) return { slots: [] };
+  const res = await query(
+    `SELECT unit_id, website_domain, campaign_id,
+            SUM(imp_valid)::bigint AS valid_impressions,
+            SUM(clk_valid)::bigint AS valid_clicks,
+            ROUND(SUM(pub_share)::numeric, 6) AS earnings_usd,
+            MAX(created_at) AS last_served_at
+     FROM (
+       SELECT unit_id, website_domain, campaign_id,
+              CASE WHEN is_valid THEN 1 ELSE 0 END AS imp_valid,
+              0 AS clk_valid,
+              pub_share,
+              created_at
+       FROM ad_impressions WHERE publisher_id = $1 AND is_valid = true
+       UNION ALL
+       SELECT unit_id, website_domain, campaign_id,
+              0 AS imp_valid,
+              CASE WHEN is_valid THEN 1 ELSE 0 END AS clk_valid,
+              pub_share,
+              created_at
+       FROM ad_clicks WHERE publisher_id = $1 AND is_valid = true
+     ) agg
+     GROUP BY unit_id, website_domain, campaign_id
+     ORDER BY valid_impressions DESC, valid_clicks DESC
+     LIMIT 100`,
+    [publisherId]
+  ).catch(() => ({ rows: [] }));
+
+  return {
+    slots: res.rows.map((r) => ({
+      unitId: String(r.unit_id || ''),
+      websiteDomain: String(r.website_domain || ''),
+      campaignId: String(r.campaign_id || ''),
+      validImpressions: toInt(r.valid_impressions, 0),
+      validClicks: toInt(r.valid_clicks, 0),
+      earningsUsd: roundMoney(toNum(r.earnings_usd, 0)),
+      lastServedAt: r.last_served_at ? new Date(r.last_served_at).toISOString() : '',
+    })),
+  };
+}
+
+export async function pgGetAdminAdServerOverview(): Promise<{
+  pgConnected: boolean;
+  totalAdvertisers: number;
+  totalPublishers: number;
+  activeCampaigns: number;
+  approvedWebsites: number;
+  activeSlots: number;
+  totalValidImpressions: number;
+  totalValidClicks: number;
+  totalInvalidEvents: number;
+  recentLogs: Array<Record<string, any>>;
+}> {
+  if (!hasDatabaseUrl()) {
+    return {
+      pgConnected: false,
+      totalAdvertisers: 0,
+      totalPublishers: 0,
+      activeCampaigns: 0,
+      approvedWebsites: 0,
+      activeSlots: 0,
+      totalValidImpressions: 0,
+      totalValidClicks: 0,
+      totalInvalidEvents: 0,
+      recentLogs: [],
+    };
+  }
+  const [countsRes, impRes, clkRes, logsRes] = await Promise.all([
+    query(`
+      SELECT
+        (SELECT COUNT(*) FROM users WHERE deletion_status IS DISTINCT FROM 'deleted' AND role IN ('advertiser','both')) AS total_advertisers,
+        (SELECT COUNT(*) FROM users WHERE deletion_status IS DISTINCT FROM 'deleted' AND role IN ('publisher','both')) AS total_publishers,
+        (SELECT COUNT(*) FROM ad_campaigns WHERE status = 'active') AS active_campaigns,
+        (SELECT COUNT(*) FROM websites WHERE verification_status IN ('verified','approved')) AS approved_websites,
+        (SELECT COUNT(*) FROM ad_units WHERE status = 'active' AND approval_status = 'approved') AS active_slots
+    `),
+    query(`SELECT COUNT(*) FILTER (WHERE is_valid) AS valid_imp, COUNT(*) FILTER (WHERE NOT is_valid) AS invalid_imp FROM ad_impressions`).catch(() => ({ rows: [{ valid_imp: 0, invalid_imp: 0 }] })),
+    query(`SELECT COUNT(*) FILTER (WHERE is_valid) AS valid_clk, COUNT(*) FILTER (WHERE NOT is_valid) AS invalid_clk FROM ad_clicks`).catch(() => ({ rows: [{ valid_clk: 0, invalid_clk: 0 }] })),
+    query(`SELECT * FROM ad_server_logs ORDER BY created_at DESC LIMIT 40`).catch(() => ({ rows: [] })),
+  ]);
+
+  const c = countsRes.rows[0] || {};
+  const i = impRes.rows[0] || {};
+  const k = clkRes.rows[0] || {};
+  return {
+    pgConnected: true,
+    totalAdvertisers: toInt(c.total_advertisers, 0),
+    totalPublishers: toInt(c.total_publishers, 0),
+    activeCampaigns: toInt(c.active_campaigns, 0),
+    approvedWebsites: toInt(c.approved_websites, 0),
+    activeSlots: toInt(c.active_slots, 0),
+    totalValidImpressions: toInt(i.valid_imp, 0),
+    totalValidClicks: toInt(k.valid_clk, 0),
+    totalInvalidEvents: toInt(i.invalid_imp, 0) + toInt(k.invalid_clk, 0),
+    recentLogs: logsRes.rows.map((r) => ({
+      id: String(r.id),
+      sourceType: String(r.source_type),
+      unitId: String(r.unit_id || ''),
+      websiteId: String(r.website_id || ''),
+      websiteDomain: String(r.website_domain || ''),
+      campaignId: String(r.campaign_id || ''),
+      decision: String(r.decision || ''),
+      reason: String(r.reason || ''),
+      diagnostics: r.diagnostics_json || {},
+      createdAt: r.created_at ? new Date(r.created_at).toISOString() : '',
+    })),
+  };
+}
+
 
 

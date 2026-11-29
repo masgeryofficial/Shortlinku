@@ -32,8 +32,15 @@ import {
   mapUserRow,
   mapWebsiteRow,
   mapWithdrawalRow,
+  pgCompleteDirectLinkSession,
+  pgCreateDirectLinkSession,
+  pgGetAdminAdServerOverview,
+  pgGetAdvertiserDeliveryBreakdown,
+  pgGetCampaignTodaySpendMap,
+  pgGetPublisherDeliveryBreakdown,
   pgInsertAuditLog,
   pgInsertLedger,
+  pgLogAdServerDecision,
   pgGetKv,
   pgGetAllEmailTemplates,
   pgGetEmailActivation,
@@ -1761,7 +1768,75 @@ async function getUserBlockedCampaignSet(req: Request): Promise<Set<string>> {
   return blocked;
 }
 
-async function getActiveAdsList(visitorCountryCode?: string, excludedCampaignIds?: Set<string>): Promise<Record<string, any>[]> {
+function sanitizeGateDisplayLabel(raw?: string, fallback = 'Tautan Terlindungi Shortlinku'): string {
+  const cleaned = String(raw || '')
+    .replace(/https?:\/\/[^\s]+/gi, '')
+    .replace(/\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?:\/[^\s]*)?/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[\s·\-–|:]+|[\s·\-–|:]+$/g, '')
+    .trim();
+  return cleaned || fallback;
+}
+
+function buildPublicAdSourceConfig(settings?: Record<string, any> | null) {
+  const pubId = String(settings?.googleAdSensePublisherId || '').trim();
+  const slotId = String(settings?.googleAdSenseDefaultSlotId || '').trim();
+  const adsenseEnabled = Boolean(settings?.adsenseGlobalEnabled);
+  const verified = Boolean(settings?.googleAdSenseVerified);
+  const validPubId = /^ca-pub-\d{10,20}$/.test(pubId);
+  const googleReady = adsenseEnabled && verified && validPubId && slotId.length > 0;
+  const rawPriority = String(settings?.adSourcePriority || 'shortlinku_first');
+  const adSourcePriority = (
+    ['shortlinku_first', 'google_first', 'shortlinku_only', 'google_only'].includes(rawPriority)
+      ? rawPriority
+      : 'shortlinku_first'
+  ) as 'shortlinku_first' | 'google_first' | 'shortlinku_only' | 'google_only';
+
+  return {
+    adsenseGlobalEnabled: adsenseEnabled,
+    adSourcePriority,
+    googleReady,
+    googleAdSensePublisherId: googleReady ? pubId : '',
+    googleAdSenseDefaultSlotId: googleReady ? slotId : '',
+    googleAdSenseVerified: verified,
+  };
+}
+
+function signGateHmacToken(secret: string, payload: Record<string, any>): string {
+  const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', `${secret}:shortlinku-gate-v1`)
+    .update(encoded)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifyGateHmacToken(secret: string, token: string | undefined): Record<string, any> | null {
+  if (!token || !token.includes('.')) return null;
+  const [encoded, sig] = token.split('.');
+  if (!encoded || !sig) return null;
+  const expected = crypto
+    .createHmac('sha256', `${secret}:shortlinku-gate-v1`)
+    .update(encoded)
+    .digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.exp && Number(parsed.exp) < Date.now()) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function getActiveAdsList(
+  visitorCountryCode?: string,
+  excludedCampaignIds?: Set<string>,
+  sessionContext?: { gateSessionId: string; ipHash: string; tokenSecret: string }
+): Promise<Record<string, any>[]> {
   const merged = new Map<string, Record<string, any>>();
   try {
     const res = await pgQuery(`SELECT * FROM ad_campaigns WHERE status = 'active'`);
@@ -1777,13 +1852,59 @@ async function getActiveAdsList(visitorCountryCode?: string, excludedCampaignIds
     }
   }
 
+  const todaySpendMap = await pgGetCampaignTodaySpendMap(Array.from(merged.keys())).catch(
+    () => new Map<string, number>()
+  );
   const nowMs = Date.now();
+
+  // Preload advertiser wallet balances from PG/mirror for active non-platform campaigns
+  const advIds = Array.from(
+    new Set(
+      Array.from(merged.values())
+        .map((ad) => String(ad.advertiserId || '').trim())
+        .filter((id) => id && id !== SUPER_ADMIN_DEFAULT_UID)
+    )
+  );
+  const advBalanceMap = new Map<string, number>();
+  for (const advId of advIds) {
+    let memU = platformStore.users?.[advId];
+    if (!memU) {
+      const fetchedU = await pgGetUserByUid(advId).catch(() => null);
+      if (fetchedU) {
+        memU = fetchedU;
+        platformStore.users[advId] = fetchedU;
+      }
+    }
+    const bal = Number(memU?.advertiserBalance || 0) + Number(memU?.promoCreditBalance || 0);
+    advBalanceMap.set(advId, bal);
+  }
+
   const filtered = Array.from(merged.values())
     .filter((ad) => {
       if (excludedCampaignIds && excludedCampaignIds.has(String(ad.id))) return false;
       const tb = Number(ad.totalBudget || 0);
       const sb = Number(ad.spentBudget || 0);
       if (tb > 0 && sb >= tb) return false;
+      const dailyBudget = Number(ad.dailyBudget || 0);
+      if (dailyBudget > 0) {
+        const spentToday = Number(todaySpendMap.get(String(ad.id)) || 0);
+        if (spentToday >= dailyBudget) return false;
+      }
+      const advId = String(ad.advertiserId || '').trim();
+      if (advId && advId !== SUPER_ADMIN_DEFAULT_UID) {
+        const bal = advBalanceMap.get(advId) ?? 0;
+        if (bal <= 0) return false;
+      }
+      if (!String(ad.title || '').trim()) return false;
+      const destCheck = isUrlSafe(String(ad.destinationUrl || ''));
+      if (!destCheck.safe) return false;
+      if (String(ad.adType || '').toLowerCase() === 'video' && !String(ad.videoUrl || '').trim()) {
+        return false;
+      }
+      if (ad.startDate) {
+        const startMs = new Date(String(ad.startDate).trim()).getTime();
+        if (Number.isFinite(startMs) && startMs > nowMs) return false;
+      }
       if (ad.endDate) {
         const es = String(ad.endDate).trim();
         const em = es.includes('T') ? new Date(es).getTime() : new Date(`${es}T23:59:59Z`).getTime();
@@ -1807,8 +1928,43 @@ async function getActiveAdsList(visitorCountryCode?: string, excludedCampaignIds
         info = await resolvePublicAdvertiserDisclosure(advId);
         advCache.set(advId, info);
       }
+      const exp = Date.now() + 2 * 60 * 60 * 1000;
+      const impressionToken = sessionContext
+        ? signGateHmacToken(sessionContext.tokenSecret, {
+            typ: 'gate_imp',
+            cid: String(ad.id),
+            sid: sessionContext.gateSessionId,
+            ip: sessionContext.ipHash,
+            jti: crypto.randomBytes(8).toString('hex'),
+            exp,
+          })
+        : undefined;
+      const clickToken = sessionContext
+        ? signGateHmacToken(sessionContext.tokenSecret, {
+            typ: 'gate_clk',
+            cid: String(ad.id),
+            sid: sessionContext.gateSessionId,
+            ip: sessionContext.ipHash,
+            jti: crypto.randomBytes(8).toString('hex'),
+            exp,
+          })
+        : undefined;
+
+      // Return public creative fields only (strip internal budget/bid metadata)
       return {
-        ...ad,
+        id: ad.id,
+        advertiserId: advId,
+        name: ad.name,
+        title: ad.title,
+        description: ad.description || '',
+        callToAction: ad.callToAction || 'Pelajari Selengkapnya',
+        imageUrl: ad.imageUrl || '',
+        videoUrl: ad.videoUrl || '',
+        adType: ad.adType || 'banner',
+        bannerSize: ad.bannerSize || 'responsive',
+        destinationUrl: ad.destinationUrl,
+        ...(impressionToken ? { impressionToken } : {}),
+        ...(clickToken ? { clickToken } : {}),
         ...info,
       };
     })
@@ -12253,6 +12409,19 @@ Tugas evaluasi:
       const visitorCountry = detectCountry(req);
       const blockedSet = await getUserBlockedCampaignSet(req);
       const slug = String(req.params.slug || '');
+      const ipHash = crypto.createHash('sha256').update(getClientIp(req) || '0.0.0.0').digest('hex');
+      const gateSessionId = `gs_${crypto.randomBytes(12).toString('hex')}`;
+      const gateSessionToken = signGateHmacToken(ADMIN_TOKEN_SECRET, {
+        typ: 'gate_session',
+        sid: gateSessionId,
+        mode: 'short',
+        code: slug,
+        ip: ipHash,
+        exp: Date.now() + 2 * 60 * 60 * 1000,
+      });
+      const gateTokenHash = crypto.createHash('sha256').update(gateSessionToken).digest('hex');
+      const adSourceConfig = buildPublicAdSourceConfig(settings);
+
       let guest = guestLinks.get(slug);
       if (!guest) {
         const glRes = await pgQuery(`SELECT * FROM guest_links WHERE slug = $1 LIMIT 1`, [slug]).catch(() => ({ rows: [] }));
@@ -12270,17 +12439,35 @@ Tugas evaluasi:
       }
       if (guest) {
         const [ads, articles] = await Promise.all([
-          getActiveAdsList(visitorCountry, blockedSet),
+          getActiveAdsList(visitorCountry, blockedSet, {
+            gateSessionId,
+            ipHash,
+            tokenSecret: ADMIN_TOKEN_SECRET,
+          }),
           getPublishedArticlesList(false),
+          pgCreateDirectLinkSession({
+            id: gateSessionId,
+            tokenHash: gateTokenHash,
+            linkType: 'guest',
+            linkId: slug,
+            slugOrCode: slug,
+            ownerId: 'guest',
+            ipHash,
+            country: visitorCountry,
+            device: analyzeVisitor(req, slug).device || 'desktop',
+            expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+          }).catch(() => {}),
         ]);
         return res.json({
           found: true,
           isGuest: true,
           slug: guest.slug,
-          title: 'Shortlinku Guest Redirect',
+          title: 'Tautan Terlindungi Shortlinku',
           redirectMode: guest.redirectMode,
           hasPassword: false,
           status: 'active',
+          gateSessionToken,
+          adSourceConfig,
           ads,
           blockedCampaignIds: Array.from(blockedSet),
           articles,
@@ -12300,17 +12487,35 @@ Tugas evaluasi:
       }
 
       const [ads, articles] = await Promise.all([
-        getActiveAdsList(visitorCountry, blockedSet),
+        getActiveAdsList(visitorCountry, blockedSet, {
+          gateSessionId,
+          ipHash,
+          tokenSecret: ADMIN_TOKEN_SECRET,
+        }),
         getPublishedArticlesList(false),
+        pgCreateDirectLinkSession({
+          id: gateSessionId,
+          tokenHash: gateTokenHash,
+          linkType: 'short',
+          linkId: String(pubLink.id || slug),
+          slugOrCode: slug,
+          ownerId: String(pubLink.userId || ''),
+          ipHash,
+          country: visitorCountry,
+          device: analyzeVisitor(req, slug).device || 'desktop',
+          expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+        }).catch(() => {}),
       ]);
       res.json({
         found: true,
         isGuest: false,
         slug: pubLink.slug,
-        title: pubLink.title || 'Shortlinku Monetized Redirect',
+        title: sanitizeGateDisplayLabel(pubLink.title, 'Tautan Terlindungi Shortlinku'),
         redirectMode: pubLink.redirectMode,
         hasPassword: Boolean(pubLink.hasPassword),
         status: pubLink.status,
+        gateSessionToken,
+        adSourceConfig,
         ads,
         blockedCampaignIds: Array.from(blockedSet),
         articles,
@@ -12355,7 +12560,16 @@ Tugas evaluasi:
       }
 
       const slug = String(req.params.slug || '');
-      const { unlockToken, originalReferrer } = req.body || {};
+      const { unlockToken, originalReferrer, gateSessionToken } = req.body || {};
+
+      if (gateSessionToken) {
+        const parsedSession = verifyGateHmacToken(ADMIN_TOKEN_SECRET, String(gateSessionToken));
+        if (!parsedSession || parsedSession.typ !== 'gate_session' || parsedSession.code !== slug) {
+          return res.status(403).json({ error: 'Sesi verifikasi tautan tidak valid atau telah kedaluwarsa.' });
+        }
+        const tokenHash = crypto.createHash('sha256').update(String(gateSessionToken)).digest('hex');
+        void pgCompleteDirectLinkSession(tokenHash).catch(() => {});
+      }
 
       let guest = guestLinks.get(slug);
       if (!guest) {
@@ -12455,16 +12669,47 @@ Tugas evaluasi:
       }
       const visitorCountry = detectCountry(req);
       const blockedSet = await getUserBlockedCampaignSet(req);
+      const ipHash = crypto.createHash('sha256').update(getClientIp(req) || '0.0.0.0').digest('hex');
+      const gateSessionId = `gs_${crypto.randomBytes(12).toString('hex')}`;
+      const gateSessionToken = signGateHmacToken(ADMIN_TOKEN_SECRET, {
+        typ: 'gate_session',
+        sid: gateSessionId,
+        mode: 'direct',
+        code,
+        ip: ipHash,
+        exp: Date.now() + 2 * 60 * 60 * 1000,
+      });
+      const gateTokenHash = crypto.createHash('sha256').update(gateSessionToken).digest('hex');
+      const adSourceConfig = buildPublicAdSourceConfig(settings);
+
       const [ads, articles] = await Promise.all([
-        getActiveAdsList(visitorCountry, blockedSet),
+        getActiveAdsList(visitorCountry, blockedSet, {
+          gateSessionId,
+          ipHash,
+          tokenSecret: ADMIN_TOKEN_SECRET,
+        }),
         getPublishedArticlesList(false),
+        pgCreateDirectLinkSession({
+          id: gateSessionId,
+          tokenHash: gateTokenHash,
+          linkType: 'direct',
+          linkId: String(pubDirect.id || code),
+          slugOrCode: code,
+          ownerId: String(pubDirect.userId || ''),
+          ipHash,
+          country: visitorCountry,
+          device: analyzeVisitor(req, code).device || 'desktop',
+          expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+        }).catch(() => {}),
       ]);
       res.json({
         found: true,
         code: pubDirect.code,
-        websiteName: pubDirect.websiteName,
+        websiteName: sanitizeGateDisplayLabel(pubDirect.websiteName, 'Halaman Redirect Terverifikasi'),
         mode: pubDirect.mode,
         status: pubDirect.status,
+        gateSessionToken,
+        adSourceConfig,
         ads,
         blockedCampaignIds: Array.from(blockedSet),
         articles,
@@ -12485,6 +12730,16 @@ Tugas evaluasi:
       }
 
       const code = String(req.params.code || '');
+      const { originalReferrer, gateSessionToken } = req.body || {};
+      if (gateSessionToken) {
+        const parsedSession = verifyGateHmacToken(ADMIN_TOKEN_SECRET, String(gateSessionToken));
+        if (!parsedSession || parsedSession.typ !== 'gate_session' || parsedSession.code !== code) {
+          return res.status(403).json({ error: 'Sesi verifikasi tautan tidak valid atau telah kedaluwarsa.' });
+        }
+        const tokenHash = crypto.createHash('sha256').update(String(gateSessionToken)).digest('hex');
+        void pgCompleteDirectLinkSession(tokenHash).catch(() => {});
+      }
+
       const dlRes = await pgQuery(`SELECT * FROM direct_links WHERE code = $1 LIMIT 1`, [code]).catch(() => ({ rows: [] }));
       const pubDirect = dlRes.rows.length > 0 ? mapDirectLinkRow(dlRes.rows[0]) : null;
       if (!pubDirect || pubDirect.status !== 'active') {
@@ -12496,7 +12751,7 @@ Tugas evaluasi:
       }
 
       const directId = String(pubDirect.id || pubDirect.directId || '');
-      const visitor = analyzeVisitor(req, directId, req.body?.originalReferrer);
+      const visitor = analyzeVisitor(req, directId, originalReferrer);
       const revShare = Number(settings?.publisherRevenueSharePct || 70);
       const { cpmRate, earnedAmount } = await computeEarnedAmount(visitor.country, visitor.device, visitor.isValid, revShare);
 
@@ -13749,6 +14004,11 @@ Tugas evaluasi:
       pgUpsertNotification,
       pgGetKv,
       pgUpsertKv,
+      pgLogAdServerDecision,
+      pgGetCampaignTodaySpendMap,
+      pgGetAdvertiserDeliveryBreakdown,
+      pgGetPublisherDeliveryBreakdown,
+      pgGetAdminAdServerOverview,
       txProcessAdExchangeSettlement,
       txProcessMonetizedGateSpend,
     },

@@ -6,6 +6,8 @@ import {
   Download,
   Radio,
   RefreshCw,
+  Search,
+  Server,
   ShieldAlert,
   XCircle,
 } from 'lucide-react';
@@ -73,8 +75,54 @@ interface HealthPayload {
   }>;
 }
 
+interface AdServerOverviewPayload {
+  ok: boolean;
+  adServerStatus: string;
+  neonPostgresStatus: string;
+  adSourceConfig?: {
+    adsenseGlobalEnabled: boolean;
+    adSourcePriority: string;
+    googleReady: boolean;
+  };
+  overview: {
+    pgConnected: boolean;
+    totalAdvertisers: number;
+    totalPublishers: number;
+    activeCampaigns: number;
+    approvedWebsites: number;
+    activeSlots: number;
+    totalValidImpressions: number;
+    totalValidClicks: number;
+    totalInvalidEvents: number;
+    recentLogs: Array<{
+      id: string;
+      sourceType: string;
+      unitId?: string;
+      websiteDomain?: string;
+      campaignId?: string;
+      decision: string;
+      reason?: string;
+      createdAt: string;
+    }>;
+  };
+}
+
+interface SlotDiagnosticResult {
+  ok: boolean;
+  steps: Array<{ key: string; label: string; status: 'pass' | 'warn' | 'fail'; detail: string }>;
+  matchedCampaign: { id: string; title: string; adType: string; pricingModel: string } | null;
+  adSourceConfig?: { adsenseGlobalEnabled: boolean; adSourcePriority: string; googleReady: boolean };
+  checkedAt?: string;
+}
+
 export function AdTrafficHealthTab({ adminToken, firebaseIdToken, onNotify }: AdTrafficHealthTabProps) {
   const [health, setHealth] = useState<HealthPayload | null>(null);
+  const [serverOverview, setServerOverview] = useState<AdServerOverviewPayload | null>(null);
+  const [diagUnitId, setDiagUnitId] = useState('');
+  const [diagDomain, setDiagDomain] = useState('');
+  const [diagSlug, setDiagSlug] = useState('');
+  const [diagLoading, setDiagLoading] = useState(false);
+  const [diagResult, setDiagResult] = useState<SlotDiagnosticResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
 
@@ -87,10 +135,17 @@ export function AdTrafficHealthTab({ adminToken, firebaseIdToken, onNotify }: Ad
       return;
     }
     try {
-      const resp = await fetch('/api/admin/ad-traffic-health', { headers });
-      if (resp.ok) {
-        const data = (await resp.json()) as HealthPayload;
+      const [healthResp, overviewResp] = await Promise.all([
+        fetch('/api/admin/ad-traffic-health', { headers }),
+        fetch('/api/admin/ad-server-overview', { headers }),
+      ]);
+      if (healthResp.ok) {
+        const data = (await healthResp.json()) as HealthPayload;
         setHealth(data);
+      }
+      if (overviewResp.ok) {
+        const ov = (await overviewResp.json()) as AdServerOverviewPayload;
+        setServerOverview(ov);
       }
     } catch {
       // ignore transient errors
@@ -98,6 +153,35 @@ export function AdTrafficHealthTab({ adminToken, firebaseIdToken, onNotify }: Ad
       setLoading(false);
     }
   }, [adminToken, firebaseIdToken]);
+
+  const handleRunSlotDiagnostic = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const headers: Record<string, string> = {};
+    if (adminToken) headers['x-admin-token'] = adminToken;
+    if (firebaseIdToken) headers.Authorization = `Bearer ${firebaseIdToken}`;
+    if (!headers['x-admin-token'] && !headers.Authorization) {
+      onNotify('error', 'Sesi admin belum aktif.');
+      return;
+    }
+    setDiagLoading(true);
+    try {
+      const params = new URLSearchParams();
+      if (diagUnitId.trim()) params.set('unitId', diagUnitId.trim());
+      if (diagDomain.trim()) params.set('domain', diagDomain.trim());
+      if (diagSlug.trim()) params.set('slugOrCode', diagSlug.trim());
+      const resp = await fetch(`/api/admin/ad-slot-diagnostic?${params.toString()}`, { headers });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.ok) {
+        onNotify('error', data?.error || 'Gagal menjalankan diagnostik slot iklan.');
+        return;
+      }
+      setDiagResult(data as SlotDiagnosticResult);
+    } catch {
+      onNotify('error', 'Gagal menghubungi endpoint diagnostik.');
+    } finally {
+      setDiagLoading(false);
+    }
+  };
 
   useEffect(() => {
     void loadHealth();
@@ -258,6 +342,142 @@ export function AdTrafficHealthTab({ adminToken, firebaseIdToken, onNotify }: Ad
           <p className="text-[11px] text-violet-100/90 mt-1">
             Heartbeat debug_ad_sdk aktif
           </p>
+        </div>
+      </div>
+
+      {/* Ad Server & Neon PostgreSQL Overview + Slot Diagnostic Tool */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <Server className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+              <span>Status Ad Server &amp; Neon PostgreSQL</span>
+            </h2>
+            <span
+              className={`text-[11px] font-bold uppercase ${
+                serverOverview?.overview?.pgConnected
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              {serverOverview?.overview?.pgConnected ? 'PG Connected' : 'Standby'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 text-xs">
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+              <p className="text-slate-500 dark:text-slate-400">Kampanye Aktif</p>
+              <p className="text-base font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
+                {(serverOverview?.overview?.activeCampaigns ?? 0).toLocaleString('id-ID')}
+              </p>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+              <p className="text-slate-500 dark:text-slate-400">Website Disetujui</p>
+              <p className="text-base font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
+                {(serverOverview?.overview?.approvedWebsites ?? 0).toLocaleString('id-ID')}
+              </p>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+              <p className="text-slate-500 dark:text-slate-400">Slot Unit Approved</p>
+              <p className="text-base font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
+                {(serverOverview?.overview?.activeSlots ?? 0).toLocaleString('id-ID')}
+              </p>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+              <p className="text-slate-500 dark:text-slate-400">Advertiser / Publisher</p>
+              <p className="text-base font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
+                {serverOverview?.overview?.totalAdvertisers ?? 0} / {serverOverview?.overview?.totalPublishers ?? 0}
+              </p>
+            </div>
+          </div>
+
+          {serverOverview?.adSourceConfig && (
+            <div className="p-3 rounded-xl bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 text-xs space-y-1">
+              <p className="font-semibold text-blue-900 dark:text-blue-200">
+                Prioritas Sumber Iklan: {serverOverview.adSourceConfig.adSourcePriority}
+              </p>
+              <p className="text-blue-800 dark:text-blue-300">
+                Google AdSense: {serverOverview.adSourceConfig.googleReady ? 'Verified & Ready' : 'Disabled / Unverified'}
+              </p>
+            </div>
+          )}
+        </div>
+
+        <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <Search className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+              <span>Slot Diagnostic Inspector</span>
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Uji kesiapan penayangan slot Ad Unit Publisher, domain origin, atau Direct Link Gate secara real-time.
+            </p>
+          </div>
+
+          <form onSubmit={handleRunSlotDiagnostic} className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 items-end">
+            <div>
+              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">Ad Unit ID</label>
+              <input
+                type="text"
+                value={diagUnitId}
+                onChange={(e) => setDiagUnitId(e.target.value)}
+                placeholder="unit_..."
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">Domain Origin</label>
+              <input
+                type="text"
+                value={diagDomain}
+                onChange={(e) => setDiagDomain(e.target.value)}
+                placeholder="blog.blogspot.com"
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">Gate Slug / Kode</label>
+              <input
+                type="text"
+                value={diagSlug}
+                onChange={(e) => setDiagSlug(e.target.value)}
+                placeholder="opsional"
+                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={diagLoading}
+              className="px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-60"
+            >
+              {diagLoading ? 'Menguji...' : 'Periksa Slot'}
+            </button>
+          </form>
+
+          {diagResult && (
+            <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              {diagResult.steps.map((st) => (
+                <div
+                  key={st.key}
+                  className={`p-2.5 rounded-xl border text-xs flex items-start justify-between gap-3 ${
+                    st.status === 'pass'
+                      ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+                      : st.status === 'warn'
+                      ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+                      : 'bg-red-50/70 dark:bg-red-950/30 border-red-200 dark:border-red-800 text-red-900 dark:text-red-200'
+                  }`}
+                >
+                  <div>
+                    <p className="font-bold">{st.label}</p>
+                    <p className="opacity-90 mt-0.5">{st.detail}</p>
+                  </div>
+                  <span className="font-mono font-bold uppercase text-[10px] shrink-0">
+                    {st.status}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 

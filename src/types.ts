@@ -310,6 +310,8 @@ export interface PublisherAdUnit {
   size: PublisherAdSize;
   category?: string;
   status: 'active' | 'paused';
+  approvalStatus?: 'pending' | 'approved' | 'rejected';
+  websiteStatus?: 'pending' | 'verified' | 'rejected' | 'suspended';
   embedToken?: string;
   codeVersion?: number;
   impressions: number;
@@ -927,6 +929,10 @@ export interface PlatformSettings {
   monetizedModeEnabled: boolean;
   popupAdsEnabled: boolean;
   adsenseGlobalEnabled: boolean;
+  adSourcePriority?: 'shortlinku_first' | 'google_first' | 'shortlinku_only' | 'google_only';
+  googleAdSensePublisherId?: string;
+  googleAdSenseDefaultSlotId?: string;
+  googleAdSenseVerified?: boolean;
   bankTransferEnabled?: boolean;
   advertiserBankAccounts?: BankTransferAccount[];
   testimonials?: PublicTestimonial[];

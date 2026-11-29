@@ -82,6 +82,17 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
   const selectableSites = verifiedSites.length > 0 ? verifiedSites : websites;
 
   const [units, setUnits] = useState<PublisherAdUnit[]>([]);
+  const [deliveryBreakdown, setDeliveryBreakdown] = useState<
+    Array<{
+      unitId: string;
+      websiteDomain: string;
+      campaignId: string;
+      validImpressions: number;
+      validClicks: number;
+      earningsUsd: number;
+      lastServedAt?: string;
+    }>
+  >([]);
   const [unitLiveStatus, setUnitLiveStatus] = useState<Record<string, UnitLiveStatus>>({});
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
@@ -143,17 +154,27 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
     if (!isSilent) setLoading(true);
     try {
       const idToken = await currentUser.getIdToken();
-      const apiResult = await fetch('/api/publisher/ad-units', {
-        headers: { Authorization: `Bearer ${idToken}` },
-      })
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null);
+      const [apiResult, deliveryResult] = await Promise.all([
+        fetch('/api/publisher/ad-units', {
+          headers: { Authorization: `Bearer ${idToken}` },
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+        fetch('/api/publisher/delivery-insights', {
+          headers: { Authorization: `Bearer ${idToken}` },
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+      ]);
 
       const apiItems: PublisherAdUnit[] = Array.isArray(apiResult?.items) ? apiResult.items : [];
       const sorted = [...apiItems].sort((a, b) =>
         String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
       );
       setUnits(sorted);
+      if (Array.isArray(deliveryResult?.slots)) {
+        setDeliveryBreakdown(deliveryResult.slots);
+      }
     } catch {
       // ignore transient errors
     } finally {
@@ -649,6 +670,17 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
                         >
                           {u.status}
                         </p>
+                        <p
+                          className={`text-[10px] font-semibold mt-0.5 ${
+                            (u.approvalStatus || 'approved') === 'approved'
+                              ? 'text-blue-600 dark:text-blue-400'
+                              : u.approvalStatus === 'rejected'
+                              ? 'text-red-600 dark:text-red-400'
+                              : 'text-amber-600 dark:text-amber-400'
+                          }`}
+                        >
+                          Review: {(u.approvalStatus || 'approved').toUpperCase()}
+                        </p>
                       </td>
                       <td className="py-3 px-4 text-right font-mono tabular-nums dark:text-slate-200">
                         {u.impressions.toLocaleString('id-ID')}
@@ -737,6 +769,67 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
                     </tr>
                   );
                 })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Advertiser Campaigns Served in Publisher Slots */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-sm">
+        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+              Iklan Advertiser yang Tayang di Slot Anda
+            </h2>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Distribusi nyata kampanye pengiklan pada slot Ad Unit Anda berdasarkan data Neon PostgreSQL.
+            </p>
+          </div>
+          <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+            {deliveryBreakdown.length} kampanye tercatat
+          </span>
+        </div>
+        {deliveryBreakdown.length === 0 ? (
+          <p className="p-5 text-xs text-slate-500 dark:text-slate-400">
+            Belum ada penayangan iklan advertiser yang tercatat di unit iklan Anda.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                  <th className="py-2.5 px-4">ID Kampanye Advertiser</th>
+                  <th className="py-2.5 px-4">Ad Unit Target</th>
+                  <th className="py-2.5 px-4">Domain</th>
+                  <th className="py-2.5 px-4 text-right">Impressions Valid</th>
+                  <th className="py-2.5 px-4 text-right">Clicks Valid</th>
+                  <th className="py-2.5 px-4 text-right">Est. Pendapatan</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {deliveryBreakdown.map((item, idx) => (
+                  <tr key={`${item.campaignId}-${item.unitId}-${idx}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                    <td className="py-2.5 px-4 font-mono text-slate-900 dark:text-white">
+                      {item.campaignId}
+                    </td>
+                    <td className="py-2.5 px-4 font-mono text-slate-600 dark:text-slate-300">
+                      {item.unitId}
+                    </td>
+                    <td className="py-2.5 px-4 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                      {item.websiteDomain || '-'}
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono tabular-nums">
+                      {Number(item.validImpressions || 0).toLocaleString('id-ID')}
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono tabular-nums">
+                      {Number(item.validClicks || 0).toLocaleString('id-ID')}
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-400">
+                      {formatMoney(Number(item.earningsUsd || 0))}
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>

@@ -147,6 +147,28 @@ export const PublisherWebsiteIntegrationTab: React.FC<PublisherWebsiteIntegratio
       </div>
 
       {/* Selected Website / No Website Banner */}
+      {activeSite && activeSite.verificationStatus !== 'verified' && (
+        <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <p className="text-xs font-bold text-amber-950 dark:text-amber-100">
+              Status Domain {activeSite.domain}: {activeSite.verificationStatus.toUpperCase()}
+            </p>
+            <p className="text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+              Iklan produksi hanya akan tayang setelah kepemilikan domain terverifikasi dan disetujui Admin. Pasang Meta Tag / File HTML di bawah lalu klik Cek Verifikasi Live.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={verifyingSiteId === activeSite.id}
+            onClick={() => void onVerifyWebsite(activeSite)}
+            className="shrink-0 inline-flex items-center gap-1.5 px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-60"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${verifyingSiteId === activeSite.id ? 'animate-spin' : ''}`} />
+            <span>{verifyingSiteId === activeSite.id ? 'Memeriksa...' : 'Cek Verifikasi Live'}</span>
+          </button>
+        </div>
+      )}
+
       {websites.length === 0 ? (
         <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">
