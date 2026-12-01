@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { MessageSquare, RefreshCw, Send, Star } from 'lucide-react';
+import { FileText, MessageSquare, Paperclip, RefreshCw, Send, Star, X } from 'lucide-react';
 import { onAuthStateChanged } from 'firebase/auth';
 import { auth } from '../lib/firebase';
 import { generateId } from '../lib/defaults';
-import { LiveChatMessage, SupportTicket } from '../types';
+import { uploadSupportAttachment } from '../lib/dbService';
+import { LiveChatMessage, SupportAttachment, SupportTicket } from '../types';
 import { useRealtimeSocket } from '../lib/useRealtimeSocket';
 
 interface SupportLiveChatPanelProps {
@@ -28,11 +29,21 @@ function readStoredAdminToken(): string {
   }
 }
 
+function readLocalSessionToken(): string {
+  try {
+    const raw = sessionStorage.getItem('shortlinku_local_auth_session');
+    if (!raw) return '';
+    const parsed = JSON.parse(raw);
+    return typeof parsed?.token === 'string' ? parsed.token : '';
+  } catch {
+    return '';
+  }
+}
+
 export function SupportLiveChatPanel({
   ticket,
   targetUserId,
   isAdmin = false,
-  isFirebaseAdmin = false,
   adminToken,
   onRefresh,
   onTicketUpdated,
@@ -42,11 +53,14 @@ export function SupportLiveChatPanel({
   const [initialLoading, setInitialLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [text, setText] = useState('');
+  const [pendingAttachments, setPendingAttachments] = useState<SupportAttachment[]>([]);
+  const [uploadingAttachment, setUploadingAttachment] = useState(false);
   const [isInternalNote, setIsInternalNote] = useState(false);
   const [sending, setSending] = useState(false);
   const [ratingBusy, setRatingBusy] = useState(false);
   const [authReadyUid, setAuthReadyUid] = useState<string>(() => auth.currentUser?.uid || '');
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const prevVisibleCountRef = useRef(0);
   const hasLoadedRef = useRef(false);
 
@@ -68,8 +82,12 @@ export function SupportLiveChatPanel({
         const idToken = await auth.currentUser.getIdToken();
         if (idToken) headers.Authorization = `Bearer ${idToken}`;
       } catch {
-        // fallback to adminToken if present
+        // fallback below
       }
+    }
+    if (!headers.Authorization) {
+      const localTok = readLocalSessionToken();
+      if (localTok) headers.Authorization = `Bearer ${localTok}`;
     }
     return headers;
   }, [adminToken, isAdmin, authReadyUid]);
@@ -89,6 +107,7 @@ export function SupportLiveChatPanel({
       try {
         const resp = await fetch(`/api/support/chat/${encodeURIComponent(ticket.id)}`, {
           headers,
+          cache: 'no-store',
         });
         if (resp.ok) {
           const data = await resp.json();
@@ -118,13 +137,12 @@ export function SupportLiveChatPanel({
     void loadMessages();
   }, [loadMessages]);
 
-  // Background polling every 8s while visible to guarantee delivery even if a WebSocket event is missed
   useEffect(() => {
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void loadMessages({ silent: true });
       }
-    }, 8000);
+    }, 10000);
     return () => window.clearInterval(timer);
   }, [loadMessages]);
 
@@ -151,10 +169,27 @@ export function SupportLiveChatPanel({
     prevVisibleCountRef.current = visibleMessages.length;
   }, [visibleMessages.length]);
 
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setUploadingAttachment(true);
+    try {
+      const headers = await buildAuthHeaders();
+      const att = await uploadSupportAttachment(file, headers);
+      setPendingAttachments((prev) => [...prev.slice(0, 4), att]);
+      onNotify('info', `Lampiran "${att.name}" siap dikirim.`);
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal mengunggah lampiran tiket.');
+    } finally {
+      setUploadingAttachment(false);
+    }
+  };
+
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanText = text.trim();
-    if (!cleanText) return;
+    if (!cleanText && pendingAttachments.length === 0) return;
     const headers = await buildAuthHeaders();
     if (!headers.Authorization && !headers['x-admin-token']) {
       onNotify('error', 'Sesi autentikasi tidak ditemukan.');
@@ -176,12 +211,13 @@ export function SupportLiveChatPanel({
           id: msgId,
           createdAt,
           message: cleanText,
+          attachments: pendingAttachments,
           targetUserId,
           isInternalNote: effectiveInternalNote,
         }),
       });
       const data = await resp.json();
-      if (!resp.ok) throw new Error(data?.error || 'Gagal mengirim pesan.');
+      if (!resp.ok) throw new Error(data?.error || 'Gagal mengirim balasan tiket.');
       if (data?.message) {
         setMessages((prev) =>
           prev.some((m) => m.id === data.message.id)
@@ -196,9 +232,10 @@ export function SupportLiveChatPanel({
       }
 
       setText('');
+      setPendingAttachments([]);
       if (isAdmin && isInternalNote) setIsInternalNote(false);
     } catch (err: any) {
-      onNotify('error', err?.message || 'Gagal mengirim pesan chat.');
+      onNotify('error', err?.message || 'Gagal mengirim balasan tiket.');
     } finally {
       setSending(false);
     }
@@ -237,14 +274,14 @@ export function SupportLiveChatPanel({
       <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
         <span className="inline-flex items-center gap-1.5">
           <MessageSquare className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
-          <span>Live Chat Dukungan ({visibleMessages.length} pesan)</span>
+          <span>Diskusi Balasan Tiket ({visibleMessages.length} balasan)</span>
         </span>
         <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={() => void loadMessages()}
             className="inline-flex items-center gap-1 text-[10px] font-medium text-blue-700 dark:text-blue-400 hover:underline cursor-pointer"
-            title="Muat ulang percakapan"
+            title="Muat ulang riwayat diskusi tiket"
           >
             <RefreshCw className={`w-3 h-3 ${refreshing ? 'animate-spin' : ''}`} />
             <span>Refresh</span>
@@ -260,12 +297,12 @@ export function SupportLiveChatPanel({
         className="bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-lg p-3 max-h-60 overflow-y-auto space-y-2"
       >
         {initialLoading && visibleMessages.length === 0 ? (
-          <p className="text-xs text-slate-400">Memuat riwayat chat...</p>
+          <p className="text-xs text-slate-400">Memuat riwayat diskusi tiket...</p>
         ) : visibleMessages.length === 0 ? (
           <p className="text-xs text-slate-400">
             {isAdmin
-              ? 'Belum ada pesan live chat masuk pada tiket ini. Anda dapat memulai percakapan dengan pengguna di bawah.'
-              : 'Belum ada pesan live chat. Tulis pesan di bawah untuk berkomunikasi langsung dengan Admin.'}
+              ? 'Belum ada balasan lanjutan pada tiket ini. Gunakan form di bawah untuk membalas atau menulis catatan internal.'
+              : 'Belum ada balasan lanjutan pada tiket ini. Untuk bantuan instan, gunakan tab Live Chat.'}
           </p>
         ) : (
           visibleMessages.map((m) => (
@@ -293,7 +330,42 @@ export function SupportLiveChatPanel({
                   {new Date(m.createdAt).toLocaleString('id-ID', { timeStyle: 'short', dateStyle: 'short' })}
                 </span>
               </div>
-              <p className="whitespace-pre-wrap">{m.message}</p>
+              {m.message && <p className="whitespace-pre-wrap">{m.message}</p>}
+              {Array.isArray(m.attachments) && m.attachments.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {m.attachments.map((att) =>
+                    att.mimeType?.startsWith('image/') ? (
+                      <a
+                        key={att.id}
+                        href={att.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="block border border-slate-200 dark:border-slate-700 rounded-md overflow-hidden max-w-[160px]"
+                      >
+                        <img
+                          src={att.url}
+                          alt={att.name}
+                          className="max-h-24 w-auto object-cover"
+                        />
+                        <span className="block px-1.5 py-0.5 text-[10px] truncate bg-slate-100 dark:bg-slate-800">
+                          {att.name}
+                        </span>
+                      </a>
+                    ) : (
+                      <a
+                        key={att.id}
+                        href={att.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-[11px] hover:underline"
+                      >
+                        <FileText className="w-3 h-3" />
+                        <span className="truncate max-w-[140px]">{att.name}</span>
+                      </a>
+                    )
+                  )}
+                </div>
+              )}
             </div>
           ))
         )}
@@ -310,7 +382,47 @@ export function SupportLiveChatPanel({
             <span>Catatan Internal (Hanya terlihat Admin, tidak dikirim ke pengguna)</span>
           </label>
         )}
+
+        {pendingAttachments.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {pendingAttachments.map((att) => (
+              <span
+                key={att.id}
+                className="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-[11px] text-blue-900 dark:text-blue-200"
+              >
+                <span className="truncate max-w-[150px]">{att.name}</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPendingAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                  }
+                  className="hover:text-red-600 cursor-pointer"
+                  aria-label="Hapus lampiran"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+
         <div className="flex gap-2">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,application/pdf,text/plain"
+            onChange={(e) => void handleFileChange(e)}
+            className="hidden"
+          />
+          <button
+            type="button"
+            disabled={uploadingAttachment}
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex items-center justify-center px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+            title="Lampirkan gambar/PDF (maks 3 MB)"
+          >
+            <Paperclip className="w-3.5 h-3.5" />
+          </button>
           <input
             type="text"
             value={text}
@@ -319,23 +431,23 @@ export function SupportLiveChatPanel({
               isAdmin
                 ? isInternalNote
                   ? 'Tulis catatan internal tim admin...'
-                  : 'Tulis balasan live chat ke pengguna...'
-                : 'Tulis balasan langsung ke tim Support...'
+                  : 'Tulis balasan pada tiket ini...'
+                : 'Tambahkan balasan pada tiket ini...'
             }
             className="flex-1 px-3 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg text-xs bg-white dark:bg-slate-800 dark:text-slate-100"
           />
           <button
             type="submit"
-            disabled={sending || !text.trim()}
+            disabled={sending || (!text.trim() && pendingAttachments.length === 0)}
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg cursor-pointer"
           >
             <Send className="w-3.5 h-3.5" />
-            <span>{sending ? 'Mengirim...' : 'Kirim'}</span>
+            <span>{sending ? 'Mengirim...' : 'Balas Tiket'}</span>
           </button>
         </div>
       </form>
 
-      {!isAdmin && (ticket.status === 'answered' || ticket.status === 'closed') && (
+      {!isAdmin && (ticket.status === 'answered' || ticket.status === 'resolved' || ticket.status === 'closed') && (
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
           <span className="text-xs text-slate-600 dark:text-slate-300">
             Penilaian Layanan Support (CSAT):

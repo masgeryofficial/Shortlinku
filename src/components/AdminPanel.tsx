@@ -7,6 +7,7 @@ import {
   Megaphone,
   Link2,
   Layers,
+  LayoutGrid,
   DollarSign,
   Wallet,
   Globe,
@@ -107,6 +108,7 @@ import { HelpCenterTab } from './admin/HelpCenterTab';
 import { AdTrafficHealthTab } from './admin/AdTrafficHealthTab';
 import { FraudDetectionTab } from './admin/FraudDetectionTab';
 import { AdReportsManagementPanel } from './admin/AdReportsManagementPanel';
+import { DirectLinkAdSlotsTab } from './admin/DirectLinkAdSlotsTab';
 import { AdminUserActionMenu, AdminUserRowAction } from './admin/AdminUserActionMenu';
 import { AdminUserTrafficPage } from './admin/AdminUserTrafficPage';
 import { AdminUserEditPage } from './admin/AdminUserEditPage';
@@ -127,6 +129,7 @@ const ADMIN_MENU: { id: AdminTab; label: string; icon: React.ComponentType<{ cla
   { id: 'advertisers', label: 'Advertisers', icon: Megaphone },
   { id: 'links', label: 'Shortlinks', icon: Link2 },
   { id: 'ads', label: 'Ads Management', icon: Layers },
+  { id: 'direct_link_ads', label: 'Direct Link Ad Slots', icon: LayoutGrid },
   { id: 'ad_traffic_health', label: 'Ad Traffic Health', icon: Activity },
   { id: 'fraud_detection', label: 'Fraud Detection', icon: ShieldAlert },
   { id: 'ad_reports', label: 'Ad Reports', icon: Flag },
@@ -542,6 +545,20 @@ export function AdminPanel({
               }
             : t
         )
+      );
+      return;
+    }
+    if (evt.type === 'live_chat:session_created' && evt.data?.id) {
+      onNotify(
+        'info',
+        `Sesi Live Chat Baru [${evt.data.sessionCode || 'LC'}] dari ${String(evt.data.userName || 'Pengguna')}.`
+      );
+      return;
+    }
+    if (evt.type === 'live_chat:message' && evt.data?.message?.senderRole === 'user') {
+      onNotify(
+        'info',
+        `Pesan Live Chat baru dari ${String(evt.data.message.senderName || 'Pengguna')}: "${String(evt.data.message.message || '[Lampiran]').slice(0, 60)}"`
       );
       return;
     }
@@ -3290,6 +3307,14 @@ export function AdminPanel({
                 );
                 void loadAdminData();
               }}
+            />
+          )}
+
+          {/* DIRECT LINK AD UNITS & SLOTS MANAGER */}
+          {tab === 'direct_link_ads' && (
+            <DirectLinkAdSlotsTab
+              adminToken={adminPanelSession?.token}
+              onNotify={onNotify}
             />
           )}
 

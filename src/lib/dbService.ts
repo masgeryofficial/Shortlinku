@@ -16,11 +16,15 @@ import {
   HelpArticle,
   IdentityVerification,
   LinkClick,
+  LiveChatChatMessage,
+  LiveChatSession,
   NotificationItem,
   NotificationRoleContext,
   PlatformSettings,
   ShortLink,
+  SupportAttachment,
   SupportTicket,
+  SupportTicketStatus,
   ThemeDesignTokens,
   TopupMethod,
   UserPrivate,
@@ -114,7 +118,14 @@ async function getUserBearerHeaders(): Promise<Record<string, string>> {
     if (typeof auth.authStateReady === 'function') {
       await auth.authStateReady().catch(() => {});
     }
-    const token = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '';
+    let token = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '';
+    if (!token && typeof sessionStorage !== 'undefined') {
+      const rawLocal = sessionStorage.getItem('shortlinku_local_auth_session');
+      if (rawLocal) {
+        const parsed = JSON.parse(rawLocal);
+        if (parsed?.token) token = String(parsed.token);
+      }
+    }
     if (token) headers['Authorization'] = `Bearer ${token}`;
   } catch {
     // ignore token fetch error
@@ -1699,9 +1710,50 @@ export async function fetchUserNotifications(
   }
 }
 
+export async function uploadSupportAttachment(
+  file: File,
+  extraHeaders?: Record<string, string>
+): Promise<SupportAttachment> {
+  if (file.size > 3 * 1024 * 1024) {
+    throw new Error('Ukuran lampiran maksimal 3 MB.');
+  }
+  const fileData = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Gagal membaca file lampiran.'));
+    reader.readAsDataURL(file);
+  });
+  const baseHeaders = await getUserBearerHeaders();
+  const headers = { ...baseHeaders, ...(extraHeaders || {}) };
+  const resp = await fetch('/api/support/upload-attachment', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ fileName: file.name, fileData }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.attachment) {
+    throw new Error(data?.error || 'Gagal mengunggah lampiran.');
+  }
+  const att = data.attachment;
+  return {
+    id: String(att.id || ''),
+    name: String(att.name || file.name),
+    url: String(att.url || ''),
+    mimeType: String(att.mimeType || file.type || 'application/octet-stream'),
+    size: Number(att.size ?? file.size ?? 0),
+    sizeBytes: Number(att.sizeBytes ?? att.size ?? file.size ?? 0),
+  };
+}
+
 export async function createSupportTicketDoc(
   _userId: string,
-  payload: { subject: string; category: string; message: string; priority?: SupportTicket['priority'] }
+  payload: {
+    subject: string;
+    category: string;
+    message: string;
+    priority?: SupportTicket['priority'];
+    attachments?: SupportAttachment[];
+  }
 ): Promise<SupportTicket> {
   const headers = await getUserBearerHeaders();
   const resp = await fetch('/api/support/tickets', {
@@ -1712,6 +1764,9 @@ export async function createSupportTicketDoc(
       subject: payload.subject,
       category: payload.category,
       ...(payload.priority ? { priority: payload.priority } : {}),
+      ...(Array.isArray(payload.attachments) && payload.attachments.length > 0
+        ? { attachments: payload.attachments }
+        : {}),
       message: payload.message,
     }),
   });
@@ -1733,6 +1788,239 @@ export async function fetchUserTickets(_userId: string): Promise<SupportTicket[]
   const data = await resp.json().catch(() => null);
   const tickets: SupportTicket[] = Array.isArray(data?.tickets) ? data.tickets : [];
   return tickets.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+}
+
+export async function fetchAdminSupportTickets(adminToken?: string): Promise<SupportTicket[]> {
+  const headers = await getAdminAuthHeaders();
+  if (adminToken) headers['x-admin-token'] = adminToken;
+  const resp = await fetch('/api/admin/support/tickets', { headers, cache: 'no-store' });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || 'Gagal memuat tiket bantuan Admin.');
+  return Array.isArray(data?.tickets) ? (data.tickets as SupportTicket[]) : [];
+}
+
+export async function updateSupportTicketStatus(
+  ticketId: string,
+  status: SupportTicketStatus,
+  opts?: { isAdmin?: boolean; adminToken?: string }
+): Promise<SupportTicket> {
+  const headers = opts?.isAdmin ? await getAdminAuthHeaders() : await getUserBearerHeaders();
+  if (opts?.adminToken) headers['x-admin-token'] = opts.adminToken;
+  const resp = await fetch(`/api/support/tickets/${encodeURIComponent(ticketId)}/status`, {
+    method: 'PATCH',
+    headers,
+    body: JSON.stringify({ status }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ticket) {
+    throw new Error(data?.error || 'Gagal memperbarui status tiket.');
+  }
+  return data.ticket as SupportTicket;
+}
+
+export async function replyUserSupportTicket(
+  ticketId: string,
+  message: string,
+  attachments: SupportAttachment[] = []
+): Promise<{ ticket: SupportTicket; message: any }> {
+  const headers = await getUserBearerHeaders();
+  const resp = await fetch(`/api/support/tickets/${encodeURIComponent(ticketId)}/user-reply`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ message, attachments }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ticket) {
+    throw new Error(data?.error || 'Gagal mengirim balasan tiket.');
+  }
+  return { ticket: data.ticket as SupportTicket, message: data.message };
+}
+
+// --- INDEPENDENT REAL-TIME LIVE CHAT API ---
+export async function fetchUserLiveChatSessions(): Promise<{
+  sessions: LiveChatSession[];
+  adminOnline: boolean;
+}> {
+  const headers = await getUserBearerHeaders();
+  if (!headers.Authorization) return { sessions: [], adminOnline: false };
+  const resp = await fetch('/api/live-chat/sessions', { headers, cache: 'no-store' });
+  if (!resp.ok) return { sessions: [], adminOnline: false };
+  const data = await resp.json().catch(() => ({}));
+  return {
+    sessions: Array.isArray(data?.sessions) ? (data.sessions as LiveChatSession[]) : [],
+    adminOnline: Boolean(data?.adminOnline),
+  };
+}
+
+export async function createUserLiveChatSession(
+  message: string,
+  attachments: SupportAttachment[] = []
+): Promise<{ session: LiveChatSession; message?: LiveChatChatMessage }> {
+  const headers = await getUserBearerHeaders();
+  const resp = await fetch('/api/live-chat/sessions', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ message, attachments }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.session) {
+    throw new Error(data?.error || 'Gagal memulai sesi Live Chat.');
+  }
+  return {
+    session: data.session as LiveChatSession,
+    message: data.message as LiveChatChatMessage | undefined,
+  };
+}
+
+export async function fetchUserLiveChatMessages(sessionId: string): Promise<{
+  session: LiveChatSession;
+  messages: LiveChatChatMessage[];
+}> {
+  const headers = await getUserBearerHeaders();
+  const resp = await fetch(`/api/live-chat/sessions/${encodeURIComponent(sessionId)}/messages`, {
+    headers,
+    cache: 'no-store',
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.session) {
+    throw new Error(data?.error || 'Gagal memuat riwayat Live Chat.');
+  }
+  return {
+    session: data.session as LiveChatSession,
+    messages: Array.isArray(data.messages) ? (data.messages as LiveChatChatMessage[]) : [],
+  };
+}
+
+export async function sendUserLiveChatMessage(
+  sessionId: string,
+  message: string,
+  attachments: SupportAttachment[] = []
+): Promise<{ session: LiveChatSession; message: LiveChatChatMessage }> {
+  const headers = await getUserBearerHeaders();
+  const resp = await fetch(`/api/live-chat/sessions/${encodeURIComponent(sessionId)}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ message, attachments }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.message) {
+    throw new Error(data?.error || 'Gagal mengirim pesan Live Chat.');
+  }
+  return {
+    session: data.session as LiveChatSession,
+    message: data.message as LiveChatChatMessage,
+  };
+}
+
+export async function markUserLiveChatRead(sessionId: string): Promise<void> {
+  const headers = await getUserBearerHeaders();
+  if (!headers.Authorization) return;
+  await fetch(`/api/live-chat/sessions/${encodeURIComponent(sessionId)}/read`, {
+    method: 'POST',
+    headers,
+  }).catch(() => {});
+}
+
+export async function closeUserLiveChatSession(sessionId: string): Promise<LiveChatSession> {
+  const headers = await getUserBearerHeaders();
+  const resp = await fetch(`/api/live-chat/sessions/${encodeURIComponent(sessionId)}/close`, {
+    method: 'POST',
+    headers,
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.session) {
+    throw new Error(data?.error || 'Gagal mengakhiri sesi Live Chat.');
+  }
+  return data.session as LiveChatSession;
+}
+
+export async function fetchAdminLiveChatSessions(
+  status = 'all',
+  adminToken?: string
+): Promise<{ sessions: LiveChatSession[]; adminOnline: boolean }> {
+  const headers = await getAdminAuthHeaders();
+  if (adminToken) headers['x-admin-token'] = adminToken;
+  const resp = await fetch(`/api/admin/live-chat/sessions?status=${encodeURIComponent(status)}`, {
+    headers,
+    cache: 'no-store',
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error || 'Gagal memuat sesi Live Chat.');
+  return {
+    sessions: Array.isArray(data?.sessions) ? (data.sessions as LiveChatSession[]) : [],
+    adminOnline: Boolean(data?.adminOnline),
+  };
+}
+
+export async function fetchAdminLiveChatMessages(
+  sessionId: string,
+  adminToken?: string
+): Promise<{ session: LiveChatSession; messages: LiveChatChatMessage[] }> {
+  const headers = await getAdminAuthHeaders();
+  if (adminToken) headers['x-admin-token'] = adminToken;
+  const resp = await fetch(`/api/admin/live-chat/sessions/${encodeURIComponent(sessionId)}/messages`, {
+    headers,
+    cache: 'no-store',
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.session) {
+    throw new Error(data?.error || 'Gagal memuat pesan Live Chat.');
+  }
+  return {
+    session: data.session as LiveChatSession,
+    messages: Array.isArray(data.messages) ? (data.messages as LiveChatChatMessage[]) : [],
+  };
+}
+
+export async function sendAdminLiveChatMessage(
+  sessionId: string,
+  message: string,
+  attachments: SupportAttachment[] = [],
+  adminToken?: string
+): Promise<{ session: LiveChatSession; message: LiveChatChatMessage }> {
+  const headers = await getAdminAuthHeaders();
+  if (adminToken) headers['x-admin-token'] = adminToken;
+  const resp = await fetch(`/api/admin/live-chat/sessions/${encodeURIComponent(sessionId)}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ message, attachments }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.message) {
+    throw new Error(data?.error || 'Gagal mengirim pesan Live Chat Admin.');
+  }
+  return {
+    session: data.session as LiveChatSession,
+    message: data.message as LiveChatChatMessage,
+  };
+}
+
+export async function updateAdminLiveChatSession(
+  sessionId: string,
+  payload: { status?: 'waiting' | 'active' | 'closed'; takeover?: boolean },
+  adminToken?: string
+): Promise<LiveChatSession> {
+  const headers = await getAdminAuthHeaders();
+  if (adminToken) headers['x-admin-token'] = adminToken;
+  const resp = await fetch(`/api/admin/live-chat/sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'PATCH',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.session) {
+    throw new Error(data?.error || 'Gagal memperbarui sesi Live Chat.');
+  }
+  return data.session as LiveChatSession;
+}
+
+export async function markAdminLiveChatRead(sessionId: string, adminToken?: string): Promise<void> {
+  const headers = await getAdminAuthHeaders();
+  if (adminToken) headers['x-admin-token'] = adminToken;
+  await fetch(`/api/admin/live-chat/sessions/${encodeURIComponent(sessionId)}/read`, {
+    method: 'POST',
+    headers,
+  }).catch(() => {});
 }
 
 export async function writeAuditLog(

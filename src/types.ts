@@ -432,7 +432,60 @@ export type AdType =
   | 'popup'
   | 'interstitial'
   | 'video'
-  | 'sponsored_link';
+  | 'sponsored_link'
+  | 'in_article'
+  | 'in_feed'
+  | 'responsive';
+
+export type DirectLinkAdFormatKey =
+  | 'display_banner'
+  | 'responsive'
+  | 'interstitial'
+  | 'native'
+  | 'in_article'
+  | 'in_feed'
+  | 'popup';
+
+export interface DirectLinkAdSlotRule {
+  slotId: string;
+  format: DirectLinkAdFormatKey;
+  label: string;
+  positionLabel: string;
+  enabled: boolean;
+  priority: number;
+  rotationMode: 'fair' | 'ecpm' | 'weighted';
+  maxImpressionsPerSession: number;
+  cooldownSeconds: number;
+  minParagraphs?: number;
+  feedInterval?: number;
+  allowFallbackFormat?: boolean;
+}
+
+export interface DirectLinkAdSlotsConfig {
+  enabled: boolean;
+  rotationStrategy: 'fair' | 'ecpm' | 'weighted';
+  allowFallbackFormat: boolean;
+  preventInterstitialPopupOverlap: boolean;
+  globalSessionCap: number;
+  interstitialTriggerDelaySeconds: number;
+  popupTriggerDelaySeconds: number;
+  timerSeconds: number;
+  slots: Record<string, DirectLinkAdSlotRule>;
+  formats: Record<
+    DirectLinkAdFormatKey,
+    {
+      enabled: boolean;
+      label: string;
+      description: string;
+      maxPerSession: number;
+      cooldownSeconds: number;
+      priority: number;
+      minParagraphs?: number;
+      feedInterval?: number;
+    }
+  >;
+  updatedAt?: string;
+}
 
 export type BannerSize =
   | '728x90'
@@ -751,6 +804,15 @@ export interface WebhookDeliveryLog {
   createdAt: string;
 }
 
+export interface SupportAttachment {
+  id: string;
+  name: string;
+  url: string;
+  mimeType: string;
+  sizeBytes?: number;
+  size?: number;
+}
+
 export interface LiveChatMessage {
   id: string;
   ticketId: string;
@@ -759,7 +821,46 @@ export interface LiveChatMessage {
   senderName: string;
   senderRole: 'user' | 'admin';
   message: string;
+  attachments?: SupportAttachment[];
   isInternalNote?: boolean;
+  createdAt: string;
+}
+
+export type LiveChatSessionStatus = 'waiting' | 'active' | 'closed';
+
+export interface LiveChatSession {
+  id: string;
+  sessionCode: string;
+  userId: string;
+  userName: string;
+  userEmail: string;
+  userRole: 'publisher' | 'advertiser' | 'both' | 'guest' | 'user';
+  status: LiveChatSessionStatus;
+  assignedAdminId?: string;
+  assignedAdminName?: string;
+  userPresence?: 'online' | 'offline' | 'away';
+  adminPresence?: 'online' | 'offline' | 'away';
+  unreadForAdmin: number;
+  unreadForUser: number;
+  lastMessage?: string;
+  lastSenderRole?: 'user' | 'admin' | 'system';
+  lastMessageAt?: string;
+  startedAt: string;
+  endedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LiveChatChatMessage {
+  id: string;
+  sessionId: string;
+  senderId: string;
+  senderName: string;
+  senderRole: 'user' | 'admin' | 'system';
+  message: string;
+  attachments?: SupportAttachment[];
+  readByAdmin?: boolean;
+  readByUser?: boolean;
   createdAt: string;
 }
 
@@ -793,23 +894,38 @@ export interface NotificationItem {
   relatedId?: string;
 }
 
+export type SupportTicketStatus =
+  | 'open'
+  | 'in_progress'
+  | 'waiting_user'
+  | 'answered'
+  | 'resolved'
+  | 'closed';
+
 export interface SupportTicket {
   id: string;
+  ticketCode?: string;
   userId: string;
+  userName?: string;
+  userEmail?: string;
+  userRole?: 'publisher' | 'advertiser' | 'both' | 'user';
   subject: string;
   category?: string;
-  priority?: 'low' | 'medium' | 'high' | 'urgent';
+  priority?: 'low' | 'medium' | 'normal' | 'high' | 'urgent';
   assignedTo?: string;
+  assignedAdminName?: string;
   internalNotes?: string;
   csatRating?: number;
   message: string;
-  status: 'open' | 'answered' | 'closed';
+  attachments?: SupportAttachment[];
+  status: SupportTicketStatus;
   adminReply?: string;
   lastChatMessage?: string;
   lastChatRole?: 'user' | 'admin';
   lastChatAt?: string;
   messageCount?: number;
   hasUnreadUserReply?: boolean;
+  closedAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -1107,6 +1223,17 @@ export type {
   EmailTemplateDesignConfig,
   EmailTemplateConfig,
 };
+
+export interface EmailBrandingConfig {
+  id?: string;
+  logoUrl: string;
+  bannerUrl: string;
+  primaryColor: string;
+  headerBgColor?: string;
+  footerText?: string;
+  applyGlobally?: boolean;
+  updatedAt?: string;
+}
 
 export type AdminEmailTemplatesConfig = Record<EmailTemplateType, EmailTemplateConfig>;
 

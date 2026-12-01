@@ -540,6 +540,13 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
       }
       return;
     }
+    if (evt.type === 'live_chat:message' && evt.data?.message?.senderRole === 'admin') {
+      onNotify(
+        'info',
+        `Pesan Live Chat baru dari Customer Support: "${String(evt.data.message.message || '[Lampiran]').slice(0, 60)}"`
+      );
+      return;
+    }
     if (evt.type === 'notification:created' && evt.data?.id) {
       const incoming = evt.data as NotificationItem;
       const roleCtx = incoming.roleContext;

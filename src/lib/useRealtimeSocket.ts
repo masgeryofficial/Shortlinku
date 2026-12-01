@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import { auth } from './firebase';
 
@@ -8,28 +8,45 @@ export interface RealtimeEventPayload {
   ts?: string;
 }
 
+function readLocalAuthSession(): { uid?: string; token?: string } | null {
+  try {
+    const raw = sessionStorage.getItem('shortlinku_local_auth_session');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed?.token ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export function useRealtimeSocket(
   channel: 'user' | 'admin' | 'public',
   onEvent?: (evt: RealtimeEventPayload) => void
 ) {
   const [connected, setConnected] = useState(false);
   const [lastEvent, setLastEvent] = useState<RealtimeEventPayload | null>(null);
-  const [authUid, setAuthUid] = useState<string>(() => auth.currentUser?.uid || '');
+  const [authUid, setAuthUid] = useState<string>(() => auth.currentUser?.uid || readLocalAuthSession()?.uid || '');
   const [adminTokenVersion, setAdminTokenVersion] = useState(0);
   const onEventRef = useRef(onEvent);
+  const wsRef = useRef<WebSocket | null>(null);
   onEventRef.current = onEvent;
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
-      setAuthUid(user?.uid || '');
+      setAuthUid(user?.uid || readLocalAuthSession()?.uid || '');
     });
-    const bumpAdmin = () => setAdminTokenVersion((v) => v + 1);
-    window.addEventListener('storage', bumpAdmin);
-    window.addEventListener('shortlinku:admin-session-changed', bumpAdmin);
+    const bumpSession = () => {
+      setAuthUid(auth.currentUser?.uid || readLocalAuthSession()?.uid || '');
+      setAdminTokenVersion((v) => v + 1);
+    };
+    window.addEventListener('storage', bumpSession);
+    window.addEventListener('shortlinku:admin-session-changed', bumpSession);
+    window.addEventListener('shortlinku:local-session-changed', bumpSession);
     return () => {
       unsub();
-      window.removeEventListener('storage', bumpAdmin);
-      window.removeEventListener('shortlinku:admin-session-changed', bumpAdmin);
+      window.removeEventListener('storage', bumpSession);
+      window.removeEventListener('shortlinku:admin-session-changed', bumpSession);
+      window.removeEventListener('shortlinku:local-session-changed', bumpSession);
     };
   }, []);
 
@@ -41,7 +58,10 @@ export function useRealtimeSocket(
     const connect = async () => {
       try {
         const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const token = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '';
+        const token =
+          (auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '') ||
+          readLocalAuthSession()?.token ||
+          '';
         const params = new URLSearchParams({ channel });
         if (token) params.set('token', token);
         if (channel === 'admin') {
@@ -59,6 +79,7 @@ export function useRealtimeSocket(
         }
         const url = `${proto}//${window.location.host}/ws?${params.toString()}`;
         ws = new WebSocket(url);
+        wsRef.current = ws;
 
         ws.onopen = () => {
           if (!closed) setConnected(true);
@@ -75,6 +96,7 @@ export function useRealtimeSocket(
           }
         };
         ws.onclose = () => {
+          if (wsRef.current === ws) wsRef.current = null;
           if (!closed) {
             setConnected(false);
             reconnectTimer = window.setTimeout(connect, 4000);
@@ -100,8 +122,21 @@ export function useRealtimeSocket(
       } catch {
         // ignore
       }
+      if (wsRef.current === ws) wsRef.current = null;
     };
   }, [channel, authUid, adminTokenVersion]);
 
-  return { connected, lastEvent };
+  const sendEvent = useCallback((type: string, data?: any) => {
+    try {
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type, data, ts: new Date().toISOString() }));
+        return true;
+      }
+    } catch {
+      // ignore send error
+    }
+    return false;
+  }, []);
+
+  return { connected, lastEvent, sendEvent };
 }

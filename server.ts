@@ -12,7 +12,11 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI, Type } from '@google/genai';
 import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
-import { attachAdNetworkExtension } from './server/adNetworkExtension.ts';
+import {
+  attachAdNetworkExtension,
+  normalizeDirectLinkAdSlotsConfig,
+  selectDirectLinkAdSlotsPayload,
+} from './server/adNetworkExtension.ts';
 import {
   getPool,
   getPostgresTableCounts,
@@ -92,6 +96,17 @@ import {
   txUpdateWithdrawalStatus,
   withTransaction,
   flushStoreMetadataToPostgres,
+  pgGetUserCredentialByEmail,
+  pgUpdateUserPasswordCredentials,
+  pgCreatePasswordResetToken,
+  pgVerifyPasswordResetToken,
+  pgConsumePasswordResetTokenAndUpdatePassword,
+  pgGetEmailBrandingConfig,
+  pgUpsertEmailBrandingConfig,
+  pgUpsertEmailAsset,
+  pgGetEmailAsset,
+  pgGetDirectLinkAdSlotsConfig,
+  pgUpsertDirectLinkAdSlotsConfig,
 } from './server/db.ts';
 import {
   createSystemEmailService,
@@ -398,10 +413,22 @@ interface AdminPaymentGatewaysConfig {
   updatedAt?: string;
 }
 
+interface EmailBrandingStoreConfig {
+  id: string;
+  logoUrl: string;
+  bannerUrl: string;
+  primaryColor: string;
+  headerBgColor: string;
+  footerText: string;
+  applyGlobally: boolean;
+  updatedAt: string;
+}
+
 interface PlatformIntegrationsConfig {
   smtp: AdminSmtpIntegrationConfig;
   paymentGateways: AdminPaymentGatewaysConfig;
   emailTemplates?: AdminEmailTemplatesConfig;
+  emailBranding?: EmailBrandingStoreConfig;
 }
 
 interface SystemEmailLogRecord {
@@ -521,6 +548,8 @@ interface PlatformMirrorStore {
     }
   >;
   themeState?: ServerThemeState;
+  directLinkAdSlotsConfig?: Record<string, any>;
+  passwordResetTokens?: Record<string, any>;
 }
 
 interface AdConversionPixelConfig {
@@ -1158,10 +1187,59 @@ function decodeJwtPayloadUnsafe(token: string): Record<string, any> | null {
   }
 }
 
+const USER_TOKEN_SECRET =
+  String(process.env.USER_SESSION_SECRET || process.env.ADMIN_SESSION_SECRET || '').trim() ||
+  crypto.createHash('sha256').update(`${API_KEY}:shortlinku-user-session`).digest('hex');
+
+function signUserLocalToken(input: { uid: string; email: string; emailVerified?: boolean; sessionEpoch?: number }): string {
+  const exp = Date.now() + 7 * 24 * 60 * 60 * 1000;
+  const authTime = Math.floor(Date.now() / 1000);
+  const payload = Buffer.from(
+    JSON.stringify({
+      uid: String(input.uid),
+      email: String(input.email || ''),
+      emailVerified: input.emailVerified !== false,
+      sessionEpoch: Number(input.sessionEpoch || 1),
+      authTime,
+      exp,
+    })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', USER_TOKEN_SECRET).update(payload).digest('base64url');
+  return `slu_tok.${payload}.${sig}`;
+}
+
+function verifyUserLocalToken(token: string): { uid: string; email: string; emailVerified: boolean; authTime: number } | null {
+  if (!token || !token.startsWith('slu_tok.')) return null;
+  const rest = token.slice('slu_tok.'.length);
+  const parts = rest.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  if (!payload || !sig) return null;
+  const expectedSig = crypto.createHmac('sha256', USER_TOKEN_SECRET).update(payload).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (!data?.uid || !data?.exp || Number(data.exp) < Date.now()) return null;
+    return {
+      uid: String(data.uid),
+      email: String(data.email || ''),
+      emailVerified: Boolean(data.emailVerified !== false),
+      authTime: Number(data.authTime || Math.floor(Date.now() / 1000)),
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function verifyFirebaseTokenDetails(
   idToken: string
 ): Promise<{ uid: string; email: string; emailVerified: boolean; authTime: number } | null> {
   if (!idToken) return null;
+  if (idToken.startsWith('slu_tok.')) {
+    return verifyUserLocalToken(idToken);
+  }
   try {
     const resp = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${API_KEY}`, {
       method: 'POST',
@@ -1688,14 +1766,35 @@ function matchesAdGeoTargeting(ad: Record<string, any>, visitorCountryCode?: str
 const AD_FORMAT_ORDER: Record<string, number> = {
   banner: 1,
   display: 2,
-  image: 3,
-  native: 4,
-  text: 5,
-  sponsored_link: 6,
-  interstitial: 7,
-  popup: 8,
-  video: 9,
+  responsive: 3,
+  image: 4,
+  in_article: 5,
+  in_feed: 6,
+  native: 7,
+  text: 8,
+  sponsored_link: 9,
+  interstitial: 10,
+  popup: 11,
+  video: 12,
 };
+
+async function getLiveDirectLinkSlotsConfig() {
+  if (hasDatabaseUrl()) {
+    try {
+      const pgCfg = await pgGetDirectLinkAdSlotsConfig();
+      if (pgCfg) {
+        const normalized = normalizeDirectLinkAdSlotsConfig(pgCfg);
+        platformStore.directLinkAdSlotsConfig = normalized;
+        return normalized;
+      }
+    } catch {
+      // fallback
+    }
+  }
+  const normalized = normalizeDirectLinkAdSlotsConfig(platformStore.directLinkAdSlotsConfig);
+  platformStore.directLinkAdSlotsConfig = normalized;
+  return normalized;
+}
 
 async function resolvePublicAdvertiserDisclosure(advertiserId: string): Promise<{
   advertiserName: string;
@@ -1996,6 +2095,10 @@ async function getActiveAdsList(
         adType: ad.adType || 'banner',
         bannerSize: ad.bannerSize || 'responsive',
         destinationUrl: ad.destinationUrl,
+        skipAfterSeconds: Number(ad.skipAfterSeconds ?? 5),
+        closeAfterSeconds: Number(ad.closeAfterSeconds ?? 5),
+        displayDurationSeconds: Number(ad.displayDurationSeconds ?? 8),
+        priorityWeight: Number(ad.priorityWeight ?? 1),
         ...(impressionToken ? { impressionToken } : {}),
         ...(clickToken ? { clickToken } : {}),
         ...info,
@@ -2504,64 +2607,6 @@ const RESERVED_PREFIXES = new Set([
 let lastPgMigrationReport: any = null;
 
 async function startServer() {
-  // 1. Ensure Neon PostgreSQL schema is initialized & migrate any legacy JSON data once safely
-  if (hasDatabaseUrl()) {
-    try {
-      const health = await testPostgresConnection();
-      await runPostgresMigrations();
-      const migrationReport = await importLegacyJsonToPostgresOnce(PLATFORM_STORE_FILE);
-      lastPgMigrationReport = { health, ...migrationReport };
-      await hydratePlatformStoreFromPostgres(platformStore);
-      // Repopulate guestLinks Map from PostgreSQL-hydrated platformStore
-      for (const [slug, gl] of Object.entries(platformStore.guestLinks || {})) {
-        if (gl?.slug) guestLinks.set(slug, gl as GuestLink);
-      }
-      // Seed default platform settings / country CPM rates ONLY if PostgreSQL tables are empty (never seed dummy campaigns)
-      if (!platformStore.settings) {
-        const defaultSettings = {
-          id: 'public',
-          siteName: 'SHORTLINKU',
-          maintenanceMode: false,
-          publisherRevenueSharePct: 70,
-          minWithdrawalIdr: 50000,
-          usdToIdrRate: 16000,
-          directModeEnabled: true,
-          monetizedModeEnabled: true,
-          updatedAt: new Date().toISOString(),
-        };
-        platformStore.settings = defaultSettings;
-        await pgUpsertSettings(defaultSettings);
-      }
-      const existingRatesCount = Object.keys(platformStore.cpmRates || {}).length;
-      if (existingRatesCount === 0) {
-        const nowIso = new Date().toISOString();
-        const names: Record<string, string> = {
-          US: 'United States',
-          SG: 'Singapore',
-          GB: 'United Kingdom',
-          MY: 'Malaysia',
-          ID: 'Indonesia',
-          OTHER: 'Lainnya (Global)',
-        };
-        for (const [code, vals] of Object.entries(DEFAULT_RATES)) {
-          platformStore.cpmRates[code] = {
-            countryCode: code,
-            countryName: names[code] || code,
-            ...vals,
-            updatedAt: nowIso,
-          };
-        }
-        await flushStoreMetadataToPostgres(platformStore);
-      }
-      syncKycVaultFiles();
-      console.log(`[pg] Connected to Neon PostgreSQL (${health.database}) SSL=${health.sslEnabled}`);
-    } catch (err: any) {
-      console.error('[pg] PostgreSQL startup initialization error:', err?.message || err);
-    }
-  } else {
-    console.warn('[pg] DATABASE_URL not set; running without PostgreSQL.');
-  }
-
   const app = express();
   const httpServer = http.createServer(app);
   app.set('trust proxy', 1);
@@ -2569,23 +2614,91 @@ async function startServer() {
   app.use(['/api/ad-unit', '/api/sdk'], express.text({ type: 'text/plain', limit: '256kb' }));
 
   let lastObservedExternalBaseUrl = '';
-  if (hasDatabaseUrl()) {
-    try {
-      const savedObservedBase = await pgGetKv<string>('observed_app_base_url');
-      if (
-        typeof savedObservedBase === 'string' &&
-        /^https?:\/\//i.test(savedObservedBase) &&
-        !/localhost|127\.0\.0\.1|0\.0\.0\.0|shortlinku\.app/i.test(savedObservedBase)
-      ) {
-        lastObservedExternalBaseUrl = savedObservedBase.replace(/\/+$/, '');
-      }
-    } catch {
-      // ignore KV lookup error
-    }
-  }
+  let pgInitDone = !hasDatabaseUrl();
+  let syncTemplatesFn: (() => Promise<void>) | null = null;
+  let postHydrateInitFn: (() => void) | null = null;
 
-  // Track external host + Security headers
-  app.use((req, res, next) => {
+  const pgInitPromise = (async () => {
+    if (hasDatabaseUrl()) {
+      try {
+        const health = await testPostgresConnection();
+        await runPostgresMigrations();
+        const migrationReport = await importLegacyJsonToPostgresOnce(PLATFORM_STORE_FILE);
+        lastPgMigrationReport = { health, ...migrationReport };
+        await hydratePlatformStoreFromPostgres(platformStore);
+        for (const [slug, gl] of Object.entries(platformStore.guestLinks || {})) {
+          if (gl?.slug) guestLinks.set(slug, gl as GuestLink);
+        }
+        if (!platformStore.settings) {
+          const defaultSettings = {
+            id: 'public',
+            siteName: 'SHORTLINKU',
+            maintenanceMode: false,
+            publisherRevenueSharePct: 70,
+            minWithdrawalIdr: 50000,
+            usdToIdrRate: 16000,
+            directModeEnabled: true,
+            monetizedModeEnabled: true,
+            updatedAt: new Date().toISOString(),
+          };
+          platformStore.settings = defaultSettings;
+          await pgUpsertSettings(defaultSettings);
+        }
+        const existingRatesCount = Object.keys(platformStore.cpmRates || {}).length;
+        if (existingRatesCount === 0) {
+          const nowIso = new Date().toISOString();
+          const names: Record<string, string> = {
+            US: 'United States',
+            SG: 'Singapore',
+            GB: 'United Kingdom',
+            MY: 'Malaysia',
+            ID: 'Indonesia',
+            OTHER: 'Lainnya (Global)',
+          };
+          for (const [code, vals] of Object.entries(DEFAULT_RATES)) {
+            platformStore.cpmRates[code] = {
+              countryCode: code,
+              countryName: names[code] || code,
+              ...vals,
+              updatedAt: nowIso,
+            };
+          }
+          await flushStoreMetadataToPostgres(platformStore);
+        }
+        syncKycVaultFiles();
+        try {
+          const savedObservedBase = await pgGetKv<string>('observed_app_base_url');
+          if (
+            typeof savedObservedBase === 'string' &&
+            /^https?:\/\//i.test(savedObservedBase) &&
+            !/localhost|127\.0\.0\.1|0\.0\.0\.0|shortlinku\.app/i.test(savedObservedBase)
+          ) {
+            lastObservedExternalBaseUrl = savedObservedBase.replace(/\/+$/, '');
+          }
+        } catch {
+          // ignore KV lookup error
+        }
+        console.log(`[pg] Connected to Neon PostgreSQL (${health.database}) SSL=${health.sslEnabled}`);
+      } catch (err: any) {
+        console.error('[pg] PostgreSQL startup initialization error:', err?.message || err);
+      }
+    } else {
+      console.warn('[pg] DATABASE_URL not set; running without PostgreSQL.');
+    }
+    pgInitDone = true;
+    if (syncTemplatesFn) void syncTemplatesFn();
+    if (postHydrateInitFn) postHydrateInitFn();
+  })();
+
+  app.get('/healthz', (_req: Request, res: Response) => {
+    res.status(200).json({ ok: true, dbReady: pgInitDone });
+  });
+  app.get('/api/healthz', (_req: Request, res: Response) => {
+    res.status(200).json({ ok: true, dbReady: pgInitDone });
+  });
+
+  // Track external host + Security headers + Wait for PostgreSQL hydration on DB-backed routes
+  app.use(async (req, res, next) => {
     let observedNow = '';
     const reqOrigin = String(req.headers['origin'] || '').trim();
     if (/^https?:\/\//i.test(reqOrigin) && !/localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(reqOrigin)) {
@@ -2599,24 +2712,38 @@ async function startServer() {
     }
     if (observedNow && observedNow !== lastObservedExternalBaseUrl) {
       lastObservedExternalBaseUrl = observedNow;
-      if (hasDatabaseUrl()) {
+      if (hasDatabaseUrl() && pgInitDone) {
         void pgUpsertKv('observed_app_base_url', observedNow).catch(() => {});
       }
     }
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+
+    if (!pgInitDone) {
+      const p = req.path || '/';
+      const isStaticOrShell =
+        p === '/' ||
+        p === '/healthz' ||
+        p === '/api/healthz' ||
+        p.startsWith('/assets/') ||
+        p.startsWith('/email-assets/') ||
+        p.startsWith('/favicon') ||
+        p === '/site.webmanifest' ||
+        p.startsWith('/src/') ||
+        p.startsWith('/@') ||
+        p.startsWith('/node_modules/');
+      if (!isStaticOrShell) {
+        await pgInitPromise;
+      }
+    }
     next();
   });
 
-  app.get('/email-assets/:filename', (req: Request, res: Response) => {
+  app.get('/email-assets/:filename', async (req: Request, res: Response) => {
     const safeName = path.basename(String(req.params.filename || '').trim());
     if (!/^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp)$/i.test(safeName)) {
       return res.status(400).end();
-    }
-    const targetPath = path.resolve(EMAIL_ASSETS_DIR, safeName);
-    if (!targetPath.startsWith(EMAIL_ASSETS_DIR + path.sep) || !fs.existsSync(targetPath)) {
-      return res.status(404).end();
     }
     const ext = path.extname(safeName).slice(1).toLowerCase();
     const mime =
@@ -2625,12 +2752,38 @@ async function startServer() {
         : ext === 'webp'
         ? 'image/webp'
         : 'image/jpeg';
-    res.removeHeader('X-Frame-Options');
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-    res.setHeader('Content-Type', mime);
-    res.setHeader('Cache-Control', 'public, max-age=604800');
-    return res.sendFile(targetPath);
+    const setAssetHeaders = (contentType: string) => {
+      res.removeHeader('X-Frame-Options');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=604800');
+    };
+    const targetPath = path.resolve(EMAIL_ASSETS_DIR, safeName);
+    if (targetPath.startsWith(EMAIL_ASSETS_DIR + path.sep) && fs.existsSync(targetPath)) {
+      setAssetHeaders(mime);
+      return res.sendFile(targetPath);
+    }
+    if (hasDatabaseUrl()) {
+      try {
+        const asset = await pgGetEmailAsset(safeName);
+        if (asset && asset.buffer.length > 0) {
+          try {
+            fs.mkdirSync(EMAIL_ASSETS_DIR, { recursive: true });
+            if (targetPath.startsWith(EMAIL_ASSETS_DIR + path.sep)) {
+              fs.writeFileSync(targetPath, asset.buffer);
+            }
+          } catch {
+            // Best-effort disk cache write
+          }
+          setAssetHeaders(asset.mimeType || mime);
+          return res.send(asset.buffer);
+        }
+      } catch (err: any) {
+        console.error('[email-assets] PostgreSQL asset lookup failed:', err?.message || err);
+      }
+    }
+    return res.status(404).end();
   });
 
   const servePublicAsset = (res: Response, filename: string, contentType: string, maxAge = 86400) => {
@@ -4147,15 +4300,72 @@ async function startServer() {
 
   const ALL_EMAIL_TEMPLATE_KEYS: EmailTemplateType[] = EMAIL_TEMPLATE_KEYS;
 
+  function validatePublicEmailAssetUrlInput(
+    rawInput: unknown,
+    baseUrl: string,
+    fieldLabel: string
+  ): { ok: true; url: string } | { ok: false; error: string } {
+    const trimmed = String(rawInput ?? '').trim();
+    if (!trimmed) return { ok: true, url: '' };
+    if (/^\//.test(trimmed) && !trimmed.startsWith('//')) {
+      if (trimmed.startsWith('/email-assets/')) {
+        return { ok: true, url: `${baseUrl}${trimmed}` };
+      }
+      return {
+        ok: false,
+        error: `${fieldLabel} harus berupa URL HTTPS publik (https://...) atau path /email-assets/...`,
+      };
+    }
+    if (/^(data:|javascript:|vbscript:)/i.test(trimmed)) {
+      return {
+        ok: false,
+        error: `${fieldLabel} tidak boleh menggunakan data URI atau skrip. Gunakan URL HTTPS publik atau Upload Gambar.`,
+      };
+    }
+    try {
+      const parsed = new URL(trimmed);
+      const isLocalLoopback =
+        parsed.protocol === 'http:' &&
+        (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') &&
+        /^http:\/\/(localhost|127\.0\.0\.1)\b/i.test(baseUrl);
+      if (parsed.protocol !== 'https:' && !isLocalLoopback) {
+        return {
+          ok: false,
+          error: `${fieldLabel} wajib menggunakan HTTPS (https://...) agar gambar dapat dibuka di klien email (Gmail/Outlook).`,
+        };
+      }
+      return { ok: true, url: normalizeEmailAssetUrl(parsed.toString(), baseUrl) };
+    } catch {
+      return {
+        ok: false,
+        error: `${fieldLabel} tidak valid. Masukkan URL HTTPS yang benar.`,
+      };
+    }
+  }
+
+  function getDefaultEmailBrandingConfig(baseUrl: string): EmailBrandingStoreConfig {
+    return {
+      id: 'global',
+      logoUrl: `${baseUrl}/email-assets/${EMAIL_WELCOME_LOGO_FILE}`,
+      bannerUrl: `${baseUrl}/email-assets/banner-welcome-publisher.png`,
+      primaryColor: '#2563eb',
+      headerBgColor: '#0f172a',
+      footerText: '© {{year}} {{siteName}} · Platform Shortlink & Jaringan Iklan Digital',
+      applyGlobally: false,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
   function upgradeTemplateDesignAssets(
     tKey: EmailTemplateType,
     rawDesign: Record<string, any> | undefined,
     baseUrl: string,
-    defaultDesign: Required<EmailTemplateConfig['designConfig']>
+    defaultDesign: Required<EmailTemplateConfig['designConfig']>,
+    isAlreadyV2 = false
   ) {
     let rawLogo = String(rawDesign?.logoUrl || '').trim();
     let rawBanner = String(rawDesign?.bannerUrl || '').trim();
-    if (tKey === 'welcome') {
+    if (tKey === 'welcome' && !isAlreadyV2) {
       if (!rawLogo || /\/email-assets\/shortlinku-logo\.png$/i.test(rawLogo)) {
         rawLogo = `${baseUrl}/email-assets/${EMAIL_WELCOME_LOGO_FILE}`;
       }
@@ -4240,6 +4450,22 @@ async function startServer() {
         updatedAt: current.paymentGateways?.updatedAt || defaults.paymentGateways.updatedAt,
       },
       emailTemplates: mergedTemplates,
+      emailBranding: current.emailBranding
+        ? {
+            ...getDefaultEmailBrandingConfig(baseUrl),
+            ...current.emailBranding,
+            logoUrl: normalizeEmailAssetUrl(
+              current.emailBranding.logoUrl,
+              baseUrl,
+              getDefaultEmailBrandingConfig(baseUrl).logoUrl
+            ),
+            bannerUrl: normalizeEmailAssetUrl(
+              current.emailBranding.bannerUrl,
+              baseUrl,
+              getDefaultEmailBrandingConfig(baseUrl).bannerUrl
+            ),
+          }
+        : getDefaultEmailBrandingConfig(baseUrl),
     };
     platformStore.integrations = merged;
     return merged;
@@ -4250,13 +4476,26 @@ async function startServer() {
     try {
       const baseUrl = resolveAppBaseUrl();
       const freshDefaults = createDefaultEmailTemplates(baseUrl);
-      const pgRowsList = await pgGetAllEmailTemplates();
+      const [pgRowsList, pgBranding] = await Promise.all([
+        pgGetAllEmailTemplates(),
+        pgGetEmailBrandingConfig().catch(() => null),
+      ]);
       const pgRows = Object.fromEntries(
         pgRowsList.map((row) => [row.templateKey, row])
       ) as Record<string, (typeof pgRowsList)[number]>;
       const integ = ensureIntegrationsStore();
       const merged = { ...(integ.emailTemplates || freshDefaults) } as AdminEmailTemplatesConfig;
       let upgradedCount = 0;
+
+      if (pgBranding) {
+        integ.emailBranding = {
+          ...pgBranding,
+          logoUrl: normalizeEmailAssetUrl(pgBranding.logoUrl, baseUrl, getDefaultEmailBrandingConfig(baseUrl).logoUrl),
+          bannerUrl: normalizeEmailAssetUrl(pgBranding.bannerUrl, baseUrl, getDefaultEmailBrandingConfig(baseUrl).bannerUrl),
+        };
+      } else if (!integ.emailBranding) {
+        integ.emailBranding = getDefaultEmailBrandingConfig(baseUrl);
+      }
 
       for (const tKey of ALL_EMAIL_TEMPLATE_KEYS) {
         const meta = EMAIL_TEMPLATE_META_MAP[tKey];
@@ -4268,7 +4507,7 @@ async function startServer() {
         let chosen: EmailTemplateConfig;
         if (pgRow && isV2ShortlinkuTemplateHtml(pgRow.html)) {
           const rawDesign = pgRow.designConfig || {};
-          const normDesign = upgradeTemplateDesignAssets(tKey, rawDesign, baseUrl, defaultDesign);
+          const normDesign = upgradeTemplateDesignAssets(tKey, rawDesign, baseUrl, defaultDesign, true);
           const normHtml = upgradeEmailTemplateImgHtml(pgRow.html);
           chosen = {
             subject: String(pgRow.subject || '').trim() || defEntry.subject,
@@ -4284,7 +4523,7 @@ async function startServer() {
             normDesign.ctaUrl !== rawDesign.ctaUrl
           ) {
             await pgUpsertEmailTemplate({
-              templateKey: tKey,
+              templateKey: kOrKey(tKey),
               roleGroup: meta.roleGroup,
               category: meta.category,
               subject: chosen.subject,
@@ -4361,7 +4600,14 @@ async function startServer() {
     }
   }
 
-  void syncEmailTemplatesWithPostgres();
+  function kOrKey(tKey: EmailTemplateType): string {
+    return tKey;
+  }
+
+  syncTemplatesFn = syncEmailTemplatesWithPostgres;
+  if (pgInitDone) {
+    void syncEmailTemplatesWithPostgres();
+  }
 
   function isPlaceholderPaymentKey(value?: string): boolean {
     const v = String(value || '').trim();
@@ -4425,6 +4671,7 @@ async function startServer() {
     getContactEmail: () => String(platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim(),
     getBaseUrl: () => resolveAppBaseUrl(),
     getEmailTemplates: () => ensureIntegrationsStore().emailTemplates,
+    getEmailBranding: () => ensureIntegrationsStore().emailBranding,
     buildUnsubscribeUrl: (email) => buildSignedUnsubscribeUrl(email),
     onEmailAttempt: (entry) => {
       appendSystemEmailLog(entry);
@@ -4876,7 +5123,7 @@ async function startServer() {
     return res.json({
       smtp: sanitizeSmtpConfigForClient(integ.smtp),
       paymentGateways: integ.paymentGateways,
-      emailTemplates: integ.emailTemplates,
+      emailBranding: integ.emailBranding,
       smtpStatus: getPublicSmtpStatus(),
     });
   });
@@ -5022,7 +5269,139 @@ async function startServer() {
     return res.status(result.ok ? 200 : 400).json(result);
   });
 
-  // Admin Email Templates & Email Logs Endpoints
+  // Admin Email Templates & Global Branding Endpoints (Neon PostgreSQL SSOT)
+  app.get('/api/admin/email-branding', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    const baseUrl = resolveAppBaseUrl(req);
+    const integ = ensureIntegrationsStore();
+    if (hasDatabaseUrl()) {
+      try {
+        const pgBranding = await pgGetEmailBrandingConfig();
+        if (pgBranding) {
+          integ.emailBranding = {
+            ...pgBranding,
+            logoUrl: normalizeEmailAssetUrl(pgBranding.logoUrl, baseUrl, getDefaultEmailBrandingConfig(baseUrl).logoUrl),
+            bannerUrl: normalizeEmailAssetUrl(pgBranding.bannerUrl, baseUrl, getDefaultEmailBrandingConfig(baseUrl).bannerUrl),
+          };
+          platformStore.integrations = integ;
+        }
+      } catch (err: any) {
+        return res.status(500).json({ error: `Gagal memuat branding email dari Neon PostgreSQL: ${err?.message || 'DB error'}` });
+      }
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      ok: true,
+      emailBranding: integ.emailBranding || getDefaultEmailBrandingConfig(baseUrl),
+      activePublicBaseUrl: baseUrl,
+    });
+  });
+
+  app.put('/api/admin/email-branding', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    const baseUrl = resolveAppBaseUrl(req);
+    const integ = ensureIntegrationsStore();
+    const prevBranding = integ.emailBranding || getDefaultEmailBrandingConfig(baseUrl);
+    const body = req.body || {};
+
+    const logoCheck = validatePublicEmailAssetUrlInput(
+      body.logoUrl !== undefined ? body.logoUrl : prevBranding.logoUrl,
+      baseUrl,
+      'URL Logo Header Email Global'
+    );
+    if (!logoCheck.ok) return res.status(400).json({ error: logoCheck.error });
+
+    const bannerCheck = validatePublicEmailAssetUrlInput(
+      body.bannerUrl !== undefined ? body.bannerUrl : prevBranding.bannerUrl,
+      baseUrl,
+      'URL Banner Hero Email Global'
+    );
+    if (!bannerCheck.ok) return res.status(400).json({ error: bannerCheck.error });
+
+    const nextPrimary = /^#[0-9a-fA-F]{6}$/.test(String(body.primaryColor || ''))
+      ? String(body.primaryColor)
+      : prevBranding.primaryColor || '#2563eb';
+    const nextHeaderBg = /^#[0-9a-fA-F]{6}$/.test(String(body.headerBgColor || ''))
+      ? String(body.headerBgColor)
+      : prevBranding.headerBgColor || '#0f172a';
+    const nextFooterText = String(body.footerText ?? prevBranding.footerText ?? '').trim().slice(0, 300) ||
+      '© {{year}} {{siteName}} · Platform Shortlink & Jaringan Iklan Digital';
+    const applyGlobally = body.applyGlobally !== undefined ? Boolean(body.applyGlobally) : prevBranding.applyGlobally;
+    const applyToAllTemplates = body.applyToAllTemplates === true;
+    const now = new Date().toISOString();
+
+    const nextBranding: EmailBrandingStoreConfig = {
+      id: 'global',
+      logoUrl: logoCheck.url || prevBranding.logoUrl,
+      bannerUrl: bannerCheck.url || prevBranding.bannerUrl,
+      primaryColor: nextPrimary,
+      headerBgColor: nextHeaderBg,
+      footerText: nextFooterText,
+      applyGlobally: applyToAllTemplates ? true : applyGlobally,
+      updatedAt: now,
+    };
+
+    try {
+      if (hasDatabaseUrl()) {
+        await pgUpsertEmailBrandingConfig(nextBranding);
+      }
+      integ.emailBranding = nextBranding;
+
+      if (applyToAllTemplates) {
+        const freshDefaults = createDefaultEmailTemplates(baseUrl);
+        const current = { ...(integ.emailTemplates || freshDefaults) } as AdminEmailTemplatesConfig;
+        for (const k of ALL_EMAIL_TEMPLATE_KEYS) {
+          const curTpl = current[k] || freshDefaults[k];
+          const meta = EMAIL_TEMPLATE_META_MAP[k];
+          const nextDesign = {
+            ...(curTpl.designConfig || getTemplateDefaultDesign(k, baseUrl)),
+            ...(logoCheck.url ? { logoUrl: logoCheck.url } : {}),
+            ...(bannerCheck.url ? { bannerUrl: bannerCheck.url } : {}),
+            ...(body.primaryColor && /^#[0-9a-fA-F]{6}$/.test(String(body.primaryColor)) ? { primaryColor: nextPrimary } : {}),
+            ...(nextFooterText ? { footerText: nextFooterText } : {}),
+          };
+          current[k] = {
+            ...curTpl,
+            designConfig: nextDesign,
+            updatedAt: now,
+          };
+          if (hasDatabaseUrl()) {
+            await pgUpsertEmailTemplate({
+              templateKey: k,
+              roleGroup: meta.roleGroup,
+              category: meta.category,
+              subject: current[k].subject,
+              html: current[k].html,
+              enabled: current[k].enabled !== false,
+              designConfig: nextDesign,
+              version: 2,
+            });
+          }
+        }
+        integ.emailTemplates = current;
+      }
+
+      platformStore.integrations = integ;
+      if (hasDatabaseUrl()) {
+        await pgUpsertKv('integrations', integ);
+      }
+      saveStoreNow();
+      return res.json({
+        ok: true,
+        emailBranding: nextBranding,
+        appliedToAllCount: applyToAllTemplates ? ALL_EMAIL_TEMPLATE_KEYS.length : 0,
+        emailTemplates: integ.emailTemplates,
+        activePublicBaseUrl: baseUrl,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        error: `Gagal menyimpan branding email ke Neon PostgreSQL: ${err?.message || 'DB error'}`,
+      });
+    }
+  });
+
   app.get('/api/admin/email-templates', async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
     if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
@@ -5033,7 +5412,17 @@ async function startServer() {
 
     if (hasDatabaseUrl()) {
       try {
-        const pgRows = await pgGetAllEmailTemplates();
+        const [pgRows, pgBranding] = await Promise.all([
+          pgGetAllEmailTemplates(),
+          pgGetEmailBrandingConfig(),
+        ]);
+        if (pgBranding) {
+          integ.emailBranding = {
+            ...pgBranding,
+            logoUrl: normalizeEmailAssetUrl(pgBranding.logoUrl, baseUrl, getDefaultEmailBrandingConfig(baseUrl).logoUrl),
+            bannerUrl: normalizeEmailAssetUrl(pgBranding.bannerUrl, baseUrl, getDefaultEmailBrandingConfig(baseUrl).bannerUrl),
+          };
+        }
         const pgByKey = Object.fromEntries(pgRows.map((r) => [r.templateKey, r]));
         for (const k of ALL_EMAIL_TEMPLATE_KEYS) {
           const row = pgByKey[k];
@@ -5041,7 +5430,7 @@ async function startServer() {
           const defDesign = getTemplateDefaultDesign(k, baseUrl);
           if (row && isV2ShortlinkuTemplateHtml(row.html)) {
             const rawDesign = row.designConfig || {};
-            const normDesign = upgradeTemplateDesignAssets(k, rawDesign, baseUrl, defDesign);
+            const normDesign = upgradeTemplateDesignAssets(k, rawDesign, baseUrl, defDesign, true);
             const normHtml = upgradeEmailTemplateImgHtml(row.html);
             merged[k] = {
               subject: String(row.subject || '').trim() || defaultsForReq[k].subject,
@@ -5055,7 +5444,7 @@ async function startServer() {
               normDesign.logoUrl !== rawDesign.logoUrl ||
               normDesign.bannerUrl !== rawDesign.bannerUrl
             ) {
-              void pgUpsertEmailTemplate({
+              await pgUpsertEmailTemplate({
                 templateKey: k,
                 roleGroup: meta.roleGroup,
                 category: meta.category,
@@ -5064,31 +5453,46 @@ async function startServer() {
                 enabled: merged[k].enabled !== false,
                 designConfig: normDesign,
                 version: 2,
-              }).catch(() => {});
+              });
             }
           } else {
             const cur = merged[k] || defaultsForReq[k];
             merged[k] = {
               ...cur,
               html: upgradeEmailTemplateImgHtml(cur.html),
-              designConfig: upgradeTemplateDesignAssets(k, cur.designConfig, baseUrl, defDesign),
+              designConfig: upgradeTemplateDesignAssets(k, cur.designConfig, baseUrl, defDesign, false),
             };
+            await pgUpsertEmailTemplate({
+              templateKey: k,
+              roleGroup: meta.roleGroup,
+              category: meta.category,
+              subject: merged[k].subject,
+              html: merged[k].html,
+              enabled: merged[k].enabled !== false,
+              designConfig: merged[k].designConfig || {},
+              version: 2,
+            });
           }
         }
         integ.emailTemplates = merged;
         platformStore.integrations = integ;
-      } catch {
-        // Fallback to synced RAM cache
+      } catch (err: any) {
+        console.error('[api/admin/email-templates] Neon PG read failed:', err?.message || err);
+        return res.status(500).json({
+          error: `Gagal membaca Email Templates dari Neon PostgreSQL: ${err?.message || 'Koneksi database gagal'}`,
+        });
       }
     }
 
     res.setHeader('Cache-Control', 'no-store');
     return res.json({
       emailTemplates: integ.emailTemplates,
+      emailBranding: integ.emailBranding || getDefaultEmailBrandingConfig(baseUrl),
       defaults: defaultsForReq,
       metaList: EMAIL_TEMPLATE_META_LIST,
       totalCount: ALL_EMAIL_TEMPLATE_KEYS.length,
       activePublicBaseUrl: baseUrl,
+      persistenceBackend: hasDatabaseUrl() ? 'neon_postgresql' : 'local_store',
     });
   });
 
@@ -5121,17 +5525,24 @@ async function startServer() {
         const defaultDesign = getTemplateDefaultDesign(k, baseUrl);
         const rawDesign = patch.designConfig && typeof patch.designConfig === 'object' ? patch.designConfig : {};
         const prevDesign = current[k]?.designConfig || {};
+
+        const logoCheck = validatePublicEmailAssetUrlInput(
+          rawDesign.logoUrl !== undefined ? rawDesign.logoUrl : prevDesign.logoUrl ?? defaultDesign.logoUrl,
+          baseUrl,
+          `Logo Header (${k})`
+        );
+        if (!logoCheck.ok) return res.status(400).json({ error: logoCheck.error });
+
+        const bannerCheck = validatePublicEmailAssetUrlInput(
+          rawDesign.bannerUrl !== undefined ? rawDesign.bannerUrl : prevDesign.bannerUrl ?? defaultDesign.bannerUrl,
+          baseUrl,
+          `Banner Hero (${k})`
+        );
+        if (!bannerCheck.ok) return res.status(400).json({ error: bannerCheck.error });
+
         const nextDesign = {
-          logoUrl: normalizeEmailAssetUrl(
-            String(rawDesign.logoUrl ?? prevDesign.logoUrl ?? defaultDesign.logoUrl).trim().slice(0, 600),
-            baseUrl,
-            defaultDesign.logoUrl
-          ),
-          bannerUrl: normalizeEmailAssetUrl(
-            String(rawDesign.bannerUrl ?? prevDesign.bannerUrl ?? defaultDesign.bannerUrl).trim().slice(0, 600),
-            baseUrl,
-            defaultDesign.bannerUrl
-          ),
+          logoUrl: logoCheck.url || defaultDesign.logoUrl,
+          bannerUrl: bannerCheck.url || defaultDesign.bannerUrl,
           primaryColor: /^#[0-9a-fA-F]{6}$/.test(String(rawDesign.primaryColor || ''))
             ? String(rawDesign.primaryColor)
             : prevDesign.primaryColor || defaultDesign.primaryColor,
@@ -5154,24 +5565,33 @@ async function startServer() {
       }
     }
 
-    integ.emailTemplates = current;
-    platformStore.integrations = integ;
-
-    for (const k of updatedKeys) {
-      const meta = EMAIL_TEMPLATE_META_MAP[k];
-      await pgUpsertEmailTemplate({
-        templateKey: k,
-        roleGroup: meta.roleGroup,
-        category: meta.category,
-        subject: current[k].subject,
-        html: current[k].html,
-        enabled: current[k].enabled !== false,
-        designConfig: current[k].designConfig || {},
-        version: 2,
+    try {
+      if (hasDatabaseUrl()) {
+        for (const k of updatedKeys) {
+          const meta = EMAIL_TEMPLATE_META_MAP[k];
+          await pgUpsertEmailTemplate({
+            templateKey: k,
+            roleGroup: meta.roleGroup,
+            category: meta.category,
+            subject: current[k].subject,
+            html: current[k].html,
+            enabled: current[k].enabled !== false,
+            designConfig: current[k].designConfig || {},
+            version: 2,
+          });
+        }
+        integ.emailTemplates = current;
+        platformStore.integrations = integ;
+        await pgUpsertKv('integrations', integ);
+      } else {
+        integ.emailTemplates = current;
+        platformStore.integrations = integ;
+      }
+    } catch (err: any) {
+      console.error('[PUT /api/admin/email-templates] Neon PG save failed:', err?.message || err);
+      return res.status(500).json({
+        error: `Gagal menyimpan Email Templates ke Neon PostgreSQL: ${err?.message || 'Koneksi database gagal'}`,
       });
-    }
-    if (hasDatabaseUrl()) {
-      await pgUpsertKv('integrations', integ).catch(() => {});
     }
 
     const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
@@ -5190,7 +5610,9 @@ async function startServer() {
       ok: true,
       updatedCount: updatedKeys.length,
       emailTemplates: integ.emailTemplates,
+      emailBranding: integ.emailBranding,
       activePublicBaseUrl: baseUrl,
+      persistenceBackend: hasDatabaseUrl() ? 'neon_postgresql' : 'local_store',
     });
   });
 
@@ -5244,34 +5666,42 @@ async function startServer() {
     const keysToReset = resetAll ? ALL_EMAIL_TEMPLATE_KEYS : [targetKey];
     const current = { ...(integ.emailTemplates || {}) } as AdminEmailTemplatesConfig;
 
-    for (const k of keysToReset) {
-      const def = freshDefaults[k];
-      const meta = EMAIL_TEMPLATE_META_MAP[k];
-      current[k] = { ...def };
-      await pgUpsertEmailTemplate({
-        templateKey: k,
-        roleGroup: meta.roleGroup,
-        category: meta.category,
-        subject: def.subject,
-        html: def.html,
-        enabled: true,
-        designConfig: def.designConfig || {},
-        version: 2,
-      }).catch(() => {});
-    }
+    try {
+      for (const k of keysToReset) {
+        const def = freshDefaults[k];
+        const meta = EMAIL_TEMPLATE_META_MAP[k];
+        current[k] = { ...def };
+        if (hasDatabaseUrl()) {
+          await pgUpsertEmailTemplate({
+            templateKey: k,
+            roleGroup: meta.roleGroup,
+            category: meta.category,
+            subject: def.subject,
+            html: def.html,
+            enabled: true,
+            designConfig: def.designConfig || {},
+            version: 2,
+          });
+        }
+      }
 
-    integ.emailTemplates = current;
-    platformStore.integrations = integ;
-    if (hasDatabaseUrl()) {
-      await pgUpsertKv('integrations', integ).catch(() => {});
+      integ.emailTemplates = current;
+      platformStore.integrations = integ;
+      if (hasDatabaseUrl()) {
+        await pgUpsertKv('integrations', integ);
+      }
+      saveStoreNow();
+      return res.json({
+        ok: true,
+        resetCount: keysToReset.length,
+        emailTemplates: integ.emailTemplates,
+        activePublicBaseUrl: baseUrl,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        error: `Gagal mereset Email Templates di Neon PostgreSQL: ${err?.message || 'DB error'}`,
+      });
     }
-    saveStoreNow();
-    return res.json({
-      ok: true,
-      resetCount: keysToReset.length,
-      emailTemplates: integ.emailTemplates,
-      activePublicBaseUrl: baseUrl,
-    });
   });
 
   app.post('/api/admin/email-templates/upload-asset', async (req: Request, res: Response) => {
@@ -5302,13 +5732,37 @@ async function startServer() {
     }
 
     const safeType = assetType === 'logo' ? 'logo' : 'banner';
+    const mimeType = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
     const filename = `custom_${safeType}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
     const destPath = path.resolve(EMAIL_ASSETS_DIR, filename);
     if (!destPath.startsWith(EMAIL_ASSETS_DIR + path.sep)) {
       return res.status(400).json({ error: 'Nama file tujuan tidak valid.' });
     }
 
-    fs.writeFileSync(destPath, buffer);
+    if (hasDatabaseUrl()) {
+      try {
+        await pgUpsertEmailAsset({
+          filename,
+          mimeType,
+          dataBase64: buffer.toString('base64'),
+          assetType: safeType,
+        });
+      } catch (err: any) {
+        return res.status(500).json({
+          error: `Gagal menyimpan file gambar ke Neon PostgreSQL: ${err?.message || 'DB error'}`,
+        });
+      }
+    }
+
+    try {
+      fs.mkdirSync(EMAIL_ASSETS_DIR, { recursive: true });
+      fs.writeFileSync(destPath, buffer);
+    } catch (err: any) {
+      if (!hasDatabaseUrl()) {
+        return res.status(500).json({ error: `Gagal menulis file aset ke disk: ${err?.message || 'FS error'}` });
+      }
+    }
+
     const baseUrl = resolveAppBaseUrl(req);
     const publicPath = `/email-assets/${filename}`;
     const fullPublicUrl = `${baseUrl}${publicPath}`;
@@ -5318,6 +5772,7 @@ async function startServer() {
       assetUrl: fullPublicUrl,
       relativePath: publicPath,
       filename,
+      persistedInDatabase: hasDatabaseUrl(),
     });
   });
 
@@ -5967,28 +6422,102 @@ async function startServer() {
     max: 6,
     standardHeaders: true,
     legacyHeaders: false,
-    message: { error: 'Terlalu banyak permintaan notifikasi reset password. Coba lagi sebentar.' },
+    message: { error: 'Terlalu banyak permintaan reset password. Coba lagi sebentar.' },
   });
 
-  app.post('/api/auth/password-reset-notification', passwordResetNotifyLimiter, async (req: Request, res: Response) => {
-    const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      return res.status(400).json({ error: 'Format email tidak valid.' });
+  async function tryUpdateFirebaseAdminPassword(uid: string, newPassword: string): Promise<boolean> {
+    if (!String(process.env.GOOGLE_APPLICATION_CREDENTIALS || '').trim()) {
+      return false;
     }
+    try {
+      const adminMod: any = await import('firebase-admin');
+      const fbAdmin = adminMod?.default || adminMod;
+      if (!fbAdmin?.apps?.length) {
+        fbAdmin.initializeApp({ projectId: firebaseConfig.projectId });
+      }
+      await fbAdmin.auth().updateUser(String(uid), { password: newPassword });
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
-    const matchedUser = Object.values(platformStore.users || {}).find(
+  async function findUserByEmailForReset(cleanEmail: string): Promise<Record<string, any> | null> {
+    if (hasDatabaseUrl()) {
+      const pgCred = await pgGetUserCredentialByEmail(cleanEmail).catch(() => null);
+      if (pgCred?.uid) {
+        const pgFull = await pgGetUserByUid(pgCred.uid).catch(() => null);
+        return {
+          ...(pgFull || {}),
+          ...pgCred,
+          uid: pgCred.uid,
+          email: pgCred.email,
+        };
+      }
+    }
+    const localMatch = Object.values(platformStore.users || {}).find(
       (u) => u && String(u.email || '').trim().toLowerCase() === cleanEmail
     );
+    return localMatch || null;
+  }
+
+  function hashResetToken(rawToken: string): string {
+    return crypto.createHash('sha256').update(String(rawToken || '').trim()).digest('hex');
+  }
+
+  async function issueAndSendPasswordReset(req: Request, cleanEmail: string) {
+    const matchedUser = await findUserByEmailForReset(cleanEmail);
     const liveSettings = await getLivePlatformSettings();
     const baseUrl = resolveAppBaseUrl(req);
     const contactEmail = String(liveSettings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
-
     const ip = getClientIp(req);
     const ipMasked = ip.includes('.') ? ip.split('.').slice(0, 3).join('.') + '.xxx' : ip.slice(0, 12) + '***';
+
+    if (!matchedUser || matchedUser.accountStatus === 'deleted' || matchedUser.deletionStatus === 'deleted') {
+      return {
+        sent: false,
+        nonEnumerating: true,
+        status: 'ignored' as const,
+        detail: 'Jika email terdaftar di sistem kami, tautan reset kata sandi telah dikirim.',
+      };
+    }
+
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = hashResetToken(rawToken);
+    const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+
+    if (hasDatabaseUrl()) {
+      await pgCreatePasswordResetToken({
+        tokenHash,
+        uid: String(matchedUser.uid),
+        email: cleanEmail,
+        expiresAt,
+        createdIp: ip,
+      });
+    }
+    platformStore.passwordResetTokens = platformStore.passwordResetTokens || {};
+    for (const [k, existingTok] of Object.entries(platformStore.passwordResetTokens as Record<string, any>)) {
+      if (existingTok && existingTok.uid === matchedUser.uid && !existingTok.usedAt) {
+        existingTok.usedAt = new Date().toISOString();
+        platformStore.passwordResetTokens[k] = existingTok;
+      }
+    }
+    platformStore.passwordResetTokens[tokenHash] = {
+      id: `prt_${Date.now().toString(36)}`,
+      tokenHash,
+      uid: String(matchedUser.uid),
+      email: cleanEmail,
+      expiresAt,
+      usedAt: null,
+      createdAt: new Date().toISOString(),
+    };
+    scheduleSaveStore();
+
+    const resetUrl = `${baseUrl}/reset-password?token=${encodeURIComponent(rawToken)}`;
     const delivery = await emailService.sendPasswordResetNotificationEmail({
       to: cleanEmail,
       fullName: String(matchedUser?.fullName || matchedUser?.username || cleanEmail.split('@')[0] || 'Pengguna'),
-      resetUrl: `${baseUrl}/login`,
+      resetUrl,
       requestedAt: new Date().toLocaleString('id-ID'),
       ipMasked,
       role: String(matchedUser?.role || 'publisher'),
@@ -5996,10 +6525,246 @@ async function startServer() {
       baseUrl,
     });
 
-    return res.json({
-      ok: delivery.status === 'sent',
+    return {
+      sent: delivery.status === 'sent',
+      nonEnumerating: false,
       status: delivery.status,
       detail: delivery.detail,
+      previewUrl: delivery.previewUrl,
+    };
+  }
+
+  app.post('/api/auth/register-credentials', async (req: Request, res: Response) => {
+    try {
+      const authHeader = String(req.headers['authorization'] || '');
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const tokenUser = await verifyFirebaseTokenDetails(idToken);
+      if (!tokenUser) return res.status(401).json({ error: 'Token tidak valid.' });
+      const password = String(req.body?.password || '');
+      if (password.length < 6) {
+        return res.status(400).json({ error: 'Kata sandi minimal 6 karakter.' });
+      }
+      const passwordHash = bcrypt.hashSync(password, 10);
+      if (hasDatabaseUrl()) {
+        await pgUpdateUserPasswordCredentials({
+          uid: tokenUser.uid,
+          passwordHash,
+          localPasswordOverride: false,
+        }).catch(() => {});
+      }
+      if (platformStore.users?.[tokenUser.uid]) {
+        platformStore.users[tokenUser.uid].passwordHash = passwordHash;
+        platformStore.users[tokenUser.uid].localPasswordOverride = false;
+        scheduleSaveStore();
+      }
+      return res.json({ ok: true });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menyimpan kredensial.' });
+    }
+  });
+
+  app.post('/api/auth/login-precheck', async (req: Request, res: Response) => {
+    try {
+      const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+      const password = String(req.body?.password || '');
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || !password) {
+        return res.status(400).json({ error: 'Email dan kata sandi wajib diisi.' });
+      }
+      const matched = await findUserByEmailForReset(cleanEmail);
+      const localStoreUser = matched?.uid ? platformStore.users?.[matched.uid] : null;
+      const effectiveHash = String(matched?.passwordHash || localStoreUser?.passwordHash || '');
+      const isLocalOverride = Boolean(matched?.localPasswordOverride || localStoreUser?.localPasswordOverride);
+
+      if (matched && isLocalOverride && effectiveHash) {
+        const ok = bcrypt.compareSync(password, effectiveHash);
+        if (!ok) {
+          return res.status(401).json({
+            code: 'auth/wrong-password',
+            error: 'Email atau kata sandi salah.',
+          });
+        }
+        const token = signUserLocalToken({
+          uid: String(matched.uid),
+          email: cleanEmail,
+          emailVerified: true,
+          sessionEpoch: Number(matched.sessionEpoch || localStoreUser?.sessionEpoch || 1),
+        });
+        return res.json({
+          mode: 'local_session',
+          token,
+          user: {
+            uid: String(matched.uid),
+            email: cleanEmail,
+            fullName: String(matched.fullName || localStoreUser?.fullName || cleanEmail.split('@')[0]),
+            emailVerified: true,
+          },
+        });
+      }
+
+      return res.json({ mode: 'firebase' });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memeriksa kredensial.' });
+    }
+  });
+
+  app.post('/api/auth/forgot-password', passwordResetNotifyLimiter, async (req: Request, res: Response) => {
+    try {
+      const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        return res.status(400).json({ error: 'Format alamat email tidak valid.' });
+      }
+      const outcome = await issueAndSendPasswordReset(req, cleanEmail);
+      return res.json({
+        ok: true,
+        status: outcome.status,
+        message: 'Jika alamat email terdaftar di Shortlinku, tautan atur ulang kata sandi telah dikirim ke kotak masuk Anda.',
+        ...(process.env.NODE_ENV !== 'production' && outcome.previewUrl ? { previewUrl: outcome.previewUrl } : {}),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memproses permintaan lupa kata sandi.' });
+    }
+  });
+
+  app.get('/api/auth/reset-password/verify', async (req: Request, res: Response) => {
+    try {
+      const rawToken = String(req.query?.token || '').trim();
+      if (!rawToken || rawToken.length < 16) {
+        return res.status(400).json({ valid: false, reason: 'invalid', error: 'Token reset kata sandi tidak valid atau tidak lengkap.' });
+      }
+      const tokenHash = hashResetToken(rawToken);
+      let tokenRec: { uid: string; email: string; expiresAt: string; usedAt: string | null } | null = null;
+      if (hasDatabaseUrl()) {
+        tokenRec = await pgVerifyPasswordResetToken(tokenHash);
+      } else {
+        tokenRec = platformStore.passwordResetTokens?.[tokenHash] || null;
+      }
+      if (!tokenRec) {
+        return res.status(404).json({ valid: false, reason: 'invalid', error: 'Tautan reset kata sandi tidak ditemukan atau sudah tidak berlaku.' });
+      }
+      if (tokenRec.usedAt) {
+        return res.status(400).json({ valid: false, reason: 'used', error: 'Tautan reset kata sandi ini sudah pernah digunakan. Silakan ajukan permintaan reset baru.' });
+      }
+      if (new Date(tokenRec.expiresAt).getTime() <= Date.now()) {
+        return res.status(400).json({ valid: false, reason: 'expired', error: 'Tautan reset kata sandi telah kedaluwarsa (melebihi 60 menit). Silakan minta tautan baru.' });
+      }
+      const parts = String(tokenRec.email || '').split('@');
+      const maskedEmail = parts.length === 2 ? `${parts[0].slice(0, 2)}***@${parts[1]}` : '***';
+      return res.json({
+        valid: true,
+        emailMasked: maskedEmail,
+        expiresAt: tokenRec.expiresAt,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ valid: false, reason: 'error', error: err?.message || 'Gagal memverifikasi token reset.' });
+    }
+  });
+
+  app.post('/api/auth/reset-password/confirm', passwordResetNotifyLimiter, async (req: Request, res: Response) => {
+    try {
+      const rawToken = String(req.body?.token || '').trim();
+      const newPassword = String(req.body?.newPassword || '');
+      if (!rawToken || rawToken.length < 16) {
+        return res.status(400).json({ error: 'Token reset kata sandi tidak valid.' });
+      }
+      if (newPassword.length < 8) {
+        return res.status(400).json({ error: 'Kata sandi baru minimal 8 karakter.' });
+      }
+      if (!/[A-Za-z]/.test(newPassword) || !/[0-9]/.test(newPassword)) {
+        return res.status(400).json({ error: 'Kata sandi baru harus mengandung kombinasi huruf dan angka.' });
+      }
+
+      const tokenHash = hashResetToken(rawToken);
+      let tokenRec: { uid: string; email: string; expiresAt: string; usedAt: string | null } | null = null;
+      if (hasDatabaseUrl()) {
+        tokenRec = await pgVerifyPasswordResetToken(tokenHash);
+      } else {
+        tokenRec = platformStore.passwordResetTokens?.[tokenHash] || null;
+      }
+      if (!tokenRec) {
+        return res.status(404).json({ error: 'Token reset kata sandi tidak ditemukan atau tidak valid.' });
+      }
+      if (tokenRec.usedAt) {
+        return res.status(400).json({ error: 'Tautan reset kata sandi ini sudah pernah digunakan.' });
+      }
+      if (new Date(tokenRec.expiresAt).getTime() <= Date.now()) {
+        return res.status(400).json({ error: 'Tautan reset kata sandi sudah kedaluwarsa. Silakan minta tautan baru.' });
+      }
+
+      const firebaseAdminUpdated = await tryUpdateFirebaseAdminPassword(tokenRec.uid, newPassword);
+      const localPasswordOverride = !firebaseAdminUpdated;
+      const passwordHash = bcrypt.hashSync(newPassword, 10);
+
+      let consumed: { uid: string; email: string };
+      if (hasDatabaseUrl()) {
+        consumed = await pgConsumePasswordResetTokenAndUpdatePassword({
+          tokenHash,
+          passwordHash,
+          localPasswordOverride,
+        });
+      } else {
+        const memRec = platformStore.passwordResetTokens?.[tokenHash];
+        if (!memRec || memRec.usedAt || new Date(memRec.expiresAt).getTime() <= Date.now()) {
+          return res.status(400).json({ error: 'Tautan reset kata sandi sudah tidak berlaku.' });
+        }
+        memRec.usedAt = new Date().toISOString();
+        consumed = { uid: String(memRec.uid), email: String(memRec.email) };
+      }
+
+      if (platformStore.users?.[consumed.uid]) {
+        platformStore.users[consumed.uid].passwordHash = passwordHash;
+        platformStore.users[consumed.uid].localPasswordOverride = localPasswordOverride;
+        platformStore.users[consumed.uid].passwordUpdatedAt = new Date().toISOString();
+        platformStore.users[consumed.uid].sessionEpoch = Number(platformStore.users[consumed.uid].sessionEpoch || 1) + 1;
+      }
+      scheduleSaveStore();
+
+      // Send password changed confirmation email (non-blocking)
+      try {
+        const u = (await pgGetUserByUid(consumed.uid).catch(() => null)) || platformStore.users?.[consumed.uid];
+        const liveSettings = await getLivePlatformSettings();
+        const baseUrl = resolveAppBaseUrl(req);
+        const contactEmail = String(liveSettings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
+        const ip = getClientIp(req);
+        const ipMasked = ip.includes('.') ? ip.split('.').slice(0, 3).join('.') + '.xxx' : ip.slice(0, 12) + '***';
+        const isAdv = u?.role === 'advertiser';
+        const tplKey: EmailTemplateType = isAdv ? 'adv_password_changed' : 'pub_password_changed';
+        await emailService.sendTemplatedEmail(tplKey, {
+          to: consumed.email,
+          vars: {
+            fullName: String(u?.fullName || u?.username || consumed.email.split('@')[0]),
+            username: String(u?.username || 'user'),
+            email: consumed.email,
+            changedAt: new Date().toLocaleString('id-ID'),
+            deviceInfo: String(req.headers['user-agent'] || 'Web Browser').slice(0, 120),
+            ipMasked,
+            securityUrl: `${baseUrl}${isAdv ? '/advertiser/dashboard/pengaturan-akun' : '/dashboard/pengaturan-akun'}`,
+            contactEmail,
+          },
+          baseUrl,
+        });
+      } catch {
+        // Non-fatal security confirmation email
+      }
+
+      return res.json({
+        ok: true,
+        message: 'Kata Sandi Berhasil Diperbarui. Silakan masuk menggunakan kata sandi baru Anda.',
+      });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Gagal memperbarui kata sandi.' });
+    }
+  });
+
+  app.post('/api/auth/password-reset-notification', passwordResetNotifyLimiter, async (req: Request, res: Response) => {
+    const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ error: 'Format email tidak valid.' });
+    }
+    const outcome = await issueAndSendPasswordReset(req, cleanEmail);
+    return res.json({
+      ok: true,
+      status: outcome.status,
+      detail: outcome.detail,
     });
   });
 
@@ -6137,7 +6902,19 @@ async function startServer() {
     if (notifyEnabled && nextUser.status === 'pending') {
       const baseUrl = resolveAppBaseUrl(req);
       const contactEmail = String(liveSettings?.contactEmail || platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
-      const pendingTpl = createDefaultEmailTemplates(baseUrl).admin_important_activity;
+      const integ = ensureIntegrationsStore();
+      const pendingTpl = integ.emailTemplates?.admin_important_activity || createDefaultEmailTemplates(baseUrl).admin_important_activity;
+      const brandingCfg = integ.emailBranding;
+      const resolvedPendingLogo = normalizeEmailAssetUrl(
+        pendingTpl.designConfig?.logoUrl || (brandingCfg?.applyGlobally ? brandingCfg.logoUrl : ''),
+        baseUrl,
+        `${baseUrl}/email-assets/${EMAIL_WELCOME_LOGO_FILE}`
+      );
+      const resolvedPendingBanner = normalizeEmailAssetUrl(
+        pendingTpl.designConfig?.bannerUrl || (brandingCfg?.applyGlobally ? brandingCfg.bannerUrl : ''),
+        baseUrl,
+        `${baseUrl}/email-assets/${nextUser.role === 'advertiser' ? 'banner-welcome-advertiser.jpg' : 'banner-welcome-publisher.png'}`
+      );
       if (isValidEmailAddress(cleanEmail)) {
         const renderedUser = renderEmailTemplate(
           {
@@ -6148,9 +6925,10 @@ async function startServer() {
             siteName,
             contactEmail,
             year: String(new Date().getFullYear()),
-            logoUrl: `${baseUrl}/email-assets/shortlinku-logo.png`,
-            bannerUrl: `${baseUrl}/email-assets/${nextUser.role === 'advertiser' ? 'banner-welcome-advertiser.jpg' : 'banner-welcome-publisher.jpg'}`,
-            primaryColor: '#2563eb',
+            footerText: pendingTpl.designConfig?.footerText || `© ${new Date().getFullYear()} ${siteName} · Platform Shortlink & Jaringan Iklan Digital`,
+            logoUrl: resolvedPendingLogo,
+            bannerUrl: resolvedPendingBanner,
+            primaryColor: pendingTpl.designConfig?.primaryColor || '#2563eb',
             activityTitle: 'Pendaftaran Menunggu Persetujuan Admin',
             actorInfo: `${fullName} (@${username}) · ${String(nextUser.role).toUpperCase()}`,
             occurredAt: new Date().toLocaleString('id-ID'),
@@ -13545,13 +14323,14 @@ Tugas evaluasi:
         }
       }
       if (guest) {
-        const [ads, articles] = await Promise.all([
+        const [ads, articles, directLinkSlotsConfig] = await Promise.all([
           getActiveAdsList(visitorCountry, blockedSet, {
             gateSessionId,
             ipHash,
             tokenSecret: ADMIN_TOKEN_SECRET,
           }),
           getPublishedArticlesList(false),
+          getLiveDirectLinkSlotsConfig(),
           pgCreateDirectLinkSession({
             id: gateSessionId,
             tokenHash: gateTokenHash,
@@ -13565,6 +14344,7 @@ Tugas evaluasi:
             expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
           }).catch(() => {}),
         ]);
+        const adSlotsPayload = selectDirectLinkAdSlotsPayload(ads, directLinkSlotsConfig, `${gateSessionId}:${slug}`);
         return res.json({
           found: true,
           isGuest: true,
@@ -13575,6 +14355,8 @@ Tugas evaluasi:
           status: 'active',
           gateSessionToken,
           adSourceConfig,
+          directLinkSlotsConfig,
+          adSlotsPayload,
           ads,
           blockedCampaignIds: Array.from(blockedSet),
           articles,
@@ -13596,13 +14378,14 @@ Tugas evaluasi:
         return res.status(410).json({ found: true, status: 'expired', error: 'Tautan ini telah kedaluwarsa.' });
       }
 
-      const [ads, articles] = await Promise.all([
+      const [ads, articles, directLinkSlotsConfig] = await Promise.all([
         getActiveAdsList(visitorCountry, blockedSet, {
           gateSessionId,
           ipHash,
           tokenSecret: ADMIN_TOKEN_SECRET,
         }),
         getPublishedArticlesList(false),
+        getLiveDirectLinkSlotsConfig(),
         pgCreateDirectLinkSession({
           id: gateSessionId,
           tokenHash: gateTokenHash,
@@ -13616,6 +14399,7 @@ Tugas evaluasi:
           expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
         }).catch(() => {}),
       ]);
+      const adSlotsPayload = selectDirectLinkAdSlotsPayload(ads, directLinkSlotsConfig, `${gateSessionId}:${slug}`);
       res.json({
         found: true,
         isGuest: false,
@@ -13626,6 +14410,8 @@ Tugas evaluasi:
         status: pubLink.status,
         gateSessionToken,
         adSourceConfig,
+        directLinkSlotsConfig,
+        adSlotsPayload,
         ads,
         blockedCampaignIds: Array.from(blockedSet),
         articles,
@@ -13794,13 +14580,14 @@ Tugas evaluasi:
       const gateTokenHash = crypto.createHash('sha256').update(gateSessionToken).digest('hex');
       const adSourceConfig = buildPublicAdSourceConfig(settings);
 
-      const [ads, articles] = await Promise.all([
+      const [ads, articles, directLinkSlotsConfig] = await Promise.all([
         getActiveAdsList(visitorCountry, blockedSet, {
           gateSessionId,
           ipHash,
           tokenSecret: ADMIN_TOKEN_SECRET,
         }),
         getPublishedArticlesList(false),
+        getLiveDirectLinkSlotsConfig(),
         pgCreateDirectLinkSession({
           id: gateSessionId,
           tokenHash: gateTokenHash,
@@ -13814,6 +14601,7 @@ Tugas evaluasi:
           expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
         }).catch(() => {}),
       ]);
+      const adSlotsPayload = selectDirectLinkAdSlotsPayload(ads, directLinkSlotsConfig, `${gateSessionId}:${code}`);
       res.json({
         found: true,
         code: pubDirect.code,
@@ -13822,6 +14610,8 @@ Tugas evaluasi:
         status: pubDirect.status,
         gateSessionToken,
         adSourceConfig,
+        directLinkSlotsConfig,
+        adSlotsPayload,
         ads,
         blockedCampaignIds: Array.from(blockedSet),
         articles,
@@ -15391,26 +16181,35 @@ Tugas evaluasi:
     });
   }
 
-  void sweepExpiredAccountDeletions();
+  postHydrateInitFn = () => {
+    void sweepExpiredAccountDeletions();
+    void ensureAutoSmtpConfig(false);
+  };
+  if (pgInitDone) {
+    postHydrateInitFn();
+  }
+
   const deletionSweepTimer = setInterval(() => {
+    if (!pgInitDone) return;
     void sweepExpiredAccountDeletions();
   }, 60 * 1000);
   deletionSweepTimer.unref?.();
 
-  void ensureAutoSmtpConfig(false);
-
   const lowBalanceSweepTimer = setInterval(() => {
+    if (!pgInitDone) return;
     void sweepAdvertiserLowBalanceAlerts();
     sweepCampaignBudgetAlerts();
   }, 5 * 60 * 1000);
   lowBalanceSweepTimer.unref?.();
 
   const emailRetryQueueTimer = setInterval(() => {
+    if (!pgInitDone) return;
     void emailService.processRetryQueue().catch(() => {});
   }, 60 * 1000);
   emailRetryQueueTimer.unref?.();
 
   const scheduledReportsTimer = setInterval(() => {
+    if (!pgInitDone) return;
     void runScheduledEmailReports().catch(() => {});
   }, 6 * 60 * 60 * 1000);
   scheduledReportsTimer.unref?.();
@@ -15419,6 +16218,10 @@ Tugas evaluasi:
     console.log(`Shortlinku server running on http://0.0.0.0:${PORT}`);
   });
 }
+
+process.on('unhandledRejection', (err) => {
+  console.error('[server] Unhandled promise rejection:', err);
+});
 
 startServer().catch((err) => {
   console.error('Failed to start Shortlinku server:', err);

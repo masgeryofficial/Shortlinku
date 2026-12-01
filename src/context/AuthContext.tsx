@@ -165,6 +165,52 @@ interface AuthContextValue {
 }
 
 const ADMIN_SESSION_STORAGE_KEY = 'shortlinku_admin_session';
+const LOCAL_AUTH_SESSION_STORAGE_KEY = 'shortlinku_local_auth_session';
+
+interface StoredLocalAuthSession {
+  token: string;
+  uid: string;
+  email: string;
+  fullName: string;
+}
+
+function readStoredLocalAuthSession(): StoredLocalAuthSession | null {
+  try {
+    const raw = sessionStorage.getItem(LOCAL_AUTH_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed?.token || !parsed?.uid) return null;
+    return parsed as StoredLocalAuthSession;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredLocalAuthSession(sess: StoredLocalAuthSession | null) {
+  try {
+    if (sess) {
+      sessionStorage.setItem(LOCAL_AUTH_SESSION_STORAGE_KEY, JSON.stringify(sess));
+    } else {
+      sessionStorage.removeItem(LOCAL_AUTH_SESSION_STORAGE_KEY);
+    }
+    window.dispatchEvent(new Event('shortlinku:local-session-changed'));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function createVirtualLocalUser(sess: StoredLocalAuthSession): User {
+  return {
+    uid: sess.uid,
+    email: sess.email,
+    displayName: sess.fullName || sess.email.split('@')[0] || 'Pengguna',
+    emailVerified: true,
+    isAnonymous: false,
+    providerId: 'password',
+    getIdToken: async () => sess.token,
+    reload: async () => {},
+  } as unknown as User;
+}
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
@@ -633,8 +679,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     const unsub = onAuthStateChanged(auth, async (user) => {
-      setFirebaseUser(user);
       if (user) {
+        writeStoredLocalAuthSession(null);
+        setFirebaseUser(user);
         if (!suppressAuthObserverRef.current) {
           try {
             await loadAccountData(user);
@@ -643,11 +690,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           }
         }
       } else {
-        setProfile(null);
-        setPrivateInfo(null);
-        setEmailVerificationDelivery(null);
-        setUserSyncDiagnostics(null);
-        setVerificationSyncError(null);
+        const localSess = readStoredLocalAuthSession();
+        if (localSess) {
+          const virtualUser = createVirtualLocalUser(localSess);
+          setFirebaseUser(virtualUser);
+          if (!suppressAuthObserverRef.current) {
+            try {
+              await loadAccountData(virtualUser);
+            } catch (err) {
+              console.error('Failed loading local session account data:', err);
+            }
+          }
+        } else {
+          setFirebaseUser(null);
+          setProfile(null);
+          setPrivateInfo(null);
+          setEmailVerificationDelivery(null);
+          setUserSyncDiagnostics(null);
+          setVerificationSyncError(null);
+        }
       }
       setAuthReady(true);
     });
@@ -745,7 +806,46 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     suppressAuthObserverRef.current = true;
     pendingAuthOptsRef.current = { forceNewSession: true };
     try {
+      const preRes = await fetch('/api/auth/login-precheck', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      }).catch(() => null);
+
+      if (preRes) {
+        const preData = await preRes.json().catch(() => null);
+        if (!preRes.ok) {
+          const err: any = new Error(preData?.error || 'Email atau kata sandi salah.');
+          if (preData?.code) err.code = preData.code;
+          throw err;
+        }
+        if (preData?.mode === 'local_session' && preData?.token && preData?.user?.uid) {
+          await signOut(auth).catch(() => {});
+          const sess: StoredLocalAuthSession = {
+            token: String(preData.token),
+            uid: String(preData.user.uid),
+            email: String(preData.user.email || email),
+            fullName: String(preData.user.fullName || ''),
+          };
+          writeStoredLocalAuthSession(sess);
+          const virtualUser = createVirtualLocalUser(sess);
+          setFirebaseUser(virtualUser);
+          return await loadAccountData(virtualUser, { forceNewSession: true });
+        }
+      }
+
+      writeStoredLocalAuthSession(null);
       const cred = await signInWithEmailAndPassword(auth, email, password);
+      try {
+        const idToken = await cred.user.getIdToken();
+        void fetch('/api/auth/register-credentials', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
+          body: JSON.stringify({ password }),
+        }).catch(() => {});
+      } catch {
+        // Non-fatal sync
+      }
       return await loadAccountData(cred.user, { forceNewSession: true });
     } finally {
       suppressAuthObserverRef.current = false;
@@ -767,6 +867,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     rotateDeviceSessionId();
     forceNewSessionRef.current = true;
     suppressAuthObserverRef.current = true;
+    writeStoredLocalAuthSession(null);
     const regOpts: any = {
       fullName: data.fullName,
       username: data.username,
@@ -784,6 +885,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       try {
         const idToken = await cred.user.getIdToken(true);
+        void fetch('/api/auth/register-credentials', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
+          body: JSON.stringify({ password: data.password }),
+        }).catch(() => {});
         const actResp = await fetch('/api/registration/send-activation', {
           method: 'POST',
           headers: {
@@ -859,15 +965,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const sendResetEmail = async (email: string) => {
-    await sendPasswordResetEmail(auth, email);
-    try {
-      await fetch('/api/auth/password-reset-notification', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email }),
-      });
-    } catch {
-      // Non-fatal notification
+    const resp = await fetch('/api/auth/forgot-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data?.error || 'Gagal mengirim tautan reset kata sandi.');
     }
   };
 
@@ -983,6 +1088,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setMaintenanceKickNotice(null);
   }, []);
 
+  const getActiveUser = useCallback((): User | null => {
+    if (auth.currentUser) return auth.currentUser;
+    if (firebaseUser) return firebaseUser;
+    const localSess = readStoredLocalAuthSession();
+    return localSess ? createVirtualLocalUser(localSess) : null;
+  }, [firebaseUser]);
+
   const logout = async () => {
     logoutAdminPanel();
     setRestrictedAccountNotice(null);
@@ -990,9 +1102,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUserSyncDiagnostics(null);
     setVerificationSyncError(null);
     const activeSessionId = getCurrentDeviceSessionId();
-    if (auth.currentUser && activeSessionId) {
+    const activeUser = getActiveUser();
+    if (activeUser && activeSessionId) {
       try {
-        const idToken = await auth.currentUser.getIdToken();
+        const idToken = await activeUser.getIdToken();
         await fetch('/api/user/sessions/revoke', {
           method: 'POST',
           headers: {
@@ -1005,8 +1118,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         // Non-fatal
       }
     }
+    writeStoredLocalAuthSession(null);
     rotateDeviceSessionId();
-    await signOut(auth);
+    await signOut(auth).catch(() => {});
+    setFirebaseUser(null);
     setProfile(null);
     setPrivateInfo(null);
   };
@@ -1019,11 +1134,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     let restrictedStatus: AccountRestrictionInfo['status'] | null = null;
     let syncError: string | undefined;
 
-    if (auth.currentUser) {
+    const activeUser = getActiveUser();
+    if (activeUser) {
       try {
-        await auth.currentUser.reload();
-        const freshToken = await auth.currentUser.getIdToken(true);
-        emailVerified = Boolean(auth.currentUser.emailVerified);
+        await activeUser.reload().catch(() => {});
+        const freshToken = await activeUser.getIdToken(true);
+        emailVerified = Boolean(activeUser.emailVerified);
 
         const stRes = await fetch('/api/registration/activation-status', {
           headers: { Authorization: `Bearer ${freshToken}` },
@@ -1038,13 +1154,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           if (stJson?.activeWorkspace) activeWorkspace = stJson.activeWorkspace as UserProfile['activeWorkspace'];
         }
 
-        const loadRes = await loadAccountData(auth.currentUser, opts);
+        const loadRes = await loadAccountData(activeUser, opts);
         if (loadRes?.role) role = loadRes.role;
         restrictedStatus = loadRes?.restricted?.status ?? null;
         if (!loadRes?.restricted) {
           smtpEmailVerified = true;
         }
-        const latestProf = await getUserProfileDoc(auth.currentUser.uid).catch(() => null);
+        const latestProf = await getUserProfileDoc(activeUser.uid).catch(() => null);
         if (latestProf) {
           if (latestProf.role) role = latestProf.role;
           if (latestProf.activeWorkspace) activeWorkspace = latestProf.activeWorkspace;
@@ -1064,11 +1180,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const cancelPendingAccountDeletion = async () => {
-    if (!auth.currentUser) {
+    const activeUser = getActiveUser();
+    if (!activeUser) {
       throw new Error('Sesi autentikasi tidak ditemukan. Silakan masuk ulang.');
     }
     try {
-      await cancelAccountDeletion(auth.currentUser);
+      await cancelAccountDeletion(activeUser);
       setRestrictedAccountNotice(null);
       await refreshAccount({ keepInDashboard: true });
     } catch (err) {
@@ -1078,11 +1195,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const reactivateDeactivatedAccount = async () => {
-    if (!auth.currentUser) {
+    const activeUser = getActiveUser();
+    if (!activeUser) {
       throw new Error('Sesi autentikasi tidak ditemukan. Silakan masuk ulang.');
     }
     try {
-      await reactivatePublisherAccount(auth.currentUser);
+      await reactivatePublisherAccount(activeUser);
       setRestrictedAccountNotice(null);
       await refreshAccount({ keepInDashboard: true });
     } catch (err) {

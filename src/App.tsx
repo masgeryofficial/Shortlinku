@@ -37,6 +37,7 @@ type ViewName =
   | 'login'
   | 'register'
   | 'forgot'
+  | 'reset-password'
   | 'dashboard'
   | 'advertiser'
   | 'admin'
@@ -87,6 +88,7 @@ function parseRoute(pathname: string, historyState?: any): ParsedRoute {
   if (clean === '/privacy') return { view: 'privacy' };
   if (clean === '/login') return { view: 'login' };
   if (clean === '/register') return { view: 'register' };
+  if (clean === '/reset-password') return { view: 'reset-password' };
   if (clean === '/verify-email') return { view: 'verify-email' };
   if (clean === '/appeal') return { view: 'appeal' };
   if (clean === '/publisher' || clean.startsWith('/publisher/')) {
@@ -187,6 +189,10 @@ const PUBLIC_PAGE_TITLES: Partial<Record<ViewName, { title: string; desc: string
   appeal: {
     title: 'Portal Pengajuan Banding Akun',
     desc: 'Portal resmi untuk mengajukan banding sanksi Suspend Sementara, Banned Sementara, maupun Banned Permanen.',
+  },
+  'reset-password': {
+    title: 'Buat Kata Sandi Baru',
+    desc: 'Atur ulang kata sandi baru untuk akun Shortlinku Anda.',
   },
 };
 
@@ -495,6 +501,7 @@ function AppRouter() {
       login: '/login',
       register: '/register',
       forgot: '/login',
+      'reset-password': '/reset-password',
       dashboard: '/publisher',
       advertiser: '/advertiser/dashboard',
       admin: '/admin/dashboard',
@@ -848,12 +855,13 @@ function AppRouter() {
           onNotify={notify}
         />
       )}
-      {(route.view === 'login' || route.view === 'register' || route.view === 'forgot') && (
+      {(route.view === 'login' || route.view === 'register' || route.view === 'forgot' || route.view === 'reset-password') && (
         <AuthPages
-          initialMode={route.view}
+          initialMode={route.view === 'reset-password' ? 'reset' : route.view}
           referralCode={referralFromQuery}
           onSuccess={handleAuthSuccess}
           onNavigate={(v) => navigate(v)}
+          onNotify={notify}
         />
       )}
       {route.view === 'dashboard' && (

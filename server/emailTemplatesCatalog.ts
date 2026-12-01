@@ -119,7 +119,7 @@ export function buildShortlinkuEmailHtml(spec: {
       <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;border-collapse:collapse;">
         <tr>
           <td style="vertical-align:middle;">
-            <img src="{{logoUrl}}" alt="{{siteName}}" width="168" style="display:block;width:168px;max-width:100%;height:auto;border:0;outline:none;text-decoration:none;" />
+            <img src="{{logoUrl}}" alt="{{siteName}}" style="display:block;max-height:42px;width:auto;max-width:180px;height:auto;border:0;outline:none;text-decoration:none;" />
           </td>
           <td style="vertical-align:middle;text-align:right;">
             <span style="display:inline-block;padding:5px 11px;border-radius:6px;background-color:#eff6ff;border:1px solid #bfdbfe;color:#1d4ed8;font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;">${spec.roleTag}</span>
@@ -134,7 +134,7 @@ export function buildShortlinkuEmailHtml(spec: {
       <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;border-collapse:collapse;">
         <tr>
           <td style="vertical-align:middle;">
-            <img src="{{logoUrl}}" alt="{{siteName}}" width="34" height="34" style="display:inline-block;vertical-align:middle;width:34px;height:34px;border-radius:8px;border:0;outline:none;text-decoration:none;" />
+            <img src="{{logoUrl}}" alt="{{siteName}}" style="display:inline-block;vertical-align:middle;max-height:36px;width:auto;max-width:140px;height:auto;border-radius:8px;border:0;outline:none;text-decoration:none;" />
             <span style="display:inline-block;vertical-align:middle;margin-left:10px;font-size:16px;font-weight:800;letter-spacing:0.06em;color:#ffffff;">{{siteName}}</span>
           </td>
           <td style="vertical-align:middle;text-align:right;">
@@ -198,7 +198,7 @@ ${headerRowHtml}
   <!-- Footer Resmi Shortlinku -->
   <tr>
     <td style="background-color:#f8fafc;padding:20px 26px;border-top:1px solid #e2e8f0;text-align:center;font-size:12px;line-height:1.55;color:#64748b;">
-      <p style="margin:0 0 6px 0;font-weight:700;color:#0f172a;">© {{year}} {{siteName}} · Platform Shortlink &amp; Jaringan Iklan Digital</p>
+      <p style="margin:0 0 6px 0;font-weight:700;color:#0f172a;">{{footerText}}</p>
       <p style="margin:0;">
         <a href="{{helpUrl}}" style="color:{{primaryColor}};text-decoration:none;margin:0 6px;">Pusat Bantuan</a> ·
         <a href="{{privacyUrl}}" style="color:{{primaryColor}};text-decoration:none;margin:0 6px;">Kebijakan Privasi</a> ·
@@ -1492,33 +1492,20 @@ export function upgradeEmailTemplateImgHtml(html: string): string {
   let out = String(html || '');
   out = out.replace(
     'style="display:inline-block;vertical-align:middle;width:34px;height:34px;border-radius:8px;border:0;object-fit:cover;"',
-    'style="display:inline-block;vertical-align:middle;width:34px;height:34px;border-radius:8px;border:0;outline:none;text-decoration:none;"'
+    'style="display:inline-block;vertical-align:middle;max-height:36px;width:auto;max-width:140px;height:auto;border-radius:8px;border:0;outline:none;text-decoration:none;"'
+  );
+  out = out.replace(
+    'width="34" height="34" style="display:inline-block;vertical-align:middle;width:34px;height:34px;border-radius:8px;border:0;outline:none;text-decoration:none;"',
+    'style="display:inline-block;vertical-align:middle;max-height:36px;width:auto;max-width:140px;height:auto;border-radius:8px;border:0;outline:none;text-decoration:none;"'
+  );
+  out = out.replace(
+    'width="168" style="display:block;width:168px;max-width:100%;height:auto;border:0;outline:none;text-decoration:none;"',
+    'style="display:block;max-height:42px;width:auto;max-width:180px;height:auto;border:0;outline:none;text-decoration:none;"'
   );
   out = out.replace(
     'style="display:block;width:100%;max-width:600px;height:auto;max-height:210px;object-fit:cover;border:0;"',
     'style="display:block;width:100%;max-width:600px;height:auto;border:0;outline:none;text-decoration:none;"'
   );
-  if (
-    out.includes('data-template-key="welcome"') &&
-    !out.includes('data-welcome-brand-header="1"') &&
-    !out.includes('data-shortlinku-custom="1"')
-  ) {
-    out = out.replace(
-      /<td style="background-color:#0f172a;padding:16px 24px;border-bottom:1px solid #1e293b;">[\s\S]*?<\/tr>\s*<\/table>\s*<\/td>/,
-      `<td data-welcome-brand-header="1" style="background-color:#ffffff;padding:16px 24px;border-bottom:1px solid #e2e8f0;">
-      <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;border-collapse:collapse;">
-        <tr>
-          <td style="vertical-align:middle;">
-            <img src="{{logoUrl}}" alt="{{siteName}}" width="168" style="display:block;width:168px;max-width:100%;height:auto;border:0;outline:none;text-decoration:none;" />
-          </td>
-          <td style="vertical-align:middle;text-align:right;">
-            <span style="display:inline-block;padding:5px 11px;border-radius:6px;background-color:#eff6ff;border:1px solid #bfdbfe;color:#1d4ed8;font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;">Publisher Network</span>
-          </td>
-        </tr>
-      </table>
-    </td>`
-    );
-  }
   return out;
 }
 

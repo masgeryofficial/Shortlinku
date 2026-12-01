@@ -58,7 +58,7 @@ import {
   type EmailTemplateRoleGroup,
 } from '../../lib/emailTemplateMeta';
 import { VerificationBadge } from '../VerificationBadge';
-import { SupportLiveChatPanel } from '../SupportLiveChatPanel';
+import { AdminSupportWorkspaces } from './AdminSupportWorkspaces';
 import {
   AdCampaign,
   AdvertiserTopup,
@@ -76,6 +76,7 @@ import {
   AdminPaymentGatewaysConfig,
   SmtpStatusSummary,
   AdminEmailTemplatesConfig,
+  EmailBrandingConfig,
   EmailTemplateType,
   SystemEmailLog,
   PublicTestimonial,
@@ -291,6 +292,17 @@ export function AdminExtraTabs({
     logoUrl: string;
     bannerUrl: string;
   } | null>(null);
+  const [emailBranding, setEmailBranding] = useState<EmailBrandingConfig>({
+    id: 'global',
+    logoUrl: '',
+    bannerUrl: '',
+    primaryColor: '#2563eb',
+    headerBgColor: '#0f172a',
+    footerText: '© {{year}} {{siteName}} · Platform Shortlink & Jaringan Iklan Digital',
+    applyGlobally: false,
+  });
+  const [savingBranding, setSavingBranding] = useState(false);
+  const [uploadingGlobalAsset, setUploadingGlobalAsset] = useState<'logo' | 'banner' | null>(null);
   const [templateTestEmail, setTemplateTestEmail] = useState('');
   const [templateTestResult, setTemplateTestResult] = useState<{
     ok: boolean;
@@ -308,7 +320,18 @@ export function AdminExtraTabs({
   const getAdminAuthHeaders = async (): Promise<Record<string, string>> => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (adminToken) headers['x-admin-token'] = adminToken;
-    const idToken = await auth.currentUser?.getIdToken().catch(() => '');
+    let idToken = await auth.currentUser?.getIdToken().catch(() => '');
+    if (!idToken && typeof window !== 'undefined') {
+      try {
+        const raw = window.localStorage.getItem('shortlinku_local_auth_session');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed?.token) idToken = String(parsed.token);
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
     if (idToken) headers.Authorization = `Bearer ${idToken}`;
     return headers;
   };
@@ -363,8 +386,8 @@ export function AdminExtraTabs({
             }
             if (data?.paymentGateways) setPaymentGateways(data.paymentGateways);
             if (data?.smtpStatus) setSmtpStatus(data.smtpStatus);
-            if (data?.emailTemplates) {
-              setEmailTemplates((prev) => ({ ...prev, ...data.emailTemplates }));
+            if (data?.emailBranding) {
+              setEmailBranding((prev) => ({ ...prev, ...data.emailBranding }));
             }
           }
         }
@@ -373,6 +396,9 @@ export function AdminExtraTabs({
           if (!cancelled) {
             if (tplData?.activePublicBaseUrl) {
               setActivePublicBaseUrl(String(tplData.activePublicBaseUrl));
+            }
+            if (tplData?.emailBranding) {
+              setEmailBranding((prev) => ({ ...prev, ...tplData.emailBranding }));
             }
             if (tplData?.defaults) {
               setDefaultEmailTemplates((prev) => ({ ...prev, ...tplData.defaults }));
@@ -384,6 +410,11 @@ export function AdminExtraTabs({
                 ...tplData.emailTemplates,
               }));
             }
+          }
+        } else {
+          const errBody = await tplResp.json().catch(() => null);
+          if (!cancelled && errBody?.error) {
+            onNotify('error', String(errBody.error));
           }
         }
         if (!cancelled) {
@@ -442,6 +473,10 @@ export function AdminExtraTabs({
     activeDraftForPreview?.designConfig?.primaryColor,
     activeDraftForPreview?.designConfig?.ctaText,
     activeDraftForPreview?.designConfig?.ctaUrl,
+    activeDraftForPreview?.designConfig?.footerText,
+    emailBranding.logoUrl,
+    emailBranding.bannerUrl,
+    emailBranding.applyGlobally,
     adminToken,
     isFirebaseAdmin,
   ]);
@@ -1217,300 +1252,19 @@ export function AdminExtraTabs({
     );
   }
 
-  // --- J. ANALYTICS & SUPPORT TICKETS ---
+  // --- J. ANALYTICS, SUPPORT TICKETS & LIVE CHAT INBOX ---
   if (tab === 'analytics') {
-    const valid = clicks.filter((c) => c.isValid).length;
-    const invalid = clicks.length - valid;
-    const days = Array.from({ length: 7 }).map((_, i) => {
-      const dateStr = new Date(Date.now() - (6 - i) * 86400000).toISOString().slice(0, 10);
-      const dayClicks = clicks.filter((c) => c.createdAt.startsWith(dateStr));
-      return { date: dateStr.slice(5), count: dayClicks.length };
-    });
-    const maxC = Math.max(1, ...days.map((d) => d.count));
-
     return (
-      <div className="space-y-6">
-        <div>
-          <h2 className="text-xl font-bold text-slate-900 dark:text-white">Analytics, Reports &amp; Support Tickets</h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">Grafik pertumbuhan klik global, rasio traffic valid, dan penanganan tiket pengguna.</p>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white">Daily Global Clicks (7 Hari)</h3>
-            <div className="grid grid-cols-7 gap-2 items-end h-36 pt-3">
-              {days.map((d) => (
-                <div key={d.date} className="flex flex-col items-center gap-1.5 h-full justify-end">
-                  <span className="text-[11px] font-mono tabular-nums text-slate-700 dark:text-slate-300">{d.count}</span>
-                  <div className="w-full max-w-[32px] bg-slate-100 dark:bg-slate-800 rounded h-20 flex items-end overflow-hidden">
-                    <div className="w-full bg-slate-900 dark:bg-blue-500 rounded-t" style={{ height: `${Math.max((d.count / maxC) * 100, d.count > 0 ? 10 : 0)}%` }} />
-                  </div>
-                  <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">{d.date}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white">Traffic Quality &amp; User Breakdown</h3>
-            <div className="space-y-3 text-xs text-slate-700 dark:text-slate-300">
-              <div className="flex justify-between"><span>Valid Human Clicks</span><span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">{valid}</span></div>
-              <div className="flex justify-between"><span>Invalid / Bot Clicks</span><span className="font-mono font-bold text-red-700 dark:text-red-400">{invalid}</span></div>
-              <div className="flex justify-between"><span>Total Publishers</span><span className="font-mono font-bold text-slate-900 dark:text-white">{users.filter((u) => u.role === 'publisher').length}</span></div>
-              <div className="flex justify-between"><span>Total Advertisers</span><span className="font-mono font-bold text-slate-900 dark:text-white">{users.filter((u) => u.role === 'advertiser').length}</span></div>
-            </div>
-          </div>
-        </div>
-
-        {(() => {
-          const getEffectiveAdminToken = () => {
-            if (adminToken) return adminToken;
-            try {
-              const raw = sessionStorage.getItem('shortlinku_admin_session');
-              return raw ? String(JSON.parse(raw)?.token || '') : '';
-            } catch {
-              return '';
-            }
-          };
-
-          const handleSaveTicket = async (t: SupportTicket, nextStatus: 'answered' | 'closed') => {
-            const draftPriority = ticketPriorities[t.id] ?? t.priority ?? 'medium';
-            const draftAssignee = ticketAssignees[t.id] ?? t.assignedTo ?? '';
-            const draftInternal = ticketInternalNotes[t.id] ?? t.internalNotes ?? '';
-            const nextReply = String(replyText[t.id] ?? t.adminReply ?? '');
-            setTicketBusyId(t.id);
-            try {
-              const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-              const tok = getEffectiveAdminToken();
-              if (tok) headers['x-admin-token'] = tok;
-              if (auth.currentUser) {
-                const idToken = await auth.currentUser.getIdToken().catch(() => '');
-                if (idToken) headers.Authorization = `Bearer ${idToken}`;
-              }
-
-              if (headers['x-admin-token'] || headers.Authorization) {
-                const resp = await fetch(`/api/support/tickets/${encodeURIComponent(t.id)}/reply`, {
-                  method: 'POST',
-                  headers,
-                  body: JSON.stringify({
-                    adminReply: nextReply,
-                    priority: draftPriority,
-                    assignedTo: draftAssignee.trim(),
-                    internalNotes: draftInternal.trim(),
-                    status: nextStatus,
-                    targetUserId: t.userId,
-                    ticketSnapshot: t,
-                  }),
-                });
-              if (!resp.ok) {
-                  const errData = await resp.json().catch(() => null);
-                  throw new Error(errData?.error || 'Gagal menyimpan balasan tiket ke server.');
-                }
-              }
-
-              await onRefresh();
-              onNotify(
-                nextStatus === 'closed' ? 'info' : 'success',
-                nextStatus === 'closed'
-                  ? 'Tiket ditandai selesai (Closed).'
-                  : 'Balasan, prioritas & catatan tiket disimpan dan dikirim ke pengguna.'
-              );
-            } catch (err: any) {
-              onNotify('error', err?.message || 'Gagal memperbarui tiket.');
-            } finally {
-              setTicketBusyId(null);
-            }
-          };
-
-          const needsReplyCount = tickets.filter(
-            (t) => t.status === 'open' || t.hasUnreadUserReply || t.lastChatRole === 'user'
-          ).length;
-
-          const filteredTickets = tickets.filter((t) => {
-            if (ticketFilter === 'needs_reply') {
-              return t.status === 'open' || t.hasUnreadUserReply || t.lastChatRole === 'user';
-            }
-            if (ticketFilter === 'answered') return t.status === 'answered';
-            if (ticketFilter === 'closed') return t.status === 'closed';
-            return true;
-          });
-
-          const effectiveAdminToken = getEffectiveAdminToken();
-
-          return (
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                    Support Tickets Masuk ({tickets.length})
-                  </h3>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                    Pantau tiket &amp; balasan live chat masuk dari Publisher maupun Advertiser secara real-time.
-                  </p>
-                </div>
-                <div className="flex flex-wrap gap-1.5 text-[11px] font-semibold">
-                  {(
-                    [
-                      { id: 'all', label: `Semua (${tickets.length})` },
-                      { id: 'needs_reply', label: `Perlu Balasan (${needsReplyCount})` },
-                      { id: 'answered', label: 'Sudah Dijawab' },
-                      { id: 'closed', label: 'Selesai' },
-                    ] as const
-                  ).map((f) => (
-                    <button
-                      key={f.id}
-                      type="button"
-                      onClick={() => setTicketFilter(f.id)}
-                      className={`px-2.5 py-1 rounded-md border cursor-pointer transition-colors ${
-                        ticketFilter === f.id
-                          ? 'bg-blue-700 border-blue-700 text-white'
-                          : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'
-                      }`}
-                    >
-                      {f.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {filteredTickets.length === 0 ? (
-                <p className="text-xs text-slate-500 dark:text-slate-400">Tidak ada tiket bantuan pada filter ini.</p>
-              ) : (
-                <div className="space-y-3">
-                  {filteredTickets.map((t) => {
-                    const draftPriority = ticketPriorities[t.id] ?? t.priority ?? 'medium';
-                    const draftAssignee = ticketAssignees[t.id] ?? t.assignedTo ?? '';
-                    const draftInternal = ticketInternalNotes[t.id] ?? t.internalNotes ?? '';
-                    const senderUser = users.find((u) => u.uid === t.userId);
-                    const hasIncomingUserReply = Boolean(t.hasUnreadUserReply || t.lastChatRole === 'user');
-                    return (
-                      <div
-                        key={t.id}
-                        className={`p-4 border rounded-lg space-y-3 text-xs ${
-                          hasIncomingUserReply
-                            ? 'border-blue-300 dark:border-blue-700 bg-blue-50/20 dark:bg-blue-950/10'
-                            : 'border-slate-200 dark:border-slate-700'
-                        }`}
-                      >
-                        <div className="flex flex-wrap items-start justify-between gap-2">
-                          <div className="space-y-1">
-                            <div className="flex flex-wrap items-center gap-2 font-bold text-slate-900 dark:text-white">
-                              <span>{t.subject} ({t.category || 'Umum'})</span>
-                              {hasIncomingUserReply && (
-                                <span className="px-2 py-0.5 rounded bg-blue-700 text-white text-[10px] font-semibold">
-                                  Balasan Masuk dari Pengguna
-                                </span>
-                              )}
-                            </div>
-                            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                              Pengirim:{' '}
-                              <span className="font-semibold text-slate-700 dark:text-slate-200">
-                                {senderUser?.fullName || senderUser?.username || t.userId}
-                              </span>
-                              {senderUser?.username ? ` (@${senderUser.username})` : ''}
-                              {senderUser?.role ? ` · ${senderUser.role.toUpperCase()}` : ''}
-                              {senderUser?.email ? ` · ${senderUser.email}` : ''}
-                            </p>
-                          </div>
-                          <span className="uppercase font-mono text-blue-700 dark:text-blue-400 font-bold">
-                            {t.status} · Prioritas: {draftPriority}
-                            {t.csatRating ? ` · CSAT ${t.csatRating}/5` : ''}
-                          </span>
-                        </div>
-                        <p className="text-slate-700 dark:text-slate-300 whitespace-pre-wrap">{t.message}</p>
-
-                        {t.lastChatRole === 'user' && t.lastChatMessage && (
-                          <div className="p-2.5 rounded-md bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-[11px] text-blue-950 dark:text-blue-100">
-                            <span className="font-bold">Pesan Masuk Terbaru dari Pengguna:</span> {t.lastChatMessage}
-                          </div>
-                        )}
-
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                          <div>
-                            <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">Prioritas</label>
-                            <select
-                              value={draftPriority}
-                              onChange={(e) =>
-                                setTicketPriorities({
-                                  ...ticketPriorities,
-                                  [t.id]: e.target.value as NonNullable<SupportTicket['priority']>,
-                                })
-                              }
-                              className="w-full px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 rounded-md"
-                            >
-                              <option value="low">low</option>
-                              <option value="medium">medium</option>
-                              <option value="high">high</option>
-                              <option value="urgent">urgent</option>
-                            </select>
-                          </div>
-                          <div>
-                            <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">Ditugaskan ke (Assignee)</label>
-                            <input
-                              type="text"
-                              value={draftAssignee}
-                              onChange={(e) => setTicketAssignees({ ...ticketAssignees, [t.id]: e.target.value })}
-                              placeholder="Nama / email support admin"
-                              className="w-full px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 rounded-md"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">Catatan Internal Tiket</label>
-                            <input
-                              type="text"
-                              value={draftInternal}
-                              onChange={(e) => setTicketInternalNotes({ ...ticketInternalNotes, [t.id]: e.target.value })}
-                              placeholder="Internal note untuk tim admin..."
-                              className="w-full px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 rounded-md"
-                            />
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap gap-2">
-                          <input
-                            type="text"
-                            value={String(replyText[t.id] ?? t.adminReply ?? '')}
-                            onChange={(e) => setReplyText({ ...replyText, [t.id]: e.target.value })}
-                            placeholder="Tulis balasan resmi tiket admin..."
-                            className="flex-1 min-w-[200px] px-3 py-1.5 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-md"
-                          />
-                          <button
-                            type="button"
-                            disabled={ticketBusyId === t.id}
-                            onClick={() => void handleSaveTicket(t, 'answered')}
-                            className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white rounded-md font-semibold cursor-pointer"
-                          >
-                            {ticketBusyId === t.id ? 'Menyimpan...' : 'Simpan & Balas'}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={ticketBusyId === t.id}
-                            onClick={() => void handleSaveTicket(t, 'closed')}
-                            className="px-3 py-1.5 border border-slate-300 dark:border-slate-700 rounded-md font-semibold cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60"
-                          >
-                            Tutup Tiket
-                          </button>
-                        </div>
-
-                        <SupportLiveChatPanel
-                          isAdmin
-                          isFirebaseAdmin={isFirebaseAdmin}
-                          adminToken={effectiveAdminToken}
-                          ticket={t}
-                          targetUserId={t.userId}
-                          onRefresh={onRefresh}
-                          onTicketUpdated={onTicketUpdated}
-                          onNotify={onNotify}
-                        />
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          );
-        })()}
-      </div>
+      <AdminSupportWorkspaces
+        clicks={clicks}
+        users={users}
+        tickets={tickets}
+        isFirebaseAdmin={isFirebaseAdmin}
+        adminToken={adminToken}
+        onRefresh={onRefresh}
+        onTicketUpdated={onTicketUpdated}
+        onNotify={onNotify}
+      />
     );
   }
 
@@ -2005,35 +1759,59 @@ export function AdminExtraTabs({
     return { renderedSubject, srcDoc };
   };
 
-  const handleUploadTemplateAsset = async (assetType: 'logo' | 'banner', file: File | undefined) => {
-    if (!file) return;
+  const validateClientHttpsAssetUrl = (rawVal: string, label: string): string | null => {
+    const trimmed = String(rawVal || '').trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith('/email-assets/')) return null;
+    if (/^(data:|javascript:|vbscript:)/i.test(trimmed)) {
+      return `${label} tidak boleh memakai data URI atau script. Gunakan URL HTTPS publik atau Upload Gambar.`;
+    }
+    try {
+      const parsed = new URL(trimmed);
+      const isLocalOrigin =
+        typeof window !== 'undefined' &&
+        (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') &&
+        (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+      if (parsed.protocol !== 'https:' && !isLocalOrigin) {
+        return `${label} wajib menggunakan protokol HTTPS (https://...) agar tampil di inbox email.`;
+      }
+      return null;
+    } catch {
+      return `${label} harus berupa URL HTTPS yang valid (contoh: https://domain.com/logo.png).`;
+    }
+  };
+
+  const uploadEmailImageFile = async (assetType: 'logo' | 'banner', file: File): Promise<string> => {
     if (!file.type.startsWith('image/')) {
-      onNotify('error', 'Pilih file gambar PNG, JPG, JPEG, atau WebP.');
-      return;
+      throw new Error('Pilih file gambar PNG, JPG, JPEG, atau WebP.');
     }
     if (file.size > 2 * 1024 * 1024) {
-      onNotify('error', 'Ukuran gambar maksimal 2 MB.');
-      return;
+      throw new Error('Ukuran gambar maksimal 2 MB.');
     }
+    const imageData = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.readAsDataURL(file);
+    });
+    const headers = await getAdminAuthHeaders();
+    const resp = await fetch('/api/admin/email-templates/upload-asset', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ assetType, imageData }),
+    });
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || !data?.ok) {
+      throw new Error(data?.error || 'Gagal mengunggah aset gambar.');
+    }
+    return String(data.assetUrl || data.url || '');
+  };
+
+  const handleUploadTemplateAsset = async (assetType: 'logo' | 'banner', file: File | undefined) => {
+    if (!file) return;
     setUploadingAsset(assetType);
     try {
-      const imageData = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.readAsDataURL(file);
-      });
-      const headers = await getAdminAuthHeaders();
-      const resp = await fetch('/api/admin/email-templates/upload-asset', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ assetType, imageData }),
-      });
-      const data = await resp.json().catch(() => null);
-      if (!resp.ok || !data?.ok) {
-        throw new Error(data?.error || 'Gagal mengunggah aset gambar.');
-      }
-      const nextUrl = String(data.assetUrl || data.url || '');
+      const nextUrl = await uploadEmailImageFile(assetType, file);
       const activeMeta = EMAIL_TEMPLATE_META_MAP[activeTemplateTab];
       setEmailTemplates((prev) => {
         const curr = prev[activeTemplateTab] || defaultEmailTemplates[activeTemplateTab] || FALLBACK_EMAIL_TEMPLATES[activeTemplateTab];
@@ -2055,11 +1833,78 @@ export function AdminExtraTabs({
           },
         };
       });
-      onNotify('success', `${assetType === 'logo' ? 'Logo' : 'Banner'} email berhasil diunggah ke URL publik HTTPS. Klik Simpan Semua untuk menyimpan permanen ke Neon PostgreSQL.`);
+      setServerPreview(null);
+      onNotify(
+        'success',
+        `${assetType === 'logo' ? 'Logo' : 'Banner'} email berhasil diunggah ke URL publik HTTPS & Neon PostgreSQL. Klik Simpan Semua untuk menerapkan ke template.`
+      );
     } catch (err: any) {
       onNotify('error', err?.message || 'Gagal mengunggah gambar email.');
     } finally {
       setUploadingAsset(null);
+    }
+  };
+
+  const handleUploadGlobalBrandingAsset = async (assetType: 'logo' | 'banner', file: File | undefined) => {
+    if (!file) return;
+    setUploadingGlobalAsset(assetType);
+    try {
+      const nextUrl = await uploadEmailImageFile(assetType, file);
+      setEmailBranding((prev) => ({
+        ...prev,
+        ...(assetType === 'logo' ? { logoUrl: nextUrl } : { bannerUrl: nextUrl }),
+      }));
+      onNotify(
+        'success',
+        `${assetType === 'logo' ? 'Logo Global' : 'Banner Global'} berhasil diunggah ke Neon PostgreSQL. Klik "Terapkan ke Semua 65 Template" untuk memperbarui seluruh template.`
+      );
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal mengunggah aset branding global.');
+    } finally {
+      setUploadingGlobalAsset(null);
+    }
+  };
+
+  const handleSaveGlobalEmailBranding = async (applyToAllTemplates: boolean) => {
+    const logoErr = validateClientHttpsAssetUrl(emailBranding.logoUrl, 'URL Logo Header Global');
+    if (logoErr) {
+      onNotify('error', logoErr);
+      return;
+    }
+    const bannerErr = validateClientHttpsAssetUrl(emailBranding.bannerUrl, 'URL Banner Hero Global');
+    if (bannerErr) {
+      onNotify('error', bannerErr);
+      return;
+    }
+    setSavingBranding(true);
+    try {
+      const headers = await getAdminAuthHeaders();
+      const resp = await fetch('/api/admin/email-branding', {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({
+          ...emailBranding,
+          applyToAllTemplates,
+        }),
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.ok) {
+        throw new Error(data?.error || 'Gagal menyimpan pengaturan branding email ke Neon PostgreSQL.');
+      }
+      if (data?.emailBranding) setEmailBranding(data.emailBranding);
+      if (data?.emailTemplates) setEmailTemplates(data.emailTemplates);
+      if (data?.activePublicBaseUrl) setActivePublicBaseUrl(String(data.activePublicBaseUrl));
+      setServerPreview(null);
+      onNotify(
+        'success',
+        applyToAllTemplates
+          ? `Logo, Banner & Branding Global berhasil disimpan dan diterapkan ke seluruh ${data?.appliedToAllCount || EMAIL_TEMPLATE_KEYS.length} template di Neon PostgreSQL.`
+          : 'Pengaturan Branding Email Global berhasil disimpan ke Neon PostgreSQL.'
+      );
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal menyimpan branding email.');
+    } finally {
+      setSavingBranding(false);
     }
   };
 
@@ -2159,6 +2004,137 @@ export function AdminExtraTabs({
                 <Smartphone className="w-3.5 h-3.5" />
                 <span>Mobile</span>
               </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Global Email Branding (Neon PostgreSQL SSOT) */}
+        <div className="p-4 rounded-xl border border-indigo-200 dark:border-indigo-900/70 bg-indigo-50/40 dark:bg-indigo-950/20 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h4 className="text-xs font-bold text-slate-900 dark:text-white">
+                Branding Email Global (Logo Header &amp; Banner Hero Publik HTTPS — Single Source of Truth)
+              </h4>
+              <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                Upload atau masukkan URL HTTPS publik untuk Logo Header &amp; Banner Hero. File tersimpan permanen di Neon PostgreSQL dan langsung berlaku di Live Preview serta pengiriman SMTP nyata.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={savingBranding}
+                onClick={() => void handleSaveGlobalEmailBranding(false)}
+                className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-[11px] font-semibold hover:border-indigo-500 cursor-pointer disabled:opacity-50"
+              >
+                Simpan Config Global
+              </button>
+              <button
+                type="button"
+                disabled={savingBranding}
+                onClick={() => void handleSaveGlobalEmailBranding(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{savingBranding ? 'Menerapkan...' : `Terapkan Logo & Banner ke Semua ${EMAIL_TEMPLATE_KEYS.length} Template`}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                URL Logo Header Email Global (Publik HTTPS)
+              </label>
+              <div className="flex items-center gap-2">
+                <img
+                  src={resolveEditorAssetUrl(emailBranding.logoUrl, `/email-assets/${EMAIL_WELCOME_LOGO_FILE}`)}
+                  alt="Logo Global"
+                  className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 bg-white object-contain shrink-0"
+                />
+                <input
+                  type="url"
+                  value={emailBranding.logoUrl || ''}
+                  placeholder={resolveEditorAssetUrl('', `/email-assets/${EMAIL_WELCOME_LOGO_FILE}`)}
+                  onChange={(e) => setEmailBranding((prev) => ({ ...prev, logoUrl: e.target.value }))}
+                  className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-slate-100"
+                />
+                <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-500 cursor-pointer shrink-0">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>{uploadingGlobalAsset === 'logo' ? 'Mengunggah...' : 'Upload'}</span>
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    disabled={uploadingGlobalAsset !== null}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      void handleUploadGlobalBrandingAsset('logo', f);
+                    }}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                URL Banner Hero Email Global (Publik HTTPS)
+              </label>
+              <div className="flex items-center gap-2">
+                <img
+                  src={resolveEditorAssetUrl(emailBranding.bannerUrl, '/email-assets/banner-welcome-publisher.png')}
+                  alt="Banner Global"
+                  className="w-14 h-8 rounded border border-slate-300 dark:border-slate-700 bg-slate-900 object-cover shrink-0"
+                />
+                <input
+                  type="url"
+                  value={emailBranding.bannerUrl || ''}
+                  placeholder={resolveEditorAssetUrl('', '/email-assets/banner-welcome-publisher.png')}
+                  onChange={(e) => setEmailBranding((prev) => ({ ...prev, bannerUrl: e.target.value }))}
+                  className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-slate-100"
+                />
+                <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-500 cursor-pointer shrink-0">
+                  <ImageIcon className="w-3.5 h-3.5" />
+                  <span>{uploadingGlobalAsset === 'banner' ? 'Mengunggah...' : 'Upload'}</span>
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    disabled={uploadingGlobalAsset !== null}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      void handleUploadGlobalBrandingAsset('banner', f);
+                    }}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Teks Footer Email Global
+              </label>
+              <input
+                type="text"
+                value={emailBranding.footerText || ''}
+                onChange={(e) => setEmailBranding((prev) => ({ ...prev, footerText: e.target.value }))}
+                placeholder="© {{year}} {{siteName}} · Platform Shortlink & Jaringan Iklan Digital"
+                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
+              />
+            </div>
+            <div className="flex items-end">
+              <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer py-1.5">
+                <input
+                  type="checkbox"
+                  checked={emailBranding.applyGlobally !== false}
+                  onChange={(e) => setEmailBranding((prev) => ({ ...prev, applyGlobally: e.target.checked }))}
+                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                <span>Gunakan logo &amp; banner global sebagai fallback otomatis bila template belum di-override</span>
+              </label>
             </div>
           </div>
         </div>
@@ -2455,14 +2431,16 @@ export function AdminExtraTabs({
                 <img
                   src={resolveEditorAssetUrl(design.logoUrl, `/email-assets/${getDefaultLogoFile(activeTemplateTab)}`)}
                   alt="Logo Email"
-                  className={`w-8 h-8 rounded border border-slate-300 dark:border-slate-700 object-contain shrink-0 ${
+                  className={`w-10 h-8 rounded border border-slate-300 dark:border-slate-700 object-contain shrink-0 ${
                     activeTemplateTab === 'welcome' ? 'bg-white' : 'bg-slate-900'
                   }`}
                 />
                 <input
-                  type="text"
-                  value={resolveEditorAssetUrl(design.logoUrl, `/email-assets/${getDefaultLogoFile(activeTemplateTab)}`)}
-                  onChange={(e) =>
+                  type="url"
+                  value={design.logoUrl ?? ''}
+                  placeholder={resolveEditorAssetUrl('', `/email-assets/${getDefaultLogoFile(activeTemplateTab)}`)}
+                  onChange={(e) => {
+                    setServerPreview(null);
                     setEmailTemplates((prev) => ({
                       ...prev,
                       [activeTemplateTab]: {
@@ -2472,8 +2450,8 @@ export function AdminExtraTabs({
                           logoUrl: e.target.value,
                         },
                       },
-                    }))
-                  }
+                    }));
+                  }}
                   className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono text-slate-900 dark:text-slate-100"
                 />
                 <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-500 cursor-pointer shrink-0">
@@ -2504,9 +2482,11 @@ export function AdminExtraTabs({
                   className="w-12 h-8 rounded border border-slate-300 dark:border-slate-700 bg-slate-900 object-cover shrink-0"
                 />
                 <input
-                  type="text"
-                  value={resolveEditorAssetUrl(design.bannerUrl, `/email-assets/${activeMeta.bannerFile}`)}
-                  onChange={(e) =>
+                  type="url"
+                  value={design.bannerUrl ?? ''}
+                  placeholder={resolveEditorAssetUrl('', `/email-assets/${activeMeta.bannerFile}`)}
+                  onChange={(e) => {
+                    setServerPreview(null);
                     setEmailTemplates((prev) => ({
                       ...prev,
                       [activeTemplateTab]: {
@@ -2516,8 +2496,8 @@ export function AdminExtraTabs({
                           bannerUrl: e.target.value,
                         },
                       },
-                    }))
-                  }
+                    }));
+                  }}
                   className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono text-slate-900 dark:text-slate-100"
                 />
                 <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-500 cursor-pointer shrink-0">
@@ -2782,6 +2762,22 @@ export function AdminExtraTabs({
             type="button"
             disabled={savingTemplates}
             onClick={async () => {
+              const activeLogoErr = validateClientHttpsAssetUrl(
+                currentTpl.designConfig?.logoUrl || '',
+                `Logo Header (${activeMeta.label})`
+              );
+              if (activeLogoErr) {
+                onNotify('error', activeLogoErr);
+                return;
+              }
+              const activeBannerErr = validateClientHttpsAssetUrl(
+                currentTpl.designConfig?.bannerUrl || '',
+                `Banner Hero (${activeMeta.label})`
+              );
+              if (activeBannerErr) {
+                onNotify('error', activeBannerErr);
+                return;
+              }
               setSavingTemplates(true);
               try {
                 const headers = await getAdminAuthHeaders();
@@ -2795,10 +2791,14 @@ export function AdminExtraTabs({
                   throw new Error(data?.error || 'Gagal menyimpan email templates.');
                 }
                 if (data?.activePublicBaseUrl) setActivePublicBaseUrl(String(data.activePublicBaseUrl));
+                if (data?.emailBranding) setEmailBranding(data.emailBranding);
                 if (data?.emailTemplates) setEmailTemplates(data.emailTemplates);
+                setServerPreview(null);
                 onNotify(
                   'success',
-                  `Seluruh ${data?.updatedCount || EMAIL_TEMPLATE_KEYS.length} Email Templates SMTP berhasil disimpan ke Neon PostgreSQL.`
+                  `Seluruh ${data?.updatedCount || EMAIL_TEMPLATE_KEYS.length} Email Templates SMTP berhasil disimpan permanen ke ${
+                    data?.persistenceBackend === 'neon_postgresql' ? 'Neon PostgreSQL' : 'Penyimpanan Server'
+                  }.`
                 );
               } catch (err: any) {
                 onNotify('error', err?.message || 'Gagal menyimpan email templates.');

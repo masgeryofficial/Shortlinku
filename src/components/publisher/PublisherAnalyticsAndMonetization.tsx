@@ -13,6 +13,11 @@ import {
   ScanFace,
   ShieldAlert,
   Webhook,
+  Headphones,
+  LifeBuoy,
+  Paperclip,
+  X,
+  FileText,
 } from 'lucide-react';
 import { auth } from '../../lib/firebase';
 import {
@@ -22,7 +27,9 @@ import {
   markAllNotificationsRead,
   markNotificationsRead,
   revokeApiKeyDoc,
+  updateSupportTicketStatus,
   updateUserProfileDoc,
+  uploadSupportAttachment,
   writeAuditLog,
 } from '../../lib/dbService';
 import { PAYMENT_METHODS, formatIdr, formatUsdClean } from '../../lib/defaults';
@@ -45,6 +52,7 @@ import { WorldClickHeatmap } from './WorldClickHeatmap';
 import { PayoutHistorySection } from './PayoutHistorySection';
 import { TopReferrersCard } from './TopReferrersCard';
 import { SupportLiveChatPanel } from '../SupportLiveChatPanel';
+import { LiveChatWorkspace } from '../LiveChatWorkspace';
 import { VerificationBadge } from '../VerificationBadge';
 import {
   ApiKey,
@@ -52,6 +60,7 @@ import {
   LinkClick,
   NotificationItem,
   PlatformSettings,
+  SupportAttachment,
   SupportTicket,
   UserPrivate,
   UserProfile,
@@ -144,12 +153,16 @@ export function PublisherAnalyticsAndMonetization({
   const [testWebhookUrl, setTestWebhookUrl] = useState('');
   const [testingWebhook, setTestingWebhook] = useState(false);
 
-  // Support ticket state
+  // Support Center separated state (Support Tickets vs Live Chat)
+  const [supportChannel, setSupportChannel] = useState<'tickets' | 'live_chat'>('tickets');
   const [tktSubject, setTktSubject] = useState('');
   const [tktCategory, setTktCategory] = useState('Teknis & Redirect');
   const [tktPriority, setTktPriority] = useState<'low' | 'medium' | 'high' | 'urgent'>('medium');
   const [tktMessage, setTktMessage] = useState('');
+  const [tktAttachments, setTktAttachments] = useState<SupportAttachment[]>([]);
+  const [tktUploadingAtt, setTktUploadingAtt] = useState(false);
   const [tktBusy, setTktBusy] = useState(false);
+  const [tktStatusBusyId, setTktStatusBusyId] = useState<string | null>(null);
 
   const loadWebhooks = useCallback(async () => {
     if (!auth.currentUser) return;
@@ -1448,7 +1461,23 @@ add_shortcode('shortlinku_ad', 'shortlinku_ad_shortcode');`}</pre>
     );
   }
 
-  // --- SUPPORT CENTER TAB ---
+  // --- SUPPORT CENTER TAB (SEPARATED: SUPPORT TICKETS vs LIVE CHAT) ---
+  const handleAttachTicketFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setTktUploadingAtt(true);
+    try {
+      const att = await uploadSupportAttachment(file);
+      setTktAttachments((prev) => [...prev.slice(0, 4), att]);
+      onNotify('info', `Lampiran "${att.name}" siap disertakan pada tiket.`);
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal mengunggah lampiran tiket.');
+    } finally {
+      setTktUploadingAtt(false);
+    }
+  };
+
   const handleCreateTicket = async (e: React.FormEvent) => {
     e.preventDefault();
     setTktBusy(true);
@@ -1458,9 +1487,11 @@ add_shortcode('shortlinku_ad', 'shortlinku_ad_shortcode');`}</pre>
         category: tktCategory,
         priority: tktPriority,
         message: tktMessage.trim(),
+        attachments: tktAttachments,
       });
       setTktSubject('');
       setTktMessage('');
+      setTktAttachments([]);
       await onRefresh();
       onNotify('success', 'Tiket bantuan berhasil dikirim ke tim Admin.');
     } catch (err: any) {
@@ -1470,119 +1501,260 @@ add_shortcode('shortlinku_ad', 'shortlinku_ad_shortcode');`}</pre>
     }
   };
 
+  const handleToggleTicketStatus = async (t: SupportTicket) => {
+    setTktStatusBusyId(t.id);
+    try {
+      const nextStatus = t.status === 'closed' || t.status === 'resolved' ? 'open' : 'closed';
+      const updated = await updateSupportTicketStatus(t.id, nextStatus);
+      onTicketUpdated?.(updated);
+      await onRefresh({ keepInDashboard: true });
+      onNotify(
+        'info',
+        nextStatus === 'closed'
+          ? `Tiket ${t.ticketCode || t.id} telah ditutup.`
+          : `Tiket ${t.ticketCode || t.id} dibuka kembali.`
+      );
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal mengubah status tiket.');
+    } finally {
+      setTktStatusBusyId(null);
+    }
+  };
+
   return (
-    <div className="space-y-6 max-w-3xl">
-      <div>
-        <h2 className="text-xl font-bold text-slate-900 dark:text-white">Support Center &amp; Live Chat</h2>
-        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-          Kirim pertanyaan seputar ad unit, verifikasi website, pembayaran, atau berkomunikasi real-time dengan Admin.
-        </p>
+    <div className="space-y-6 max-w-4xl">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-bold text-slate-900 dark:text-white">
+            Support Center Publisher
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            Pilih Tiket Bantuan untuk laporan formal atau Live Chat untuk komunikasi langsung real-time dengan Customer Support.
+          </p>
+        </div>
+
+        <div className="inline-flex p-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 self-start">
+          <button
+            type="button"
+            onClick={() => setSupportChannel('tickets')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+              supportChannel === 'tickets'
+                ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-400 shadow-xs'
+                : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            <LifeBuoy className="w-3.5 h-3.5" />
+            <span>Support Tickets ({tickets.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSupportChannel('live_chat')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+              supportChannel === 'live_chat'
+                ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-400 shadow-xs'
+                : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            <Headphones className="w-3.5 h-3.5" />
+            <span>Live Chat Support</span>
+          </button>
+        </div>
       </div>
 
-      <form onSubmit={handleCreateTicket} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Subjek</label>
-            <input
-              type="text"
-              required
-              value={tktSubject}
-              onChange={(e) => setTktSubject(e.target.value)}
-              placeholder="Contoh: Verifikasi domain DNS"
-              className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Kategori</label>
-            <select
-              value={tktCategory}
-              onChange={(e) => setTktCategory(e.target.value)}
-              className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
-            >
-              <option value="Teknis & Redirect">Teknis &amp; Redirect</option>
-              <option value="Verifikasi Website & Ad Unit">Verifikasi Website &amp; Ad Unit</option>
-              <option value="Pembayaran & Withdrawal">Pembayaran &amp; Withdrawal</option>
-              <option value="API & Webhook">API &amp; Webhook</option>
-            </select>
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Prioritas</label>
-            <select
-              value={tktPriority}
-              onChange={(e) => setTktPriority(e.target.value as any)}
-              className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
-            >
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-              <option value="urgent">Urgent</option>
-            </select>
-          </div>
-        </div>
-        <div>
-          <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Pesan</label>
-          <textarea
-            rows={3}
-            required
-            value={tktMessage}
-            onChange={(e) => setTktMessage(e.target.value)}
-            placeholder="Jelaskan detail kendala atau pertanyaan Anda..."
-            className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
-          />
-        </div>
-        <button
-          type="submit"
-          disabled={tktBusy}
-          className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-900 dark:bg-blue-700 hover:bg-slate-800 dark:hover:bg-blue-600 text-white text-xs font-semibold rounded-lg cursor-pointer"
-        >
-          <Send className="w-3.5 h-3.5" />
-          <span>{tktBusy ? 'Mengirim...' : 'Kirim Tiket'}</span>
-        </button>
-      </form>
-
-      <div className="space-y-4">
-        {tickets.map((t) => {
-          const hasAdminReply = Boolean(t.adminReply || t.lastChatRole === 'admin');
-          return (
-            <div
-              key={t.id}
-              className={`bg-white dark:bg-slate-900 border rounded-xl p-5 space-y-2.5 ${
-                hasAdminReply
-                  ? 'border-blue-300 dark:border-blue-800'
-                  : 'border-slate-200 dark:border-slate-800'
-              }`}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <p className="text-sm font-bold text-slate-900 dark:text-white">{t.subject}</p>
-                  {hasAdminReply && (
-                    <span className="px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950/70 text-blue-800 dark:text-blue-300 text-[10px] font-semibold">
-                      Ada Balasan Admin
-                    </span>
-                  )}
-                </div>
-                <span className="text-xs font-mono font-semibold text-blue-700 dark:text-blue-400 uppercase">
-                  {t.status} · {(t.priority || 'medium').toUpperCase()}
-                </span>
+      {supportChannel === 'live_chat' ? (
+        <LiveChatWorkspace profile={profile} roleLabel="Publisher" onNotify={onNotify} />
+      ) : (
+        <div className="space-y-6">
+          <form
+            onSubmit={handleCreateTicket}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4"
+          >
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">Buat Support Ticket Baru</h3>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Subjek</label>
+                <input
+                  type="text"
+                  required
+                  value={tktSubject}
+                  onChange={(e) => setTktSubject(e.target.value)}
+                  placeholder="Contoh: Verifikasi domain DNS"
+                  className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
+                />
               </div>
-              <p className="text-xs text-slate-600 dark:text-slate-300 whitespace-pre-wrap">{t.message}</p>
-              {t.adminReply && (
-                <div className="mt-2 p-3 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 rounded-lg text-xs text-blue-950 dark:text-blue-100">
-                  <p className="font-bold mb-0.5">Balasan Resmi Admin:</p>
-                  <p className="whitespace-pre-wrap">{t.adminReply}</p>
-                </div>
-              )}
-              <SupportLiveChatPanel
-                ticket={t}
-                targetUserId={profile.uid}
-                onRefresh={onRefresh}
-                onTicketUpdated={onTicketUpdated}
-                onNotify={onNotify}
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Kategori</label>
+                <select
+                  value={tktCategory}
+                  onChange={(e) => setTktCategory(e.target.value)}
+                  className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
+                >
+                  <option value="Teknis & Redirect">Teknis &amp; Redirect</option>
+                  <option value="Verifikasi Website & Ad Unit">Verifikasi Website &amp; Ad Unit</option>
+                  <option value="Pembayaran & Withdrawal">Pembayaran &amp; Withdrawal</option>
+                  <option value="API & Webhook">API &amp; Webhook</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Prioritas</label>
+                <select
+                  value={tktPriority}
+                  onChange={(e) => setTktPriority(e.target.value as any)}
+                  className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
+                >
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                  <option value="high">High</option>
+                  <option value="urgent">Urgent</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Pesan</label>
+              <textarea
+                rows={3}
+                required
+                value={tktMessage}
+                onChange={(e) => setTktMessage(e.target.value)}
+                placeholder="Jelaskan detail kendala atau pertanyaan Anda..."
+                className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
               />
             </div>
-          );
-        })}
-      </div>
+
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer">
+                  <Paperclip className="w-3.5 h-3.5" />
+                  <span>{tktUploadingAtt ? 'Mengunggah...' : 'Lampirkan Screenshot / PDF (Maks 3 MB)'}</span>
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,application/pdf,text/plain"
+                    disabled={tktUploadingAtt}
+                    onChange={(e) => void handleAttachTicketFile(e)}
+                    className="hidden"
+                  />
+                </label>
+                {tktAttachments.map((att) => (
+                  <span
+                    key={att.id}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-xs text-blue-900 dark:text-blue-200"
+                  >
+                    <span className="truncate max-w-[160px]">{att.name}</span>
+                    <button
+                      type="button"
+                      onClick={() => setTktAttachments((prev) => prev.filter((item) => item.id !== att.id))}
+                      className="hover:text-red-600 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={tktBusy}
+              className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-900 dark:bg-blue-700 hover:bg-slate-800 dark:hover:bg-blue-600 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-60"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>{tktBusy ? 'Mengirim...' : 'Kirim Tiket'}</span>
+            </button>
+          </form>
+
+          <div className="space-y-4">
+            {tickets.length === 0 ? (
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 text-xs text-slate-500">
+                Belum ada Support Ticket yang dikirim.
+              </div>
+            ) : (
+              tickets.map((t) => {
+                const hasAdminReply = Boolean(t.adminReply || t.lastChatRole === 'admin');
+                const isClosed = t.status === 'closed' || t.status === 'resolved';
+                return (
+                  <div
+                    key={t.id}
+                    className={`bg-white dark:bg-slate-900 border rounded-xl p-5 space-y-3 ${
+                      hasAdminReply
+                        ? 'border-blue-300 dark:border-blue-800'
+                        : 'border-slate-200 dark:border-slate-800'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-mono font-bold text-slate-700 dark:text-slate-300">
+                          {t.ticketCode || t.id.slice(-6).toUpperCase()}
+                        </span>
+                        <p className="text-sm font-bold text-slate-900 dark:text-white">{t.subject}</p>
+                        {hasAdminReply && (
+                          <span className="px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950/70 text-blue-800 dark:text-blue-300 text-[10px] font-semibold">
+                            Ada Balasan Admin
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-mono font-semibold text-blue-700 dark:text-blue-400 uppercase">
+                          {t.status} · {(t.priority || 'medium').toUpperCase()}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={tktStatusBusyId === t.id}
+                          onClick={() => void handleToggleTicketStatus(t)}
+                          className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+                        >
+                          {isClosed ? 'Buka Kembali' : 'Tutup Tiket'}
+                        </button>
+                      </div>
+                    </div>
+                    <p className="text-xs text-slate-600 dark:text-slate-300 whitespace-pre-wrap">{t.message}</p>
+                    {Array.isArray(t.attachments) && t.attachments.length > 0 && (
+                      <div className="flex flex-wrap gap-2">
+                        {t.attachments.map((att) =>
+                          att.mimeType?.startsWith('image/') ? (
+                            <a
+                              key={att.id}
+                              href={att.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="block rounded border border-slate-200 dark:border-slate-700 overflow-hidden max-w-[140px]"
+                            >
+                              <img src={att.url} alt={att.name} className="max-h-20 w-auto object-cover" />
+                            </a>
+                          ) : (
+                            <a
+                              key={att.id}
+                              href={att.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 text-[11px] hover:underline"
+                            >
+                              <FileText className="w-3 h-3" />
+                              <span>{att.name}</span>
+                            </a>
+                          )
+                        )}
+                      </div>
+                    )}
+                    {t.adminReply && (
+                      <div className="mt-2 p-3 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 rounded-lg text-xs text-blue-950 dark:text-blue-100">
+                        <p className="font-bold mb-0.5">Balasan Resmi Admin:</p>
+                        <p className="whitespace-pre-wrap">{t.adminReply}</p>
+                      </div>
+                    )}
+                    <SupportLiveChatPanel
+                      ticket={t}
+                      targetUserId={profile.uid}
+                      onRefresh={onRefresh}
+                      onTicketUpdated={onTicketUpdated}
+                      onNotify={onNotify}
+                    />
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

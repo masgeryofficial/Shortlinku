@@ -1,7 +1,22 @@
 import type { Express, Request, Response, NextFunction } from 'express';
 import type { Server as HttpServer } from 'http';
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import { WebSocketServer, WebSocket } from 'ws';
+import {
+  hasDatabaseUrl,
+  pgListLiveChatSessions,
+  pgGetLiveChatSession,
+  pgCreateLiveChatSession,
+  pgGetLiveChatMessages,
+  pgAddLiveChatMessage,
+  pgUpdateLiveChatSession,
+  pgUpsertEmailAsset,
+  pgGetEmailAsset,
+  pgGetDirectLinkAdSlotsConfig,
+  pgUpsertDirectLinkAdSlotsConfig,
+} from './db.ts';
 
 export interface PgDbBridge {
   query: <T extends Record<string, any> = any>(sql: string, params?: any[]) => Promise<{ rows: T[]; rowCount: number | null }>;
@@ -251,6 +266,452 @@ const DEFAULT_PREMIUM_PLANS = [
 
 function idGen(prefix: string) {
   return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+}
+
+export type DirectLinkAdFormatKey =
+  | 'display_banner'
+  | 'responsive'
+  | 'interstitial'
+  | 'native'
+  | 'in_article'
+  | 'in_feed'
+  | 'popup';
+
+export interface DirectLinkAdSlotRule {
+  slotId: string;
+  format: DirectLinkAdFormatKey;
+  label: string;
+  positionLabel: string;
+  enabled: boolean;
+  priority: number;
+  rotationMode: 'fair' | 'ecpm' | 'weighted';
+  maxImpressionsPerSession: number;
+  cooldownSeconds: number;
+  minParagraphs?: number;
+  feedInterval?: number;
+  allowFallbackFormat?: boolean;
+}
+
+export interface DirectLinkAdSlotsConfigPayload {
+  enabled: boolean;
+  rotationStrategy: 'fair' | 'ecpm' | 'weighted';
+  allowFallbackFormat: boolean;
+  preventInterstitialPopupOverlap: boolean;
+  globalSessionCap: number;
+  interstitialTriggerDelaySeconds: number;
+  popupTriggerDelaySeconds: number;
+  timerSeconds: number;
+  slots: Record<string, DirectLinkAdSlotRule>;
+  formats: Record<
+    DirectLinkAdFormatKey,
+    {
+      enabled: boolean;
+      label: string;
+      description: string;
+      maxPerSession: number;
+      cooldownSeconds: number;
+      priority: number;
+      minParagraphs?: number;
+      feedInterval?: number;
+    }
+  >;
+  updatedAt?: string;
+}
+
+export const DEFAULT_DIRECT_LINK_AD_SLOTS_CONFIG: DirectLinkAdSlotsConfigPayload = {
+  enabled: true,
+  rotationStrategy: 'fair',
+  allowFallbackFormat: true,
+  preventInterstitialPopupOverlap: true,
+  globalSessionCap: 10,
+  interstitialTriggerDelaySeconds: 4,
+  popupTriggerDelaySeconds: 7,
+  timerSeconds: 5,
+  formats: {
+    display_banner: {
+      enabled: true,
+      label: 'Display / Banner Ads',
+      description: 'Iklan banner sesuai ukuran kreatif Advertiser (728x90, 300x250, 320x100, dll) tanpa pemotongan gambar.',
+      maxPerSession: 4,
+      cooldownSeconds: 15,
+      priority: 1,
+    },
+    responsive: {
+      enabled: true,
+      label: 'Responsive Ads',
+      description: 'Iklan otomatis yang menyesuaikan ruang slot & lebar layar Desktop maupun Mobile tanpa CLS.',
+      maxPerSession: 3,
+      cooldownSeconds: 20,
+      priority: 2,
+    },
+    interstitial: {
+      enabled: true,
+      label: 'Interstitial Ads',
+      description: 'Iklan layar penuh dengan tombol tutup jelas, jeda frekuensi terkendali, dan memulihkan posisi scroll.',
+      maxPerSession: 1,
+      cooldownSeconds: 180,
+      priority: 3,
+    },
+    native: {
+      enabled: true,
+      label: 'Native Ads',
+      description: 'Kartu rekomendasi berlabel Iklan/Sponsored yang menyatu dengan tema artikel Shortlinku.',
+      maxPerSession: 3,
+      cooldownSeconds: 20,
+      priority: 4,
+    },
+    in_article: {
+      enabled: true,
+      label: 'In-Article Ads',
+      description: 'Disisipkan alami di antara paragraf artikel Publisher saat panjang artikel memenuhi syarat.',
+      maxPerSession: 2,
+      cooldownSeconds: 30,
+      priority: 5,
+      minParagraphs: 3,
+    },
+    in_feed: {
+      enabled: true,
+      label: 'In-Feed Ads',
+      description: 'Disisipkan di antara daftar artikel terkait dengan label Sponsored dan jarak terkendali.',
+      maxPerSession: 2,
+      cooldownSeconds: 30,
+      priority: 6,
+      feedInterval: 2,
+    },
+    popup: {
+      enabled: true,
+      label: 'Pop-Up Ads',
+      description: 'Modal mengambang terkontrol, tidak menumpuk dengan Interstitial, dan klik membuka tab Advertiser.',
+      maxPerSession: 1,
+      cooldownSeconds: 240,
+      priority: 7,
+    },
+  },
+  slots: {
+    slot_above_timer: {
+      slotId: 'slot_above_timer',
+      format: 'display_banner',
+      label: 'Banner Atas Timer',
+      positionLabel: 'Area Atas Timer Safelink',
+      enabled: true,
+      priority: 1,
+      rotationMode: 'fair',
+      maxImpressionsPerSession: 3,
+      cooldownSeconds: 15,
+      allowFallbackFormat: true,
+    },
+    slot_below_timer: {
+      slotId: 'slot_below_timer',
+      format: 'display_banner',
+      label: 'Banner Bawah Timer',
+      positionLabel: 'Area Bawah Timer Safelink',
+      enabled: true,
+      priority: 2,
+      rotationMode: 'fair',
+      maxImpressionsPerSession: 3,
+      cooldownSeconds: 15,
+      allowFallbackFormat: true,
+    },
+    slot_responsive_mid: {
+      slotId: 'slot_responsive_mid',
+      format: 'responsive',
+      label: 'Slot Responsive Adaptif',
+      positionLabel: 'Area Iklan Responsif Desktop & Mobile',
+      enabled: true,
+      priority: 3,
+      rotationMode: 'fair',
+      maxImpressionsPerSession: 3,
+      cooldownSeconds: 20,
+      allowFallbackFormat: true,
+    },
+    slot_in_article: {
+      slotId: 'slot_in_article',
+      format: 'in_article',
+      label: 'In-Article Di Tengah Paragraf',
+      positionLabel: 'Di Antara Paragraf Artikel Publisher',
+      enabled: true,
+      priority: 4,
+      rotationMode: 'fair',
+      maxImpressionsPerSession: 2,
+      cooldownSeconds: 30,
+      minParagraphs: 3,
+      allowFallbackFormat: true,
+    },
+    slot_native_companion: {
+      slotId: 'slot_native_companion',
+      format: 'native',
+      label: 'Native Rekomendasi Artikel',
+      positionLabel: 'Konten Pendamping Artikel',
+      enabled: true,
+      priority: 5,
+      rotationMode: 'fair',
+      maxImpressionsPerSession: 3,
+      cooldownSeconds: 20,
+      allowFallbackFormat: true,
+    },
+    slot_pre_cta: {
+      slotId: 'slot_pre_cta',
+      format: 'display_banner',
+      label: 'Slot Iklan Atas Lanjutkan',
+      positionLabel: 'Tepat Di Atas Tombol Lanjutkan',
+      enabled: true,
+      priority: 6,
+      rotationMode: 'ecpm',
+      maxImpressionsPerSession: 3,
+      cooldownSeconds: 15,
+      allowFallbackFormat: true,
+    },
+    slot_post_cta: {
+      slotId: 'slot_post_cta',
+      format: 'responsive',
+      label: 'Slot Iklan Bawah Lanjutkan',
+      positionLabel: 'Tepat Di Bawah Tombol Lanjutkan',
+      enabled: true,
+      priority: 7,
+      rotationMode: 'fair',
+      maxImpressionsPerSession: 3,
+      cooldownSeconds: 15,
+      allowFallbackFormat: true,
+    },
+    slot_in_feed: {
+      slotId: 'slot_in_feed',
+      format: 'in_feed',
+      label: 'In-Feed Artikel Terkait',
+      positionLabel: 'Di Antara Daftar Artikel Terkait',
+      enabled: true,
+      priority: 8,
+      rotationMode: 'fair',
+      maxImpressionsPerSession: 2,
+      cooldownSeconds: 30,
+      feedInterval: 2,
+      allowFallbackFormat: true,
+    },
+    slot_interstitial_overlay: {
+      slotId: 'slot_interstitial_overlay',
+      format: 'interstitial',
+      label: 'Interstitial Layar Penuh',
+      positionLabel: 'Overlay Layar Penuh (Eksklusif Terkontrol)',
+      enabled: true,
+      priority: 9,
+      rotationMode: 'ecpm',
+      maxImpressionsPerSession: 1,
+      cooldownSeconds: 180,
+      allowFallbackFormat: false,
+    },
+    slot_popup_floating: {
+      slotId: 'slot_popup_floating',
+      format: 'popup',
+      label: 'Pop-Up Terkontrol',
+      positionLabel: 'Modal Mengambang (Anti-Tabrak Interstitial)',
+      enabled: true,
+      priority: 10,
+      rotationMode: 'fair',
+      maxImpressionsPerSession: 1,
+      cooldownSeconds: 240,
+      allowFallbackFormat: false,
+    },
+  },
+};
+
+export function mapCampaignAdTypeToFormatKey(adType?: string): DirectLinkAdFormatKey {
+  const t = String(adType || 'banner').trim().toLowerCase();
+  if (t === 'interstitial' || t === 'video') return 'interstitial';
+  if (t === 'native') return 'native';
+  if (t === 'in_article') return 'in_article';
+  if (t === 'in_feed') return 'in_feed';
+  if (t === 'popup') return 'popup';
+  if (t === 'responsive') return 'responsive';
+  return 'display_banner';
+}
+
+export function normalizeDirectLinkAdSlotsConfig(raw: unknown): DirectLinkAdSlotsConfigPayload {
+  const src = raw && typeof raw === 'object' ? (raw as Record<string, any>) : {};
+  const validRot = (v: unknown): 'fair' | 'ecpm' | 'weighted' =>
+    v === 'ecpm' || v === 'weighted' ? v : 'fair';
+
+  const formats = { ...DEFAULT_DIRECT_LINK_AD_SLOTS_CONFIG.formats };
+  const rawFormats = src.formats && typeof src.formats === 'object' ? src.formats : {};
+  for (const key of Object.keys(DEFAULT_DIRECT_LINK_AD_SLOTS_CONFIG.formats) as DirectLinkAdFormatKey[]) {
+    const def = DEFAULT_DIRECT_LINK_AD_SLOTS_CONFIG.formats[key];
+    const incoming = rawFormats[key] && typeof rawFormats[key] === 'object' ? rawFormats[key] : {};
+    formats[key] = {
+      enabled: incoming.enabled !== undefined ? Boolean(incoming.enabled) : def.enabled,
+      label: String(incoming.label || def.label),
+      description: String(incoming.description || def.description),
+      maxPerSession: Math.max(0, Math.min(20, Math.round(Number(incoming.maxPerSession ?? def.maxPerSession)))),
+      cooldownSeconds: Math.max(0, Math.min(86400, Math.round(Number(incoming.cooldownSeconds ?? def.cooldownSeconds)))),
+      priority: Math.max(1, Math.min(20, Math.round(Number(incoming.priority ?? def.priority)))),
+      ...(def.minParagraphs !== undefined || incoming.minParagraphs !== undefined
+        ? { minParagraphs: Math.max(2, Math.min(12, Math.round(Number(incoming.minParagraphs ?? def.minParagraphs ?? 3)))) }
+        : {}),
+      ...(def.feedInterval !== undefined || incoming.feedInterval !== undefined
+        ? { feedInterval: Math.max(1, Math.min(8, Math.round(Number(incoming.feedInterval ?? def.feedInterval ?? 2)))) }
+        : {}),
+    };
+  }
+
+  const slots: Record<string, DirectLinkAdSlotRule> = {};
+  const rawSlots = src.slots && typeof src.slots === 'object' ? src.slots : {};
+  for (const slotId of Object.keys(DEFAULT_DIRECT_LINK_AD_SLOTS_CONFIG.slots)) {
+    const def = DEFAULT_DIRECT_LINK_AD_SLOTS_CONFIG.slots[slotId];
+    const incoming = rawSlots[slotId] && typeof rawSlots[slotId] === 'object' ? rawSlots[slotId] : {};
+    slots[slotId] = {
+      slotId,
+      format: (Object.keys(formats).includes(String(incoming.format))
+        ? incoming.format
+        : def.format) as DirectLinkAdFormatKey,
+      label: String(incoming.label || def.label),
+      positionLabel: String(incoming.positionLabel || def.positionLabel),
+      enabled: incoming.enabled !== undefined ? Boolean(incoming.enabled) : def.enabled,
+      priority: Math.max(1, Math.min(20, Math.round(Number(incoming.priority ?? def.priority)))),
+      rotationMode: validRot(incoming.rotationMode ?? def.rotationMode),
+      maxImpressionsPerSession: Math.max(
+        0,
+        Math.min(20, Math.round(Number(incoming.maxImpressionsPerSession ?? def.maxImpressionsPerSession)))
+      ),
+      cooldownSeconds: Math.max(0, Math.min(86400, Math.round(Number(incoming.cooldownSeconds ?? def.cooldownSeconds)))),
+      ...(def.minParagraphs !== undefined || incoming.minParagraphs !== undefined
+        ? { minParagraphs: Math.max(2, Math.min(12, Math.round(Number(incoming.minParagraphs ?? def.minParagraphs ?? 3)))) }
+        : {}),
+      ...(def.feedInterval !== undefined || incoming.feedInterval !== undefined
+        ? { feedInterval: Math.max(1, Math.min(8, Math.round(Number(incoming.feedInterval ?? def.feedInterval ?? 2)))) }
+        : {}),
+      allowFallbackFormat:
+        incoming.allowFallbackFormat !== undefined
+          ? Boolean(incoming.allowFallbackFormat)
+          : def.allowFallbackFormat ?? true,
+    };
+  }
+
+  return {
+    enabled: src.enabled !== undefined ? Boolean(src.enabled) : DEFAULT_DIRECT_LINK_AD_SLOTS_CONFIG.enabled,
+    rotationStrategy: validRot(src.rotationStrategy),
+    allowFallbackFormat:
+      src.allowFallbackFormat !== undefined
+        ? Boolean(src.allowFallbackFormat)
+        : DEFAULT_DIRECT_LINK_AD_SLOTS_CONFIG.allowFallbackFormat,
+    preventInterstitialPopupOverlap:
+      src.preventInterstitialPopupOverlap !== undefined
+        ? Boolean(src.preventInterstitialPopupOverlap)
+        : DEFAULT_DIRECT_LINK_AD_SLOTS_CONFIG.preventInterstitialPopupOverlap,
+    globalSessionCap: Math.max(1, Math.min(30, Math.round(Number(src.globalSessionCap ?? DEFAULT_DIRECT_LINK_AD_SLOTS_CONFIG.globalSessionCap)))),
+    interstitialTriggerDelaySeconds: Math.max(
+      0,
+      Math.min(60, Math.round(Number(src.interstitialTriggerDelaySeconds ?? DEFAULT_DIRECT_LINK_AD_SLOTS_CONFIG.interstitialTriggerDelaySeconds)))
+    ),
+    popupTriggerDelaySeconds: Math.max(
+      0,
+      Math.min(90, Math.round(Number(src.popupTriggerDelaySeconds ?? DEFAULT_DIRECT_LINK_AD_SLOTS_CONFIG.popupTriggerDelaySeconds)))
+    ),
+    timerSeconds: Math.max(0, Math.min(30, Math.round(Number(src.timerSeconds ?? DEFAULT_DIRECT_LINK_AD_SLOTS_CONFIG.timerSeconds)))),
+    slots,
+    formats,
+    updatedAt: typeof src.updatedAt === 'string' ? src.updatedAt : undefined,
+  };
+}
+
+const STRICT_AD_TYPES_BY_FORMAT: Record<DirectLinkAdFormatKey, string[]> = {
+  display_banner: ['banner', 'display', 'image'],
+  responsive: ['responsive', 'banner', 'display', 'image'],
+  interstitial: ['interstitial', 'video'],
+  native: ['native', 'text', 'sponsored_link'],
+  in_article: ['in_article', 'native', 'display', 'banner'],
+  in_feed: ['in_feed', 'native', 'sponsored_link', 'text'],
+  popup: ['popup'],
+};
+
+const EXACT_PRIMARY_AD_TYPES: Record<DirectLinkAdFormatKey, string[]> = {
+  display_banner: ['banner', 'display', 'image'],
+  responsive: ['responsive'],
+  interstitial: ['interstitial', 'video'],
+  native: ['native'],
+  in_article: ['in_article'],
+  in_feed: ['in_feed'],
+  popup: ['popup'],
+};
+
+export function selectDirectLinkAdSlotsPayload(
+  ads: Array<Record<string, any>>,
+  config: DirectLinkAdSlotsConfigPayload,
+  seedInput = ''
+): Record<string, Record<string, any> | null> {
+  const result: Record<string, Record<string, any> | null> = {};
+  if (!config.enabled || !Array.isArray(ads) || ads.length === 0) {
+    for (const slotId of Object.keys(config.slots || {})) {
+      result[slotId] = null;
+    }
+    return result;
+  }
+
+  let seedHash = 0;
+  for (let i = 0; i < seedInput.length; i += 1) {
+    seedHash = ((seedHash << 5) - seedHash + seedInput.charCodeAt(i)) | 0;
+  }
+  const absSeed = Math.abs(seedHash);
+
+  const sortPool = (pool: Array<Record<string, any>>, mode: 'fair' | 'ecpm' | 'weighted', offset: number) => {
+    const arr = [...pool];
+    if (mode === 'ecpm') {
+      arr.sort((a, b) => Number(b.bidRate || 0) - Number(a.bidRate || 0));
+    } else if (mode === 'weighted') {
+      arr.sort(
+        (a, b) =>
+          Number(b.priorityWeight || 1) * (1 + Number(b.bidRate || 0)) -
+          Number(a.priorityWeight || 1) * (1 + Number(a.bidRate || 0))
+      );
+    } else {
+      arr.sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+    }
+    if (arr.length > 1 && mode === 'fair') {
+      const shift = (absSeed + offset) % arr.length;
+      return [...arr.slice(shift), ...arr.slice(0, shift)];
+    }
+    return arr;
+  };
+
+  const orderedSlots = Object.values(config.slots).sort((a, b) => a.priority - b.priority);
+  const usedIds = new Set<string>();
+
+  orderedSlots.forEach((slot, idx) => {
+    const fmtCfg = config.formats[slot.format];
+    if (!slot.enabled || !fmtCfg?.enabled) {
+      result[slot.slotId] = null;
+      return;
+    }
+    const rotMode = slot.rotationMode || config.rotationStrategy || 'fair';
+    const exactTypes = EXACT_PRIMARY_AD_TYPES[slot.format] || [];
+    const compatibleTypes = STRICT_AD_TYPES_BY_FORMAT[slot.format] || [];
+
+    const pickFrom = (candidates: Array<Record<string, any>>) => {
+      const unused = candidates.filter((c) => c?.id && !usedIds.has(String(c.id)));
+      if (unused.length > 0) {
+        const ordered = sortPool(unused, rotMode, idx);
+        usedIds.add(String(ordered[0].id));
+        return ordered[0];
+      }
+      return null;
+    };
+
+    let chosen = pickFrom(
+      ads.filter((a) => exactTypes.includes(String(a.adType || 'banner').toLowerCase()))
+    );
+    if (!chosen) {
+      chosen = pickFrom(
+        ads.filter((a) => compatibleTypes.includes(String(a.adType || 'banner').toLowerCase()))
+      );
+    }
+    if (!chosen && config.allowFallbackFormat && slot.allowFallbackFormat !== false) {
+      // Allow non-overlay formats to fall back cleanly to another active compatible campaign
+      if (slot.format !== 'interstitial' && slot.format !== 'popup') {
+        chosen = pickFrom(
+          ads.filter((a) => !['interstitial', 'popup', 'video'].includes(String(a.adType || '').toLowerCase()))
+        );
+      }
+    }
+    result[slot.slotId] = chosen ? { ...chosen, assignedSlotId: slot.slotId, assignedFormat: slot.format } : null;
+  });
+
+  return result;
 }
 
 export function attachAdNetworkExtension(deps: ExtensionDeps) {
@@ -800,8 +1261,77 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       wss.handleUpgrade(request, socket, head, (ws) => {
         wsClients.set(ws, { channel, uid, isAdmin });
         ws.send(JSON.stringify({ type: 'ws:connected', data: { channel, uid: uid || null, isAdmin }, ts: new Date().toISOString() }));
+        if (isAdmin) {
+          broadcastRealtime('all', 'live_chat:presence_global', { role: 'admin', online: true });
+        } else if (uid) {
+          broadcastRealtime('admin', 'live_chat:presence_global', { role: 'user', uid, online: true });
+        }
+        ws.on('message', (rawBuf) => {
+          try {
+            const parsed = JSON.parse(String(rawBuf || ''));
+            if (!parsed || typeof parsed !== 'object') return;
+            const evtType = String(parsed.type || '');
+            const evtData = parsed.data && typeof parsed.data === 'object' ? parsed.data : {};
+            const meta = wsClients.get(ws);
+            if (!meta) return;
+
+            if (evtType === 'live_chat:typing' && evtData.sessionId) {
+              const sid = String(evtData.sessionId).slice(0, 120);
+              const isTyping = Boolean(evtData.isTyping);
+              if (meta.isAdmin) {
+                const targetUid = String(evtData.targetUserId || '');
+                if (targetUid) {
+                  broadcastRealtime(`user:${targetUid}`, 'live_chat:typing', {
+                    sessionId: sid,
+                    senderRole: 'admin',
+                    senderName: String(evtData.senderName || 'Customer Support').slice(0, 80),
+                    isTyping,
+                  });
+                }
+              } else if (meta.uid) {
+                broadcastRealtime('admin', 'live_chat:typing', {
+                  sessionId: sid,
+                  senderRole: 'user',
+                  senderId: meta.uid,
+                  senderName: String(evtData.senderName || 'Pengguna').slice(0, 80),
+                  isTyping,
+                });
+              }
+            } else if (evtType === 'live_chat:presence') {
+              const statusVal = evtData.status === 'away' ? 'away' : 'online';
+              if (meta.isAdmin) {
+                broadcastRealtime('all', 'live_chat:presence_global', {
+                  role: 'admin',
+                  online: true,
+                  status: statusVal,
+                });
+              } else if (meta.uid) {
+                broadcastRealtime('admin', 'live_chat:presence_global', {
+                  role: 'user',
+                  uid: meta.uid,
+                  online: true,
+                  status: statusVal,
+                });
+              }
+            }
+          } catch {
+            // ignore malformed ws message
+          }
+        });
         ws.on('close', () => {
+          const closingMeta = wsClients.get(ws);
           wsClients.delete(ws);
+          if (closingMeta?.isAdmin) {
+            const stillOnline = Array.from(wsClients.values()).some((m) => m.isAdmin);
+            if (!stillOnline) {
+              broadcastRealtime('all', 'live_chat:presence_global', { role: 'admin', online: false });
+            }
+          } else if (closingMeta?.uid) {
+            const stillOnline = Array.from(wsClients.values()).some((m) => m.uid === closingMeta.uid);
+            if (!stillOnline) {
+              broadcastRealtime('admin', 'live_chat:presence_global', { role: 'user', uid: closingMeta.uid, online: false });
+            }
+          }
         });
         ws.on('error', () => {
           wsClients.delete(ws);
@@ -811,6 +1341,20 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       socket.destroy();
     }
   });
+
+  function isAnyAdminOnlineWs(): boolean {
+    for (const [ws, meta] of wsClients.entries()) {
+      if (ws.readyState === WebSocket.OPEN && meta.isAdmin) return true;
+    }
+    return false;
+  }
+
+  function isUserOnlineWs(uid: string): boolean {
+    for (const [ws, meta] of wsClients.entries()) {
+      if (ws.readyState === WebSocket.OPEN && meta.uid === uid) return true;
+    }
+    return false;
+  }
 
   function broadcastRealtime(target: 'all' | 'admin' | `user:${string}`, type: string, data: any) {
     const payload = JSON.stringify({ type, data, ts: new Date().toISOString() });
@@ -4209,14 +4753,149 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     res.json({ ok: true, id: item.id });
   });
 
+  const SUPPORT_ATTACHMENTS_DIR = path.resolve(process.cwd(), 'public', 'support-attachments');
+
+  function sanitizeSupportAttachments(rawList: unknown): Array<{
+    id: string;
+    name: string;
+    url: string;
+    mimeType: string;
+    size: number;
+  }> {
+    if (!Array.isArray(rawList)) return [];
+    const out: Array<{ id: string; name: string; url: string; mimeType: string; size: number }> = [];
+    for (const item of rawList.slice(0, 5)) {
+      if (!item || typeof item !== 'object') continue;
+      const cleanUrl = String((item as any).url || '').trim();
+      if (!cleanUrl.startsWith('/api/support/attachments/') && !/^https:\/\//i.test(cleanUrl)) continue;
+      out.push({
+        id: String((item as any).id || idGen('att')).slice(0, 64),
+        name: String((item as any).name || 'lampiran').slice(0, 120),
+        url: cleanUrl.slice(0, 400),
+        mimeType: String((item as any).mimeType || 'application/octet-stream').slice(0, 80),
+        size: Math.max(0, Number((item as any).size || 0)),
+      });
+    }
+    return out;
+  }
+
+  app.post('/api/support/upload-attachment', async (req: Request, res: Response) => {
+    const adminActor = await resolveAdminActor(req);
+    const userActor = adminActor ? null : await requireVerifiedUser(req, res);
+    if (!adminActor && !userActor) return;
+
+    const { fileName, fileData } = req.body || {};
+    const rawData = String(fileData || '').trim();
+    const match = rawData.match(/^data:(image\/(?:png|jpeg|jpg|webp)|application\/pdf|text\/plain);base64,([A-Za-z0-9+/=]+)$/i);
+    if (!match) {
+      return res.status(400).json({
+        error: 'Format lampiran tidak didukung. Gunakan PNG, JPG, WebP, PDF, atau TXT.',
+      });
+    }
+    const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+    const buffer = Buffer.from(match[2], 'base64');
+    if (buffer.length === 0 || buffer.length > 3 * 1024 * 1024) {
+      return res.status(400).json({ error: 'Ukuran lampiran maksimal 3 MB.' });
+    }
+
+    const extMap: Record<string, string> = {
+      'image/png': 'png',
+      'image/jpeg': 'jpg',
+      'image/webp': 'webp',
+      'application/pdf': 'pdf',
+      'text/plain': 'txt',
+    };
+    const ext = extMap[mimeType] || 'bin';
+    if (ext === 'png' && !(buffer.length >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50)) {
+      return res.status(400).json({ error: 'File PNG tidak valid.' });
+    }
+    if (ext === 'jpg' && !(buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8)) {
+      return res.status(400).json({ error: 'File JPEG tidak valid.' });
+    }
+    if (ext === 'pdf' && buffer.subarray(0, 4).toString('ascii') !== '%PDF') {
+      return res.status(400).json({ error: 'File PDF tidak valid.' });
+    }
+
+    const safeFilename = `sup_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
+    if (hasDatabaseUrl()) {
+      await pgUpsertEmailAsset({
+        filename: safeFilename,
+        mimeType,
+        dataBase64: buffer.toString('base64'),
+        assetType: 'support_attachment',
+      });
+    }
+    try {
+      fs.mkdirSync(SUPPORT_ATTACHMENTS_DIR, { recursive: true });
+      const destPath = path.resolve(SUPPORT_ATTACHMENTS_DIR, safeFilename);
+      if (destPath.startsWith(SUPPORT_ATTACHMENTS_DIR + path.sep)) {
+        fs.writeFileSync(destPath, buffer);
+      }
+    } catch {
+      // Ignore read-only FS fallback when stored in PG
+    }
+
+    const displayName = String(fileName || safeFilename).replace(/[^\w.\- ()]/g, '_').slice(0, 120);
+    return res.json({
+      ok: true,
+      attachment: {
+        id: idGen('att'),
+        name: displayName,
+        mimeType,
+        size: buffer.length,
+        url: `/api/support/attachments/${safeFilename}`,
+      },
+    });
+  });
+
+  app.get('/api/support/attachments/:filename', async (req: Request, res: Response) => {
+    const safeName = path.basename(String(req.params.filename || '').trim());
+    if (!/^sup_[a-z0-9_]+\.(png|jpg|webp|pdf|txt)$/i.test(safeName)) {
+      return res.status(400).end();
+    }
+    const ext = path.extname(safeName).slice(1).toLowerCase();
+    const mime =
+      ext === 'png'
+        ? 'image/png'
+        : ext === 'webp'
+        ? 'image/webp'
+        : ext === 'pdf'
+        ? 'application/pdf'
+        : ext === 'txt'
+        ? 'text/plain; charset=utf-8'
+        : 'image/jpeg';
+
+    const targetPath = path.resolve(SUPPORT_ATTACHMENTS_DIR, safeName);
+    if (targetPath.startsWith(SUPPORT_ATTACHMENTS_DIR + path.sep) && fs.existsSync(targetPath)) {
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Cache-Control', 'public, max-age=604800');
+      return res.sendFile(targetPath);
+    }
+    if (hasDatabaseUrl()) {
+      const asset = await pgGetEmailAsset(safeName).catch(() => null);
+      if (asset && asset.buffer.length > 0) {
+        res.setHeader('Content-Type', asset.mimeType || mime);
+        res.setHeader('Cache-Control', 'public, max-age=604800');
+        return res.send(asset.buffer);
+      }
+    }
+    return res.status(404).end();
+  });
+
   const enrichSupportTicket = (t: Record<string, any>): Record<string, any> => {
     const msgs: any[] = Array.isArray(platformStore.liveChatMessages?.[t.id])
       ? platformStore.liveChatMessages[t.id]
       : [];
     const visibleMsgs = msgs.filter((m) => !m?.isInternalNote);
     const lastMsg = visibleMsgs[visibleMsgs.length - 1];
+    const userRec = platformStore.users?.[t.userId];
     return {
       ...t,
+      ticketCode: String(t.ticketCode || `TKT-${String(t.id || '').slice(-6).toUpperCase()}`),
+      userName: String(t.userName || userRec?.fullName || userRec?.username || ''),
+      userEmail: String(t.userEmail || userRec?.email || ''),
+      userRole: String(t.userRole || userRec?.role || 'user'),
+      attachments: Array.isArray(t.attachments) ? t.attachments : [],
       messageCount: visibleMsgs.length,
       lastChatMessage: lastMsg?.message || t.lastChatMessage || '',
       lastChatRole: lastMsg?.senderRole || t.lastChatRole,
@@ -4231,41 +4910,94 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   const mapTicketRow = (row: any): Record<string, any> => ({
     ...(row.extra_data && typeof row.extra_data === 'object' ? row.extra_data : {}),
     id: String(row.id),
+    ticketCode: String(row.ticket_code || row.extra_data?.ticketCode || `TKT-${String(row.id || '').slice(-6).toUpperCase()}`),
     userId: String(row.user_id),
+    userName: String(row.user_name || row.extra_data?.userName || ''),
+    userEmail: String(row.user_email || row.extra_data?.userEmail || ''),
+    userRole: String(row.user_role || row.extra_data?.userRole || 'user'),
     subject: String(row.subject || ''),
     category: String(row.category || 'Umum'),
     priority: String(row.priority || 'medium'),
     status: String(row.status || 'open'),
+    assignedTo: String(row.assigned_admin_id || row.extra_data?.assignedTo || ''),
+    assignedAdminName: String(row.assigned_admin_name || row.extra_data?.assignedAdminName || ''),
+    attachments: Array.isArray(row.attachments_json)
+      ? row.attachments_json
+      : Array.isArray(row.extra_data?.attachments)
+      ? row.extra_data.attachments
+      : [],
+    ...(row.closed_at ? { closedAt: new Date(row.closed_at).toISOString() } : {}),
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
     updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
   });
 
   const upsertTicketToPg = async (t: Record<string, any>) => {
     if (!t?.id || !t?.userId) return;
-    const { id, userId, subject, category, priority, status, createdAt, updatedAt, ...rest } = t;
+    const {
+      id,
+      ticketCode,
+      userId,
+      userName,
+      userEmail,
+      userRole,
+      subject,
+      category,
+      priority,
+      status,
+      assignedTo,
+      assignedAdminName,
+      attachments,
+      closedAt,
+      createdAt,
+      updatedAt,
+      ...rest
+    } = t;
     await pgDb.query(
-      `INSERT INTO support_tickets (id, user_id, subject, category, priority, status, extra_data, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9)
+      `INSERT INTO support_tickets (
+        id, ticket_code, user_id, user_name, user_email, user_role,
+        subject, category, priority, status, assigned_admin_id, assigned_admin_name,
+        attachments_json, closed_at, extra_data, created_at, updated_at
+      )
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15::jsonb,$16,$17)
        ON CONFLICT (id) DO UPDATE SET
+         ticket_code = COALESCE(NULLIF(EXCLUDED.ticket_code, ''), support_tickets.ticket_code),
+         user_name = COALESCE(NULLIF(EXCLUDED.user_name, ''), support_tickets.user_name),
+         user_email = COALESCE(NULLIF(EXCLUDED.user_email, ''), support_tickets.user_email),
+         user_role = COALESCE(NULLIF(EXCLUDED.user_role, ''), support_tickets.user_role),
          subject = EXCLUDED.subject,
          category = EXCLUDED.category,
          priority = EXCLUDED.priority,
          status = EXCLUDED.status,
+         assigned_admin_id = EXCLUDED.assigned_admin_id,
+         assigned_admin_name = EXCLUDED.assigned_admin_name,
+         attachments_json = EXCLUDED.attachments_json,
+         closed_at = EXCLUDED.closed_at,
          extra_data = support_tickets.extra_data || EXCLUDED.extra_data,
          updated_at = EXCLUDED.updated_at`,
       [
         String(id),
+        String(ticketCode || `TKT-${String(id).slice(-6).toUpperCase()}`),
         String(userId),
+        String(userName || ''),
+        String(userEmail || ''),
+        String(userRole || 'user'),
         String(subject || ''),
         String(category || 'Umum'),
         String(priority || 'medium'),
         String(status || 'open'),
-        JSON.stringify(rest),
+        String(assignedTo || ''),
+        String(assignedAdminName || ''),
+        JSON.stringify(Array.isArray(attachments) ? attachments : []),
+        closedAt || null,
+        JSON.stringify({ ...rest, assignedTo, assignedAdminName, ticketCode, userName, userEmail, userRole, attachments }),
         createdAt || new Date().toISOString(),
         updatedAt || new Date().toISOString(),
       ]
     );
   };
+
+  const ALLOWED_TICKET_STATUSES = ['open', 'in_progress', 'waiting_user', 'answered', 'resolved', 'closed'];
+  const ALLOWED_TICKET_PRIORITIES = ['low', 'normal', 'medium', 'high', 'urgent'];
 
   app.get('/api/support/tickets', async (req: Request, res: Response) => {
     const userActor = await requireVerifiedUser(req, res);
@@ -4294,27 +5026,61 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     res.json({ tickets: list });
   });
 
+  app.get('/api/admin/support/tickets', async (req: Request, res: Response) => {
+    const adminActor = await resolveAdminActor(req);
+    if (!adminActor?.authorized) {
+      return res.status(403).json({ error: 'Akses Admin diperlukan.' });
+    }
+    const pgRes = await pgDb
+      .query(`SELECT * FROM support_tickets ORDER BY updated_at DESC LIMIT 300`)
+      .catch(() => ({ rows: [] }));
+    platformStore.tickets = platformStore.tickets || {};
+    const merged = new Map<string, Record<string, any>>();
+    for (const r of pgRes.rows) {
+      const pt = mapTicketRow(r);
+      merged.set(pt.id, pt);
+      platformStore.tickets[pt.id] = pt;
+    }
+    for (const t of Object.values(platformStore.tickets) as Record<string, any>[]) {
+      if (t?.id && !merged.has(String(t.id))) {
+        merged.set(String(t.id), t);
+      }
+    }
+    const list = Array.from(merged.values())
+      .map(enrichSupportTicket)
+      .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
+    res.json({ tickets: list });
+  });
+
   app.post('/api/support/tickets', async (req: Request, res: Response) => {
     const userActor = await requireVerifiedUser(req, res);
     if (!userActor) return;
 
     const body = req.body || {};
     const id = String(body.id || idGen('tkt')).trim();
+    const ticketCode = `TKT-${Date.now().toString(36).toUpperCase().slice(-4)}${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
     const subject = String(body.subject || '').trim().slice(0, 200);
     const message = String(body.message || '').trim().slice(0, 4000);
     if (!subject || !message) {
       return res.status(400).json({ error: 'Subjek dan pesan tiket wajib diisi.' });
     }
+    const reporterUser = platformStore.users?.[userActor.uid];
+    const attachments = sanitizeSupportAttachments(body.attachments);
     const now = new Date().toISOString();
     const ticket: Record<string, any> = {
       id,
+      ticketCode,
       userId: userActor.uid,
+      userName: String(reporterUser?.fullName || reporterUser?.username || userActor.email || 'Pengguna'),
+      userEmail: String(reporterUser?.email || userActor.email || ''),
+      userRole: String(reporterUser?.role || 'publisher'),
       subject,
       category: String(body.category || 'Umum').trim().slice(0, 64),
-      priority: ['low', 'medium', 'high', 'urgent'].includes(String(body.priority || ''))
+      priority: ALLOWED_TICKET_PRIORITIES.includes(String(body.priority || ''))
         ? String(body.priority)
         : 'medium',
       message,
+      attachments,
       status: 'open',
       hasUnreadUserReply: true,
       createdAt: String(body.createdAt || now),
@@ -4329,19 +5095,18 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const enriched = enrichSupportTicket(platformStore.tickets[id]);
     broadcastRealtime('admin', 'support:ticket_created', enriched);
     broadcastRealtime('admin', 'notification:new', {
-      title: `Tiket Bantuan Baru: ${subject}`,
+      title: `Tiket Bantuan Baru [${ticketCode}]: ${subject}`,
       ticketId: id,
     });
-    const reporterUser = platformStore.users?.[userActor.uid];
     onEmailEvent?.({
       templateKey: 'admin_user_report',
       isAdmin: true,
       dedupKey: `admin_tkt_${id}`,
       dedupTtlMinutes: 60,
       vars: {
-        ticketId: id,
-        senderName: String(reporterUser?.fullName || reporterUser?.username || userActor.email || 'Pengguna'),
-        senderEmail: String(reporterUser?.email || userActor.email || '-'),
+        ticketId: ticketCode,
+        senderName: ticket.userName,
+        senderEmail: ticket.userEmail || '-',
         subject,
         category: ticket.category,
         messageSummary: message.slice(0, 350),
@@ -4375,21 +5140,22 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     }
 
     const now = new Date().toISOString();
-    const nextStatusRaw = String(req.body?.status || (existing.status === 'closed' ? 'closed' : 'answered'));
-    const nextStatus = ['open', 'answered', 'closed'].includes(nextStatusRaw) ? nextStatusRaw : 'answered';
+    const nextStatusRaw = String(req.body?.status || (existing.status === 'closed' ? 'closed' : 'waiting_user'));
+    const nextStatus = ALLOWED_TICKET_STATUSES.includes(nextStatusRaw) ? nextStatusRaw : 'answered';
     const nextReply =
       req.body?.adminReply !== undefined ? String(req.body.adminReply || '').slice(0, 4000) : existing.adminReply || '';
-    const nextPriority = ['low', 'medium', 'high', 'urgent'].includes(String(req.body?.priority || ''))
+    const nextPriority = ALLOWED_TICKET_PRIORITIES.includes(String(req.body?.priority || ''))
       ? String(req.body.priority)
       : existing.priority || 'medium';
     const nextAssignee =
       req.body?.assignedTo !== undefined
         ? String(req.body.assignedTo || '').trim().slice(0, 120)
-        : existing.assignedTo || '';
+        : existing.assignedTo || adminActor.username || '';
     const nextInternal =
       req.body?.internalNotes !== undefined
         ? String(req.body.internalNotes || '').trim().slice(0, 4000)
         : existing.internalNotes || '';
+    const closedAt = nextStatus === 'closed' || nextStatus === 'resolved' ? existing.closedAt || now : undefined;
 
     const updatedTicket = {
       ...existing,
@@ -4397,8 +5163,10 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       adminReply: nextReply,
       priority: nextPriority,
       assignedTo: nextAssignee,
+      assignedAdminName: String(req.body?.assignedAdminName || nextAssignee || adminActor.username || 'Admin'),
       internalNotes: nextInternal,
       status: nextStatus,
+      ...(closedAt ? { closedAt } : { closedAt: undefined }),
       hasUnreadUserReply: false,
       updatedAt: now,
     };
@@ -4415,6 +5183,116 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     }
     broadcastRealtime('admin', 'support:ticket_updated', enriched);
     res.json({ ticket: enriched });
+  });
+
+  app.post('/api/support/tickets/:ticketId/user-reply', async (req: Request, res: Response) => {
+    const ticketId = String(req.params.ticketId || '').trim();
+    const userActor = await requireVerifiedUser(req, res);
+    if (!userActor) return;
+    const message = String(req.body?.message || '').trim().slice(0, 4000);
+    if (!message) {
+      return res.status(400).json({ error: 'Pesan balasan tiket tidak boleh kosong.' });
+    }
+    platformStore.tickets = platformStore.tickets || {};
+    let existing = platformStore.tickets[ticketId];
+    if (!existing) {
+      const tRes = await pgDb.query('SELECT * FROM support_tickets WHERE id = $1 LIMIT 1', [ticketId]).catch(() => ({ rows: [] }));
+      if (tRes.rows.length > 0) existing = mapTicketRow(tRes.rows[0]);
+    }
+    if (!existing) return res.status(404).json({ error: 'Tiket tidak ditemukan.' });
+    if (String(existing.userId) !== userActor.uid) {
+      return res.status(403).json({ error: 'Anda tidak berhak membalas tiket ini.' });
+    }
+
+    const now = new Date().toISOString();
+    const attachments = sanitizeSupportAttachments(req.body?.attachments);
+    const userRec = platformStore.users?.[userActor.uid];
+    const senderName = String(userRec?.fullName || userRec?.username || userActor.email || 'Pengguna');
+    const msgId = idGen('cht');
+    const msgItem = {
+      id: msgId,
+      ticketId,
+      roomId: `ticket:${ticketId}`,
+      senderId: userActor.uid,
+      senderName,
+      senderRole: 'user',
+      message,
+      attachments,
+      isInternalNote: false,
+      createdAt: now,
+    };
+    platformStore.liveChatMessages = platformStore.liveChatMessages || {};
+    platformStore.liveChatMessages[ticketId] = [...(platformStore.liveChatMessages[ticketId] || []), msgItem];
+    await pgDb.query(
+      `INSERT INTO support_chat_messages (id, ticket_id, sender_id, sender_name, sender_role, message, is_internal_note, attachments_json, extra_data, created_at)
+       VALUES ($1,$2,$3,$4,'user',$5,false,$6::jsonb,$7::jsonb,$8) ON CONFLICT (id) DO NOTHING`,
+      [msgId, ticketId, userActor.uid, senderName, message, JSON.stringify(attachments), JSON.stringify({ roomId: msgItem.roomId }), now]
+    ).catch(() => {});
+
+    const updatedTicket = {
+      ...existing,
+      status: existing.status === 'closed' || existing.status === 'resolved' ? 'open' : existing.status === 'waiting_user' ? 'in_progress' : existing.status || 'open',
+      closedAt: undefined,
+      lastChatMessage: message.slice(0, 300),
+      lastChatRole: 'user',
+      lastChatAt: now,
+      hasUnreadUserReply: true,
+      updatedAt: now,
+    };
+    platformStore.tickets[ticketId] = updatedTicket;
+    await upsertTicketToPg(updatedTicket);
+    if (saveStoreNow) saveStoreNow();
+    else scheduleSaveStore();
+
+    const enriched = enrichSupportTicket(updatedTicket);
+    broadcastRealtime(`user:${userActor.uid}`, 'support:ticket_updated', enriched);
+    broadcastRealtime(`user:${userActor.uid}`, 'chat:message', msgItem);
+    broadcastRealtime('admin', 'support:ticket_updated', enriched);
+    broadcastRealtime('admin', 'chat:message', msgItem);
+    res.json({ ok: true, ticket: enriched, message: msgItem });
+  });
+
+  app.patch('/api/support/tickets/:ticketId/status', async (req: Request, res: Response) => {
+    const ticketId = String(req.params.ticketId || '').trim();
+    const adminActor = await resolveAdminActor(req);
+    const userActor = adminActor ? null : await requireVerifiedUser(req, res);
+    if (!adminActor && !userActor) return;
+
+    const nextStatusRaw = String(req.body?.status || '').trim();
+    if (!ALLOWED_TICKET_STATUSES.includes(nextStatusRaw)) {
+      return res.status(400).json({ error: 'Status tiket tidak valid.' });
+    }
+    if (!adminActor && nextStatusRaw !== 'closed' && nextStatusRaw !== 'open') {
+      return res.status(403).json({ error: 'Pengguna hanya dapat menutup atau membuka kembali tiket miliknya.' });
+    }
+
+    platformStore.tickets = platformStore.tickets || {};
+    let existing = platformStore.tickets[ticketId];
+    if (!existing) {
+      const tRes = await pgDb.query('SELECT * FROM support_tickets WHERE id = $1 LIMIT 1', [ticketId]).catch(() => ({ rows: [] }));
+      if (tRes.rows.length > 0) existing = mapTicketRow(tRes.rows[0]);
+    }
+    if (!existing) return res.status(404).json({ error: 'Tiket bantuan tidak ditemukan.' });
+    if (!adminActor && String(existing.userId) !== userActor!.uid) {
+      return res.status(403).json({ error: 'Anda tidak memiliki izin mengubah tiket ini.' });
+    }
+
+    const now = new Date().toISOString();
+    const updatedTicket = {
+      ...existing,
+      status: nextStatusRaw,
+      closedAt: nextStatusRaw === 'closed' || nextStatusRaw === 'resolved' ? now : undefined,
+      updatedAt: now,
+    };
+    platformStore.tickets[ticketId] = updatedTicket;
+    await upsertTicketToPg(updatedTicket);
+    if (saveStoreNow) saveStoreNow();
+    else scheduleSaveStore();
+
+    const enriched = enrichSupportTicket(updatedTicket);
+    broadcastRealtime(`user:${existing.userId}`, 'support:ticket_updated', enriched);
+    broadcastRealtime('admin', 'support:ticket_updated', enriched);
+    res.json({ ok: true, ticket: enriched });
   });
 
   app.post('/api/support/tickets/:ticketId/rate', async (req: Request, res: Response) => {
@@ -4463,6 +5341,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     res.json({ ok: true, ticket: enriched });
   });
 
+  // Legacy Ticket Discussion Thread (/api/support/chat/:ticketId) — kept ONLY for ticket thread replies
   app.get('/api/support/chat/:ticketId', async (req: Request, res: Response) => {
     const ticketId = String(req.params.ticketId || '').trim();
     const adminActor = await resolveAdminActor(req);
@@ -4500,6 +5379,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         senderName: String(r.sender_name || ''),
         senderRole: String(r.sender_role || 'user'),
         message: String(r.message || ''),
+        attachments: Array.isArray(r.attachments_json) ? r.attachments_json : [],
         isInternalNote: Boolean(r.is_internal_note),
         createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
       };
@@ -4530,8 +5410,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     const { id: clientMsgId, message, isInternalNote, targetUserId, createdAt: clientCreatedAt } =
       req.body || {};
-    if (!message || !String(message).trim()) {
-      return res.status(400).json({ error: 'Pesan tidak boleh kosong.' });
+    const attachments = sanitizeSupportAttachments(req.body?.attachments);
+    if ((!message || !String(message).trim()) && attachments.length === 0) {
+      return res.status(400).json({ error: 'Pesan atau lampiran tidak boleh kosong.' });
     }
 
     platformStore.tickets = platformStore.tickets || {};
@@ -4552,7 +5433,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const userProfile = userActor ? platformStore.users?.[userActor.uid] : null;
     const senderDisplayName = adminActor
       ? String(platformStore.adminProfile?.fullName || adminActor.username || 'Admin Support')
-      : String(userProfile?.fullName || userProfile?.username || userActor?.email || 'Publisher');
+      : String(userProfile?.fullName || userProfile?.username || userActor?.email || 'Pengguna');
 
     const safeClientId =
       typeof clientMsgId === 'string' && /^[a-zA-Z0-9_-]{3,128}$/.test(clientMsgId.trim())
@@ -4566,7 +5447,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       senderId: adminActor ? adminActor.uid : userActor!.uid,
       senderName: senderDisplayName.slice(0, 120),
       senderRole: adminActor ? 'admin' : 'user',
-      message: String(message).trim().slice(0, 2000),
+      message: String(message || '').trim().slice(0, 2000),
+      attachments,
       isInternalNote: Boolean(adminActor && isInternalNote),
       createdAt: now,
     };
@@ -4584,27 +5466,20 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     if (ticket) {
       await upsertTicketToPg(ticket);
-    } else if (ownerUid) {
-      await upsertTicketToPg({
-        id: ticketId,
-        userId: ownerUid,
-        subject: 'Live Chat',
-        status: 'open',
-        createdAt: now,
-        updatedAt: now,
-      });
     }
     await pgDb.query(
-      `INSERT INTO support_chat_messages (id, ticket_id, sender_id, sender_name, sender_role, message, is_internal_note, extra_data, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9) ON CONFLICT (id) DO NOTHING`,
-      [msgItem.id, ticketId, msgItem.senderId, msgItem.senderName, msgItem.senderRole, msgItem.message, msgItem.isInternalNote, JSON.stringify({ roomId: msgItem.roomId }), msgItem.createdAt]
+      `INSERT INTO support_chat_messages (id, ticket_id, sender_id, sender_name, sender_role, message, is_internal_note, attachments_json, extra_data, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10) ON CONFLICT (id) DO NOTHING`,
+      [msgItem.id, ticketId, msgItem.senderId, msgItem.senderName, msgItem.senderRole, msgItem.message, msgItem.isInternalNote, JSON.stringify(attachments), JSON.stringify({ roomId: msgItem.roomId }), msgItem.createdAt]
     ).catch(() => {});
 
     let enrichedTicket: Record<string, any> | null = null;
     if (ticket) {
       const nextStatus =
-        adminActor && !msgItem.isInternalNote && ticket.status === 'open'
-          ? 'answered'
+        adminActor && !msgItem.isInternalNote && (ticket.status === 'open' || ticket.status === 'in_progress')
+          ? 'waiting_user'
+          : !adminActor && ticket.status === 'waiting_user'
+          ? 'in_progress'
           : ticket.status || 'open';
       const visibleCount = platformStore.liveChatMessages[ticketId].filter((m: any) => !m?.isInternalNote).length;
       const ticketMetaPatch: Record<string, any> = {
@@ -4612,7 +5487,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         updatedAt: now,
         ...(!msgItem.isInternalNote
           ? {
-              lastChatMessage: msgItem.message.slice(0, 300),
+              lastChatMessage: msgItem.message.slice(0, 300) || '[Lampiran]',
               lastChatRole: msgItem.senderRole,
               lastChatAt: now,
               messageCount: visibleCount,
@@ -4644,6 +5519,434 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       broadcastRealtime('admin', 'support:ticket_updated', enrichedTicket);
     }
     res.json({ message: msgItem, ...(enrichedTicket ? { ticket: enrichedTicket } : {}) });
+  });
+
+  // =========================================================================
+  // INDEPENDENT REAL-TIME LIVE CHAT SYSTEM (Separate from Support Tickets!)
+  // =========================================================================
+  function ensureLiveChatFallbackStore() {
+    if (!platformStore.liveChatSessions || typeof platformStore.liveChatSessions !== 'object') {
+      platformStore.liveChatSessions = {};
+    }
+    if (!platformStore.liveChatSessionMessages || typeof platformStore.liveChatSessionMessages !== 'object') {
+      platformStore.liveChatSessionMessages = {};
+    }
+  }
+
+  function enrichLiveChatSessionPresence(sess: any) {
+    if (!sess) return sess;
+    return {
+      ...sess,
+      userPresence: isUserOnlineWs(String(sess.userId || '')) ? 'online' : sess.userPresence || 'offline',
+      adminPresence: isAnyAdminOnlineWs() ? 'online' : sess.adminPresence || 'offline',
+    };
+  }
+
+  async function listLiveChatSessionsUnified(opts: { userId?: string; status?: string }) {
+    if (hasDatabaseUrl()) {
+      try {
+        const rows = await pgListLiveChatSessions({ userId: opts.userId, status: opts.status, limit: 200 });
+        return rows.map(enrichLiveChatSessionPresence);
+      } catch {
+        // Fallback to store if PG fails transiently
+      }
+    }
+    ensureLiveChatFallbackStore();
+    return Object.values(platformStore.liveChatSessions as Record<string, any>)
+      .filter((s) => (!opts.userId || s.userId === opts.userId) && (!opts.status || opts.status === 'all' || s.status === opts.status))
+      .map(enrichLiveChatSessionPresence)
+      .sort((a, b) => String(b.lastMessageAt || b.updatedAt || '').localeCompare(String(a.lastMessageAt || a.updatedAt || '')));
+  }
+
+  app.get('/api/live-chat/sessions', async (req: Request, res: Response) => {
+    const userActor = await requireVerifiedUser(req, res);
+    if (!userActor) return;
+    const status = String(req.query.status || 'all');
+    const sessions = await listLiveChatSessionsUnified({ userId: userActor.uid, status });
+    res.json({
+      sessions,
+      adminOnline: isAnyAdminOnlineWs(),
+    });
+  });
+
+  app.post('/api/live-chat/sessions', async (req: Request, res: Response) => {
+    const userActor = await requireVerifiedUser(req, res);
+    if (!userActor) return;
+    const userRec = platformStore.users?.[userActor.uid];
+    const userName = String(userRec?.fullName || userRec?.username || userActor.email || 'Pengguna');
+    const userEmail = String(userRec?.email || userActor.email || '');
+    const userRole = String(userRec?.role || 'publisher');
+    const initialMessage = String(req.body?.message || '').trim().slice(0, 2000);
+    const attachments = sanitizeSupportAttachments(req.body?.attachments);
+
+    let session: any;
+    let initialMsg: any;
+    if (hasDatabaseUrl()) {
+      const created = await pgCreateLiveChatSession({
+        userId: userActor.uid,
+        userName,
+        userEmail,
+        userRole,
+        initialMessage,
+        attachments,
+      });
+      session = created.session;
+      initialMsg = created.initialMsg;
+    } else {
+      ensureLiveChatFallbackStore();
+      const id = idGen('lcs');
+      const now = new Date().toISOString();
+      const sessionCode = `LC-${Date.now().toString(36).toUpperCase().slice(-4)}${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+      session = {
+        id,
+        sessionCode,
+        userId: userActor.uid,
+        userName,
+        userEmail,
+        userRole,
+        status: 'waiting',
+        assignedAdminId: '',
+        assignedAdminName: '',
+        userPresence: 'online',
+        adminPresence: isAnyAdminOnlineWs() ? 'online' : 'offline',
+        unreadForAdmin: initialMessage || attachments.length > 0 ? 1 : 0,
+        unreadForUser: 0,
+        lastMessage: initialMessage || (attachments.length > 0 ? '[Lampiran]' : ''),
+        lastSenderRole: 'user',
+        lastMessageAt: now,
+        startedAt: now,
+        createdAt: now,
+        updatedAt: now,
+      };
+      platformStore.liveChatSessions[id] = session;
+      platformStore.liveChatSessionMessages[id] = [];
+      if (initialMessage || attachments.length > 0) {
+        initialMsg = {
+          id: idGen('lcm'),
+          sessionId: id,
+          senderId: userActor.uid,
+          senderName: userName,
+          senderRole: 'user',
+          message: initialMessage,
+          attachments,
+          readByAdmin: false,
+          readByUser: true,
+          createdAt: now,
+        };
+        platformStore.liveChatSessionMessages[id].push(initialMsg);
+      }
+      scheduleSaveStore();
+    }
+
+    const enrichedSession = enrichLiveChatSessionPresence(session);
+    broadcastRealtime('admin', 'live_chat:session_created', enrichedSession);
+    if (initialMsg) {
+      broadcastRealtime('admin', 'live_chat:message', { session: enrichedSession, message: initialMsg });
+      broadcastRealtime(`user:${userActor.uid}`, 'live_chat:message', { session: enrichedSession, message: initialMsg });
+    }
+    res.json({ ok: true, session: enrichedSession, ...(initialMsg ? { message: initialMsg } : {}) });
+  });
+
+  app.get('/api/live-chat/sessions/:sessionId/messages', async (req: Request, res: Response) => {
+    const userActor = await requireVerifiedUser(req, res);
+    if (!userActor) return;
+    const sessionId = String(req.params.sessionId || '').trim();
+    ensureLiveChatFallbackStore();
+    const session = hasDatabaseUrl()
+      ? await pgGetLiveChatSession(sessionId)
+      : platformStore.liveChatSessions[sessionId] || null;
+    if (!session) return res.status(404).json({ error: 'Sesi Live Chat tidak ditemukan.' });
+    if (String(session.userId) !== userActor.uid) {
+      return res.status(403).json({ error: 'Anda tidak memiliki akses ke sesi Live Chat ini.' });
+    }
+    const messages = hasDatabaseUrl()
+      ? await pgGetLiveChatMessages(sessionId)
+      : Array.isArray(platformStore.liveChatSessionMessages[sessionId])
+      ? platformStore.liveChatSessionMessages[sessionId]
+      : [];
+    res.json({ session: enrichLiveChatSessionPresence(session), messages });
+  });
+
+  app.post('/api/live-chat/sessions/:sessionId/messages', async (req: Request, res: Response) => {
+    const userActor = await requireVerifiedUser(req, res);
+    if (!userActor) return;
+    const sessionId = String(req.params.sessionId || '').trim();
+    const cleanText = String(req.body?.message || '').trim().slice(0, 2000);
+    const attachments = sanitizeSupportAttachments(req.body?.attachments);
+    if (!cleanText && attachments.length === 0) {
+      return res.status(400).json({ error: 'Pesan atau lampiran wajib diisi.' });
+    }
+
+    ensureLiveChatFallbackStore();
+    const curSession = hasDatabaseUrl()
+      ? await pgGetLiveChatSession(sessionId)
+      : platformStore.liveChatSessions[sessionId] || null;
+    if (!curSession) return res.status(404).json({ error: 'Sesi Live Chat tidak ditemukan.' });
+    if (String(curSession.userId) !== userActor.uid) {
+      return res.status(403).json({ error: 'Anda tidak memiliki akses mengirim pesan pada sesi ini.' });
+    }
+
+    const userRec = platformStore.users?.[userActor.uid];
+    const senderName = String(userRec?.fullName || userRec?.username || userActor.email || 'Pengguna');
+    let result: { session: any; message: any };
+    if (hasDatabaseUrl()) {
+      result = await pgAddLiveChatMessage({
+        sessionId,
+        senderId: userActor.uid,
+        senderName,
+        senderRole: 'user',
+        message: cleanText,
+        attachments,
+      });
+    } else {
+      const now = new Date().toISOString();
+      const message = {
+        id: idGen('lcm'),
+        sessionId,
+        senderId: userActor.uid,
+        senderName,
+        senderRole: 'user',
+        message: cleanText,
+        attachments,
+        readByAdmin: false,
+        readByUser: true,
+        createdAt: now,
+      };
+      const updated = {
+        ...curSession,
+        status: curSession.status === 'closed' ? 'waiting' : curSession.status,
+        unreadForAdmin: Number(curSession.unreadForAdmin || 0) + 1,
+        unreadForUser: 0,
+        lastMessage: cleanText || `[Lampiran: ${attachments[0]?.name || 'file'}]`,
+        lastSenderRole: 'user',
+        lastMessageAt: now,
+        endedAt: undefined,
+        updatedAt: now,
+      };
+      platformStore.liveChatSessions[sessionId] = updated;
+      platformStore.liveChatSessionMessages[sessionId] = [...(platformStore.liveChatSessionMessages[sessionId] || []), message];
+      scheduleSaveStore();
+      result = { session: updated, message };
+    }
+
+    const enrichedSession = enrichLiveChatSessionPresence(result.session);
+    broadcastRealtime('admin', 'live_chat:message', { session: enrichedSession, message: result.message });
+    broadcastRealtime('admin', 'live_chat:session_updated', enrichedSession);
+    broadcastRealtime(`user:${userActor.uid}`, 'live_chat:message', { session: enrichedSession, message: result.message });
+    broadcastRealtime(`user:${userActor.uid}`, 'live_chat:session_updated', enrichedSession);
+    res.json({ ok: true, session: enrichedSession, message: result.message });
+  });
+
+  app.post('/api/live-chat/sessions/:sessionId/read', async (req: Request, res: Response) => {
+    const userActor = await requireVerifiedUser(req, res);
+    if (!userActor) return;
+    const sessionId = String(req.params.sessionId || '').trim();
+    ensureLiveChatFallbackStore();
+    const cur = hasDatabaseUrl() ? await pgGetLiveChatSession(sessionId) : platformStore.liveChatSessions[sessionId];
+    if (!cur) return res.status(404).json({ error: 'Sesi tidak ditemukan.' });
+    if (String(cur.userId) !== userActor.uid) return res.status(403).json({ error: 'Akses ditolak.' });
+    const updated = hasDatabaseUrl()
+      ? await pgUpdateLiveChatSession({ sessionId, markReadBy: 'user', userPresence: 'online' })
+      : (() => {
+          const next = { ...cur, unreadForUser: 0, updatedAt: new Date().toISOString() };
+          platformStore.liveChatSessions[sessionId] = next;
+          scheduleSaveStore();
+          return next;
+        })();
+    const enriched = enrichLiveChatSessionPresence(updated);
+    broadcastRealtime('admin', 'live_chat:session_updated', enriched);
+    res.json({ ok: true, session: enriched });
+  });
+
+  app.post('/api/live-chat/sessions/:sessionId/close', async (req: Request, res: Response) => {
+    const userActor = await requireVerifiedUser(req, res);
+    if (!userActor) return;
+    const sessionId = String(req.params.sessionId || '').trim();
+    ensureLiveChatFallbackStore();
+    const cur = hasDatabaseUrl() ? await pgGetLiveChatSession(sessionId) : platformStore.liveChatSessions[sessionId];
+    if (!cur) return res.status(404).json({ error: 'Sesi tidak ditemukan.' });
+    if (String(cur.userId) !== userActor.uid) return res.status(403).json({ error: 'Akses ditolak.' });
+    const updated = hasDatabaseUrl()
+      ? await pgUpdateLiveChatSession({ sessionId, status: 'closed' })
+      : (() => {
+          const now = new Date().toISOString();
+          const next = { ...cur, status: 'closed', endedAt: now, updatedAt: now };
+          platformStore.liveChatSessions[sessionId] = next;
+          scheduleSaveStore();
+          return next;
+        })();
+    const enriched = enrichLiveChatSessionPresence(updated);
+    broadcastRealtime('admin', 'live_chat:session_updated', enriched);
+    broadcastRealtime(`user:${userActor.uid}`, 'live_chat:session_updated', enriched);
+    res.json({ ok: true, session: enriched });
+  });
+
+  // Admin Live Chat Endpoints
+  app.get('/api/admin/live-chat/sessions', async (req: Request, res: Response) => {
+    const adminActor = await resolveAdminActor(req);
+    if (!adminActor?.authorized) return res.status(403).json({ error: 'Akses Admin diperlukan.' });
+    const status = String(req.query.status || 'all');
+    const sessions = await listLiveChatSessionsUnified({ status });
+    res.json({ sessions, adminOnline: true });
+  });
+
+  app.get('/api/admin/live-chat/sessions/:sessionId/messages', async (req: Request, res: Response) => {
+    const adminActor = await resolveAdminActor(req);
+    if (!adminActor?.authorized) return res.status(403).json({ error: 'Akses Admin diperlukan.' });
+    const sessionId = String(req.params.sessionId || '').trim();
+    ensureLiveChatFallbackStore();
+    const session = hasDatabaseUrl()
+      ? await pgGetLiveChatSession(sessionId)
+      : platformStore.liveChatSessions[sessionId] || null;
+    if (!session) return res.status(404).json({ error: 'Sesi Live Chat tidak ditemukan.' });
+    const messages = hasDatabaseUrl()
+      ? await pgGetLiveChatMessages(sessionId)
+      : Array.isArray(platformStore.liveChatSessionMessages[sessionId])
+      ? platformStore.liveChatSessionMessages[sessionId]
+      : [];
+    res.json({ session: enrichLiveChatSessionPresence(session), messages });
+  });
+
+  app.post('/api/admin/live-chat/sessions/:sessionId/messages', async (req: Request, res: Response) => {
+    const adminActor = await resolveAdminActor(req);
+    if (!adminActor?.authorized) return res.status(403).json({ error: 'Akses Admin diperlukan.' });
+    const sessionId = String(req.params.sessionId || '').trim();
+    const cleanText = String(req.body?.message || '').trim().slice(0, 2000);
+    const attachments = sanitizeSupportAttachments(req.body?.attachments);
+    if (!cleanText && attachments.length === 0) {
+      return res.status(400).json({ error: 'Pesan atau lampiran tidak boleh kosong.' });
+    }
+    const adminName = String(platformStore.adminProfile?.fullName || adminActor.username || 'Customer Support');
+    ensureLiveChatFallbackStore();
+    const curSession = hasDatabaseUrl()
+      ? await pgGetLiveChatSession(sessionId)
+      : platformStore.liveChatSessions[sessionId] || null;
+    if (!curSession) return res.status(404).json({ error: 'Sesi Live Chat tidak ditemukan.' });
+
+    let result: { session: any; message: any };
+    if (hasDatabaseUrl()) {
+      result = await pgAddLiveChatMessage({
+        sessionId,
+        senderId: adminActor.uid,
+        senderName: adminName,
+        senderRole: 'admin',
+        message: cleanText,
+        attachments,
+      });
+    } else {
+      const now = new Date().toISOString();
+      const message = {
+        id: idGen('lcm'),
+        sessionId,
+        senderId: adminActor.uid,
+        senderName: adminName,
+        senderRole: 'admin',
+        message: cleanText,
+        attachments,
+        readByAdmin: true,
+        readByUser: false,
+        createdAt: now,
+      };
+      const updated = {
+        ...curSession,
+        status: curSession.status === 'waiting' || curSession.status === 'closed' ? 'active' : curSession.status,
+        assignedAdminId: curSession.assignedAdminId || adminActor.uid,
+        assignedAdminName: curSession.assignedAdminName || adminName,
+        unreadForAdmin: 0,
+        unreadForUser: Number(curSession.unreadForUser || 0) + 1,
+        lastMessage: cleanText || `[Lampiran: ${attachments[0]?.name || 'file'}]`,
+        lastSenderRole: 'admin',
+        lastMessageAt: now,
+        endedAt: undefined,
+        updatedAt: now,
+      };
+      platformStore.liveChatSessions[sessionId] = updated;
+      platformStore.liveChatSessionMessages[sessionId] = [...(platformStore.liveChatSessionMessages[sessionId] || []), message];
+      scheduleSaveStore();
+      result = { session: updated, message };
+    }
+
+    const enrichedSession = enrichLiveChatSessionPresence(result.session);
+    const ownerUid = String(enrichedSession.userId || '');
+    if (ownerUid) {
+      broadcastRealtime(`user:${ownerUid}`, 'live_chat:message', { session: enrichedSession, message: result.message });
+      broadcastRealtime(`user:${ownerUid}`, 'live_chat:session_updated', enrichedSession);
+    }
+    broadcastRealtime('admin', 'live_chat:message', { session: enrichedSession, message: result.message });
+    broadcastRealtime('admin', 'live_chat:session_updated', enrichedSession);
+    res.json({ ok: true, session: enrichedSession, message: result.message });
+  });
+
+  app.patch('/api/admin/live-chat/sessions/:sessionId', async (req: Request, res: Response) => {
+    const adminActor = await resolveAdminActor(req);
+    if (!adminActor?.authorized) return res.status(403).json({ error: 'Akses Admin diperlukan.' });
+    const sessionId = String(req.params.sessionId || '').trim();
+    const { status, assignedAdminId, assignedAdminName, takeover } = req.body || {};
+    ensureLiveChatFallbackStore();
+    const cur = hasDatabaseUrl() ? await pgGetLiveChatSession(sessionId) : platformStore.liveChatSessions[sessionId];
+    if (!cur) return res.status(404).json({ error: 'Sesi Live Chat tidak ditemukan.' });
+
+    const nextAssignedId = takeover ? adminActor.uid : assignedAdminId !== undefined ? String(assignedAdminId) : undefined;
+    const nextAssignedName = takeover
+      ? String(platformStore.adminProfile?.fullName || adminActor.username || 'Customer Support')
+      : assignedAdminName !== undefined
+      ? String(assignedAdminName)
+      : undefined;
+    const nextStatus = ['waiting', 'active', 'closed'].includes(String(status || ''))
+      ? (String(status) as 'waiting' | 'active' | 'closed')
+      : takeover && cur.status === 'waiting'
+      ? 'active'
+      : undefined;
+
+    const updated = hasDatabaseUrl()
+      ? await pgUpdateLiveChatSession({
+          sessionId,
+          status: nextStatus,
+          assignedAdminId: nextAssignedId,
+          assignedAdminName: nextAssignedName,
+        })
+      : (() => {
+          const now = new Date().toISOString();
+          const finalStatus = nextStatus || cur.status;
+          const next = {
+            ...cur,
+            status: finalStatus,
+            assignedAdminId: nextAssignedId ?? cur.assignedAdminId,
+            assignedAdminName: nextAssignedName ?? cur.assignedAdminName,
+            endedAt: finalStatus === 'closed' ? cur.endedAt || now : undefined,
+            updatedAt: now,
+          };
+          platformStore.liveChatSessions[sessionId] = next;
+          scheduleSaveStore();
+          return next;
+        })();
+
+    const enriched = enrichLiveChatSessionPresence(updated);
+    if (enriched?.userId) {
+      broadcastRealtime(`user:${enriched.userId}`, 'live_chat:session_updated', enriched);
+    }
+    broadcastRealtime('admin', 'live_chat:session_updated', enriched);
+    res.json({ ok: true, session: enriched });
+  });
+
+  app.post('/api/admin/live-chat/sessions/:sessionId/read', async (req: Request, res: Response) => {
+    const adminActor = await resolveAdminActor(req);
+    if (!adminActor?.authorized) return res.status(403).json({ error: 'Akses Admin diperlukan.' });
+    const sessionId = String(req.params.sessionId || '').trim();
+    ensureLiveChatFallbackStore();
+    const cur = hasDatabaseUrl() ? await pgGetLiveChatSession(sessionId) : platformStore.liveChatSessions[sessionId];
+    if (!cur) return res.status(404).json({ error: 'Sesi Live Chat tidak ditemukan.' });
+    const updated = hasDatabaseUrl()
+      ? await pgUpdateLiveChatSession({ sessionId, markReadBy: 'admin', adminPresence: 'online' })
+      : (() => {
+          const next = { ...cur, unreadForAdmin: 0, updatedAt: new Date().toISOString() };
+          platformStore.liveChatSessions[sessionId] = next;
+          scheduleSaveStore();
+          return next;
+        })();
+    const enriched = enrichLiveChatSessionPresence(updated);
+    broadcastRealtime('admin', 'live_chat:session_updated', enriched);
+    res.json({ ok: true, session: enriched });
   });
 
   // --- 8. Admin Control Center Endpoints ---
@@ -5170,6 +6473,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       advertiserId: campaign?.advertiserId || '',
       eventType: type,
       adType: String(params.adType || campaign?.adType || 'banner'),
+      format: mapCampaignAdTypeToFormatKey(String(params.adType || campaign?.adType || 'banner')),
+      slotPosition: slotPos,
       sourcePath: String(params.sourcePath || '').slice(0, 200),
       country: visitor.country,
       device: visitor.device,
@@ -6652,6 +7957,151 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       message: 'Simulasi event konversi real-time dari Shortlinku Ads.',
     });
     res.json({ ok: true, hook: platformStore.advertiserWebhooks[hook.id], latestLog: platformStore.webhookLogs[0] || null });
+  });
+
+  // =========================================================================
+  // WORKSTREAM 1: Direct Link Ad Units & Ad Slots Manager (Admin API)
+  // =========================================================================
+  async function loadDirectLinkAdSlotsConfig(): Promise<DirectLinkAdSlotsConfigPayload> {
+    if (hasDatabaseUrl()) {
+      try {
+        const pgCfg = await pgGetDirectLinkAdSlotsConfig();
+        if (pgCfg) {
+          const normalized = normalizeDirectLinkAdSlotsConfig(pgCfg);
+          platformStore.directLinkAdSlotsConfig = normalized;
+          return normalized;
+        }
+      } catch {
+        // fallback to in-memory store
+      }
+    }
+    const normalized = normalizeDirectLinkAdSlotsConfig(platformStore.directLinkAdSlotsConfig);
+    platformStore.directLinkAdSlotsConfig = normalized;
+    return normalized;
+  }
+
+  app.get('/api/admin/direct-link-ad-slots', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) {
+      return res.status(403).json({ error: 'Akses khusus Administrator diperlukan.' });
+    }
+    const config = await loadDirectLinkAdSlotsConfig();
+
+    const campaignsList = Object.values(platformStore.campaigns || {}) as Array<Record<string, any>>;
+    const activeByFormat: Record<DirectLinkAdFormatKey, number> = {
+      display_banner: 0,
+      responsive: 0,
+      interstitial: 0,
+      native: 0,
+      in_article: 0,
+      in_feed: 0,
+      popup: 0,
+    };
+    const totalByFormat: Record<DirectLinkAdFormatKey, number> = { ...activeByFormat };
+    for (const cmp of campaignsList) {
+      const fmt = mapCampaignAdTypeToFormatKey(String(cmp?.adType || 'banner'));
+      totalByFormat[fmt] += 1;
+      if (cmp?.status === 'active') activeByFormat[fmt] += 1;
+    }
+
+    const formatMetrics: Record<
+      DirectLinkAdFormatKey,
+      {
+        activeCampaigns: number;
+        totalCampaigns: number;
+        impressions: number;
+        validImpressions: number;
+        clicks: number;
+        ctrPct: number;
+      }
+    > = {
+      display_banner: { activeCampaigns: activeByFormat.display_banner, totalCampaigns: totalByFormat.display_banner, impressions: 0, validImpressions: 0, clicks: 0, ctrPct: 0 },
+      responsive: { activeCampaigns: activeByFormat.responsive, totalCampaigns: totalByFormat.responsive, impressions: 0, validImpressions: 0, clicks: 0, ctrPct: 0 },
+      interstitial: { activeCampaigns: activeByFormat.interstitial, totalCampaigns: totalByFormat.interstitial, impressions: 0, validImpressions: 0, clicks: 0, ctrPct: 0 },
+      native: { activeCampaigns: activeByFormat.native, totalCampaigns: totalByFormat.native, impressions: 0, validImpressions: 0, clicks: 0, ctrPct: 0 },
+      in_article: { activeCampaigns: activeByFormat.in_article, totalCampaigns: totalByFormat.in_article, impressions: 0, validImpressions: 0, clicks: 0, ctrPct: 0 },
+      in_feed: { activeCampaigns: activeByFormat.in_feed, totalCampaigns: totalByFormat.in_feed, impressions: 0, validImpressions: 0, clicks: 0, ctrPct: 0 },
+      popup: { activeCampaigns: activeByFormat.popup, totalCampaigns: totalByFormat.popup, impressions: 0, validImpressions: 0, clicks: 0, ctrPct: 0 },
+    };
+
+    const slotMetrics: Record<string, { impressions: number; validImpressions: number; clicks: number; ctrPct: number }> = {};
+    for (const slotId of Object.keys(config.slots)) {
+      slotMetrics[slotId] = { impressions: 0, validImpressions: 0, clicks: 0, ctrPct: 0 };
+    }
+
+    const gateEvents = Array.isArray(platformStore.monetizedAdEvents) ? platformStore.monetizedAdEvents : [];
+    for (const evt of gateEvents) {
+      const fmt = mapCampaignAdTypeToFormatKey(String(evt?.format || evt?.adType || 'banner'));
+      const slotPos = String(evt?.slotPosition || '');
+      const isClick = evt?.eventType === 'click';
+      const isValid = evt?.isValid !== false;
+
+      if (formatMetrics[fmt]) {
+        if (isClick) {
+          if (isValid) formatMetrics[fmt].clicks += 1;
+        } else {
+          formatMetrics[fmt].impressions += 1;
+          if (isValid) formatMetrics[fmt].validImpressions += 1;
+        }
+      }
+      if (slotPos && slotMetrics[slotPos]) {
+        if (isClick) {
+          if (isValid) slotMetrics[slotPos].clicks += 1;
+        } else {
+          slotMetrics[slotPos].impressions += 1;
+          if (isValid) slotMetrics[slotPos].validImpressions += 1;
+        }
+      }
+    }
+
+    for (const fmt of Object.keys(formatMetrics) as DirectLinkAdFormatKey[]) {
+      const m = formatMetrics[fmt];
+      m.ctrPct = m.validImpressions > 0 ? Number(((m.clicks / m.validImpressions) * 100).toFixed(2)) : 0;
+    }
+    for (const slotId of Object.keys(slotMetrics)) {
+      const s = slotMetrics[slotId];
+      s.ctrPct = s.validImpressions > 0 ? Number(((s.clicks / s.validImpressions) * 100).toFixed(2)) : 0;
+    }
+
+    res.json({
+      config,
+      stats: {
+        formats: formatMetrics,
+        slots: slotMetrics,
+        totalActiveCampaigns: campaignsList.filter((c) => c?.status === 'active').length,
+      },
+    });
+  });
+
+  app.put('/api/admin/direct-link-ad-slots', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) {
+      return res.status(403).json({ error: 'Akses khusus Administrator diperlukan.' });
+    }
+    const body = parseBodySafe(req);
+    const normalized = normalizeDirectLinkAdSlotsConfig(body?.config || body);
+    const saved = hasDatabaseUrl()
+      ? normalizeDirectLinkAdSlotsConfig(await pgUpsertDirectLinkAdSlotsConfig(normalized))
+      : { ...normalized, updatedAt: new Date().toISOString() };
+
+    platformStore.directLinkAdSlotsConfig = saved;
+    void pgDb.pgUpsertKv('direct_link_ad_slots_config', saved).catch(() => {});
+    const auditEntry = {
+      id: idGen('aud'),
+      actorId: actor.uid,
+      actorEmail: actor.email,
+      action: 'update_direct_link_ad_slots',
+      targetType: 'direct_link_ad_slots',
+      targetId: 'global',
+      details: `Memperbarui konfigurasi Ad Units & Ad Slots Direct Link (${Object.values(saved.formats).filter((f) => f.enabled).length}/7 format aktif).`,
+      createdAt: new Date().toISOString(),
+    };
+    platformStore.auditLogs = Array.isArray(platformStore.auditLogs) ? platformStore.auditLogs : [];
+    platformStore.auditLogs.unshift(auditEntry);
+    void pgDb.pgInsertAuditLog(auditEntry).catch(() => {});
+    scheduleSaveStore();
+    broadcastRealtime('admin', 'direct_link_slots:updated', saved);
+    res.json({ ok: true, config: saved });
   });
 
   return { broadcastRealtime };

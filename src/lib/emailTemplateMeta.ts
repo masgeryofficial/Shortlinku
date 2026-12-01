@@ -197,7 +197,7 @@ export const EMAIL_TEMPLATE_META_LIST: EmailTemplateMeta[] = [
     bannerFile: EMAIL_BANNER_FILES.security,
     primaryColor: '#1d4ed8',
     defaultCtaText: 'Atur Ulang Kata Sandi',
-    defaultCtaPath: '/login',
+    defaultCtaPath: '/reset-password',
     isLegacyKey: true,
   },
   {
@@ -538,7 +538,7 @@ export const EMAIL_TEMPLATE_META_LIST: EmailTemplateMeta[] = [
     bannerFile: EMAIL_BANNER_FILES.security,
     primaryColor: '#1d4ed8',
     defaultCtaText: 'Pulihkan Kata Sandi',
-    defaultCtaPath: '/login',
+    defaultCtaPath: '/reset-password',
   },
   {
     key: 'adv_password_changed',

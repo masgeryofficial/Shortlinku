@@ -379,6 +379,14 @@ export function createSystemEmailService(deps: {
   getContactEmail?: () => string;
   getBaseUrl?: () => string;
   getEmailTemplates?: () => Partial<AdminEmailTemplatesConfig> | null | undefined;
+  getEmailBranding?: () => {
+    logoUrl?: string;
+    bannerUrl?: string;
+    primaryColor?: string;
+    headerBgColor?: string;
+    footerText?: string;
+    applyGlobally?: boolean;
+  } | null | undefined;
   buildUnsubscribeUrl?: (email: string) => string;
   onEmailAttempt?: (entry: EmailAttemptLogInput) => void;
   onPermanentDeliveryFailure?: (info: {
@@ -1017,18 +1025,29 @@ export function createSystemEmailService(deps: {
     const tpl = resolveTemplate(type, params.draftTemplate);
     const baseUrl = getEffectiveBaseUrl(params.baseUrl);
     const defaultDesign = getTemplateDefaultDesign(type, baseUrl);
+    const globalBranding = deps.getEmailBranding?.();
     const design = tpl.designConfig || {};
     const siteName = deps.getSiteName() || 'SHORTLINKU';
     const contactEmail = deps.getContactEmail?.() || 'support@shortlinku.app';
     const cleanTo = String(params.to || contactEmail).trim();
+    const yearStr = String(new Date().getFullYear());
+
+    const rawLogoCandidate =
+      design.logoUrl ||
+      params.vars?.logoUrl ||
+      (globalBranding?.applyGlobally !== false ? globalBranding?.logoUrl : undefined);
+    const rawBannerCandidate =
+      design.bannerUrl ||
+      params.vars?.bannerUrl ||
+      (globalBranding?.applyGlobally !== false ? globalBranding?.bannerUrl : undefined);
 
     const resolvedLogoUrl = normalizeEmailAssetUrl(
-      design.logoUrl || params.vars?.logoUrl,
+      rawLogoCandidate,
       baseUrl,
       defaultDesign.logoUrl
     );
     const resolvedBannerUrl = normalizeEmailAssetUrl(
-      design.bannerUrl || params.vars?.bannerUrl,
+      rawBannerCandidate,
       baseUrl,
       defaultDesign.bannerUrl
     );
@@ -1037,11 +1056,21 @@ export function createSystemEmailService(deps: {
       baseUrl,
       defaultDesign.ctaUrl
     );
+    const rawFooterTemplate = String(
+      params.vars?.footerText ||
+        design.footerText ||
+        (globalBranding?.applyGlobally !== false ? globalBranding?.footerText : '') ||
+        defaultDesign.footerText
+    ).trim();
+    const resolvedFooterText = rawFooterTemplate
+      .replace(/\{\{\s*year\s*\}\}/g, yearStr)
+      .replace(/\{\{\s*siteName\s*\}\}/g, siteName);
 
     const resolvedVars: Record<string, string> = {
       siteName,
       contactEmail,
-      year: String(new Date().getFullYear()),
+      year: yearStr,
+      footerText: resolvedFooterText,
       helpUrl: `${baseUrl}/pusat-bantuan`,
       privacyUrl: `${baseUrl}/privacy`,
       termsUrl: `${baseUrl}/terms`,
@@ -1052,7 +1081,12 @@ export function createSystemEmailService(deps: {
       ...(params.vars || {}),
       logoUrl: resolvedLogoUrl,
       bannerUrl: resolvedBannerUrl,
-      primaryColor: sanitizeHexColor(design.primaryColor || defaultDesign.primaryColor, defaultDesign.primaryColor),
+      primaryColor: sanitizeHexColor(
+        design.primaryColor ||
+          (globalBranding?.applyGlobally !== false ? globalBranding?.primaryColor : undefined) ||
+          defaultDesign.primaryColor,
+        defaultDesign.primaryColor
+      ),
       ctaText: String(params.vars?.ctaText || design.ctaText || defaultDesign.ctaText),
       ctaUrl: resolvedCtaUrl,
     };

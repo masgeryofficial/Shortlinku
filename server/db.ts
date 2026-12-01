@@ -909,6 +909,100 @@ const MIGRATION_STATEMENTS: string[] = [
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
   `CREATE INDEX IF NOT EXISTS idx_account_appeal_history_appeal ON account_appeal_history (appeal_id, created_at ASC)`,
+
+  // 34. Password reset credentials & single-use tokens
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT DEFAULT ''`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS local_password_override BOOLEAN NOT NULL DEFAULT false`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS password_updated_at TIMESTAMPTZ`,
+  `CREATE TABLE IF NOT EXISTS password_reset_tokens (
+    id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    uid TEXT NOT NULL,
+    email TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_at TIMESTAMPTZ,
+    created_ip TEXT DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_email ON password_reset_tokens (LOWER(email), created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_uid ON password_reset_tokens (uid, created_at DESC)`,
+
+  // 35. Email branding config & persistent uploaded email assets (Neon PG single source of truth)
+  `CREATE TABLE IF NOT EXISTS email_branding_config (
+    id TEXT PRIMARY KEY,
+    logo_url TEXT NOT NULL DEFAULT '',
+    banner_url TEXT NOT NULL DEFAULT '',
+    primary_color TEXT NOT NULL DEFAULT '#2563eb',
+    header_bg_color TEXT NOT NULL DEFAULT '#eff6ff',
+    footer_text TEXT NOT NULL DEFAULT '',
+    apply_globally BOOLEAN NOT NULL DEFAULT true,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE TABLE IF NOT EXISTS email_assets (
+    filename TEXT PRIMARY KEY,
+    mime_type TEXT NOT NULL DEFAULT 'image/png',
+    data_base64 TEXT NOT NULL,
+    asset_type TEXT NOT NULL DEFAULT 'logo',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+
+  // 36. Support Tickets enhancements + separated Live Chat tables
+  `ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS ticket_code TEXT DEFAULT ''`,
+  `ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS user_role TEXT DEFAULT 'user'`,
+  `ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS user_name TEXT DEFAULT ''`,
+  `ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS user_email TEXT DEFAULT ''`,
+  `ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS assigned_to TEXT DEFAULT ''`,
+  `ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS assigned_admin_name TEXT DEFAULT ''`,
+  `ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS attachments_json JSONB NOT NULL DEFAULT '[]'::jsonb`,
+  `ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ`,
+  `ALTER TABLE support_chat_messages ADD COLUMN IF NOT EXISTS attachments_json JSONB NOT NULL DEFAULT '[]'::jsonb`,
+
+  `CREATE TABLE IF NOT EXISTS live_chat_sessions (
+    id TEXT PRIMARY KEY,
+    session_code TEXT NOT NULL DEFAULT '',
+    user_id TEXT NOT NULL,
+    user_name TEXT NOT NULL DEFAULT '',
+    user_email TEXT NOT NULL DEFAULT '',
+    user_role TEXT NOT NULL DEFAULT 'user',
+    status TEXT NOT NULL DEFAULT 'waiting',
+    assigned_admin_id TEXT DEFAULT '',
+    assigned_admin_name TEXT DEFAULT '',
+    user_presence TEXT NOT NULL DEFAULT 'offline',
+    admin_presence TEXT NOT NULL DEFAULT 'offline',
+    unread_for_admin INTEGER NOT NULL DEFAULT 0,
+    unread_for_user INTEGER NOT NULL DEFAULT 0,
+    last_message TEXT DEFAULT '',
+    last_sender_role TEXT DEFAULT 'user',
+    last_message_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    ended_at TIMESTAMPTZ,
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_live_chat_sessions_user ON live_chat_sessions (user_id, updated_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_live_chat_sessions_status ON live_chat_sessions (status, updated_at DESC)`,
+
+  `CREATE TABLE IF NOT EXISTS live_chat_messages (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES live_chat_sessions(id) ON DELETE CASCADE,
+    sender_id TEXT NOT NULL,
+    sender_name TEXT NOT NULL DEFAULT '',
+    sender_role TEXT NOT NULL DEFAULT 'user',
+    message TEXT NOT NULL DEFAULT '',
+    attachments_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    read_by_admin BOOLEAN NOT NULL DEFAULT false,
+    read_by_user BOOLEAN NOT NULL DEFAULT false,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_live_chat_messages_session ON live_chat_messages (session_id, created_at ASC)`,
+
+  // 37. Direct Link Monetization 7 Ad Formats & Slots Manager settings
+  `CREATE TABLE IF NOT EXISTS direct_link_ad_slot_settings (
+    id TEXT PRIMARY KEY,
+    config_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
 ];
 
 export async function runPostgresMigrations(): Promise<void> {
@@ -917,8 +1011,12 @@ export async function runPostgresMigrations(): Promise<void> {
   }
   const client = await getPool().connect();
   try {
-    for (const stmt of MIGRATION_STATEMENTS) {
-      await client.query(stmt);
+    try {
+      await client.query(MIGRATION_STATEMENTS.join(';\n'));
+    } catch {
+      for (const stmt of MIGRATION_STATEMENTS) {
+        await client.query(stmt);
+      }
     }
     schemaInitialized = true;
   } finally {
@@ -5760,6 +5858,571 @@ export async function txAdminProcessAccountAppeal(input: {
     };
   });
 }
+
+// =========================================================================
+// WORKSTREAM 4: Password Reset Tokens & Hybrid Credential Persistence
+// =========================================================================
+export async function pgGetUserCredentialByEmail(email: string): Promise<{
+  uid: string;
+  email: string;
+  fullName: string;
+  username: string;
+  role: string;
+  status: string;
+  accountStatus: string;
+  passwordHash: string;
+  localPasswordOverride: boolean;
+} | null> {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanEmail) return null;
+  const res = await query(
+    `SELECT uid, email, full_name, username, role, status, account_status, password_hash, local_password_override
+     FROM users
+     WHERE LOWER(email) = $1
+     ORDER BY created_at DESC
+     LIMIT 1`,
+    [cleanEmail]
+  );
+  if (res.rows.length === 0) return null;
+  const r = res.rows[0];
+  return {
+    uid: String(r.uid),
+    email: String(r.email || ''),
+    fullName: String(r.full_name || ''),
+    username: String(r.username || ''),
+    role: String(r.role || 'publisher'),
+    status: String(r.status || 'active'),
+    accountStatus: String(r.account_status || 'active'),
+    passwordHash: String(r.password_hash || ''),
+    localPasswordOverride: Boolean(r.local_password_override),
+  };
+}
+
+export async function pgUpdateUserPasswordCredentials(input: {
+  uid: string;
+  passwordHash: string;
+  localPasswordOverride?: boolean;
+}): Promise<void> {
+  await query(
+    `UPDATE users
+     SET password_hash = $2,
+         local_password_override = $3,
+         password_updated_at = NOW(),
+         updated_at = NOW()
+     WHERE uid = $1`,
+    [String(input.uid), String(input.passwordHash), Boolean(input.localPasswordOverride)]
+  );
+}
+
+export async function pgCreatePasswordResetToken(input: {
+  tokenHash: string;
+  uid: string;
+  email: string;
+  expiresAt: string;
+  createdIp?: string;
+}): Promise<void> {
+  await withTransaction(async (client) => {
+    await client.query(
+      `UPDATE password_reset_tokens
+       SET used_at = NOW()
+       WHERE uid = $1 AND used_at IS NULL`,
+      [String(input.uid)]
+    );
+    await client.query(
+      `INSERT INTO password_reset_tokens (id, token_hash, uid, email, expires_at, created_ip)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [
+        genId('prt'),
+        String(input.tokenHash),
+        String(input.uid),
+        String(input.email).trim().toLowerCase(),
+        String(input.expiresAt),
+        String(input.createdIp || ''),
+      ]
+    );
+  });
+}
+
+export async function pgVerifyPasswordResetToken(tokenHash: string): Promise<{
+  id: string;
+  uid: string;
+  email: string;
+  expiresAt: string;
+  usedAt: string | null;
+} | null> {
+  const res = await query(
+    `SELECT id, uid, email, expires_at, used_at
+     FROM password_reset_tokens
+     WHERE token_hash = $1
+     LIMIT 1`,
+    [String(tokenHash)]
+  );
+  if (res.rows.length === 0) return null;
+  const r = res.rows[0];
+  return {
+    id: String(r.id),
+    uid: String(r.uid),
+    email: String(r.email),
+    expiresAt: new Date(r.expires_at).toISOString(),
+    usedAt: r.used_at ? new Date(r.used_at).toISOString() : null,
+  };
+}
+
+export async function pgConsumePasswordResetTokenAndUpdatePassword(input: {
+  tokenHash: string;
+  passwordHash: string;
+  localPasswordOverride: boolean;
+}): Promise<{ uid: string; email: string }> {
+  return withTransaction(async (client) => {
+    const res = await client.query(
+      `SELECT id, uid, email, expires_at, used_at
+       FROM password_reset_tokens
+       WHERE token_hash = $1
+       FOR UPDATE`,
+      [String(input.tokenHash)]
+    );
+    if (res.rows.length === 0) {
+      throw new Error('Token reset kata sandi tidak ditemukan atau tidak valid.');
+    }
+    const row = res.rows[0];
+    if (row.used_at) {
+      throw new Error('Tautan reset kata sandi ini sudah pernah digunakan.');
+    }
+    if (new Date(row.expires_at).getTime() <= Date.now()) {
+      throw new Error('Tautan reset kata sandi sudah kedaluwarsa. Silakan minta tautan baru.');
+    }
+    const markRes = await client.query(
+      `UPDATE password_reset_tokens
+       SET used_at = NOW()
+       WHERE id = $1 AND used_at IS NULL
+       RETURNING uid, email`,
+      [row.id]
+    );
+    if (markRes.rows.length === 0) {
+      throw new Error('Tautan reset kata sandi sudah digunakan.');
+    }
+    await client.query(
+      `UPDATE users
+       SET password_hash = $2,
+           local_password_override = $3,
+           password_updated_at = NOW(),
+           session_epoch = COALESCE(session_epoch, 1) + 1,
+           updated_at = NOW()
+       WHERE uid = $1`,
+      [String(row.uid), String(input.passwordHash), Boolean(input.localPasswordOverride)]
+    );
+    return { uid: String(row.uid), email: String(row.email) };
+  });
+}
+
+// =========================================================================
+// WORKSTREAM 2: Email Branding & Persistent Assets (Neon PostgreSQL SSOT)
+// =========================================================================
+export async function pgGetEmailBrandingConfig(): Promise<{
+  id: string;
+  logoUrl: string;
+  bannerUrl: string;
+  primaryColor: string;
+  headerBgColor: string;
+  footerText: string;
+  applyGlobally: boolean;
+  updatedAt: string;
+} | null> {
+  const res = await query(
+    `SELECT id, logo_url, banner_url, primary_color, header_bg_color, footer_text, apply_globally, updated_at
+     FROM email_branding_config
+     WHERE id = 'global'
+     LIMIT 1`
+  );
+  if (res.rows.length === 0) return null;
+  const r = res.rows[0];
+  return {
+    id: String(r.id),
+    logoUrl: String(r.logo_url || ''),
+    bannerUrl: String(r.banner_url || ''),
+    primaryColor: String(r.primary_color || '#2563eb'),
+    headerBgColor: String(r.header_bg_color || '#eff6ff'),
+    footerText: String(r.footer_text || ''),
+    applyGlobally: r.apply_globally !== false,
+    updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
+  };
+}
+
+export async function pgUpsertEmailBrandingConfig(input: {
+  logoUrl: string;
+  bannerUrl: string;
+  primaryColor?: string;
+  headerBgColor?: string;
+  footerText?: string;
+  applyGlobally?: boolean;
+}): Promise<{
+  id: string;
+  logoUrl: string;
+  bannerUrl: string;
+  primaryColor: string;
+  headerBgColor: string;
+  footerText: string;
+  applyGlobally: boolean;
+  updatedAt: string;
+}> {
+  const nowIso = new Date().toISOString();
+  const res = await query(
+    `INSERT INTO email_branding_config (id, logo_url, banner_url, primary_color, header_bg_color, footer_text, apply_globally, updated_at)
+     VALUES ('global', $1, $2, $3, $4, $5, $6, $7)
+     ON CONFLICT (id) DO UPDATE SET
+       logo_url = EXCLUDED.logo_url,
+       banner_url = EXCLUDED.banner_url,
+       primary_color = EXCLUDED.primary_color,
+       header_bg_color = EXCLUDED.header_bg_color,
+       footer_text = EXCLUDED.footer_text,
+       apply_globally = EXCLUDED.apply_globally,
+       updated_at = EXCLUDED.updated_at
+     RETURNING *`,
+    [
+      String(input.logoUrl || ''),
+      String(input.bannerUrl || ''),
+      String(input.primaryColor || '#2563eb'),
+      String(input.headerBgColor || '#eff6ff'),
+      String(input.footerText || ''),
+      input.applyGlobally !== false,
+      nowIso,
+    ]
+  );
+  const r = res.rows[0];
+  return {
+    id: String(r.id),
+    logoUrl: String(r.logo_url || ''),
+    bannerUrl: String(r.banner_url || ''),
+    primaryColor: String(r.primary_color || '#2563eb'),
+    headerBgColor: String(r.header_bg_color || '#eff6ff'),
+    footerText: String(r.footer_text || ''),
+    applyGlobally: r.apply_globally !== false,
+    updatedAt: new Date(r.updated_at).toISOString(),
+  };
+}
+
+export async function pgUpsertEmailAsset(input: {
+  filename: string;
+  mimeType: string;
+  dataBase64: string;
+  assetType: string;
+}): Promise<void> {
+  await query(
+    `INSERT INTO email_assets (filename, mime_type, data_base64, asset_type, created_at)
+     VALUES ($1, $2, $3, $4, NOW())
+     ON CONFLICT (filename) DO UPDATE SET
+       mime_type = EXCLUDED.mime_type,
+       data_base64 = EXCLUDED.data_base64,
+       asset_type = EXCLUDED.asset_type`,
+    [String(input.filename), String(input.mimeType), String(input.dataBase64), String(input.assetType || 'logo')]
+  );
+}
+
+export async function pgGetEmailAsset(filename: string): Promise<{
+  filename: string;
+  mimeType: string;
+  buffer: Buffer;
+} | null> {
+  const res = await query(
+    `SELECT filename, mime_type, data_base64 FROM email_assets WHERE filename = $1 LIMIT 1`,
+    [String(filename)]
+  );
+  if (res.rows.length === 0) return null;
+  const r = res.rows[0];
+  return {
+    filename: String(r.filename),
+    mimeType: String(r.mime_type || 'image/png'),
+    buffer: Buffer.from(String(r.data_base64 || ''), 'base64'),
+  };
+}
+
+// =========================================================================
+// WORKSTREAM 1: Direct Link Ad Slots Manager Persistence
+// =========================================================================
+export async function pgGetDirectLinkAdSlotsConfig(): Promise<Record<string, any> | null> {
+  const res = await query(
+    `SELECT config_json, updated_at FROM direct_link_ad_slot_settings WHERE id = 'global' LIMIT 1`
+  );
+  if (res.rows.length === 0) return null;
+  const cfg = res.rows[0].config_json && typeof res.rows[0].config_json === 'object' ? res.rows[0].config_json : {};
+  return {
+    ...cfg,
+    updatedAt: res.rows[0].updated_at ? new Date(res.rows[0].updated_at).toISOString() : new Date().toISOString(),
+  };
+}
+
+export async function pgUpsertDirectLinkAdSlotsConfig(config: Record<string, any>): Promise<Record<string, any>> {
+  const nowIso = new Date().toISOString();
+  const payload = { ...config, updatedAt: nowIso };
+  await query(
+    `INSERT INTO direct_link_ad_slot_settings (id, config_json, updated_at)
+     VALUES ('global', $1::jsonb, $2)
+     ON CONFLICT (id) DO UPDATE SET
+       config_json = EXCLUDED.config_json,
+       updated_at = EXCLUDED.updated_at`,
+    [JSON.stringify(payload), nowIso]
+  );
+  return payload;
+}
+
+// =========================================================================
+// WORKSTREAM 3: Separated Live Chat Sessions & Messages
+// =========================================================================
+function mapLiveChatSessionRow(r: QueryResultRow) {
+  return {
+    id: String(r.id),
+    sessionCode: String(r.session_code || ''),
+    userId: String(r.user_id || ''),
+    userName: String(r.user_name || ''),
+    userEmail: String(r.user_email || ''),
+    userRole: String(r.user_role || 'user'),
+    status: String(r.status || 'waiting'),
+    assignedAdminId: String(r.assigned_admin_id || ''),
+    assignedAdminName: String(r.assigned_admin_name || ''),
+    userPresence: String(r.user_presence || 'offline'),
+    adminPresence: String(r.admin_presence || 'offline'),
+    unreadForAdmin: toInt(r.unread_for_admin, 0),
+    unreadForUser: toInt(r.unread_for_user, 0),
+    lastMessage: String(r.last_message || ''),
+    lastSenderRole: String(r.last_sender_role || 'user'),
+    lastMessageAt: r.last_message_at ? new Date(r.last_message_at).toISOString() : new Date().toISOString(),
+    startedAt: r.started_at ? new Date(r.started_at).toISOString() : new Date().toISOString(),
+    endedAt: r.ended_at ? new Date(r.ended_at).toISOString() : undefined,
+    createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
+  };
+}
+
+function mapLiveChatMessageRow(r: QueryResultRow) {
+  return {
+    id: String(r.id),
+    sessionId: String(r.session_id),
+    senderId: String(r.sender_id),
+    senderName: String(r.sender_name || ''),
+    senderRole: String(r.sender_role || 'user'),
+    message: String(r.message || ''),
+    attachments: Array.isArray(r.attachments_json) ? r.attachments_json : [],
+    readByAdmin: Boolean(r.read_by_admin),
+    readByUser: Boolean(r.read_by_user),
+    createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+  };
+}
+
+export async function pgListLiveChatSessions(options?: {
+  userId?: string;
+  status?: string;
+  limit?: number;
+}): Promise<any[]> {
+  const conditions: string[] = [];
+  const params: any[] = [];
+  if (options?.userId) {
+    params.push(String(options.userId));
+    conditions.push(`user_id = $${params.length}`);
+  }
+  if (options?.status && options.status !== 'all') {
+    params.push(String(options.status));
+    conditions.push(`status = $${params.length}`);
+  }
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const limit = Math.min(Math.max(Number(options?.limit || 100), 1), 300);
+  params.push(limit);
+  const res = await query(
+    `SELECT * FROM live_chat_sessions ${whereClause} ORDER BY last_message_at DESC, updated_at DESC LIMIT $${params.length}`,
+    params
+  );
+  return res.rows.map(mapLiveChatSessionRow);
+}
+
+export async function pgGetLiveChatSession(sessionId: string): Promise<any | null> {
+  const res = await query(`SELECT * FROM live_chat_sessions WHERE id = $1 LIMIT 1`, [String(sessionId)]);
+  return res.rows.length > 0 ? mapLiveChatSessionRow(res.rows[0]) : null;
+}
+
+export async function pgCreateLiveChatSession(input: {
+  id?: string;
+  userId: string;
+  userName: string;
+  userEmail: string;
+  userRole: string;
+  initialMessage?: string;
+  attachments?: any[];
+}): Promise<{ session: any; initialMsg?: any }> {
+  return withTransaction(async (client) => {
+    const id = input.id || genId('lcs');
+    const sessionCode = `LC-${Date.now().toString(36).toUpperCase().slice(-4)}${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const nowIso = new Date().toISOString();
+    const initialMsgText = String(input.initialMessage || '').trim();
+    const res = await client.query(
+      `INSERT INTO live_chat_sessions (
+        id, session_code, user_id, user_name, user_email, user_role, status,
+        user_presence, unread_for_admin, unread_for_user, last_message, last_sender_role,
+        last_message_at, started_at, created_at, updated_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,'waiting','online',$7,0,$8,'user',$9,$9,$9,$9)
+      RETURNING *`,
+      [
+        id,
+        sessionCode,
+        String(input.userId),
+        String(input.userName || 'Pengguna'),
+        String(input.userEmail || ''),
+        String(input.userRole || 'user'),
+        initialMsgText || (input.attachments && input.attachments.length > 0) ? 1 : 0,
+        initialMsgText || (input.attachments && input.attachments.length > 0 ? '[Lampiran]' : ''),
+        nowIso,
+      ]
+    );
+    let initialMsg: any = undefined;
+    if (initialMsgText || (input.attachments && input.attachments.length > 0)) {
+      const msgRes = await client.query(
+        `INSERT INTO live_chat_messages (
+          id, session_id, sender_id, sender_name, sender_role, message, attachments_json, read_by_admin, read_by_user, created_at
+        ) VALUES ($1,$2,$3,$4,'user',$5,$6::jsonb,false,true,$7)
+        RETURNING *`,
+        [
+          genId('lcm'),
+          id,
+          String(input.userId),
+          String(input.userName || 'Pengguna'),
+          initialMsgText,
+          JSON.stringify(input.attachments || []),
+          nowIso,
+        ]
+      );
+      initialMsg = mapLiveChatMessageRow(msgRes.rows[0]);
+    }
+    return { session: mapLiveChatSessionRow(res.rows[0]), initialMsg };
+  });
+}
+
+export async function pgGetLiveChatMessages(sessionId: string): Promise<any[]> {
+  const res = await query(
+    `SELECT * FROM live_chat_messages WHERE session_id = $1 ORDER BY created_at ASC`,
+    [String(sessionId)]
+  );
+  return res.rows.map(mapLiveChatMessageRow);
+}
+
+export async function pgAddLiveChatMessage(input: {
+  sessionId: string;
+  senderId: string;
+  senderName: string;
+  senderRole: 'user' | 'admin' | 'system';
+  message: string;
+  attachments?: any[];
+}): Promise<{ session: any; message: any }> {
+  return withTransaction(async (client) => {
+    const sessRes = await client.query(`SELECT * FROM live_chat_sessions WHERE id = $1 FOR UPDATE`, [String(input.sessionId)]);
+    if (sessRes.rows.length === 0) throw new Error('Sesi Live Chat tidak ditemukan.');
+    const cur = sessRes.rows[0];
+    const nowIso = new Date().toISOString();
+    const msgId = genId('lcm');
+    const cleanText = String(input.message || '').trim();
+    const attachments = Array.isArray(input.attachments) ? input.attachments : [];
+
+    const msgRes = await client.query(
+      `INSERT INTO live_chat_messages (
+        id, session_id, sender_id, sender_name, sender_role, message, attachments_json, read_by_admin, read_by_user, created_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10)
+      RETURNING *`,
+      [
+        msgId,
+        String(input.sessionId),
+        String(input.senderId),
+        String(input.senderName || 'Pengguna'),
+        String(input.senderRole),
+        cleanText,
+        JSON.stringify(attachments),
+        input.senderRole === 'admin',
+        input.senderRole === 'user',
+        nowIso,
+      ]
+    );
+
+    const nextStatus =
+      cur.status === 'closed'
+        ? input.senderRole === 'user'
+          ? 'waiting'
+          : 'active'
+        : input.senderRole === 'admin' && cur.status === 'waiting'
+        ? 'active'
+        : cur.status;
+    const preview = cleanText || (attachments.length > 0 ? `[Lampiran: ${attachments[0]?.name || 'file'}]` : '');
+    const updSess = await client.query(
+      `UPDATE live_chat_sessions
+       SET status = $2,
+           assigned_admin_id = CASE WHEN $3 = 'admin' AND assigned_admin_id = '' THEN $4 ELSE assigned_admin_id END,
+           assigned_admin_name = CASE WHEN $3 = 'admin' AND assigned_admin_name = '' THEN $5 ELSE assigned_admin_name END,
+           unread_for_admin = CASE WHEN $3 = 'user' THEN unread_for_admin + 1 ELSE 0 END,
+           unread_for_user = CASE WHEN $3 = 'admin' THEN unread_for_user + 1 ELSE 0 END,
+           user_presence = CASE WHEN $3 = 'user' THEN 'online' ELSE user_presence END,
+           admin_presence = CASE WHEN $3 = 'admin' THEN 'online' ELSE admin_presence END,
+           last_message = $6,
+           last_sender_role = $3,
+           last_message_at = $7,
+           ended_at = CASE WHEN $2 = 'closed' THEN ended_at ELSE NULL END,
+           updated_at = $7
+       WHERE id = $1
+       RETURNING *`,
+      [String(input.sessionId), nextStatus, String(input.senderRole), String(input.senderId), String(input.senderName), preview, nowIso]
+    );
+    return {
+      session: mapLiveChatSessionRow(updSess.rows[0]),
+      message: mapLiveChatMessageRow(msgRes.rows[0]),
+    };
+  });
+}
+
+export async function pgUpdateLiveChatSession(input: {
+  sessionId: string;
+  status?: 'waiting' | 'active' | 'closed';
+  assignedAdminId?: string;
+  assignedAdminName?: string;
+  userPresence?: 'online' | 'offline' | 'away';
+  adminPresence?: 'online' | 'offline' | 'away';
+  markReadBy?: 'admin' | 'user';
+}): Promise<any | null> {
+  return withTransaction(async (client) => {
+    const res = await client.query(`SELECT * FROM live_chat_sessions WHERE id = $1 FOR UPDATE`, [String(input.sessionId)]);
+    if (res.rows.length === 0) return null;
+    const cur = res.rows[0];
+    const nextStatus = input.status || String(cur.status || 'waiting');
+    const endedAt =
+      nextStatus === 'closed' ? (cur.ended_at ? new Date(cur.ended_at).toISOString() : new Date().toISOString()) : null;
+
+    if (input.markReadBy === 'admin') {
+      await client.query(`UPDATE live_chat_messages SET read_by_admin = true WHERE session_id = $1`, [String(input.sessionId)]);
+    } else if (input.markReadBy === 'user') {
+      await client.query(`UPDATE live_chat_messages SET read_by_user = true WHERE session_id = $1`, [String(input.sessionId)]);
+    }
+
+    const upd = await client.query(
+      `UPDATE live_chat_sessions
+       SET status = $2,
+           assigned_admin_id = COALESCE(NULLIF($3, ''), assigned_admin_id),
+           assigned_admin_name = COALESCE(NULLIF($4, ''), assigned_admin_name),
+           user_presence = COALESCE(NULLIF($5, ''), user_presence),
+           admin_presence = COALESCE(NULLIF($6, ''), admin_presence),
+           unread_for_admin = CASE WHEN $7 = 'admin' THEN 0 ELSE unread_for_admin END,
+           unread_for_user = CASE WHEN $7 = 'user' THEN 0 ELSE unread_for_user END,
+           ended_at = $8,
+           updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [
+        String(input.sessionId),
+        nextStatus,
+        String(input.assignedAdminId || ''),
+        String(input.assignedAdminName || ''),
+        String(input.userPresence || ''),
+        String(input.adminPresence || ''),
+        String(input.markReadBy || ''),
+        endedAt,
+      ]
+    );
+    return mapLiveChatSessionRow(upd.rows[0]);
+  });
+}
+
 
 
 

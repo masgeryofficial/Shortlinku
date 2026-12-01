@@ -12,7 +12,13 @@ import {
   FileText,
   LockKeyhole,
   X,
+  Eye,
+  EyeOff,
+  Loader2,
+  KeyRound,
 } from 'lucide-react';
+import { confirmPasswordReset, verifyPasswordResetCode } from 'firebase/auth';
+import { auth } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useCurrency } from '../context/CurrencyContext';
 import { BrandMark } from './BrandMark';
@@ -21,16 +27,17 @@ import { formatAuthErrorMessage } from '../lib/authErrors';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 interface AuthPagesProps {
-  initialMode: 'login' | 'register' | 'forgot';
+  initialMode: 'login' | 'register' | 'forgot' | 'reset';
   referralCode?: string;
   onSuccess: (info?: { role: string; isAdmin: boolean; restricted?: any }) => void;
-  onNavigate: (view: 'landing' | 'login' | 'register' | 'forgot' | 'admin') => void;
+  onNavigate: (view: 'landing' | 'login' | 'register' | 'forgot' | 'reset-password' | 'admin') => void;
+  onNotify?: (type: 'success' | 'error' | 'info', msg: string) => void;
 }
 
-export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate }: AuthPagesProps) {
+export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate, onNotify }: AuthPagesProps) {
   const { signInWithGoogle, loginWithEmail, registerWithEmail, sendResetEmail, detectedGeo, platformSettings } = useAuth();
   const { currency, setCurrency, hasExplicitPreference } = useCurrency();
-  const [mode, setMode] = useState<'login' | 'register' | 'forgot'>(initialMode);
+  const [mode, setMode] = useState<'login' | 'register' | 'forgot' | 'reset'>(initialMode);
   const [busy, setBusy] = useState(false);
   const submitLockRef = React.useRef(false);
   const [error, setError] = useState<string | null>(null);
@@ -40,6 +47,17 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate }: 
   // Login fields
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+
+  // Reset Password fields
+  const [resetToken, setResetToken] = useState('');
+  const [firebaseOobCode, setFirebaseOobCode] = useState('');
+  const [resetVerifyState, setResetVerifyState] = useState<'idle' | 'verifying' | 'valid' | 'invalid'>('idle');
+  const [resetVerifyError, setResetVerifyError] = useState<string | null>(null);
+  const [resetMaskedEmail, setResetMaskedEmail] = useState<string>('');
+  const [newResetPassword, setNewResetPassword] = useState('');
+  const [confirmResetPassword, setConfirmResetPassword] = useState('');
 
   // Register fields
   const [fullName, setFullName] = useState('');
@@ -60,6 +78,68 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate }: 
     );
     if (match) setCountry(match);
   }, [detectedGeo, countryTouched]);
+
+  React.useEffect(() => {
+    setMode(initialMode);
+    setError(null);
+    setInfo(null);
+  }, [initialMode]);
+
+  React.useEffect(() => {
+    if (mode !== 'reset') return;
+    const params = new URLSearchParams(window.location.search);
+    const tok = (params.get('token') || '').trim();
+    const oob = (params.get('oobCode') || '').trim();
+    const fbMode = (params.get('mode') || '').trim();
+    setResetToken(tok);
+    setFirebaseOobCode(fbMode === 'resetPassword' && oob ? oob : '');
+
+    let cancelled = false;
+    if (tok) {
+      setResetVerifyState('verifying');
+      setResetVerifyError(null);
+      fetch(`/api/auth/reset-password/verify?token=${encodeURIComponent(tok)}`, { cache: 'no-store' })
+        .then(async (r) => {
+          const d = await r.json().catch(() => ({}));
+          if (cancelled) return;
+          if (r.ok && d?.valid) {
+            setResetVerifyState('valid');
+            setResetMaskedEmail(String(d.emailMasked || ''));
+          } else {
+            setResetVerifyState('invalid');
+            setResetVerifyError(String(d?.error || 'Tautan reset kata sandi tidak valid atau sudah kedaluwarsa.'));
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setResetVerifyState('invalid');
+            setResetVerifyError('Gagal memverifikasi tautan reset kata sandi. Periksa koneksi Anda.');
+          }
+        });
+    } else if (fbMode === 'resetPassword' && oob) {
+      setResetVerifyState('verifying');
+      setResetVerifyError(null);
+      verifyPasswordResetCode(auth, oob)
+        .then((em) => {
+          if (!cancelled) {
+            setResetVerifyState('valid');
+            setResetMaskedEmail(em || '');
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setResetVerifyState('invalid');
+            setResetVerifyError('Tautan pemulihan Firebase sudah tidak valid atau kedaluwarsa.');
+          }
+        });
+    } else {
+      setResetVerifyState('invalid');
+      setResetVerifyError('Token reset kata sandi tidak ditemukan di URL.');
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [mode]);
 
   const switchMode = (m: 'login' | 'register' | 'forgot') => {
     setMode(m);
@@ -209,6 +289,73 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate }: 
     }
   };
 
+  const computePasswordStrength = (pw: string) => {
+    let score = 0;
+    if (pw.length >= 8) score += 1;
+    if (/[A-Z]/.test(pw) && /[a-z]/.test(pw)) score += 1;
+    if (/[0-9]/.test(pw)) score += 1;
+    if (/[^A-Za-z0-9]/.test(pw)) score += 1;
+    if (!pw) return { score: 0, label: 'Belum diisi', color: 'bg-slate-200 dark:bg-slate-700', textColor: 'text-slate-500' };
+    if (score <= 1) return { score: 1, label: 'Lemah', color: 'bg-red-500', textColor: 'text-red-600 dark:text-red-400' };
+    if (score === 2) return { score: 2, label: 'Sedang', color: 'bg-amber-500', textColor: 'text-amber-600 dark:text-amber-400' };
+    if (score === 3) return { score: 3, label: 'Kuat', color: 'bg-blue-600', textColor: 'text-blue-600 dark:text-blue-400' };
+    return { score: 4, label: 'Sangat Kuat', color: 'bg-emerald-600', textColor: 'text-emerald-600 dark:text-emerald-400' };
+  };
+
+  const handleConfirmResetPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submitLockRef.current || busy) return;
+    setError(null);
+    setInfo(null);
+
+    if (newResetPassword.length < 8) {
+      setError('Kata sandi baru minimal 8 karakter.');
+      return;
+    }
+    if (!/[A-Za-z]/.test(newResetPassword) || !/[0-9]/.test(newResetPassword)) {
+      setError('Kata sandi baru harus mengandung kombinasi huruf dan angka.');
+      return;
+    }
+    if (newResetPassword !== confirmResetPassword) {
+      setError('Konfirmasi kata sandi baru tidak cocok.');
+      return;
+    }
+
+    submitLockRef.current = true;
+    setBusy(true);
+    try {
+      if (resetToken) {
+        const resp = await fetch('/api/auth/reset-password/confirm', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: resetToken, newPassword: newResetPassword }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          throw new Error(data?.error || 'Gagal memperbarui kata sandi baru.');
+        }
+      } else if (firebaseOobCode) {
+        await confirmPasswordReset(auth, firebaseOobCode, newResetPassword);
+      } else {
+        throw new Error('Token reset kata sandi tidak ditemukan.');
+      }
+
+      const successMsg = 'Kata Sandi Berhasil Diperbarui. Silakan masuk menggunakan kata sandi baru Anda.';
+      setInfo(successMsg);
+      onNotify?.('success', successMsg);
+      setNewResetPassword('');
+      setConfirmResetPassword('');
+      window.setTimeout(() => {
+        switchMode('login');
+      }, 1400);
+    } catch (err: any) {
+      setError(err?.message || 'Gagal memperbarui kata sandi.');
+    } finally {
+      submitLockRef.current = false;
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="sl-app-shell min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col">
       <header className="sl-navbar bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-6 py-4">
@@ -233,6 +380,8 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate }: 
                 ? 'Masuk ke Shortlinku'
                 : mode === 'register'
                 ? 'Buat Akun Baru'
+                : mode === 'reset'
+                ? 'Buat Kata Sandi Baru'
                 : 'Reset Kata Sandi'}
             </h1>
             <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
@@ -240,6 +389,10 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate }: 
                 ? 'Kelola short link, direct link, penghasilan CPM, dan kampanye iklan.'
                 : mode === 'register'
                 ? 'Bergabung sebagai Publisher atau Advertiser dalam satu akun.'
+                : mode === 'reset'
+                ? resetMaskedEmail
+                  ? `Atur ulang kata sandi baru untuk akun ${resetMaskedEmail}.`
+                  : 'Masukkan kata sandi baru yang kuat untuk mengamankan akun Anda.'
                 : 'Masukkan email terdaftar untuk menerima tautan pemulihan.'}
             </p>
           </div>
@@ -270,7 +423,7 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate }: 
             </div>
           )}
 
-          {mode !== 'forgot' && (
+          {mode !== 'forgot' && mode !== 'reset' && (
             <>
               <button
                 type="button"
@@ -588,14 +741,14 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate }: 
           {mode === 'forgot' && (
             <form onSubmit={handleForgot} className="space-y-4">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1.5">Email Terdaftar</label>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">Email Terdaftar</label>
                 <input
                   type="email"
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="nama@email.com"
-                  className="w-full px-3.5 py-2.5 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  className="w-full px-3.5 py-2.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
                 />
               </div>
               <button
@@ -606,6 +759,121 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate }: 
                 {busy ? 'Mengirim...' : 'Kirim Tautan Reset'}
               </button>
             </form>
+          )}
+
+          {mode === 'reset' && (
+            <div className="space-y-4">
+              {resetVerifyState === 'verifying' ? (
+                <div className="py-6 flex flex-col items-center justify-center gap-2 text-center">
+                  <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
+                  <p className="text-xs text-slate-600 dark:text-slate-300">
+                    Memverifikasi tautan reset kata sandi Anda...
+                  </p>
+                </div>
+              ) : resetVerifyState === 'invalid' ? (
+                <div className="space-y-4">
+                  <div className="p-4 rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <p className="font-semibold">Tautan Tidak Berlaku atau Kedaluwarsa</p>
+                      <p>{resetVerifyError || 'Silakan ajukan permintaan reset kata sandi baru.'}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => switchMode('forgot')}
+                    className="w-full py-2.5 px-4 bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+                  >
+                    Kirim Ulang Tautan Reset
+                  </button>
+                </div>
+              ) : (
+                <form onSubmit={handleConfirmResetPassword} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      Kata Sandi Baru
+                    </label>
+                    <div className="relative">
+                      <KeyRound className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        value={newResetPassword}
+                        onChange={(e) => setNewResetPassword(e.target.value)}
+                        placeholder="Minimal 8 karakter (huruf & angka)"
+                        className="w-full pl-9 pr-10 py-2.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((v) => !v)}
+                        className="absolute right-2.5 top-2.5 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                        aria-label={showPassword ? 'Sembunyikan kata sandi' : 'Lihat kata sandi'}
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                    {(() => {
+                      const st = computePasswordStrength(newResetPassword);
+                      return (
+                        <div className="mt-2 space-y-1.5">
+                          <div className="flex items-center gap-1.5">
+                            {[1, 2, 3, 4].map((step) => (
+                              <div
+                                key={step}
+                                className={`h-1.5 flex-1 rounded-full transition-colors ${
+                                  st.score >= step ? st.color : 'bg-slate-200 dark:bg-slate-700'
+                                }`}
+                              />
+                            ))}
+                            <span className={`text-[11px] font-semibold ml-1 ${st.textColor}`}>
+                              {st.label}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Gunakan minimal 8 karakter dengan kombinasi huruf besar/kecil, angka, dan simbol.
+                          </p>
+                        </div>
+                      );
+                    })()}
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      Konfirmasi Kata Sandi Baru
+                    </label>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
+                      <input
+                        type={showConfirmPassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        value={confirmResetPassword}
+                        onChange={(e) => setConfirmResetPassword(e.target.value)}
+                        placeholder="Ulangi kata sandi baru"
+                        className="w-full pl-9 pr-10 py-2.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowConfirmPassword((v) => !v)}
+                        className="absolute right-2.5 top-2.5 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                        aria-label={showConfirmPassword ? 'Sembunyikan konfirmasi sandi' : 'Lihat konfirmasi sandi'}
+                      >
+                        {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="w-full py-2.5 px-4 bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    {busy ? 'Menyimpan Kata Sandi...' : 'Simpan Kata Sandi Baru'}
+                  </button>
+                </form>
+              )}
+            </div>
           )}
 
           <div className="pt-4 border-t border-slate-100 dark:border-slate-800 text-center text-xs text-slate-600 dark:text-slate-400">

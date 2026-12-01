@@ -14,6 +14,8 @@ import {
   Volume2,
   VolumeX,
   RotateCcw,
+  Clock,
+  CheckCircle2,
 } from 'lucide-react';
 import { auth } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
@@ -23,7 +25,13 @@ import { fetchArticles } from '../lib/dbService';
 import { getArticlePath, getArticleUrlSlug, slugifyText } from '../lib/slugs';
 import { AdByShortlinkuFooter, AdFeedbackFlowModal, AdFeedbackStep } from './AdChoiceMenuModal';
 import { fetchUserBlockedAdIds, getLocalBlockedAdIds, mergeBlockedIdsIntoLocal } from '../lib/adFeedback';
-import { Article, ArticleCategory } from '../types';
+import {
+  Article,
+  ArticleCategory,
+  DirectLinkAdFormatKey,
+  DirectLinkAdSlotRule,
+  DirectLinkAdSlotsConfig,
+} from '../types';
 
 interface MonetizedGateProps {
   mode: 'short' | 'direct';
@@ -32,7 +40,17 @@ interface MonetizedGateProps {
   onBackHome: () => void;
 }
 
-type GateSlotPosition = 'slot_1_top' | 'slot_2_mid' | 'slot_3_pre_cta' | 'slot_4_post_cta';
+type GateSlotId =
+  | 'slot_above_timer'
+  | 'slot_below_timer'
+  | 'slot_responsive_mid'
+  | 'slot_in_article'
+  | 'slot_native_companion'
+  | 'slot_pre_cta'
+  | 'slot_post_cta'
+  | 'slot_in_feed'
+  | 'slot_interstitial_overlay'
+  | 'slot_popup_floating';
 
 interface AdSourceConfig {
   adsenseGlobalEnabled: boolean;
@@ -43,6 +61,119 @@ interface AdSourceConfig {
   googleAdSenseVerified?: boolean;
 }
 
+interface SessionAdTracker {
+  totalShown: number;
+  bySlot: Record<string, number>;
+  byFormat: Record<string, number>;
+  byCampaign: Record<string, number>;
+  lastFormatShownAt: Record<string, number>;
+}
+
+const SESSION_TRACKER_KEY = 'sl_direct_link_ad_mgr_v1';
+
+const FALLBACK_SLOTS_CONFIG: DirectLinkAdSlotsConfig = {
+  enabled: true,
+  rotationStrategy: 'fair',
+  allowFallbackFormat: true,
+  preventInterstitialPopupOverlap: true,
+  globalSessionCap: 10,
+  interstitialTriggerDelaySeconds: 4,
+  popupTriggerDelaySeconds: 7,
+  timerSeconds: 5,
+  formats: {
+    display_banner: { enabled: true, label: 'Display / Banner Ads', description: '', maxPerSession: 4, cooldownSeconds: 15, priority: 1 },
+    responsive: { enabled: true, label: 'Responsive Ads', description: '', maxPerSession: 3, cooldownSeconds: 20, priority: 2 },
+    interstitial: { enabled: true, label: 'Interstitial Ads', description: '', maxPerSession: 1, cooldownSeconds: 180, priority: 3 },
+    native: { enabled: true, label: 'Native Ads', description: '', maxPerSession: 3, cooldownSeconds: 20, priority: 4 },
+    in_article: { enabled: true, label: 'In-Article Ads', description: '', maxPerSession: 2, cooldownSeconds: 30, priority: 5, minParagraphs: 3 },
+    in_feed: { enabled: true, label: 'In-Feed Ads', description: '', maxPerSession: 2, cooldownSeconds: 30, priority: 6, feedInterval: 2 },
+    popup: { enabled: true, label: 'Pop-Up Ads', description: '', maxPerSession: 1, cooldownSeconds: 240, priority: 7 },
+  },
+  slots: {
+    slot_above_timer: { slotId: 'slot_above_timer', format: 'display_banner', label: 'Banner Atas Timer', positionLabel: 'Atas Timer', enabled: true, priority: 1, rotationMode: 'fair', maxImpressionsPerSession: 3, cooldownSeconds: 15, allowFallbackFormat: true },
+    slot_below_timer: { slotId: 'slot_below_timer', format: 'display_banner', label: 'Banner Bawah Timer', positionLabel: 'Bawah Timer', enabled: true, priority: 2, rotationMode: 'fair', maxImpressionsPerSession: 3, cooldownSeconds: 15, allowFallbackFormat: true },
+    slot_responsive_mid: { slotId: 'slot_responsive_mid', format: 'responsive', label: 'Responsive Ad', positionLabel: 'Area Responsif', enabled: true, priority: 3, rotationMode: 'fair', maxImpressionsPerSession: 3, cooldownSeconds: 20, allowFallbackFormat: true },
+    slot_in_article: { slotId: 'slot_in_article', format: 'in_article', label: 'In-Article Ad', positionLabel: 'Antara Paragraf', enabled: true, priority: 4, rotationMode: 'fair', maxImpressionsPerSession: 2, cooldownSeconds: 30, minParagraphs: 3, allowFallbackFormat: true },
+    slot_native_companion: { slotId: 'slot_native_companion', format: 'native', label: 'Native Ad', positionLabel: 'Pendamping Artikel', enabled: true, priority: 5, rotationMode: 'fair', maxImpressionsPerSession: 3, cooldownSeconds: 20, allowFallbackFormat: true },
+    slot_pre_cta: { slotId: 'slot_pre_cta', format: 'display_banner', label: 'Slot Atas Lanjutkan', positionLabel: 'Atas Lanjutkan', enabled: true, priority: 6, rotationMode: 'ecpm', maxImpressionsPerSession: 3, cooldownSeconds: 15, allowFallbackFormat: true },
+    slot_post_cta: { slotId: 'slot_post_cta', format: 'responsive', label: 'Slot Bawah Lanjutkan', positionLabel: 'Bawah Lanjutkan', enabled: true, priority: 7, rotationMode: 'fair', maxImpressionsPerSession: 3, cooldownSeconds: 15, allowFallbackFormat: true },
+    slot_in_feed: { slotId: 'slot_in_feed', format: 'in_feed', label: 'In-Feed Ad', positionLabel: 'Daftar Artikel', enabled: true, priority: 8, rotationMode: 'fair', maxImpressionsPerSession: 2, cooldownSeconds: 30, feedInterval: 2, allowFallbackFormat: true },
+    slot_interstitial_overlay: { slotId: 'slot_interstitial_overlay', format: 'interstitial', label: 'Interstitial Overlay', positionLabel: 'Layar Penuh', enabled: true, priority: 9, rotationMode: 'ecpm', maxImpressionsPerSession: 1, cooldownSeconds: 180, allowFallbackFormat: false },
+    slot_popup_floating: { slotId: 'slot_popup_floating', format: 'popup', label: 'Pop-Up Terkontrol', positionLabel: 'Modal Terkontrol', enabled: true, priority: 10, rotationMode: 'fair', maxImpressionsPerSession: 1, cooldownSeconds: 240, allowFallbackFormat: false },
+  },
+};
+
+function readSessionTracker(): SessionAdTracker {
+  const empty: SessionAdTracker = {
+    totalShown: 0,
+    bySlot: {},
+    byFormat: {},
+    byCampaign: {},
+    lastFormatShownAt: {},
+  };
+  try {
+    const raw = sessionStorage.getItem(SESSION_TRACKER_KEY);
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return empty;
+    return {
+      totalShown: Number(parsed.totalShown || 0),
+      bySlot: parsed.bySlot && typeof parsed.bySlot === 'object' ? parsed.bySlot : {},
+      byFormat: parsed.byFormat && typeof parsed.byFormat === 'object' ? parsed.byFormat : {},
+      byCampaign: parsed.byCampaign && typeof parsed.byCampaign === 'object' ? parsed.byCampaign : {},
+      lastFormatShownAt: parsed.lastFormatShownAt && typeof parsed.lastFormatShownAt === 'object' ? parsed.lastFormatShownAt : {},
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function writeSessionTracker(next: SessionAdTracker) {
+  try {
+    sessionStorage.setItem(SESSION_TRACKER_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function recordSessionAdImpression(slotId: string, format: DirectLinkAdFormatKey, campaignId: string) {
+  const tracker = readSessionTracker();
+  tracker.totalShown += 1;
+  tracker.bySlot[slotId] = (tracker.bySlot[slotId] || 0) + 1;
+  tracker.byFormat[format] = (tracker.byFormat[format] || 0) + 1;
+  tracker.byCampaign[campaignId] = (tracker.byCampaign[campaignId] || 0) + 1;
+  tracker.lastFormatShownAt[format] = Date.now();
+  writeSessionTracker(tracker);
+}
+
+function canDisplayInSession(
+  tracker: SessionAdTracker,
+  config: DirectLinkAdSlotsConfig,
+  slotRule: DirectLinkAdSlotRule | undefined,
+  format: DirectLinkAdFormatKey
+): boolean {
+  if (!config.enabled) return false;
+  const fmtCfg = config.formats[format];
+  if (!fmtCfg?.enabled || !slotRule?.enabled) return false;
+  if (tracker.totalShown >= (config.globalSessionCap || 10)) return false;
+  const fmtCount = tracker.byFormat[format] || 0;
+  if (fmtCfg.maxPerSession > 0 && fmtCount >= fmtCfg.maxPerSession) return false;
+  if (fmtCfg.maxPerSession === 0) return false;
+  const slotCount = tracker.bySlot[slotRule.slotId] || 0;
+  if (slotRule.maxImpressionsPerSession > 0 && slotCount >= slotRule.maxImpressionsPerSession) return false;
+  if (slotRule.maxImpressionsPerSession === 0) return false;
+
+  // Enforce cooldown for overlay formats (interstitial & popup) across visits in same session
+  if (format === 'interstitial' || format === 'popup') {
+    const lastTs = tracker.lastFormatShownAt[format] || 0;
+    const cooldownMs = Math.max(0, Number(fmtCfg.cooldownSeconds || 0)) * 1000;
+    if (lastTs > 0 && cooldownMs > 0 && Date.now() - lastTs < cooldownMs) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function normalizeAdUrl(url?: string): string {
   const trimmed = String(url || '').trim();
   if (!trimmed) return '#';
@@ -51,7 +182,7 @@ function normalizeAdUrl(url?: string): string {
   return `https://${trimmed}`;
 }
 
-function buildAdClickUrl(ad: any, sourcePath: string, slotPosition: GateSlotPosition): string {
+function buildAdClickUrl(ad: any, sourcePath: string, slotPosition: string): string {
   const safeDest = normalizeAdUrl(ad?.destinationUrl);
   if (!ad?.id) return safeDest;
   const params = new URLSearchParams();
@@ -79,13 +210,42 @@ function formatVideoTime(sec: number): string {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
+function getBannerFrameDimensions(bannerSize?: string): { maxWidthPx: number; maxHeightPx: number; isVertical: boolean } {
+  switch (bannerSize) {
+    case '970x250':
+      return { maxWidthPx: 970, maxHeightPx: 250, isVertical: false };
+    case '970x90':
+      return { maxWidthPx: 970, maxHeightPx: 110, isVertical: false };
+    case '728x90':
+      return { maxWidthPx: 728, maxHeightPx: 110, isVertical: false };
+    case '468x60':
+      return { maxWidthPx: 468, maxHeightPx: 80, isVertical: false };
+    case '320x100':
+      return { maxWidthPx: 320, maxHeightPx: 110, isVertical: false };
+    case '320x50':
+      return { maxWidthPx: 320, maxHeightPx: 72, isVertical: false };
+    case '336x280':
+      return { maxWidthPx: 336, maxHeightPx: 280, isVertical: false };
+    case '300x250':
+      return { maxWidthPx: 300, maxHeightPx: 250, isVertical: false };
+    case '300x600':
+      return { maxWidthPx: 300, maxHeightPx: 420, isVertical: true };
+    case '160x600':
+      return { maxWidthPx: 180, maxHeightPx: 420, isVertical: true };
+    default:
+      return { maxWidthPx: 760, maxHeightPx: 220, isVertical: false };
+  }
+}
+
 function logMonetizedImpression(
   ad: any,
   sourcePath: string,
-  slotPosition: GateSlotPosition,
+  slotPosition: string,
+  format: DirectLinkAdFormatKey,
   viewMs: number
 ) {
   if (!ad?.id || !ad?.impressionToken) return;
+  recordSessionAdImpression(slotPosition, format, String(ad.id));
   try {
     void fetch('/api/public/monetized-ad-event', {
       method: 'POST',
@@ -102,13 +262,12 @@ function logMonetizedImpression(
       }),
     }).catch(() => {});
   } catch {
-    // Ignore transient network errors
+    // Ignore transient errors
   }
 }
 
 /**
- * Google AdSense Slot Renderer — renders official <ins class="adsbygoogle"> ONLY
- * when Admin has enabled and verified the Publisher ID & Slot ID.
+ * Google AdSense Slot Renderer — renders ONLY when Admin verified Publisher ID & Slot ID.
  */
 function GoogleAdSenseSlotCard({
   publisherId,
@@ -117,7 +276,7 @@ function GoogleAdSenseSlotCard({
 }: {
   publisherId: string;
   slotId: string;
-  slotPosition: GateSlotPosition;
+  slotPosition: GateSlotId;
 }) {
   const insRef = useRef<HTMLModElement | null>(null);
   const [rendered, setRendered] = useState(false);
@@ -156,9 +315,7 @@ function GoogleAdSenseSlotCard({
         <span className="text-[11px] text-slate-500 dark:text-slate-400">
           <strong className="text-slate-600 dark:text-slate-300">Iklan</strong> · Google AdSense
         </span>
-        {!rendered && (
-          <span className="text-[10px] text-slate-400 font-mono">Loading</span>
-        )}
+        {!rendered && <span className="text-[10px] text-slate-400 font-mono">Loading</span>}
       </div>
       <div className="p-2 flex justify-center min-h-[90px]">
         <ins
@@ -177,15 +334,17 @@ function GoogleAdSenseSlotCard({
 
 /**
  * Viewability-gated single-ad slot:
- * Fires 1 impression ONLY after >= 50% of the ad is continuously visible in the active tab for >= 1000ms.
+ * Fires 1 impression ONLY after >= 50% visible in active tab for >= 1000ms (single impression dedup).
  */
 function ViewableAdSlot({
   slotPosition,
+  format,
   ad,
   sourcePath,
   children,
 }: {
-  slotPosition: GateSlotPosition;
+  slotPosition: GateSlotId;
+  format: DirectLinkAdFormatKey;
   ad: any;
   sourcePath: string;
   children: React.ReactNode;
@@ -225,7 +384,7 @@ function ViewableAdSlot({
         if (firedKeyRef.current.has(dedupKey)) return;
         const elapsed = Math.max(1000, Date.now() - visibleStartAt);
         firedKeyRef.current.add(dedupKey);
-        logMonetizedImpression(ad, sourcePath, slotPosition, elapsed);
+        logMonetizedImpression(ad, sourcePath, slotPosition, format, elapsed);
       }, 1000);
     };
 
@@ -256,10 +415,10 @@ function ViewableAdSlot({
       document.removeEventListener('visibilitychange', handleVisibility);
       if (observer) observer.disconnect();
     };
-  }, [ad, slotPosition, sourcePath]);
+  }, [ad, slotPosition, format, sourcePath]);
 
   return (
-    <div ref={containerRef} data-slot-position={slotPosition} className="w-full">
+    <div ref={containerRef} data-slot-position={slotPosition} data-ad-format={format} className="w-full">
       {children}
     </div>
   );
@@ -279,10 +438,10 @@ function SingleAdFrame({
   children: React.ReactNode;
 }) {
   return (
-    <div className="relative bg-white dark:bg-slate-900 border border-[#dadce0] dark:border-slate-800 rounded-xl overflow-hidden shadow-xs">
+    <div className="relative bg-white dark:bg-slate-900 border border-[#dadce0] dark:border-slate-800 rounded-xl overflow-hidden">
       <div className="flex items-center justify-between gap-2 px-3 py-1 bg-[#f8f9fa] dark:bg-slate-950/60 border-b border-[#eceff1] dark:border-slate-800/80">
         <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-          <span className="font-semibold text-slate-600 dark:text-slate-300">{label}</span>
+          <span className="font-semibold text-slate-700 dark:text-slate-200">{label}</span>
           <span aria-hidden="true">·</span>
           <span>Shortlinku Ads</span>
         </div>
@@ -310,27 +469,103 @@ function SingleAdFrame({
 
       {children}
 
-      {ad?.id && (
-        <AdByShortlinkuFooter
-          ad={ad}
-          onStopSeeingAd={(target) => onReport(target)}
-          compact
-        />
-      )}
+      {ad?.id && <AdByShortlinkuFooter ad={ad} onStopSeeingAd={(target) => onReport(target)} compact />}
     </div>
   );
 }
 
-function SingleDisplayAdContent({
+/**
+ * 1. Display / Banner Ads Content — honors exact Advertiser bannerSize without cropping creative (object-contain).
+ */
+function DisplayBannerAdContent({
   ad,
   sourcePath,
   slotPosition,
-  featured = false,
 }: {
   ad: any;
   sourcePath: string;
-  slotPosition: GateSlotPosition;
-  featured?: boolean;
+  slotPosition: GateSlotId;
+}) {
+  const [imgError, setImgError] = useState(false);
+  const host = getAdHost(ad.destinationUrl);
+  const clickUrl = buildAdClickUrl(ad, sourcePath, slotPosition);
+  const dims = getBannerFrameDimensions(ad.bannerSize);
+
+  useEffect(() => {
+    setImgError(false);
+  }, [ad?.id, ad?.imageUrl]);
+
+  return (
+    <a
+      href={clickUrl}
+      target="_blank"
+      rel="noopener noreferrer sponsored"
+      className="group block p-3 hover:bg-[#f8f9fa] dark:hover:bg-slate-800/30 transition-colors"
+    >
+      <div className="flex flex-col items-center gap-3">
+        {ad.imageUrl && !imgError ? (
+          <div
+            className="w-full flex items-center justify-center rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-100 dark:border-slate-800 overflow-hidden p-1.5"
+            style={{ maxWidth: `${dims.maxWidthPx}px` }}
+          >
+            <img
+              src={ad.imageUrl}
+              alt={ad.title}
+              referrerPolicy="no-referrer"
+              onError={() => setImgError(true)}
+              style={{ maxHeight: `${dims.maxHeightPx}px` }}
+              className="w-auto max-w-full h-auto object-contain"
+            />
+          </div>
+        ) : (
+          <div
+            className="w-full rounded-lg bg-gradient-to-r from-[#0f2966] to-[#1769ff] text-white px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+            style={{ maxWidth: `${dims.maxWidthPx}px` }}
+          >
+            <div className="min-w-0">
+              <p className="text-[11px] text-blue-200 truncate">{host}</p>
+              <p className="text-sm font-bold line-clamp-1">{ad.title}</p>
+            </div>
+            <span className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white text-blue-900 text-xs font-bold shrink-0">
+              <span>{ad.callToAction || 'Kunjungi'}</span>
+              <ExternalLink className="w-3 h-3" />
+            </span>
+          </div>
+        )}
+
+        <div className="w-full flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800/70">
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-semibold text-[#1a0dab] dark:text-blue-400 group-hover:underline line-clamp-1">
+              {ad.title}
+            </p>
+            {ad.description && (
+              <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-1 mt-0.5">{ad.description}</p>
+            )}
+            <p className="text-[11px] text-[#006621] dark:text-emerald-400 truncate mt-0.5">
+              {host} · {ad.bannerSize || 'responsive'}
+            </p>
+          </div>
+          <span className="inline-flex items-center justify-center gap-1.5 px-4 py-2 min-h-[38px] rounded-lg bg-[#1769ff] group-hover:bg-[#1255d1] text-white text-xs font-semibold shrink-0 self-start sm:self-center transition-colors">
+            <span>{ad.callToAction || 'Kunjungi'}</span>
+            <ExternalLink className="w-3.5 h-3.5" />
+          </span>
+        </div>
+      </div>
+    </a>
+  );
+}
+
+/**
+ * 2. Responsive Ads Content — adapts seamlessly between desktop & mobile container widths without CLS.
+ */
+function ResponsiveAdContent({
+  ad,
+  sourcePath,
+  slotPosition,
+}: {
+  ad: any;
+  sourcePath: string;
+  slotPosition: GateSlotId;
 }) {
   const [imgError, setImgError] = useState(false);
   const host = getAdHost(ad.destinationUrl);
@@ -340,94 +575,498 @@ function SingleDisplayAdContent({
     setImgError(false);
   }, [ad?.id, ad?.imageUrl]);
 
-  if (featured) {
-    return (
-      <a
-        href={clickUrl}
-        target="_blank"
-        rel="noopener noreferrer sponsored"
-        className="group block hover:bg-[#f8f9fa] dark:hover:bg-slate-800/30 transition-colors"
-      >
-        {ad.imageUrl && !imgError ? (
-          <div className="w-full h-36 sm:h-48 bg-slate-100 dark:bg-slate-800 overflow-hidden">
-            <img
-              src={ad.imageUrl}
-              alt={ad.title}
-              referrerPolicy="no-referrer"
-              onError={() => setImgError(true)}
-              className="w-full h-full object-cover"
-            />
-          </div>
-        ) : (
-          <div className="w-full h-32 sm:h-40 bg-gradient-to-r from-[#1a73e8] to-[#0d47a1] text-white p-5 flex flex-col justify-center">
-            <p className="text-xs text-blue-100">{host}</p>
-            <p className="text-base sm:text-lg font-bold mt-1 line-clamp-2">{ad.title}</p>
-          </div>
-        )}
-
-        <div className="p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="min-w-0">
-            <p className="text-sm sm:text-base font-semibold text-[#1a0dab] dark:text-blue-400 group-hover:underline line-clamp-1">
-              {ad.title}
-            </p>
-            {ad.description && (
-              <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2 mt-0.5">
-                {ad.description}
-              </p>
-            )}
-            <p className="text-[11px] text-[#006621] dark:text-emerald-400 mt-1 truncate">
-              {host}
-            </p>
-          </div>
-          <span className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 min-h-[40px] rounded-full bg-[#1a73e8] group-hover:bg-[#1557b0] text-white text-xs font-semibold shrink-0 self-start sm:self-center transition-colors">
-            <span>{ad.callToAction || 'Kunjungi'}</span>
-            <ExternalLink className="w-3.5 h-3.5" />
-          </span>
-        </div>
-      </a>
-    );
-  }
-
   return (
     <a
       href={clickUrl}
       target="_blank"
       rel="noopener noreferrer sponsored"
-      className="group flex flex-col sm:flex-row sm:items-center gap-3 p-3 sm:px-4 sm:py-3 hover:bg-[#f8f9fa] dark:hover:bg-slate-800/40 transition-colors"
+      className="group flex flex-col sm:flex-row sm:items-center gap-3.5 p-3.5 sm:p-4 hover:bg-[#f8f9fa] dark:hover:bg-slate-800/40 transition-colors min-h-[104px]"
     >
       {ad.imageUrl && !imgError ? (
-        <img
-          src={ad.imageUrl}
-          alt={ad.title}
-          referrerPolicy="no-referrer"
-          onError={() => setImgError(true)}
-          className="w-full sm:w-44 h-24 sm:h-[78px] object-cover rounded-lg border border-slate-200 dark:border-slate-700 shrink-0"
-        />
+        <div className="w-full sm:w-48 h-28 sm:h-24 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-700 flex items-center justify-center overflow-hidden shrink-0 p-1">
+          <img
+            src={ad.imageUrl}
+            alt={ad.title}
+            referrerPolicy="no-referrer"
+            onError={() => setImgError(true)}
+            className="max-w-full max-h-full object-contain"
+          />
+        </div>
       ) : (
-        <div className="w-full sm:w-44 h-20 sm:h-[78px] rounded-lg bg-[#1a73e8] text-white px-3 flex items-center justify-center text-center shrink-0">
+        <div className="w-full sm:w-48 h-24 rounded-lg bg-slate-900 text-white px-3 flex items-center justify-center text-center shrink-0">
           <span className="text-xs font-bold line-clamp-2">{ad.title}</span>
         </div>
       )}
 
-      <div className="min-w-0 flex-1">
-        <p className="text-sm font-semibold text-[#1a0dab] dark:text-blue-400 group-hover:underline line-clamp-1">
+      <div className="min-w-0 flex-1 space-y-1">
+        <p className="text-sm sm:text-base font-bold text-[#1a0dab] dark:text-blue-400 group-hover:underline line-clamp-1">
           {ad.title}
         </p>
         {ad.description && (
-          <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-1 sm:line-clamp-2 mt-0.5">
-            {ad.description}
-          </p>
+          <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2">{ad.description}</p>
         )}
-        <p className="text-[11px] text-[#006621] dark:text-emerald-400 mt-0.5 truncate">
-          {host}
-        </p>
+        <p className="text-[11px] text-[#006621] dark:text-emerald-400 truncate">{host}</p>
       </div>
 
-      <span className="inline-flex items-center justify-center gap-1.5 px-4 py-2 min-h-[38px] rounded-full bg-[#1a73e8] group-hover:bg-[#1557b0] text-white text-xs font-semibold shrink-0 self-start sm:self-center transition-colors">
-        <span>{ad.callToAction || 'Kunjungi'}</span>
-        <ExternalLink className="w-3 h-3" />
+      <span className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[40px] rounded-lg bg-[#1769ff] group-hover:bg-[#1255d1] text-white text-xs font-semibold shrink-0 self-start sm:self-center transition-colors">
+        <span>{ad.callToAction || 'Selengkapnya'}</span>
+        <ExternalLink className="w-3.5 h-3.5" />
       </span>
     </a>
+  );
+}
+
+/**
+ * 4. Native Ads & 5. In-Article Ads — blends cleanly with Shortlinku editorial theme + clear Sponsored/Iklan tag.
+ */
+function NativeOrInArticleAdCard({
+  ad,
+  sourcePath,
+  slotPosition,
+  variant,
+  onClose,
+  onReport,
+}: {
+  ad: any;
+  sourcePath: string;
+  slotPosition: GateSlotId;
+  variant: 'native' | 'in_article';
+  onClose: () => void;
+  onReport: (ad: any) => void;
+}) {
+  const [imgError, setImgError] = useState(false);
+  const host = getAdHost(ad.destinationUrl);
+  const clickUrl = buildAdClickUrl(ad, sourcePath, slotPosition);
+
+  useEffect(() => {
+    setImgError(false);
+  }, [ad?.id, ad?.imageUrl]);
+
+  return (
+    <div className="my-2 bg-slate-50/90 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 rounded-xl overflow-hidden">
+      <div className="flex items-center justify-between gap-2 px-3.5 py-1.5 border-b border-slate-200/80 dark:border-slate-700/80 text-[11px] text-slate-600 dark:text-slate-300">
+        <span>
+          <strong className="text-amber-700 dark:text-amber-400">Sponsored</strong>
+          <span aria-hidden="true"> · </span>
+          <span>{variant === 'in_article' ? 'Iklan Dalam Artikel' : 'Rekomendasi Iklan'}</span>
+          {ad.advertiserName && (
+            <>
+              <span aria-hidden="true"> · </span>
+              <span>{ad.advertiserName}</span>
+            </>
+          )}
+        </span>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => onReport(ad)}
+            className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 cursor-pointer"
+            aria-label="Laporkan iklan"
+            title="Tentang iklan ini"
+          >
+            <Info className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 cursor-pointer"
+            aria-label="Tutup iklan"
+            title="Tutup iklan ini"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      <a
+        href={clickUrl}
+        target="_blank"
+        rel="noopener noreferrer sponsored"
+        className="group flex flex-col sm:flex-row items-stretch gap-3.5 p-3.5 hover:bg-white dark:hover:bg-slate-800/80 transition-colors"
+      >
+        {ad.imageUrl && !imgError && (
+          <div className="w-full sm:w-44 h-36 sm:h-28 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 flex items-center justify-center overflow-hidden shrink-0 p-1">
+            <img
+              src={ad.imageUrl}
+              alt={ad.title}
+              referrerPolicy="no-referrer"
+              onError={() => setImgError(true)}
+              className="max-w-full max-h-full object-contain"
+            />
+          </div>
+        )}
+        <div className="min-w-0 flex-1 flex flex-col justify-between gap-2">
+          <div>
+            <h4 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white group-hover:text-blue-700 dark:group-hover:text-blue-400 transition-colors line-clamp-2">
+              {ad.title}
+            </h4>
+            {ad.description && (
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 line-clamp-2 leading-relaxed">
+                {ad.description}
+              </p>
+            )}
+          </div>
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{host}</span>
+            <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-slate-900 dark:bg-blue-700 text-white text-xs font-semibold shrink-0">
+              <span>{ad.callToAction || 'Pelajari'}</span>
+              <ExternalLink className="w-3 h-3" />
+            </span>
+          </div>
+        </div>
+      </a>
+
+      {ad?.id && <AdByShortlinkuFooter ad={ad} onStopSeeingAd={(target) => onReport(target)} compact />}
+    </div>
+  );
+}
+
+/**
+ * 6. In-Feed Ad Card — matches related article card grid cleanly with clear Sponsored label.
+ */
+function InFeedAdCard({
+  ad,
+  sourcePath,
+  onClose,
+  onReport,
+}: {
+  ad: any;
+  sourcePath: string;
+  onClose: () => void;
+  onReport: (ad: any) => void;
+}) {
+  const [imgError, setImgError] = useState(false);
+  const host = getAdHost(ad.destinationUrl);
+  const clickUrl = buildAdClickUrl(ad, sourcePath, 'slot_in_feed');
+
+  return (
+    <div className="bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl overflow-hidden flex flex-col justify-between">
+      <div>
+        <div className="flex items-center justify-between px-3 py-1.5 bg-slate-100/80 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700 text-[10px] text-slate-600 dark:text-slate-300">
+          <span className="font-bold text-amber-700 dark:text-amber-400">Sponsored · Iklan</span>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => onReport(ad)}
+              className="p-0.5 hover:text-amber-600 cursor-pointer"
+              aria-label="Laporkan iklan"
+            >
+              <Info className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-0.5 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              aria-label="Tutup iklan"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        </div>
+        <a
+          href={clickUrl}
+          target="_blank"
+          rel="noopener noreferrer sponsored"
+          className="block group"
+        >
+          {ad.imageUrl && !imgError ? (
+            <div className="w-full h-24 bg-white dark:bg-slate-950 flex items-center justify-center p-1 overflow-hidden">
+              <img
+                src={ad.imageUrl}
+                alt={ad.title}
+                referrerPolicy="no-referrer"
+                onError={() => setImgError(true)}
+                className="max-w-full max-h-full object-contain"
+              />
+            </div>
+          ) : (
+            <div className="w-full h-24 bg-gradient-to-r from-slate-900 to-blue-800 text-white p-3 flex items-end">
+              <span className="text-xs font-bold line-clamp-2">{ad.title}</span>
+            </div>
+          )}
+          <div className="p-3 space-y-1">
+            <p className="text-xs font-bold text-slate-900 dark:text-white group-hover:text-blue-600 line-clamp-2">
+              {ad.title}
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{host}</p>
+          </div>
+        </a>
+      </div>
+      <div className="px-3 pb-3">
+        <a
+          href={clickUrl}
+          target="_blank"
+          rel="noopener noreferrer sponsored"
+          className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-[11px] font-semibold"
+        >
+          <span>{ad.callToAction || 'Kunjungi'}</span>
+          <ExternalLink className="w-3 h-3" />
+        </a>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 3. Interstitial Fullscreen Overlay — restores exact previous scroll position on close, never permanently locks page.
+ */
+function InterstitialOverlayModal({
+  ad,
+  sourcePath,
+  onClose,
+  onReport,
+}: {
+  ad: any;
+  sourcePath: string;
+  onClose: () => void;
+  onReport: (ad: any) => void;
+}) {
+  const [closeCountdown, setCloseCountdown] = useState<number>(() =>
+    Math.min(5, Math.max(0, Number(ad?.closeAfterSeconds ?? 3)))
+  );
+  const [imgError, setImgError] = useState(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const host = getAdHost(ad?.destinationUrl);
+  const clickUrl = buildAdClickUrl(ad, sourcePath, 'slot_interstitial_overlay');
+
+  useEffect(() => {
+    setCloseCountdown(Math.min(5, Math.max(0, Number(ad?.closeAfterSeconds ?? 3))));
+    setImgError(false);
+  }, [ad?.id, ad?.closeAfterSeconds]);
+
+  useEffect(() => {
+    if (closeCountdown <= 0) return;
+    const tid = window.setTimeout(() => setCloseCountdown((c) => Math.max(0, c - 1)), 1000);
+    return () => window.clearTimeout(tid);
+  }, [closeCountdown]);
+
+  useEffect(() => {
+    if (!ad?.id || !ad?.impressionToken) return;
+    const tid = window.setTimeout(() => {
+      logMonetizedImpression(ad, sourcePath, 'slot_interstitial_overlay', 'interstitial', 1000);
+    }, 1000);
+    return () => window.clearTimeout(tid);
+  }, [ad, sourcePath]);
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Iklan Interstitial"
+      className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-4"
+    >
+      <div className="w-full max-w-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl overflow-hidden shadow-2xl">
+        <div className="flex items-center justify-between px-4 py-2.5 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800">
+          <div className="text-xs text-slate-600 dark:text-slate-300">
+            <strong className="text-slate-900 dark:text-white">Iklan Interstitial</strong> · Shortlinku Ads
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onReport(ad)}
+              className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 cursor-pointer"
+              title="Tentang iklan ini"
+              aria-label="Laporkan iklan"
+            >
+              <Info className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              disabled={closeCountdown > 0}
+              onClick={onClose}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                closeCountdown > 0
+                  ? 'bg-slate-200 dark:bg-slate-800 text-slate-500 cursor-not-allowed'
+                  : 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 hover:opacity-90 cursor-pointer'
+              }`}
+              aria-label="Tutup iklan layar penuh"
+            >
+              {closeCountdown > 0 ? (
+                <span className="font-mono tabular-nums">Tutup ({closeCountdown}d)</span>
+              ) : (
+                <>
+                  <X className="w-3.5 h-3.5" />
+                  <span>Tutup</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        <div className="p-4 sm:p-5 space-y-4">
+          {ad.videoUrl ? (
+            <div className="w-full rounded-xl overflow-hidden bg-black flex justify-center">
+              <video
+                ref={videoRef}
+                src={ad.videoUrl}
+                poster={ad.imageUrl || undefined}
+                controls
+                autoPlay
+                muted
+                playsInline
+                className="max-h-[320px] w-full object-contain"
+              />
+            </div>
+          ) : ad.imageUrl && !imgError ? (
+            <div className="w-full rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex items-center justify-center p-2 overflow-hidden">
+              <img
+                src={ad.imageUrl}
+                alt={ad.title}
+                referrerPolicy="no-referrer"
+                onError={() => setImgError(true)}
+                className="max-w-full max-h-[280px] object-contain"
+              />
+            </div>
+          ) : (
+            <div className="w-full h-40 rounded-xl bg-gradient-to-br from-slate-900 via-blue-900 to-blue-700 text-white p-5 flex flex-col justify-end">
+              <p className="text-xs text-blue-200">{host}</p>
+              <p className="text-lg font-bold line-clamp-2 mt-1">{ad.title}</p>
+            </div>
+          )}
+
+          <div className="space-y-1.5">
+            <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white">{ad.title}</h3>
+            {ad.description && (
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                {ad.description}
+              </p>
+            )}
+            <p className="text-xs text-emerald-700 dark:text-emerald-400">{host}</p>
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              Kembali ke Halaman
+            </button>
+            <a
+              href={clickUrl}
+              target="_blank"
+              rel="noopener noreferrer sponsored"
+              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-bold"
+            >
+              <span>{ad.callToAction || 'Kunjungi Penawaran'}</span>
+              <ExternalLink className="w-4 h-4" />
+            </a>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 7. Pop-Up Ad Card — controlled non-blocking floating card with explicit (X) close & user-initiated click only.
+ */
+function ControlledPopupAdCard({
+  ad,
+  sourcePath,
+  onClose,
+  onReport,
+}: {
+  ad: any;
+  sourcePath: string;
+  onClose: () => void;
+  onReport: (ad: any) => void;
+}) {
+  const [imgError, setImgError] = useState(false);
+  const host = getAdHost(ad?.destinationUrl);
+  const clickUrl = buildAdClickUrl(ad, sourcePath, 'slot_popup_floating');
+
+  useEffect(() => {
+    if (!ad?.id || !ad?.impressionToken) return;
+    const tid = window.setTimeout(() => {
+      logMonetizedImpression(ad, sourcePath, 'slot_popup_floating', 'popup', 1000);
+    }, 1000);
+    return () => window.clearTimeout(tid);
+  }, [ad, sourcePath]);
+
+  return (
+    <aside
+      role="dialog"
+      aria-label="Iklan Pop-Up Terkontrol"
+      className="fixed bottom-4 right-4 z-40 w-[calc(100vw-2rem)] max-w-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-2xl shadow-2xl overflow-hidden"
+    >
+      <div className="flex items-center justify-between px-3.5 py-2 bg-slate-900 text-white text-[11px]">
+        <span className="font-semibold">Sponsored Pop-Up · Shortlinku</span>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => onReport(ad)}
+            className="p-1 rounded hover:bg-white/15 cursor-pointer"
+            aria-label="Laporkan iklan pop-up"
+          >
+            <Info className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded hover:bg-white/15 cursor-pointer"
+            aria-label="Tutup iklan pop-up"
+            title="Tutup Pop-Up"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      <div className="p-3.5 space-y-2.5">
+        <a
+          href={clickUrl}
+          target="_blank"
+          rel="noopener noreferrer sponsored"
+          className="group flex items-center gap-3"
+        >
+          {ad.imageUrl && !imgError ? (
+            <div className="w-16 h-16 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex items-center justify-center p-1 shrink-0 overflow-hidden">
+              <img
+                src={ad.imageUrl}
+                alt={ad.title}
+                referrerPolicy="no-referrer"
+                onError={() => setImgError(true)}
+                className="max-w-full max-h-full object-contain"
+              />
+            </div>
+          ) : (
+            <div className="w-16 h-16 rounded-lg bg-blue-700 text-white flex items-center justify-center text-xs font-bold shrink-0">
+              ADS
+            </div>
+          )}
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-bold text-slate-900 dark:text-white group-hover:text-blue-600 line-clamp-2">
+              {ad.title}
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">{host}</p>
+          </div>
+        </a>
+
+        {ad.description && (
+          <p className="text-[11px] text-slate-600 dark:text-slate-300 line-clamp-2">{ad.description}</p>
+        )}
+
+        <div className="flex items-center justify-between gap-2 pt-1">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+          >
+            Tutup
+          </button>
+          <a
+            href={clickUrl}
+            target="_blank"
+            rel="noopener noreferrer sponsored"
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold"
+          >
+            <span>{ad.callToAction || 'Buka Penawaran'}</span>
+            <ExternalLink className="w-3 h-3" />
+          </a>
+        </div>
+      </div>
+    </aside>
   );
 }
 
@@ -440,7 +1079,7 @@ function SingleVideoAdContent({
 }: {
   ad: any;
   sourcePath: string;
-  slotPosition: GateSlotPosition;
+  slotPosition: GateSlotId;
   onClose: () => void;
   onReport: (ad: any) => void;
 }) {
@@ -491,7 +1130,7 @@ function SingleVideoAdContent({
   };
 
   return (
-    <div className="bg-white dark:bg-slate-900 border border-[#dadce0] dark:border-slate-800 rounded-xl overflow-hidden shadow-xs">
+    <div className="bg-white dark:bg-slate-900 border border-[#dadce0] dark:border-slate-800 rounded-xl overflow-hidden">
       <div className="flex items-center justify-between gap-2 px-3 py-1 bg-[#f8f9fa] dark:bg-slate-950/60 border-b border-[#eceff1] dark:border-slate-800/80">
         <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
           <Film className="w-3.5 h-3.5 text-[#1a73e8]" />
@@ -579,18 +1218,13 @@ function SingleVideoAdContent({
             )}
           </>
         ) : (
-          <a
-            href={clickUrl}
-            target="_blank"
-            rel="noopener noreferrer sponsored"
-            className="block relative group"
-          >
+          <a href={clickUrl} target="_blank" rel="noopener noreferrer sponsored" className="block relative group">
             {ad.imageUrl ? (
               <img
                 src={ad.imageUrl}
                 alt={ad.title}
                 referrerPolicy="no-referrer"
-                className="w-full aspect-video max-h-[260px] object-cover opacity-90 group-hover:opacity-100 transition-opacity"
+                className="w-full aspect-video max-h-[260px] object-contain opacity-90 group-hover:opacity-100 transition-opacity"
               />
             ) : (
               <div className="w-full h-44 bg-slate-900 flex items-center justify-center">
@@ -607,19 +1241,12 @@ function SingleVideoAdContent({
       </div>
 
       <div className="p-3 sm:px-4 sm:py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <a
-          href={clickUrl}
-          target="_blank"
-          rel="noopener noreferrer sponsored"
-          className="min-w-0 group flex-1"
-        >
+        <a href={clickUrl} target="_blank" rel="noopener noreferrer sponsored" className="min-w-0 group flex-1">
           <p className="text-sm font-semibold text-[#1a0dab] dark:text-blue-400 group-hover:underline line-clamp-1">
             {ad.title}
           </p>
           {ad.description && (
-            <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-1 mt-0.5">
-              {ad.description}
-            </p>
+            <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-1 mt-0.5">{ad.description}</p>
           )}
           <p className="text-[11px] text-[#006621] dark:text-emerald-400 mt-0.5 truncate">{host}</p>
         </a>
@@ -634,13 +1261,7 @@ function SingleVideoAdContent({
         </a>
       </div>
 
-      {ad?.id && (
-        <AdByShortlinkuFooter
-          ad={ad}
-          onStopSeeingAd={(target) => onReport(target)}
-          compact
-        />
-      )}
+      {ad?.id && <AdByShortlinkuFooter ad={ad} onStopSeeingAd={(target) => onReport(target)} compact />}
     </div>
   );
 }
@@ -690,15 +1311,21 @@ export function MonetizedGatePage({
   const [adBlockDetected, setAdBlockDetected] = useState(false);
   const [adBlockDismissed, setAdBlockDismissed] = useState(false);
 
-  const [blockedCampaignIds, setBlockedCampaignIds] = useState<string[]>(() =>
-    getLocalBlockedAdIds()
-  );
+  const [blockedCampaignIds, setBlockedCampaignIds] = useState<string[]>(() => getLocalBlockedAdIds());
   const [feedbackAd, setFeedbackAd] = useState<any>(null);
   const [feedbackStep, setFeedbackStep] = useState<AdFeedbackStep>('reasons');
 
+  // Countdown timer & overlay coordination state
+  const [timerRemaining, setTimerRemaining] = useState<number>(0);
+  const [activeOverlay, setActiveOverlay] = useState<'interstitial' | 'popup' | null>(null);
+  const [interstitialTriggeredThisVisit, setInterstitialTriggeredThisVisit] = useState(false);
+  const [popupTriggeredThisVisit, setPopupTriggeredThisVisit] = useState(false);
+  const savedScrollYRef = useRef<number>(0);
+  const ctaSectionRef = useRef<HTMLElement | null>(null);
+
   const sourcePath = `/${mode === 'direct' ? 'direct' : 's'}/${slugOrCode}`;
 
-  // Simple ad-block detection using harmless bait element
+  // Simple ad-block detection
   useEffect(() => {
     const bait = document.createElement('div');
     bait.className = 'adsbox ad-banner ad-unit pub_300x250';
@@ -744,12 +1371,8 @@ export function MonetizedGatePage({
         : `/api/public/resolve/${encodeURIComponent(slugOrCode)}`;
 
     const loadGate = async () => {
-      const idToken = auth.currentUser
-        ? await auth.currentUser.getIdToken().catch(() => '')
-        : '';
-      const headers: Record<string, string> = idToken
-        ? { Authorization: `Bearer ${idToken}` }
-        : {};
+      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '';
+      const headers: Record<string, string> = idToken ? { Authorization: `Bearer ${idToken}` } : {};
       return Promise.all([
         fetch(endpoint, { headers }).then(async (r) => ({
           ok: r.ok,
@@ -767,31 +1390,26 @@ export function MonetizedGatePage({
           return;
         }
         setMeta(data);
+        const initialTimer = Math.max(0, Number(data?.directLinkSlotsConfig?.timerSeconds ?? 5));
+        setTimerRemaining(initialTimer);
+
         if (Array.isArray(data?.blockedCampaignIds) && data.blockedCampaignIds.length > 0) {
           const mergedIds = mergeBlockedIdsIntoLocal(data.blockedCampaignIds);
           setBlockedCampaignIds(mergedIds);
         }
 
         const mergedMap = new Map<string, Article>();
-        for (const seed of SEEDED_ARTICLES) {
-          mergedMap.set(seed.id, seed);
-        }
+        for (const seed of SEEDED_ARTICLES) mergedMap.set(seed.id, seed);
         for (const fa of fsArticles) {
           if (!fa?.id) continue;
           const seedFallback = SEEDED_ARTICLES.find((s) => s.id === fa.id || s.slug === fa.slug);
-          mergedMap.set(fa.id, {
-            ...fa,
-            imageUrl: fa.imageUrl || seedFallback?.imageUrl || '',
-          });
+          mergedMap.set(fa.id, { ...fa, imageUrl: fa.imageUrl || seedFallback?.imageUrl || '' });
         }
         const srvArticles: Article[] = Array.isArray(data.articles) ? data.articles : [];
         for (const sa of srvArticles) {
           if (!sa?.id) continue;
           const seedFallback = SEEDED_ARTICLES.find((s) => s.id === sa.id || s.slug === sa.slug);
-          mergedMap.set(sa.id, {
-            ...sa,
-            imageUrl: sa.imageUrl || seedFallback?.imageUrl || '',
-          });
+          mergedMap.set(sa.id, { ...sa, imageUrl: sa.imageUrl || seedFallback?.imageUrl || '' });
         }
 
         const list = Array.from(mergedMap.values()).filter((a) => a.status === 'published');
@@ -828,6 +1446,24 @@ export function MonetizedGatePage({
 
   const needsPassword = Boolean(meta?.hasPassword && !unlockToken);
 
+  // Countdown tick once page unlocked and loaded
+  useEffect(() => {
+    if (loading || error || !meta || needsPassword) return;
+    if (timerRemaining <= 0) return;
+    const tid = window.setTimeout(() => {
+      setTimerRemaining((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => window.clearTimeout(tid);
+  }, [loading, error, meta, needsPassword, timerRemaining]);
+
+  const slotsConfig: DirectLinkAdSlotsConfig = useMemo(() => {
+    const raw = meta?.directLinkSlotsConfig;
+    if (raw && typeof raw === 'object' && raw.slots && raw.formats) {
+      return raw as DirectLinkAdSlotsConfig;
+    }
+    return FALLBACK_SLOTS_CONFIG;
+  }, [meta?.directLinkSlotsConfig]);
+
   const handleVerifyPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setPwError(null);
@@ -849,7 +1485,7 @@ export function MonetizedGatePage({
   };
 
   const handleContinue = async () => {
-    if (redirecting) return;
+    if (redirecting || timerRemaining > 0) return;
     setRedirecting(true);
     try {
       const endpoint =
@@ -892,6 +1528,12 @@ export function MonetizedGatePage({
     );
   }, [filteredArticles, selectedArticleId, articles]);
 
+  const articleParagraphs = useMemo(() => {
+    return String(activeArticle?.content || '')
+      .split(/\n\s*\n/)
+      .filter(Boolean);
+  }, [activeArticle?.content]);
+
   // Transition browser URL cleanly to /artikel/judul-artikel without exposing target URL
   useEffect(() => {
     if (loading || error || !meta || needsPassword || !activeArticle) return;
@@ -910,7 +1552,7 @@ export function MonetizedGatePage({
     document.title = `${activeArticle.title} — ${siteName}`;
   }, [loading, error, meta, needsPassword, activeArticle, mode, slugOrCode, platformSettings?.siteName]);
 
-  // Active real Advertiser campaigns returned by backend (filtered for user blocks)
+  // Real Advertiser campaigns returned by backend (filtered for user blocks)
   const allActiveAds = useMemo(() => {
     const blockedSet = new Set(blockedCampaignIds);
     const serverAds = Array.isArray(meta?.ads) ? meta.ads : [];
@@ -943,48 +1585,182 @@ export function MonetizedGatePage({
     };
   }, [meta?.adSourceConfig, platformSettings]);
 
-  // Distribute up to 4 unique active campaigns cleanly across the 4 exact slots (max 1 ad per slot)
+  // Ad Slot Manager Assignment (max 1 ad per slot, honoring server adSlotsPayload + local frequency caps)
   const slotAssignments = useMemo(() => {
-    const empty: Record<GateSlotPosition, any | null> = {
-      slot_1_top: null,
-      slot_2_mid: null,
-      slot_3_pre_cta: null,
-      slot_4_post_cta: null,
+    const empty: Record<GateSlotId, any | null> = {
+      slot_above_timer: null,
+      slot_below_timer: null,
+      slot_responsive_mid: null,
+      slot_in_article: null,
+      slot_native_companion: null,
+      slot_pre_cta: null,
+      slot_post_cta: null,
+      slot_in_feed: null,
+      slot_interstitial_overlay: null,
+      slot_popup_floating: null,
     };
-    if (adSourceConfig.adSourcePriority === 'google_only') {
+    if (!slotsConfig.enabled || adSourceConfig.adSourcePriority === 'google_only') {
       return empty;
     }
 
+    const blockedSet = new Set(blockedCampaignIds);
+    const tracker = readSessionTracker();
+    const srvSlots =
+      meta?.adSlotsPayload && typeof meta.adSlotsPayload === 'object' ? meta.adSlotsPayload : {};
+
     const usedIds = new Set<string>();
-    const pickMatching = (preferredTypes: string[]) => {
+    const pickFallback = (format: DirectLinkAdFormatKey) => {
+      const exactTypes: Record<DirectLinkAdFormatKey, string[]> = {
+        display_banner: ['banner', 'display', 'image'],
+        responsive: ['responsive', 'banner', 'display', 'image'],
+        interstitial: ['interstitial', 'video'],
+        native: ['native', 'text', 'sponsored_link'],
+        in_article: ['in_article', 'native', 'display', 'banner'],
+        in_feed: ['in_feed', 'native', 'sponsored_link', 'text'],
+        popup: ['popup'],
+      };
       const match = allActiveAds.find(
         (ad: any) =>
           !usedIds.has(String(ad.id)) &&
-          preferredTypes.includes(String(ad.adType || 'banner'))
+          exactTypes[format].includes(String(ad.adType || 'banner').toLowerCase())
       );
-      if (match) {
-        usedIds.add(String(match.id));
-        return match;
-      }
-      const fallback = allActiveAds.find((ad: any) => !usedIds.has(String(ad.id)));
-      if (fallback) {
-        usedIds.add(String(fallback.id));
-        return fallback;
+      if (match) return match;
+      if (slotsConfig.allowFallbackFormat && format !== 'interstitial' && format !== 'popup') {
+        return (
+          allActiveAds.find(
+            (ad: any) =>
+              !usedIds.has(String(ad.id)) &&
+              !['interstitial', 'popup', 'video'].includes(String(ad.adType || '').toLowerCase())
+          ) || null
+        );
       }
       return null;
     };
 
-    empty.slot_1_top = pickMatching(['banner', 'display', 'image']);
-    empty.slot_2_mid = pickMatching(['native', 'text', 'sponsored_link', 'banner']);
-    empty.slot_3_pre_cta = pickMatching(['video', 'interstitial', 'display', 'banner']);
-    empty.slot_4_post_cta = pickMatching(['banner', 'display', 'native', 'text', 'sponsored_link']);
+    const orderedSlotIds = Object.keys(empty) as GateSlotId[];
+    for (const slotId of orderedSlotIds) {
+      const rule = slotsConfig.slots[slotId];
+      const format: DirectLinkAdFormatKey = rule?.format || 'display_banner';
+      if (!canDisplayInSession(tracker, slotsConfig, rule, format)) {
+        empty[slotId] = null;
+        continue;
+      }
+
+      const srvCandidate = srvSlots[slotId];
+      if (
+        srvCandidate?.id &&
+        !blockedSet.has(String(srvCandidate.id)) &&
+        !usedIds.has(String(srvCandidate.id))
+      ) {
+        usedIds.add(String(srvCandidate.id));
+        empty[slotId] = srvCandidate;
+        continue;
+      }
+
+      const localPick = pickFallback(format);
+      if (localPick) {
+        usedIds.add(String(localPick.id));
+        empty[slotId] = localPick;
+      }
+    }
 
     return empty;
-  }, [allActiveAds, adSourceConfig.adSourcePriority]);
+  }, [slotsConfig, adSourceConfig.adSourcePriority, meta?.adSlotsPayload, blockedCampaignIds, allActiveAds]);
 
-  const closeSlot = useCallback((slotKey: GateSlotPosition) => {
-    setClosedSlots((prev) => ({ ...prev, [slotKey]: true }));
+  // Controlled trigger scheduling for Interstitial & Pop-Up (strictly mutually exclusive)
+  const interstitialAd = slotAssignments.slot_interstitial_overlay;
+  const popupAd = slotAssignments.slot_popup_floating;
+
+  useEffect(() => {
+    if (loading || error || !meta || needsPassword) return;
+    if (!slotsConfig.enabled) return;
+
+    const canInterstitial =
+      Boolean(interstitialAd?.id) &&
+      !closedSlots.slot_interstitial_overlay &&
+      !interstitialTriggeredThisVisit &&
+      slotsConfig.formats.interstitial?.enabled &&
+      slotsConfig.slots.slot_interstitial_overlay?.enabled;
+
+    if (canInterstitial && activeOverlay === null) {
+      const delayMs = Math.max(0, Number(slotsConfig.interstitialTriggerDelaySeconds ?? 4)) * 1000;
+      const tid = window.setTimeout(() => {
+        if (activeOverlay !== null) return;
+        savedScrollYRef.current = window.scrollY;
+        setInterstitialTriggeredThisVisit(true);
+        setActiveOverlay('interstitial');
+      }, delayMs);
+      return () => window.clearTimeout(tid);
+    }
+  }, [
+    loading,
+    error,
+    meta,
+    needsPassword,
+    slotsConfig,
+    interstitialAd,
+    closedSlots.slot_interstitial_overlay,
+    interstitialTriggeredThisVisit,
+    activeOverlay,
+  ]);
+
+  useEffect(() => {
+    if (loading || error || !meta || needsPassword) return;
+    if (!slotsConfig.enabled) return;
+
+    const canPopup =
+      Boolean(popupAd?.id) &&
+      !closedSlots.slot_popup_floating &&
+      !popupTriggeredThisVisit &&
+      slotsConfig.formats.popup?.enabled &&
+      slotsConfig.slots.slot_popup_floating?.enabled;
+
+    if (!canPopup) return;
+    // Mutual exclusion: never show Pop-Up if Interstitial is currently active or overlap guard is enabled & Interstitial already triggered
+    if (activeOverlay === 'interstitial') return;
+    if (slotsConfig.preventInterstitialPopupOverlap && (interstitialTriggeredThisVisit || Boolean(interstitialAd?.id))) {
+      return;
+    }
+
+    const delayMs = Math.max(0, Number(slotsConfig.popupTriggerDelaySeconds ?? 7)) * 1000;
+    const tid = window.setTimeout(() => {
+      setPopupTriggeredThisVisit(true);
+      setActiveOverlay((cur) => (cur === 'interstitial' ? cur : 'popup'));
+    }, delayMs);
+    return () => window.clearTimeout(tid);
+  }, [
+    loading,
+    error,
+    meta,
+    needsPassword,
+    slotsConfig,
+    popupAd,
+    interstitialAd,
+    closedSlots.slot_popup_floating,
+    popupTriggeredThisVisit,
+    interstitialTriggeredThisVisit,
+    activeOverlay,
+  ]);
+
+  const closeInterstitialAndRestoreScroll = useCallback(() => {
+    const prevY = savedScrollYRef.current;
+    setActiveOverlay(null);
+    setClosedSlots((prev) => ({ ...prev, slot_interstitial_overlay: true }));
+    window.requestAnimationFrame(() => {
+      window.scrollTo({ top: prevY, behavior: 'auto' });
+    });
   }, []);
+
+  const closeSlot = useCallback((slotKey: GateSlotId) => {
+    if (slotKey === 'slot_interstitial_overlay') {
+      closeInterstitialAndRestoreScroll();
+      return;
+    }
+    if (slotKey === 'slot_popup_floating') {
+      setActiveOverlay((cur) => (cur === 'popup' ? null : cur));
+    }
+    setClosedSlots((prev) => ({ ...prev, [slotKey]: true }));
+  }, [closeInterstitialAndRestoreScroll]);
 
   const openReportModal = useCallback((ad: any, step: AdFeedbackStep = 'reasons') => {
     if (!ad) return;
@@ -992,10 +1768,15 @@ export function MonetizedGatePage({
     setFeedbackStep(step);
   }, []);
 
-  const renderAdSlot = (slotPosition: GateSlotPosition, featured = false) => {
-    if (closedSlots[slotPosition]) return null;
-
+  const renderStandardSlot = (
+    slotPosition: GateSlotId,
+    slotLabel = 'Iklan'
+  ) => {
+    if (closedSlots[slotPosition] || !slotsConfig.enabled) return null;
+    const rule = slotsConfig.slots[slotPosition];
+    const format: DirectLinkAdFormatKey = rule?.format || 'display_banner';
     const assignedAd = slotAssignments[slotPosition];
+
     const canShowGoogle =
       adSourceConfig.googleReady &&
       adSourceConfig.adSourcePriority !== 'shortlinku_only' &&
@@ -1017,14 +1798,24 @@ export function MonetizedGatePage({
     }
 
     if (assignedAd) {
-      const isVideo =
-        String(assignedAd.adType || '') === 'video' || Boolean(assignedAd.videoUrl);
+      const isVideo = String(assignedAd.adType || '') === 'video' || Boolean(assignedAd.videoUrl);
+      if (format === 'native' || format === 'in_article') {
+        return (
+          <ViewableAdSlot slotPosition={slotPosition} format={format} ad={assignedAd} sourcePath={sourcePath}>
+            <NativeOrInArticleAdCard
+              ad={assignedAd}
+              sourcePath={sourcePath}
+              slotPosition={slotPosition}
+              variant={format}
+              onClose={() => closeSlot(slotPosition)}
+              onReport={openReportModal}
+            />
+          </ViewableAdSlot>
+        );
+      }
+
       return (
-        <ViewableAdSlot
-          slotPosition={slotPosition}
-          ad={assignedAd}
-          sourcePath={sourcePath}
-        >
+        <ViewableAdSlot slotPosition={slotPosition} format={format} ad={assignedAd} sourcePath={sourcePath}>
           {isVideo ? (
             <SingleVideoAdContent
               ad={assignedAd}
@@ -1036,16 +1827,15 @@ export function MonetizedGatePage({
           ) : (
             <SingleAdFrame
               ad={assignedAd}
-              label="Iklan"
+              label={slotLabel}
               onClose={() => closeSlot(slotPosition)}
               onReport={openReportModal}
             >
-              <SingleDisplayAdContent
-                ad={assignedAd}
-                sourcePath={sourcePath}
-                slotPosition={slotPosition}
-                featured={featured || String(assignedAd.adType || '') === 'interstitial'}
-              />
+              {format === 'responsive' ? (
+                <ResponsiveAdContent ad={assignedAd} sourcePath={sourcePath} slotPosition={slotPosition} />
+              ) : (
+                <DisplayBannerAdContent ad={assignedAd} sourcePath={sourcePath} slotPosition={slotPosition} />
+              )}
             </SingleAdFrame>
           )}
         </ViewableAdSlot>
@@ -1062,13 +1852,39 @@ export function MonetizedGatePage({
       );
     }
 
-    // Collapse cleanly when unfilled (no empty placeholder gap)
     return null;
   };
 
+  // In-Article paragraph injection rules
+  const inArticleMinParagraphs = Math.max(
+    2,
+    Number(slotsConfig.slots.slot_in_article?.minParagraphs ?? slotsConfig.formats.in_article?.minParagraphs ?? 3)
+  );
+  const canRenderInArticle =
+    articleParagraphs.length >= inArticleMinParagraphs &&
+    !closedSlots.slot_in_article &&
+    Boolean(slotAssignments.slot_in_article);
+  const inArticleInsertIndex = Math.max(1, Math.floor(articleParagraphs.length / 2) - 1);
+
+  // Related articles + In-Feed interval rules
+  const relatedList = useMemo(() => {
+    return filteredArticles.filter((a) => a.id !== activeArticle?.id).slice(0, 4);
+  }, [filteredArticles, activeArticle?.id]);
+
+  const feedInterval = Math.max(
+    1,
+    Number(slotsConfig.slots.slot_in_feed?.feedInterval ?? slotsConfig.formats.in_feed?.feedInterval ?? 2)
+  );
+  const showInFeedCard =
+    !closedSlots.slot_in_feed &&
+    Boolean(slotAssignments.slot_in_feed) &&
+    slotsConfig.enabled &&
+    slotsConfig.formats.in_feed?.enabled &&
+    slotsConfig.slots.slot_in_feed?.enabled;
+
   return (
     <div className="sl-app-shell min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
-      {/* Clean Top Navbar — zero destination URLs, zero timers, zero duplicate navigation */}
+      {/* Clean Top Navbar */}
       <header className="sl-navbar bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 py-3 sticky top-0 z-30">
         <div className="max-w-4xl mx-auto flex items-center justify-between gap-3">
           <BrandMark onClick={onBackHome} />
@@ -1163,10 +1979,59 @@ export function MonetizedGatePage({
               </div>
             ) : (
               <>
-                {/* SLOT 1 (slot_1_top): Di ATAS Monetization Area 1 */}
-                {renderAdSlot('slot_1_top')}
+                {/* 1. DISPLAY ADS / BANNER ADS: Area ATAS Timer */}
+                {renderStandardSlot('slot_above_timer', 'Banner Iklan')}
 
-                {/* MONETIZATION AREA 1: Konten Artikel Edukasi & Informasi Ringkas (Tanpa Timer / URL Tujuan) */}
+                {/* SAFELINK VERIFICATION & COUNTDOWN TIMER */}
+                <section
+                  aria-label="Status Verifikasi Tautan"
+                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="flex items-center gap-3">
+                    {timerRemaining > 0 ? (
+                      <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 flex items-center justify-center font-mono tabular-nums font-bold text-blue-700 dark:text-blue-300 shrink-0">
+                        {timerRemaining}s
+                      </div>
+                    ) : (
+                      <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 flex items-center justify-center text-emerald-700 dark:text-emerald-400 shrink-0">
+                        <CheckCircle2 className="w-5 h-5" />
+                      </div>
+                    )}
+                    <div>
+                      <p className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                        {timerRemaining > 0
+                          ? `Memverifikasi keamanan tautan (${timerRemaining} detik)...`
+                          : 'Tautan siap dilanjutkan'}
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {timerRemaining > 0
+                          ? 'Silakan baca artikel di bawah sambil menunggu tombol Lanjutkan aktif.'
+                          : 'Gulir ke bawah ke tombol Lanjutkan untuk menuju halaman tujuan.'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={timerRemaining > 0}
+                    onClick={() => ctaSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+                    className={`inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold shrink-0 transition-colors ${
+                      timerRemaining > 0
+                        ? 'bg-slate-100 dark:bg-slate-800 text-slate-400 cursor-not-allowed'
+                        : 'bg-slate-900 dark:bg-blue-700 text-white hover:opacity-90 cursor-pointer'
+                    }`}
+                  >
+                    <Clock className="w-3.5 h-3.5" />
+                    <span>{timerRemaining > 0 ? `Tunggu ${timerRemaining}d` : 'Ke Tombol Lanjutkan'}</span>
+                  </button>
+                </section>
+
+                {/* 1. DISPLAY ADS / BANNER ADS: Area BAWAH Timer */}
+                {renderStandardSlot('slot_below_timer', 'Banner Iklan')}
+
+                {/* 2. RESPONSIVE ADS: Area Iklan Responsif Sesuai Perangkat */}
+                {renderStandardSlot('slot_responsive_mid', 'Iklan Responsif')}
+
+                {/* MONETIZATION AREA 1: Konten Artikel Edukasi & Informasi Publisher */}
                 <section aria-label="Area Konten Monetisasi" className="space-y-4">
                   <div className="flex flex-wrap items-center gap-2">
                     {(['Semua', ...ARTICLE_CATEGORIES] as const).map((cat) => (
@@ -1193,7 +2058,7 @@ export function MonetizedGatePage({
                   </div>
 
                   {activeArticle && (
-                    <article className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-xs">
+                    <article className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
                       {activeArticle.imageUrl && (
                         <div className="aspect-[16/9] max-h-[340px] w-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
                           <img
@@ -1233,66 +2098,72 @@ export function MonetizedGatePage({
                         )}
 
                         <div className="space-y-4 text-sm sm:text-base text-slate-700 dark:text-slate-300 leading-relaxed">
-                          {String(activeArticle.content || '')
-                            .split(/\n\s*\n/)
-                            .filter(Boolean)
-                            .map((para, i) => (
-                              <p key={`p-${i}`}>{para}</p>
-                            ))}
+                          {articleParagraphs.map((para, i) => (
+                            <React.Fragment key={`p-frag-${i}`}>
+                              <p>{para}</p>
+                              {/* 5. IN-ARTICLE ADS: Disisipkan alami antar paragraf jika artikel cukup panjang */}
+                              {canRenderInArticle && i === inArticleInsertIndex && (
+                                <div className="py-1">{renderStandardSlot('slot_in_article', 'Sponsored')}</div>
+                              )}
+                            </React.Fragment>
+                          ))}
                         </div>
                       </div>
                     </article>
                   )}
                 </section>
 
-                {/* SLOT 2 (slot_2_mid): Di BAWAH Monetization Area 1 */}
-                {renderAdSlot('slot_2_mid')}
+                {/* 4. NATIVE ADS: Area Rekomendasi / Konten Pendamping Artikel */}
+                {renderStandardSlot('slot_native_companion', 'Sponsored')}
 
-                {/* SLOT 3 (slot_3_pre_cta): Di ATAS Tombol CTA */}
-                {renderAdSlot('slot_3_pre_cta', true)}
+                {/* BOTTOM SAFELINK SECTION (Preserved below full article):
+                    1) SLOT IKLAN ATAS LANJUTKAN
+                    2) TOMBOL LANJUTKAN
+                    3) SLOT IKLAN BAWAH LANJUTKAN */}
+                {renderStandardSlot('slot_pre_cta', 'Iklan')}
 
-                {/* ONE CLEAN PRIMARY CTA BUTTON */}
                 <section
+                  ref={ctaSectionRef}
                   aria-label="Lanjutkan ke Website Tujuan"
-                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 flex flex-col items-center text-center gap-2.5 shadow-xs"
+                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 flex flex-col items-center text-center gap-2.5"
                 >
                   <button
                     type="button"
-                    disabled={redirecting}
+                    disabled={redirecting || timerRemaining > 0}
                     onClick={handleContinue}
-                    className={`w-full sm:w-auto min-h-[48px] inline-flex items-center justify-center gap-2.5 px-6 py-3.5 sm:px-9 rounded-xl text-sm sm:text-base font-bold transition-all shadow-sm ${
-                      redirecting
-                        ? 'bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-wait'
+                    className={`w-full sm:w-auto min-h-[48px] inline-flex items-center justify-center gap-2.5 px-6 py-3.5 sm:px-9 rounded-xl text-sm sm:text-base font-bold transition-all ${
+                      redirecting || timerRemaining > 0
+                        ? 'bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-not-allowed'
                         : 'bg-blue-700 hover:bg-blue-800 text-white cursor-pointer shadow-md'
                     }`}
                   >
-                    <span>
-                      {redirecting ? 'Mengalihkan...' : 'Lanjutkan ke Website Tujuan'}
+                    <span className="tabular-nums">
+                      {redirecting
+                        ? 'Mengalihkan...'
+                        : timerRemaining > 0
+                        ? `Mohon Tunggu (${timerRemaining} detik)...`
+                        : 'Lanjutkan ke Website Tujuan'}
                     </span>
-                    {!redirecting && <ArrowRight className="w-4 h-4 shrink-0" />}
+                    {!redirecting && timerRemaining === 0 && <ArrowRight className="w-4 h-4 shrink-0" />}
                   </button>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
                     Tautan telah diverifikasi aman. Tidak ada kewajiban mengklik iklan untuk melanjutkan.
                   </p>
                 </section>
 
-                {/* SLOT 4 (slot_4_post_cta): Di BAWAH Tombol CTA */}
-                {renderAdSlot('slot_4_post_cta')}
+                {renderStandardSlot('slot_post_cta', 'Iklan Responsif')}
 
-                {/* Related Articles */}
-                {filteredArticles.length > 1 && (
+                {/* Related Articles + 6. IN-FEED ADS */}
+                {relatedList.length > 0 && (
                   <section className="space-y-3 pt-2">
                     <h2 className="text-sm font-bold text-slate-800 dark:text-slate-200 flex items-center gap-2">
                       <BookOpen className="w-4 h-4 text-blue-600" />
                       <span>Artikel Lainnya</span>
                     </h2>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                      {filteredArticles
-                        .filter((a) => a.id !== activeArticle?.id)
-                        .slice(0, 3)
-                        .map((item) => (
+                      {relatedList.map((item, idx) => (
+                        <React.Fragment key={item.id}>
                           <a
-                            key={item.id}
                             href={getArticlePath(item)}
                             onClick={(e) => {
                               e.preventDefault();
@@ -1313,7 +2184,23 @@ export function MonetizedGatePage({
                               </p>
                             </div>
                           </a>
-                        ))}
+                          {showInFeedCard && (idx + 1) === Math.min(feedInterval, relatedList.length) && (
+                            <ViewableAdSlot
+                              slotPosition="slot_in_feed"
+                              format="in_feed"
+                              ad={slotAssignments.slot_in_feed}
+                              sourcePath={sourcePath}
+                            >
+                              <InFeedAdCard
+                                ad={slotAssignments.slot_in_feed}
+                                sourcePath={sourcePath}
+                                onClose={() => closeSlot('slot_in_feed')}
+                                onReport={openReportModal}
+                              />
+                            </ViewableAdSlot>
+                          )}
+                        </React.Fragment>
+                      ))}
                     </div>
                   </section>
                 )}
@@ -1322,6 +2209,26 @@ export function MonetizedGatePage({
           </>
         )}
       </main>
+
+      {/* 3. INTERSTITIAL ADS Overlay (mutually exclusive with Pop-Up, restores scroll on close) */}
+      {activeOverlay === 'interstitial' && interstitialAd && !closedSlots.slot_interstitial_overlay && (
+        <InterstitialOverlayModal
+          ad={interstitialAd}
+          sourcePath={sourcePath}
+          onClose={closeInterstitialAndRestoreScroll}
+          onReport={openReportModal}
+        />
+      )}
+
+      {/* 7. POP-UP ADS Controlled Floating Modal (mutually exclusive with Interstitial) */}
+      {activeOverlay === 'popup' && popupAd && !closedSlots.slot_popup_floating && (
+        <ControlledPopupAdCard
+          ad={popupAd}
+          sourcePath={sourcePath}
+          onClose={() => closeSlot('slot_popup_floating')}
+          onReport={openReportModal}
+        />
+      )}
 
       {/* Ad Choice / Stop Seeing This Ad / Why This Ad Flow Modal */}
       <AdFeedbackFlowModal
