@@ -38,6 +38,7 @@ type ViewName =
   | 'register'
   | 'forgot'
   | 'reset-password'
+  | 'reset-password-success'
   | 'dashboard'
   | 'advertiser'
   | 'admin'
@@ -88,6 +89,9 @@ function parseRoute(pathname: string, historyState?: any): ParsedRoute {
   if (clean === '/privacy') return { view: 'privacy' };
   if (clean === '/login') return { view: 'login' };
   if (clean === '/register') return { view: 'register' };
+  if (clean === '/reset-password/success' || clean === '/reset-password-success') {
+    return { view: 'reset-password-success' };
+  }
   if (clean === '/reset-password') return { view: 'reset-password' };
   if (clean === '/verify-email') return { view: 'verify-email' };
   if (clean === '/appeal') return { view: 'appeal' };
@@ -194,6 +198,10 @@ const PUBLIC_PAGE_TITLES: Partial<Record<ViewName, { title: string; desc: string
     title: 'Buat Kata Sandi Baru',
     desc: 'Atur ulang kata sandi baru untuk akun Shortlinku Anda.',
   },
+  'reset-password-success': {
+    title: 'Kata Sandi Berhasil Diperbarui!',
+    desc: 'Kata sandi akun Shortlinku Anda telah berhasil diperbarui.',
+  },
 };
 
 function AppRouter() {
@@ -218,6 +226,7 @@ function AppRouter() {
   const [route, setRoute] = useState<ParsedRoute>(() =>
     parseRoute(window.location.pathname, window.history.state)
   );
+  const [resetSuccessVerified, setResetSuccessVerified] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [appealTokenLoading, setAppealTokenLoading] = useState(false);
   const [appealTokenError, setAppealTokenError] = useState<string | null>(null);
@@ -502,6 +511,7 @@ function AppRouter() {
       register: '/register',
       forgot: '/login',
       'reset-password': '/reset-password',
+      'reset-password-success': '/reset-password/success',
       dashboard: '/publisher',
       advertiser: '/advertiser/dashboard',
       admin: '/admin/dashboard',
@@ -855,12 +865,32 @@ function AppRouter() {
           onNotify={notify}
         />
       )}
-      {(route.view === 'login' || route.view === 'register' || route.view === 'forgot' || route.view === 'reset-password') && (
+      {(route.view === 'login' ||
+        route.view === 'register' ||
+        route.view === 'forgot' ||
+        route.view === 'reset-password' ||
+        route.view === 'reset-password-success') && (
         <AuthPages
-          initialMode={route.view === 'reset-password' ? 'reset' : route.view}
+          initialMode={
+            route.view === 'reset-password'
+              ? 'reset'
+              : route.view === 'reset-password-success'
+              ? 'reset-success'
+              : route.view
+          }
           referralCode={referralFromQuery}
+          canViewResetSuccess={resetSuccessVerified}
+          onPasswordResetSuccess={() => {
+            setResetSuccessVerified(true);
+            navigate('reset-password-success');
+          }}
           onSuccess={handleAuthSuccess}
-          onNavigate={(v) => navigate(v)}
+          onNavigate={(v) => {
+            if (v !== 'reset-password-success') {
+              setResetSuccessVerified(false);
+            }
+            navigate(v);
+          }}
           onNotify={notify}
         />
       )}

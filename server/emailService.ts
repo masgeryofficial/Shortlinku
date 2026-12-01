@@ -4,13 +4,25 @@ import {
   DEFAULT_EMAIL_TEMPLATES,
   EMAIL_TEMPLATE_KEYS,
   EMAIL_TEMPLATE_META_MAP,
+  buildFallbackBrandedEmailHtml,
   createDefaultEmailTemplates,
   getTemplateDefaultDesign,
   isV2ShortlinkuTemplateHtml,
   upgradeEmailTemplateImgHtml,
+  upgradeSecurityEmailTemplateHtml,
   type AdminEmailTemplatesConfig,
 } from './emailTemplatesCatalog.ts';
-import type { EmailTemplateConfig, EmailTemplateType } from '../src/lib/emailTemplateMeta.ts';
+import {
+  EMAIL_WELCOME_LOGO_FILE,
+  extractResetTokenFromUrl,
+  isDefaultCatalogEmailAssetUrl,
+  isLoginRedirectUrl,
+  isPasswordChangedTemplateKey,
+  isPasswordResetTemplateKey,
+  resolvePasswordResetCtaWithToken,
+  type EmailTemplateConfig,
+  type EmailTemplateType,
+} from '../src/lib/emailTemplateMeta.ts';
 import {
   pgEnqueueEmail,
   pgGetDueEmailQueue,
@@ -27,6 +39,7 @@ export {
   getTemplateDefaultDesign,
   isV2ShortlinkuTemplateHtml,
   upgradeEmailTemplateImgHtml,
+  upgradeSecurityEmailTemplateHtml,
 };
 export type { EmailTemplateType, EmailTemplateConfig, AdminEmailTemplatesConfig };
 
@@ -177,19 +190,33 @@ export function normalizeEmailLinkUrl(
   if (/^(data:|javascript:|vbscript:)/i.test(trimmed)) {
     return fallbackUrl ? normalizeEmailLinkUrl(fallbackUrl, cleanBase) : cleanBase;
   }
-  if (/^\//.test(trimmed) && !trimmed.startsWith('//')) {
-    return `${cleanBase}${trimmed}`;
+  if (trimmed === '{{resetUrl}}' || trimmed === '{{ctaUrl}}') {
+    return trimmed;
+  }
+
+  // Preserve {{placeholder}} markers safely without URL-encoding curly braces
+  const tokenPlaceholders: string[] = [];
+  const masked = trimmed.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (match) => {
+    const idx = tokenPlaceholders.length;
+    tokenPlaceholders.push(match);
+    return `__SL_TPL_${idx}__`;
+  });
+  const restorePlaceholders = (s: string) =>
+    s.replace(/__SL_TPL_(\d+)__/g, (_m, i) => tokenPlaceholders[Number(i)] || '');
+
+  if (/^\//.test(masked) && !masked.startsWith('//')) {
+    return restorePlaceholders(`${cleanBase}${masked}`);
   }
   try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'mailto:') return parsed.toString();
+    const parsed = new URL(masked);
+    if (parsed.protocol === 'mailto:') return restorePlaceholders(parsed.toString());
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
       return fallbackUrl ? normalizeEmailLinkUrl(fallbackUrl, cleanBase) : cleanBase;
     }
     if (isPlaceholderOrLoopbackHost(parsed.hostname)) {
-      return `${cleanBase}${parsed.pathname}${parsed.search}${parsed.hash}`;
+      return restorePlaceholders(`${cleanBase}${parsed.pathname}${parsed.search}${parsed.hash}`);
     }
-    return parsed.toString();
+    return restorePlaceholders(parsed.toString());
   } catch {
     return fallbackUrl ? normalizeEmailLinkUrl(fallbackUrl, cleanBase) : cleanBase;
   }
@@ -262,16 +289,65 @@ export function renderEmailTemplate(
   return { subject, html, text };
 }
 
-export function wrapBrandedEmailHtml(innerHtml: string, siteName = 'SHORTLINKU'): string {
+export interface BrandedEmailShellOptions {
+  logoUrl?: string;
+  bannerUrl?: string;
+  primaryColor?: string;
+  footerText?: string;
+  baseUrl?: string;
+  helpUrl?: string;
+  privacyUrl?: string;
+  termsUrl?: string;
+  preferencesUrl?: string;
+  unsubscribeUrl?: string;
+}
+
+export function wrapBrandedEmailHtml(
+  innerHtml: string,
+  siteName = 'SHORTLINKU',
+  branding?: BrandedEmailShellOptions
+): string {
   const raw = String(innerHtml || '');
   if (raw.includes('data-shortlinku-email-shell="1"')) {
     return raw;
   }
-  const safeBrand = escapeHtmlText(siteName.toUpperCase());
+  const cleanSiteName = String(siteName || 'SHORTLINKU').trim() || 'SHORTLINKU';
+  const safeBrand = escapeHtmlText(cleanSiteName.toUpperCase());
   const isV2 = isV2ShortlinkuTemplateHtml(raw);
 
-  if (isV2) {
-    return `<!DOCTYPE html>
+  const cleanBase = String(branding?.baseUrl || 'https://shortlinku.app').replace(/\/+$/, '');
+  const resolvedFallbackContent = isV2
+    ? raw
+    : buildFallbackBrandedEmailHtml({
+        innerHtml: raw,
+        siteName: escapeHtmlText(cleanSiteName),
+        logoUrl: escapeHtmlText(
+          normalizeEmailAssetUrl(branding?.logoUrl, cleanBase, `${cleanBase}/email-assets/${EMAIL_WELCOME_LOGO_FILE}`)
+        ),
+        bannerUrl: escapeHtmlText(
+          normalizeEmailAssetUrl(branding?.bannerUrl, cleanBase, `${cleanBase}/email-assets/banner-welcome-publisher.png`)
+        ),
+        primaryColor: sanitizeHexColor(branding?.primaryColor, '#2563eb'),
+        footerText: escapeHtmlText(
+          String(
+            branding?.footerText ||
+              `© ${new Date().getFullYear()} ${cleanSiteName} · Platform Shortlink & Jaringan Iklan Digital`
+          )
+            .replace(/\{\{\s*year\s*\}\}/g, String(new Date().getFullYear()))
+            .replace(/\{\{\s*siteName\s*\}\}/g, cleanSiteName)
+        ),
+        helpUrl: escapeHtmlText(sanitizeSafeUrl(branding?.helpUrl || `${cleanBase}/pusat-bantuan`, cleanBase)),
+        privacyUrl: escapeHtmlText(sanitizeSafeUrl(branding?.privacyUrl || `${cleanBase}/privacy`, cleanBase)),
+        termsUrl: escapeHtmlText(sanitizeSafeUrl(branding?.termsUrl || `${cleanBase}/terms`, cleanBase)),
+        preferencesUrl: escapeHtmlText(
+          sanitizeSafeUrl(branding?.preferencesUrl || `${cleanBase}/dashboard/pengaturan-akun`, cleanBase)
+        ),
+        unsubscribeUrl: escapeHtmlText(
+          sanitizeSafeUrl(branding?.unsubscribeUrl || `${cleanBase}/pusat-bantuan`, cleanBase)
+        ),
+      });
+
+  return `<!DOCTYPE html>
 <html lang="id" xmlns="http://www.w3.org/1999/xhtml">
 <head>
   <meta charset="utf-8" />
@@ -293,51 +369,10 @@ export function wrapBrandedEmailHtml(innerHtml: string, siteName = 'SHORTLINKU')
   <table data-shortlinku-email-shell="1" role="presentation" cellpadding="0" cellspacing="0" width="100%" class="sl-wrap" style="width:100%;background-color:#f1f5f9;padding:24px 12px;">
     <tr>
       <td align="center">
-        ${raw}
+        ${resolvedFallbackContent}
       </td>
     </tr>
   </table>
-</body>
-</html>`;
-  }
-
-  return `<!DOCTYPE html>
-<html lang="id">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta http-equiv="X-UA-Compatible" content="IE=edge" />
-  <style>
-    @media only screen and (max-width: 600px) {
-      .sl-email-outer { padding: 12px 8px !important; }
-      .sl-email-card { width: 100% !important; max-width: 100% !important; border-radius: 10px !important; }
-      .sl-email-brandbar { padding: 14px 16px !important; }
-      .sl-email-card table { width: 100% !important; }
-      .sl-email-card a { max-width: 100% !important; box-sizing: border-box !important; }
-    }
-  </style>
-</head>
-<body style="margin:0;padding:0;background-color:#f1f5f9;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;">
-  <div data-shortlinku-email-shell="1" class="sl-email-outer" style="background-color:#f1f5f9;padding:24px 12px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
-    <div class="sl-email-card" style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:14px;overflow:hidden;border:1px solid #e2e8f0;">
-      <div class="sl-email-brandbar" style="background:#0f172a;padding:14px 22px;border-bottom:1px solid #1e293b;">
-        <table role="presentation" style="width:100%;border-collapse:collapse;">
-          <tr>
-            <td style="vertical-align:middle;">
-              <span style="display:inline-block;vertical-align:middle;width:30px;height:30px;line-height:30px;text-align:center;border-radius:8px;background:#2563eb;color:#ffffff;font-weight:800;font-size:15px;">S</span>
-              <span style="display:inline-block;vertical-align:middle;margin-left:9px;color:#ffffff;font-weight:800;font-size:15px;letter-spacing:0.06em;">${safeBrand}</span>
-            </td>
-            <td style="vertical-align:middle;text-align:right;">
-              <span style="font-size:11px;color:#94a3b8;font-weight:600;">Official Notification</span>
-            </td>
-          </tr>
-        </table>
-      </div>
-      <div style="padding:0;">
-        ${raw}
-      </div>
-    </div>
-  </div>
 </body>
 </html>`;
 }
@@ -813,7 +848,18 @@ export function createSystemEmailService(deps: {
       });
     }
 
-    const brandedHtml = wrapBrandedEmailHtml(params.html, deps.getSiteName() || 'SHORTLINKU');
+    const activeBaseUrl = getEffectiveBaseUrl();
+    const activeBranding = deps.getEmailBranding?.();
+    const brandedHtml = wrapBrandedEmailHtml(params.html, deps.getSiteName() || 'SHORTLINKU', {
+      baseUrl: activeBaseUrl,
+      logoUrl: activeBranding?.logoUrl,
+      bannerUrl: activeBranding?.bannerUrl,
+      primaryColor: activeBranding?.primaryColor,
+      footerText: activeBranding?.footerText,
+      unsubscribeUrl: deps.buildUnsubscribeUrl
+        ? deps.buildUnsubscribeUrl(cleanRecipient)
+        : `${activeBaseUrl}/api/email/unsubscribe?email=${encodeURIComponent(cleanRecipient)}`,
+    });
     const queueId = `eq_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
 
     const replyToRaw = String(deps.getContactEmail?.() || '').trim();
@@ -1027,19 +1073,39 @@ export function createSystemEmailService(deps: {
     const defaultDesign = getTemplateDefaultDesign(type, baseUrl);
     const globalBranding = deps.getEmailBranding?.();
     const design = tpl.designConfig || {};
+    const draftDesign = params.draftTemplate?.designConfig;
+    const useGlobalBranding = globalBranding?.applyGlobally !== false;
     const siteName = deps.getSiteName() || 'SHORTLINKU';
     const contactEmail = deps.getContactEmail?.() || 'support@shortlinku.app';
     const cleanTo = String(params.to || contactEmail).trim();
     const yearStr = String(new Date().getFullYear());
 
+    const draftLogoOverride =
+      draftDesign?.logoUrl && (!useGlobalBranding || !isDefaultCatalogEmailAssetUrl(draftDesign.logoUrl))
+        ? draftDesign.logoUrl
+        : undefined;
+    const draftBannerOverride =
+      draftDesign?.bannerUrl && (!useGlobalBranding || !isDefaultCatalogEmailAssetUrl(draftDesign.bannerUrl))
+        ? draftDesign.bannerUrl
+        : undefined;
+
+    const explicitVarLogo =
+      params.vars?.logoUrl && !isDefaultCatalogEmailAssetUrl(params.vars.logoUrl)
+        ? params.vars.logoUrl
+        : undefined;
+    const explicitVarBanner =
+      params.vars?.bannerUrl && !isDefaultCatalogEmailAssetUrl(params.vars.bannerUrl)
+        ? params.vars.bannerUrl
+        : undefined;
+
     const rawLogoCandidate =
-      design.logoUrl ||
-      params.vars?.logoUrl ||
-      (globalBranding?.applyGlobally !== false ? globalBranding?.logoUrl : undefined);
+      draftLogoOverride ||
+      explicitVarLogo ||
+      (useGlobalBranding ? globalBranding?.logoUrl || design.logoUrl : design.logoUrl || globalBranding?.logoUrl);
     const rawBannerCandidate =
-      design.bannerUrl ||
-      params.vars?.bannerUrl ||
-      (globalBranding?.applyGlobally !== false ? globalBranding?.bannerUrl : undefined);
+      draftBannerOverride ||
+      explicitVarBanner ||
+      (useGlobalBranding ? globalBranding?.bannerUrl || design.bannerUrl : design.bannerUrl || globalBranding?.bannerUrl);
 
     const resolvedLogoUrl = normalizeEmailAssetUrl(
       rawLogoCandidate,
@@ -1051,11 +1117,40 @@ export function createSystemEmailService(deps: {
       baseUrl,
       defaultDesign.bannerUrl
     );
-    const resolvedCtaUrl = normalizeEmailLinkUrl(
+    let resolvedCtaUrl = normalizeEmailLinkUrl(
       String(params.vars?.ctaUrl || design.ctaUrl || defaultDesign.ctaUrl),
       baseUrl,
       defaultDesign.ctaUrl
     );
+
+    if (isPasswordResetTemplateKey(type)) {
+      const configuredResetTemplate = normalizeEmailLinkUrl(
+        String(design.ctaUrl || defaultDesign.ctaUrl),
+        baseUrl,
+        defaultDesign.ctaUrl
+      );
+      const tokenVal = String(
+        params.vars?.resetToken || extractResetTokenFromUrl(params.vars?.resetUrl) || ''
+      ).trim();
+      const rawResetUrl = String(params.vars?.resetUrl || '').trim();
+      resolvedCtaUrl = resolvePasswordResetCtaWithToken(
+        configuredResetTemplate,
+        baseUrl,
+        tokenVal,
+        rawResetUrl && !isLoginRedirectUrl(rawResetUrl) ? rawResetUrl : undefined
+      );
+    } else if (isPasswordChangedTemplateKey(type)) {
+      const candidate = String(design.ctaUrl || params.vars?.ctaUrl || defaultDesign.ctaUrl).trim();
+      const lowered = candidate.toLowerCase();
+      const hasPasswordActionLink =
+        lowered.includes('/reset-password') ||
+        lowered.includes('/pengaturan-akun') ||
+        isLoginRedirectUrl(candidate);
+      resolvedCtaUrl = hasPasswordActionLink
+        ? `${baseUrl}/contact`
+        : normalizeEmailLinkUrl(candidate, baseUrl, `${baseUrl}/contact`);
+    }
+
     const rawFooterTemplate = String(
       params.vars?.footerText ||
         design.footerText ||
@@ -1089,6 +1184,7 @@ export function createSystemEmailService(deps: {
       ),
       ctaText: String(params.vars?.ctaText || design.ctaText || defaultDesign.ctaText),
       ctaUrl: resolvedCtaUrl,
+      ...(isPasswordResetTemplateKey(type) ? { resetUrl: resolvedCtaUrl } : {}),
     };
 
     if (!resolvedVars.loginUrl) resolvedVars.loginUrl = `${baseUrl}/login`;
@@ -1097,7 +1193,18 @@ export function createSystemEmailService(deps: {
     if (!resolvedVars.securityUrl) resolvedVars.securityUrl = resolvedVars.preferencesUrl;
 
     const rendered = renderEmailTemplate(tpl, resolvedVars, baseUrl);
-    const wrappedHtml = wrapBrandedEmailHtml(rendered.html, siteName);
+    const wrappedHtml = wrapBrandedEmailHtml(rendered.html, siteName, {
+      baseUrl,
+      logoUrl: resolvedLogoUrl,
+      bannerUrl: resolvedBannerUrl,
+      primaryColor: resolvedVars.primaryColor,
+      footerText: resolvedFooterText,
+      helpUrl: resolvedVars.helpUrl,
+      privacyUrl: resolvedVars.privacyUrl,
+      termsUrl: resolvedVars.termsUrl,
+      preferencesUrl: resolvedVars.preferencesUrl,
+      unsubscribeUrl: resolvedVars.unsubscribeUrl,
+    });
     return {
       template: tpl,
       subject: rendered.subject,
@@ -1256,6 +1363,7 @@ export function createSystemEmailService(deps: {
     to: string;
     fullName: string;
     resetUrl: string;
+    resetToken?: string;
     requestedAt?: string;
     ipMasked?: string;
     role?: string;
@@ -1266,6 +1374,7 @@ export function createSystemEmailService(deps: {
   }): Promise<EmailSendResult> {
     const isAdv = String(params.role || '').toLowerCase() === 'advertiser';
     const tplKey: EmailTemplateType = isAdv && !params.draftTemplate ? 'adv_password_reset' : 'password_reset';
+    const extractedToken = String(params.resetToken || extractResetTokenFromUrl(params.resetUrl) || '').trim();
     return sendTemplatedEmail(tplKey, {
       to: params.to,
       baseUrl: params.baseUrl,
@@ -1275,7 +1384,7 @@ export function createSystemEmailService(deps: {
         fullName: params.fullName || params.to.split('@')[0] || 'Pengguna',
         email: params.to,
         resetUrl: params.resetUrl,
-        ctaUrl: params.resetUrl,
+        ...(extractedToken ? { resetToken: extractedToken } : {}),
         requestedAt: params.requestedAt || new Date().toLocaleString('id-ID'),
         ipMasked: params.ipMasked || '-',
         ...(params.contactEmail ? { contactEmail: params.contactEmail } : {}),
@@ -1408,7 +1517,7 @@ export function createSystemEmailService(deps: {
         ipMasked: params.ipMasked || '-',
         deviceInfo: params.deviceInfo || 'Perangkat Terverifikasi',
         securityUrl: params.securityUrl,
-        ctaUrl: params.securityUrl,
+        ...(isPasswordChangedTemplateKey(tplKey) ? {} : { ctaUrl: params.securityUrl }),
         ...(params.contactEmail ? { contactEmail: params.contactEmail } : {}),
       },
     });

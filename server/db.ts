@@ -87,6 +87,151 @@ export async function testPostgresConnection(): Promise<DbHealthInfo> {
   };
 }
 
+export const EXPECTED_SHORTLINKU_TABLES: readonly string[] = [
+  'users',
+  'short_links',
+  'direct_links',
+  'link_clicks',
+  'websites',
+  'ad_units',
+  'ad_campaigns',
+  'withdrawals',
+  'advertiser_topups',
+  'wallet_ledger',
+  'identity_verifications',
+  'notifications',
+  'audit_logs',
+  'settings',
+  'adsense_integrations',
+  'api_keys',
+  'country_cpm_rates',
+  'support_tickets',
+  'support_chat_messages',
+  'articles',
+  'help_articles',
+  'website_themes',
+  'guest_links',
+  'blocked_ads',
+  'ad_reports',
+  'fraud_alerts',
+  'traffic_appeals',
+  'blacklisted_ips',
+  'user_sessions',
+  'email_activations',
+  'email_logs',
+  'notification_reads',
+  'platform_state_kv',
+  'email_templates',
+  'email_queue',
+  'email_preferences',
+  'ad_impressions',
+  'ad_clicks',
+  'direct_link_sessions',
+  'ad_server_logs',
+  'account_lifecycle_logs',
+  'account_sanctions',
+  'account_appeals',
+  'account_appeal_history',
+  'password_reset_tokens',
+  'email_branding_config',
+  'email_assets',
+  'live_chat_sessions',
+  'live_chat_messages',
+  'direct_link_ad_slot_settings',
+];
+
+export interface ReadOnlyPostgresInspection {
+  select1Ok: boolean;
+  select1Value: number | null;
+  database: string;
+  now: string;
+  pgVersion: string;
+  sslEnabled: boolean;
+  sslRejectUnauthorized: boolean;
+  sslModeParam: string;
+  existingTables: string[];
+  missingExpectedTables: string[];
+  tableColumnCounts: Record<string, number>;
+  keyTableColumns: Record<string, Array<{ column: string; type: string }>>;
+}
+
+export async function inspectPostgresReadOnly(): Promise<ReadOnlyPostgresInspection> {
+  const connStr = String(process.env.DATABASE_URL || '').trim();
+  const isLocalHost =
+    connStr.includes('localhost') ||
+    connStr.includes('127.0.0.1') ||
+    connStr.includes('sslmode=disable');
+  let sslModeParam = 'unspecified';
+  try {
+    const u = new URL(connStr);
+    sslModeParam = u.searchParams.get('sslmode') || (isLocalHost ? 'disable' : 'default-tls');
+  } catch {
+    sslModeParam = isLocalHost ? 'disable' : 'unknown';
+  }
+
+  const probeRes = await query<{ select_one: number; now: string; database: string; version: string }>(
+    'SELECT 1 AS select_one, NOW()::text AS now, current_database() AS database, version() AS version'
+  );
+  const probe = probeRes.rows[0];
+
+  const tablesRes = await query<{ table_name: string }>(
+    `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name ASC`
+  );
+  const existingTables = tablesRes.rows.map((r) => String(r.table_name));
+  const existingSet = new Set(existingTables);
+  const missingExpectedTables = EXPECTED_SHORTLINKU_TABLES.filter((t) => !existingSet.has(t));
+
+  const colCountRes = await query<{ table_name: string; col_cnt: number }>(
+    `SELECT table_name, COUNT(*)::int AS col_cnt FROM information_schema.columns WHERE table_schema = 'public' GROUP BY table_name ORDER BY table_name ASC`
+  );
+  const tableColumnCounts: Record<string, number> = {};
+  for (const r of colCountRes.rows) {
+    tableColumnCounts[String(r.table_name)] = Number(r.col_cnt || 0);
+  }
+
+  const keyTables = [
+    'users',
+    'support_tickets',
+    'support_chat_messages',
+    'notifications',
+    'notification_reads',
+    'live_chat_sessions',
+    'live_chat_messages',
+    'email_templates',
+    'email_branding_config',
+    'email_assets',
+    'email_queue',
+    'email_logs',
+    'password_reset_tokens',
+    'platform_state_kv',
+  ];
+  const keyColsRes = await query<{ table_name: string; column_name: string; data_type: string }>(
+    `SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ANY($1::text[]) ORDER BY table_name ASC, ordinal_position ASC`,
+    [keyTables]
+  );
+  const keyTableColumns: Record<string, Array<{ column: string; type: string }>> = {};
+  for (const r of keyColsRes.rows) {
+    const tbl = String(r.table_name);
+    if (!keyTableColumns[tbl]) keyTableColumns[tbl] = [];
+    keyTableColumns[tbl].push({ column: String(r.column_name), type: String(r.data_type) });
+  }
+
+  return {
+    select1Ok: Number(probe?.select_one) === 1,
+    select1Value: probe?.select_one !== undefined ? Number(probe.select_one) : null,
+    database: String(probe?.database || 'unknown'),
+    now: String(probe?.now || new Date().toISOString()),
+    pgVersion: String(probe?.version || '').split(',')[0] || 'PostgreSQL',
+    sslEnabled: !isLocalHost,
+    sslRejectUnauthorized: !isLocalHost,
+    sslModeParam,
+    existingTables,
+    missingExpectedTables,
+    tableColumnCounts,
+    keyTableColumns,
+  };
+}
+
 function toTimestampOrNull(val: unknown): string | null {
   if (val === undefined || val === null || val === '') return null;
   const d = new Date(String(val));
@@ -4356,47 +4501,14 @@ export async function importLegacyJsonToPostgresOnce(jsonPath: string, force = f
 }
 
 export async function getPostgresTableCounts(): Promise<Record<string, number>> {
-  const tables = [
-    'users',
-    'short_links',
-    'direct_links',
-    'link_clicks',
-    'websites',
-    'ad_units',
-    'ad_campaigns',
-    'withdrawals',
-    'advertiser_topups',
-    'wallet_ledger',
-    'identity_verifications',
-    'notifications',
-    'audit_logs',
-    'settings',
-    'adsense_integrations',
-    'api_keys',
-    'country_cpm_rates',
-    'support_tickets',
-    'support_chat_messages',
-    'articles',
-    'help_articles',
-    'website_themes',
-    'guest_links',
-    'blocked_ads',
-    'ad_reports',
-    'fraud_alerts',
-    'traffic_appeals',
-    'blacklisted_ips',
-    'user_sessions',
-    'email_activations',
-    'email_logs',
-    'notification_reads',
-    'platform_state_kv',
-    'email_templates',
-    'email_queue',
-    'email_preferences',
-  ];
+  const existingRes = await query<{ table_name: string }>(
+    `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`
+  );
+  const existingSet = new Set(existingRes.rows.map((r) => String(r.table_name)));
   const counts: Record<string, number> = {};
-  for (const tbl of tables) {
-    const res = await query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM ${tbl}`);
+  for (const tbl of EXPECTED_SHORTLINKU_TABLES) {
+    if (!existingSet.has(tbl)) continue;
+    const res = await query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM "${tbl}"`);
     counts[tbl] = parseInt(res.rows[0]?.cnt || '0', 10) || 0;
   }
   return counts;

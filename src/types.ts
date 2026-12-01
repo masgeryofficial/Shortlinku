@@ -925,7 +925,12 @@ export interface SupportTicket {
   lastChatAt?: string;
   messageCount?: number;
   hasUnreadUserReply?: boolean;
-  closedAt?: string;
+  resolvedAt?: string | null;
+  resolvedBy?: string | null;
+  resolvedByName?: string | null;
+  closedAt?: string | null;
+  closedBy?: string | null;
+  closedByName?: string | null;
   createdAt: string;
   updatedAt: string;
 }

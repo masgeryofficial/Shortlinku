@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BarChart3,
   CheckCircle2,
   Circle,
@@ -7,8 +8,10 @@ import {
   FileText,
   Headphones,
   LifeBuoy,
+  Loader2,
   Paperclip,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   UserCheck,
@@ -77,10 +80,17 @@ export function AdminSupportWorkspaces({
   const [ticketRoleFilter, setTicketRoleFilter] = useState<string>('all');
   const [selectedTicketId, setSelectedTicketId] = useState<string>('');
   const [ticketBusyId, setTicketBusyId] = useState<string | null>(null);
+  const [ticketActionKind, setTicketActionKind] = useState<SupportTicketStatus | null>(null);
+  const [confirmCloseTicket, setConfirmCloseTicket] = useState(false);
+  const [ticketModalFeedback, setTicketModalFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [priorityDrafts, setPriorityDrafts] = useState<Record<string, string>>({});
   const [assigneeDrafts, setAssigneeDrafts] = useState<Record<string, string>>({});
   const [internalNotesDrafts, setInternalNotesDrafts] = useState<Record<string, string>>({});
+  const ticketActionLockRef = useRef(false);
 
   // --- INDEPENDENT LIVE CHAT INBOX STATE ---
   const [chatSessions, setChatSessions] = useState<LiveChatSession[]>([]);
@@ -102,6 +112,11 @@ export function AdminSupportWorkspaces({
   const adminTypingTimerRef = useRef<number | null>(null);
 
   const effectiveAdminToken = getEffectiveAdminToken(adminToken);
+
+  useEffect(() => {
+    setConfirmCloseTicket(false);
+    setTicketModalFeedback(null);
+  }, [selectedTicketId]);
 
   const loadChatSessions = useCallback(async () => {
     try {
@@ -316,18 +331,43 @@ export function AdminSupportWorkspaces({
     });
   }, [tickets, users, ticketSearch, ticketStatusFilter, ticketPriorityFilter, ticketRoleFilter]);
 
+  const TICKET_STATUS_LABELS: Record<string, string> = {
+    open: 'Open',
+    in_progress: 'In Progress',
+    waiting_user: 'Waiting for User',
+    answered: 'Answered',
+    resolved: 'Resolved',
+    closed: 'Closed',
+  };
+
   const handleSaveTicket = async (
     t: SupportTicket,
-    nextStatus: SupportTicketStatus
+    nextStatus: SupportTicketStatus,
+    opts?: { includeReply?: boolean }
   ) => {
+    if (ticketActionLockRef.current || ticketBusyId === t.id) return;
+
     const draftPriority = priorityDrafts[t.id] ?? t.priority ?? 'medium';
     const draftAssignee = assigneeDrafts[t.id] ?? t.assignedTo ?? '';
     const draftInternal = internalNotesDrafts[t.id] ?? t.internalNotes ?? '';
-    const nextReply = String(replyDrafts[t.id] ?? t.adminReply ?? '');
+    const rawDraftReply = String(replyDrafts[t.id] ?? '').trim();
+    const shouldSendReply = opts?.includeReply !== false || nextStatus === 'waiting_user';
+
+    if (nextStatus === 'waiting_user' && !rawDraftReply) {
+      const msg = 'Kolom Balasan Resmi Admin wajib diisi sebelum mengirim balasan (Waiting User).';
+      setTicketModalFeedback({ type: 'error', text: msg });
+      onNotify('error', msg);
+      return;
+    }
+
+    ticketActionLockRef.current = true;
     setTicketBusyId(t.id);
+    setTicketActionKind(nextStatus);
+    setTicketModalFeedback(null);
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (effectiveAdminToken) headers['x-admin-token'] = effectiveAdminToken;
+      const latestAdminTok = getEffectiveAdminToken(adminToken);
+      if (latestAdminTok) headers['x-admin-token'] = latestAdminTok;
       if (auth.currentUser) {
         const idToken = await auth.currentUser.getIdToken().catch(() => '');
         if (idToken) headers.Authorization = `Bearer ${idToken}`;
@@ -336,7 +376,7 @@ export function AdminSupportWorkspaces({
         method: 'POST',
         headers,
         body: JSON.stringify({
-          adminReply: nextReply,
+          adminReply: shouldSendReply ? rawDraftReply : '',
           priority: draftPriority,
           assignedTo: draftAssignee.trim(),
           internalNotes: draftInternal.trim(),
@@ -350,32 +390,62 @@ export function AdminSupportWorkspaces({
         throw new Error(data?.error || 'Gagal menyimpan pembaruan tiket ke server.');
       }
       if (data?.ticket) onTicketUpdated?.(data.ticket);
+      if (shouldSendReply && rawDraftReply) {
+        setReplyDrafts((prev) => ({ ...prev, [t.id]: '' }));
+      }
+      setConfirmCloseTicket(false);
       await onRefresh();
-      onNotify(
-        nextStatus === 'closed' || nextStatus === 'resolved' ? 'info' : 'success',
-        `Tiket ${t.ticketCode || t.id} diperbarui ke status "${nextStatus}".`
-      );
+      const statusTitle = TICKET_STATUS_LABELS[nextStatus] || nextStatus;
+      const successMsg =
+        nextStatus === 'waiting_user'
+          ? `Balasan resmi tersimpan & dikirim ke riwayat tiket ${t.ticketCode || t.id} (Status: ${statusTitle}).`
+          : `Tiket ${t.ticketCode || t.id} berhasil diperbarui ke status "${statusTitle}".`;
+      setTicketModalFeedback({ type: 'success', text: successMsg });
+      onNotify(nextStatus === 'closed' || nextStatus === 'resolved' ? 'info' : 'success', successMsg);
     } catch (err: any) {
-      onNotify('error', err?.message || 'Gagal memperbarui tiket.');
+      const errMsg = err?.message || 'Gagal memperbarui tiket.';
+      setTicketModalFeedback({ type: 'error', text: errMsg });
+      onNotify('error', errMsg);
     } finally {
+      ticketActionLockRef.current = false;
       setTicketBusyId(null);
+      setTicketActionKind(null);
     }
   };
 
   const handleQuickStatusChange = async (t: SupportTicket, status: SupportTicketStatus) => {
+    if (ticketActionLockRef.current || ticketBusyId === t.id) return;
+    ticketActionLockRef.current = true;
     setTicketBusyId(t.id);
+    setTicketActionKind(status);
+    setTicketModalFeedback(null);
     try {
+      const draftPriority = priorityDrafts[t.id] ?? t.priority ?? 'medium';
+      const draftAssignee = assigneeDrafts[t.id] ?? t.assignedTo ?? '';
+      const draftInternal = internalNotesDrafts[t.id] ?? t.internalNotes ?? '';
       const updated = await updateSupportTicketStatus(t.id, status, {
         isAdmin: true,
-        adminToken: effectiveAdminToken,
+        adminToken: getEffectiveAdminToken(adminToken),
+        priority: draftPriority,
+        assignedTo: draftAssignee.trim(),
+        internalNotes: draftInternal.trim(),
+        ticketSnapshot: t,
       });
       onTicketUpdated?.(updated);
+      setConfirmCloseTicket(false);
       await onRefresh();
-      onNotify('success', `Status tiket diubah menjadi "${status}".`);
+      const statusTitle = TICKET_STATUS_LABELS[status] || status;
+      const msg = `Status tiket ${t.ticketCode || t.id} berhasil diubah menjadi "${statusTitle}".`;
+      setTicketModalFeedback({ type: 'success', text: msg });
+      onNotify('success', msg);
     } catch (err: any) {
-      onNotify('error', err?.message || 'Gagal mengubah status tiket.');
+      const errMsg = err?.message || 'Gagal mengubah status tiket.';
+      setTicketModalFeedback({ type: 'error', text: errMsg });
+      onNotify('error', errMsg);
     } finally {
+      ticketActionLockRef.current = false;
       setTicketBusyId(null);
+      setTicketActionKind(null);
     }
   };
 
@@ -1343,64 +1413,201 @@ export function AdminSupportWorkspaces({
               </div>
             </div>
 
-            <div className="space-y-2 text-xs">
-              <label className="block text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                Balasan Resmi Admin
-              </label>
-              <textarea
-                rows={2}
-                value={String(replyDrafts[selectedTicket.id] ?? selectedTicket.adminReply ?? '')}
-                onChange={(e) =>
-                  setReplyDrafts({ ...replyDrafts, [selectedTicket.id]: e.target.value })
-                }
-                placeholder="Tulis balasan resmi tiket..."
-                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 rounded-lg"
-              />
-              <div className="flex flex-wrap gap-2">
+            <div className="space-y-3 text-xs relative z-10">
+              {selectedTicket.adminReply && (
+                <div className="rounded-lg border border-blue-200 dark:border-blue-800/70 bg-blue-50/70 dark:bg-blue-950/30 p-3 space-y-1">
+                  <p className="text-[11px] font-bold text-blue-800 dark:text-blue-300">
+                    Balasan Resmi Terakhir
+                  </p>
+                  <p className="text-slate-700 dark:text-slate-200 whitespace-pre-wrap">
+                    {selectedTicket.adminReply}
+                  </p>
+                </div>
+              )}
+
+              {(selectedTicket.resolvedAt || selectedTicket.closedAt) && (
+                <div className="flex flex-wrap gap-3 text-[11px] text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2">
+                  {selectedTicket.resolvedAt && (
+                    <span>
+                      Resolved: <strong>{new Date(selectedTicket.resolvedAt).toLocaleString('id-ID')}</strong>
+                      {selectedTicket.resolvedByName ? ` (${selectedTicket.resolvedByName})` : ''}
+                    </span>
+                  )}
+                  {selectedTicket.closedAt && (
+                    <span>
+                      Ditutup: <strong>{new Date(selectedTicket.closedAt).toLocaleString('id-ID')}</strong>
+                      {selectedTicket.closedByName ? ` (${selectedTicket.closedByName})` : ''}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {ticketModalFeedback && (
+                <div
+                  role="status"
+                  className={`p-3 rounded-lg border text-xs flex items-start gap-2 ${
+                    ticketModalFeedback.type === 'error'
+                      ? 'border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-200'
+                      : 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200'
+                  }`}
+                >
+                  {ticketModalFeedback.type === 'error' ? (
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
+                  )}
+                  <span className="flex-1 font-medium">{ticketModalFeedback.text}</span>
+                  <button
+                    type="button"
+                    onClick={() => setTicketModalFeedback(null)}
+                    className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                    aria-label="Tutup pesan"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1">
+                  Balasan Resmi Admin
+                </label>
+                <textarea
+                  rows={3}
+                  value={String(replyDrafts[selectedTicket.id] ?? '')}
+                  onChange={(e) => {
+                    if (ticketModalFeedback?.type === 'error') setTicketModalFeedback(null);
+                    setReplyDrafts({ ...replyDrafts, [selectedTicket.id]: e.target.value });
+                  }}
+                  placeholder="Tulis balasan resmi baru untuk pengguna (otomatis masuk ke riwayat diskusi tiket)..."
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:flex lg:flex-wrap gap-2.5">
                 <button
                   type="button"
                   disabled={ticketBusyId === selectedTicket.id}
-                  onClick={() => void handleSaveTicket(selectedTicket, 'waiting_user')}
-                  className="px-3.5 py-1.5 bg-blue-700 hover:bg-blue-800 text-white font-semibold rounded-lg cursor-pointer disabled:opacity-60"
+                  onClick={() => void handleSaveTicket(selectedTicket, 'waiting_user', { includeReply: true })}
+                  className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[38px] px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white font-semibold rounded-lg cursor-pointer disabled:opacity-60 transition-colors"
                 >
-                  Simpan &amp; Balas (Waiting User)
+                  {ticketBusyId === selectedTicket.id && ticketActionKind === 'waiting_user' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5" />
+                  )}
+                  <span>Simpan &amp; Balas (Waiting User)</span>
                 </button>
                 <button
                   type="button"
                   disabled={ticketBusyId === selectedTicket.id}
                   onClick={() => void handleQuickStatusChange(selectedTicket, 'in_progress')}
-                  className="px-3 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg font-semibold cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800"
+                  className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[38px] px-3.5 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 rounded-lg font-semibold cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60 transition-colors"
                 >
-                  In Progress
+                  {ticketBusyId === selectedTicket.id && ticketActionKind === 'in_progress' && (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  )}
+                  <span>In Progress</span>
                 </button>
                 <button
                   type="button"
                   disabled={ticketBusyId === selectedTicket.id}
-                  onClick={() => void handleSaveTicket(selectedTicket, 'resolved')}
-                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-semibold cursor-pointer disabled:opacity-60"
+                  onClick={() =>
+                    void handleSaveTicket(selectedTicket, 'resolved', {
+                      includeReply: Boolean((replyDrafts[selectedTicket.id] || '').trim()),
+                    })
+                  }
+                  className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[38px] px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-semibold cursor-pointer disabled:opacity-60 transition-colors"
                 >
-                  Tandai Resolved
+                  {ticketBusyId === selectedTicket.id && ticketActionKind === 'resolved' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  )}
+                  <span>Tandai Resolved</span>
                 </button>
                 {selectedTicket.status !== 'closed' ? (
                   <button
                     type="button"
                     disabled={ticketBusyId === selectedTicket.id}
-                    onClick={() => void handleSaveTicket(selectedTicket, 'closed')}
-                    className="px-3 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg font-semibold cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800"
+                    onClick={() => setConfirmCloseTicket(true)}
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[38px] px-3.5 py-2 border border-red-300 dark:border-red-800 bg-red-50/70 dark:bg-red-950/30 text-red-700 dark:text-red-300 rounded-lg font-semibold cursor-pointer hover:bg-red-100 dark:hover:bg-red-900/40 disabled:opacity-60 transition-colors"
                   >
-                    Tutup Tiket
+                    <XCircle className="w-3.5 h-3.5" />
+                    <span>Tutup Tiket</span>
                   </button>
                 ) : (
                   <button
                     type="button"
                     disabled={ticketBusyId === selectedTicket.id}
                     onClick={() => void handleQuickStatusChange(selectedTicket, 'open')}
-                    className="px-3 py-1.5 border border-blue-400 text-blue-700 dark:text-blue-400 rounded-lg font-semibold cursor-pointer"
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[38px] px-3.5 py-2 border border-blue-400 text-blue-700 dark:text-blue-400 rounded-lg font-semibold cursor-pointer hover:bg-blue-50 dark:hover:bg-blue-950/40 disabled:opacity-60 transition-colors"
                   >
-                    Buka Kembali
+                    {ticketBusyId === selectedTicket.id && ticketActionKind === 'open' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    )}
+                    <span>Buka Kembali</span>
+                  </button>
+                )}
+                {selectedTicket.status === 'resolved' && (
+                  <button
+                    type="button"
+                    disabled={ticketBusyId === selectedTicket.id}
+                    onClick={() => void handleQuickStatusChange(selectedTicket, 'open')}
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[38px] px-3.5 py-2 border border-blue-300 dark:border-blue-700 text-blue-700 dark:text-blue-300 rounded-lg font-semibold cursor-pointer hover:bg-blue-50 dark:hover:bg-blue-950/30 disabled:opacity-60 transition-colors"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Buka Kembali</span>
                   </button>
                 )}
               </div>
+
+              {confirmCloseTicket && selectedTicket.status !== 'closed' && (
+                <div
+                  role="alertdialog"
+                  aria-label="Konfirmasi Tutup Tiket"
+                  className="p-3.5 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 space-y-2.5"
+                >
+                  <div className="flex items-start gap-2 text-amber-950 dark:text-amber-200">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <p className="font-bold">Konfirmasi Penutupan Tiket</p>
+                      <p className="text-[11px]">
+                        Apakah Anda yakin ingin menutup tiket{' '}
+                        <span className="font-mono font-semibold">{selectedTicket.ticketCode || selectedTicket.id}</span>?
+                        Riwayat percakapan tetap tersimpan dan tiket masih dapat dibuka kembali kapan saja.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={ticketBusyId === selectedTicket.id}
+                      onClick={() => setConfirmCloseTicket(false)}
+                      className="min-h-[40px] px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 font-semibold cursor-pointer"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="button"
+                      disabled={ticketBusyId === selectedTicket.id}
+                      onClick={() =>
+                        void handleSaveTicket(selectedTicket, 'closed', {
+                          includeReply: Boolean((replyDrafts[selectedTicket.id] || '').trim()),
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      {ticketBusyId === selectedTicket.id && ticketActionKind === 'closed' && (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      )}
+                      <span>Ya, Tutup Tiket</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             <SupportLiveChatPanel

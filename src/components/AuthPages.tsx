@@ -6,6 +6,7 @@ import {
   User,
   Phone,
   Globe,
+  Check,
   CheckCircle2,
   AlertTriangle,
   ShieldCheck,
@@ -27,17 +28,30 @@ import { formatAuthErrorMessage } from '../lib/authErrors';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 interface AuthPagesProps {
-  initialMode: 'login' | 'register' | 'forgot' | 'reset';
+  initialMode: 'login' | 'register' | 'forgot' | 'reset' | 'reset-success';
   referralCode?: string;
+  canViewResetSuccess?: boolean;
+  onPasswordResetSuccess?: () => void;
   onSuccess: (info?: { role: string; isAdmin: boolean; restricted?: any }) => void;
-  onNavigate: (view: 'landing' | 'login' | 'register' | 'forgot' | 'reset-password' | 'admin') => void;
+  onNavigate: (
+    view: 'landing' | 'login' | 'register' | 'forgot' | 'reset-password' | 'reset-password-success' | 'contact' | 'admin'
+  ) => void;
   onNotify?: (type: 'success' | 'error' | 'info', msg: string) => void;
 }
 
-export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate, onNotify }: AuthPagesProps) {
+export function AuthPages({
+  initialMode,
+  referralCode,
+  canViewResetSuccess = false,
+  onPasswordResetSuccess,
+  onSuccess,
+  onNavigate,
+  onNotify,
+}: AuthPagesProps) {
   const { signInWithGoogle, loginWithEmail, registerWithEmail, sendResetEmail, detectedGeo, platformSettings } = useAuth();
   const { currency, setCurrency, hasExplicitPreference } = useCurrency();
-  const [mode, setMode] = useState<'login' | 'register' | 'forgot' | 'reset'>(initialMode);
+  const [mode, setMode] = useState<'login' | 'register' | 'forgot' | 'reset' | 'reset-success'>(initialMode);
+  const [localResetConfirmed, setLocalResetConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const submitLockRef = React.useRef(false);
   const [error, setError] = useState<string | null>(null);
@@ -84,6 +98,15 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate, on
     setError(null);
     setInfo(null);
   }, [initialMode]);
+
+  const isResetSuccessAuthorized = Boolean(canViewResetSuccess || localResetConfirmed);
+
+  React.useEffect(() => {
+    if (mode === 'reset-success' && !isResetSuccessAuthorized) {
+      setMode('login');
+      onNavigate('login');
+    }
+  }, [mode, isResetSuccessAuthorized, onNavigate]);
 
   React.useEffect(() => {
     if (mode !== 'reset') return;
@@ -142,6 +165,7 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate, on
   }, [mode]);
 
   const switchMode = (m: 'login' | 'register' | 'forgot') => {
+    setLocalResetConfirmed(false);
     setMode(m);
     setError(null);
     setInfo(null);
@@ -331,7 +355,7 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate, on
           body: JSON.stringify({ token: resetToken, newPassword: newResetPassword }),
         });
         const data = await resp.json().catch(() => ({}));
-        if (!resp.ok) {
+        if (!resp.ok || !data?.ok) {
           throw new Error(data?.error || 'Gagal memperbarui kata sandi baru.');
         }
       } else if (firebaseOobCode) {
@@ -340,14 +364,20 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate, on
         throw new Error('Token reset kata sandi tidak ditemukan.');
       }
 
-      const successMsg = 'Kata Sandi Berhasil Diperbarui. Silakan masuk menggunakan kata sandi baru Anda.';
-      setInfo(successMsg);
-      onNotify?.('success', successMsg);
+      const successMsg = 'Kata Sandi Berhasil Diperbarui!';
       setNewResetPassword('');
       setConfirmResetPassword('');
-      window.setTimeout(() => {
-        switchMode('login');
-      }, 1400);
+      setResetToken('');
+      setFirebaseOobCode('');
+      setResetVerifyState('idle');
+      setLocalResetConfirmed(true);
+      onNotify?.('success', successMsg);
+      if (onPasswordResetSuccess) {
+        onPasswordResetSuccess();
+      } else {
+        setMode('reset-success');
+        onNavigate('reset-password-success');
+      }
     } catch (err: any) {
       setError(err?.message || 'Gagal memperbarui kata sandi.');
     } finally {
@@ -372,7 +402,53 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate, on
         </div>
       </header>
 
-      <main className="flex-1 flex items-center justify-center px-4 py-10">
+      <main className="flex-1 flex items-center justify-center px-4 py-8 sm:py-10">
+        {mode === 'reset-success' && isResetSuccessAuthorized ? (
+          <div
+            data-testid="password-reset-success-card"
+            className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 sm:p-8 text-center space-y-6 shadow-xs"
+          >
+            <div className="mx-auto w-16 h-16 rounded-full bg-emerald-100 dark:bg-emerald-950/70 border border-emerald-200 dark:border-emerald-800 flex items-center justify-center">
+              <Check className="w-8 h-8 text-emerald-600 dark:text-emerald-400" strokeWidth={2.75} aria-hidden="true" />
+            </div>
+
+            <div className="space-y-2">
+              <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
+                Kata Sandi Berhasil Diperbarui!
+              </h1>
+              <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                Selamat! Kata sandi akun Shortlinku Anda telah berhasil diperbarui. Sekarang Anda dapat masuk menggunakan kata sandi baru.
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 p-3.5 text-left flex items-start gap-2.5">
+              <ShieldCheck className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="text-xs text-amber-950 dark:text-amber-200 leading-relaxed space-y-1">
+                <p>
+                  Jika Anda tidak merasa melakukan perubahan kata sandi ini, segera hubungi tim dukungan Shortlinku.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLocalResetConfirmed(false);
+                    onNavigate('contact');
+                  }}
+                  className="font-semibold text-amber-900 dark:text-amber-300 underline underline-offset-2 hover:opacity-80 cursor-pointer"
+                >
+                  Hubungi Tim Dukungan
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => switchMode('login')}
+              className="w-full py-3 px-4 bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+            >
+              Masuk ke Akun Saya
+            </button>
+          </div>
+        ) : (
         <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 sm:p-8 space-y-6">
           <div>
             <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
@@ -393,7 +469,7 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate, on
                 ? resetMaskedEmail
                   ? `Atur ulang kata sandi baru untuk akun ${resetMaskedEmail}.`
                   : 'Masukkan kata sandi baru yang kuat untuk mengamankan akun Anda.'
-                : 'Masukkan email terdaftar untuk menerima tautan pemulihan.'}
+                : 'Masukkan email terdaftar untuk mengatur ulang kata sandi Anda.'}
             </p>
           </div>
 
@@ -756,7 +832,7 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate, on
                 disabled={busy}
                 className="w-full py-2.5 px-4 bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer disabled:opacity-60"
               >
-                {busy ? 'Mengirim...' : 'Kirim Tautan Reset'}
+                {busy ? 'Mengirim Tautan...' : 'Atur Ulang Kata Sandi'}
               </button>
             </form>
           )}
@@ -904,6 +980,7 @@ export function AuthPages({ initialMode, referralCode, onSuccess, onNavigate, on
             </div>
           </div>
         </div>
+        )}
       </main>
 
       {policyModal && (

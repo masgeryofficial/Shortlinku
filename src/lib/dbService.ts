@@ -1802,14 +1802,27 @@ export async function fetchAdminSupportTickets(adminToken?: string): Promise<Sup
 export async function updateSupportTicketStatus(
   ticketId: string,
   status: SupportTicketStatus,
-  opts?: { isAdmin?: boolean; adminToken?: string }
+  opts?: {
+    isAdmin?: boolean;
+    adminToken?: string;
+    priority?: string;
+    assignedTo?: string;
+    internalNotes?: string;
+    ticketSnapshot?: SupportTicket;
+  }
 ): Promise<SupportTicket> {
   const headers = opts?.isAdmin ? await getAdminAuthHeaders() : await getUserBearerHeaders();
   if (opts?.adminToken) headers['x-admin-token'] = opts.adminToken;
   const resp = await fetch(`/api/support/tickets/${encodeURIComponent(ticketId)}/status`, {
     method: 'PATCH',
     headers,
-    body: JSON.stringify({ status }),
+    body: JSON.stringify({
+      status,
+      ...(opts?.priority !== undefined ? { priority: opts.priority } : {}),
+      ...(opts?.assignedTo !== undefined ? { assignedTo: opts.assignedTo } : {}),
+      ...(opts?.internalNotes !== undefined ? { internalNotes: opts.internalNotes } : {}),
+      ...(opts?.ticketSnapshot !== undefined ? { ticketSnapshot: opts.ticketSnapshot } : {}),
+    }),
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || !data?.ticket) {

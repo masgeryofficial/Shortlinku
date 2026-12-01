@@ -1,8 +1,11 @@
 import {
   EMAIL_LOGO_FILE,
+  EMAIL_WELCOME_LOGO_FILE,
   EMAIL_TEMPLATE_META_LIST,
   EMAIL_TEMPLATE_META_MAP,
   EMAIL_TEMPLATE_KEYS,
+  getDefaultPasswordResetCtaUrl,
+  isPasswordResetTemplateKey,
   type EmailTemplateConfig,
   type EmailTemplateDesignConfig,
   type EmailTemplateType,
@@ -24,6 +27,98 @@ interface TemplateContentSpec {
   ctaText?: string;
   ctaUrl?: string;
   secondaryNote?: string;
+}
+
+export function buildGlobalEmailHeaderHtml(roleTag = 'Official Notification'): string {
+  return `  <!-- Header Brand Resmi Shortlinku (GlobalEmailHeader) -->
+  <tr>
+    <td data-global-brand-header="1" data-welcome-brand-header="1" style="background-color:#ffffff;padding:16px 24px;border-bottom:1px solid #e2e8f0;">
+      <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;border-collapse:collapse;">
+        <tr>
+          <td style="vertical-align:middle;">
+            <img src="{{logoUrl}}" alt="{{siteName}}" style="display:block;max-height:42px;width:auto;max-width:180px;height:auto;border:0;outline:none;text-decoration:none;" />
+          </td>
+          <td style="vertical-align:middle;text-align:right;">
+            <span style="display:inline-block;padding:5px 11px;border-radius:6px;background-color:#eff6ff;border:1px solid #bfdbfe;color:#1d4ed8;font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;">${roleTag}</span>
+          </td>
+        </tr>
+      </table>
+    </td>
+  </tr>`;
+}
+
+export function buildGlobalEmailHeroBannerHtml(altText = '{{siteName}}'): string {
+  return `  <!-- Banner Hero Resmi Shortlinku (GlobalEmailHeroBanner) -->
+  <tr>
+    <td data-global-hero-banner="1" style="background-color:#0f172a;padding:0;margin:0;line-height:0;">
+      <img src="{{bannerUrl}}" alt="${altText}" width="600" style="display:block;width:100%;max-width:600px;height:auto;border:0;outline:none;text-decoration:none;" />
+    </td>
+  </tr>`;
+}
+
+export function buildGlobalEmailFooterHtml(isPromotional = false): string {
+  const promoFooterLine = isPromotional
+    ? `<p style="margin:8px 0 0 0;font-size:11px;color:#64748b;">
+         Tidak ingin menerima email pengumuman atau promo? <a href="{{unsubscribeUrl}}" style="color:{{primaryColor}};text-decoration:underline;">Berhenti berlangganan email promo</a>.
+       </p>`
+    : `<p style="margin:8px 0 0 0;font-size:11px;color:#94a3b8;">
+         Email transaksional &amp; keamanan ini dikirim otomatis oleh sistem {{siteName}}. Mohon tidak membalas email ini secara langsung.
+       </p>`;
+  return `  <!-- Footer Resmi Shortlinku (GlobalEmailFooter) -->
+  <tr>
+    <td data-global-email-footer="1" style="background-color:#f8fafc;padding:20px 26px;border-top:1px solid #e2e8f0;text-align:center;font-size:12px;line-height:1.55;color:#64748b;">
+      <p style="margin:0 0 6px 0;font-weight:700;color:#0f172a;">{{footerText}}</p>
+      <p style="margin:0;">
+        <a href="{{helpUrl}}" style="color:{{primaryColor}};text-decoration:none;margin:0 6px;">Pusat Bantuan</a> ·
+        <a href="{{privacyUrl}}" style="color:{{primaryColor}};text-decoration:none;margin:0 6px;">Kebijakan Privasi</a> ·
+        <a href="{{termsUrl}}" style="color:{{primaryColor}};text-decoration:none;margin:0 6px;">Syarat &amp; Ketentuan</a> ·
+        <a href="{{preferencesUrl}}" style="color:{{primaryColor}};text-decoration:none;margin:0 6px;">Preferensi Email</a>
+      </p>
+      ${promoFooterLine}
+    </td>
+  </tr>`;
+}
+
+export function buildFallbackBrandedEmailHtml(opts: {
+  innerHtml: string;
+  siteName: string;
+  logoUrl: string;
+  bannerUrl: string;
+  primaryColor: string;
+  footerText: string;
+  helpUrl: string;
+  privacyUrl: string;
+  termsUrl: string;
+  preferencesUrl: string;
+  unsubscribeUrl: string;
+}): string {
+  const replaceTokenMap = (tpl: string) =>
+    tpl
+      .replace(/\{\{logoUrl\}\}/g, opts.logoUrl)
+      .replace(/\{\{bannerUrl\}\}/g, opts.bannerUrl)
+      .replace(/\{\{siteName\}\}/g, opts.siteName)
+      .replace(/\{\{primaryColor\}\}/g, opts.primaryColor)
+      .replace(/\{\{footerText\}\}/g, opts.footerText)
+      .replace(/\{\{helpUrl\}\}/g, opts.helpUrl)
+      .replace(/\{\{privacyUrl\}\}/g, opts.privacyUrl)
+      .replace(/\{\{termsUrl\}\}/g, opts.termsUrl)
+      .replace(/\{\{preferencesUrl\}\}/g, opts.preferencesUrl)
+      .replace(/\{\{unsubscribeUrl\}\}/g, opts.unsubscribeUrl);
+
+  const header = replaceTokenMap(buildGlobalEmailHeaderHtml('Official Notification'));
+  const banner = replaceTokenMap(buildGlobalEmailHeroBannerHtml(opts.siteName));
+  const footer = replaceTokenMap(buildGlobalEmailFooterHtml(false));
+
+  return `<table data-shortlinku-template-v2="1" data-template-key="system_fallback" role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;max-width:600px;margin:0 auto;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0f172a;">
+${header}
+${banner}
+  <tr>
+    <td style="padding:26px;background-color:#ffffff;font-size:14px;line-height:1.65;color:#334155;">
+      ${opts.innerHtml}
+    </td>
+  </tr>
+${footer}
+</table>`;
 }
 
 export function buildShortlinkuEmailHtml(spec: {
@@ -103,57 +198,14 @@ export function buildShortlinkuEmailHtml(spec: {
       })()
     : '';
 
-  const promoFooterLine = spec.isPromotional
-    ? `<p style="margin:8px 0 0 0;font-size:11px;color:#64748b;">
-         Tidak ingin menerima email pengumuman atau promo? <a href="{{unsubscribeUrl}}" style="color:{{primaryColor}};text-decoration:underline;">Berhenti berlangganan email promo</a>.
-       </p>`
-    : `<p style="margin:8px 0 0 0;font-size:11px;color:#94a3b8;">
-         Email transaksional &amp; keamanan ini dikirim otomatis oleh sistem {{siteName}}. Mohon tidak membalas email ini secara langsung.
-       </p>`;
-
-  const headerRowHtml =
-    spec.templateKey === 'welcome'
-      ? `  <!-- Header Brand Resmi Shortlinku -->
-  <tr>
-    <td data-welcome-brand-header="1" style="background-color:#ffffff;padding:16px 24px;border-bottom:1px solid #e2e8f0;">
-      <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;border-collapse:collapse;">
-        <tr>
-          <td style="vertical-align:middle;">
-            <img src="{{logoUrl}}" alt="{{siteName}}" style="display:block;max-height:42px;width:auto;max-width:180px;height:auto;border:0;outline:none;text-decoration:none;" />
-          </td>
-          <td style="vertical-align:middle;text-align:right;">
-            <span style="display:inline-block;padding:5px 11px;border-radius:6px;background-color:#eff6ff;border:1px solid #bfdbfe;color:#1d4ed8;font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;">${spec.roleTag}</span>
-          </td>
-        </tr>
-      </table>
-    </td>
-  </tr>`
-      : `  <!-- Header Brand Resmi Shortlinku -->
-  <tr>
-    <td style="background-color:#0f172a;padding:16px 24px;border-bottom:1px solid #1e293b;">
-      <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;border-collapse:collapse;">
-        <tr>
-          <td style="vertical-align:middle;">
-            <img src="{{logoUrl}}" alt="{{siteName}}" style="display:inline-block;vertical-align:middle;max-height:36px;width:auto;max-width:140px;height:auto;border-radius:8px;border:0;outline:none;text-decoration:none;" />
-            <span style="display:inline-block;vertical-align:middle;margin-left:10px;font-size:16px;font-weight:800;letter-spacing:0.06em;color:#ffffff;">{{siteName}}</span>
-          </td>
-          <td style="vertical-align:middle;text-align:right;">
-            <span style="display:inline-block;padding:4px 10px;border-radius:6px;background-color:#1e293b;color:#93c5fd;font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;">${spec.roleTag}</span>
-          </td>
-        </tr>
-      </table>
-    </td>
-  </tr>`;
+  const headerRowHtml = buildGlobalEmailHeaderHtml(spec.roleTag);
+  const heroBannerHtml = buildGlobalEmailHeroBannerHtml(spec.heroTitle);
+  const footerHtml = buildGlobalEmailFooterHtml(Boolean(spec.isPromotional));
 
   return `<table data-shortlinku-template-v2="1" data-template-key="${spec.templateKey}" role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;max-width:600px;margin:0 auto;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0f172a;">
 ${headerRowHtml}
 
-  <!-- Banner Ilustrasi Kategori -->
-  <tr>
-    <td style="background-color:#0f172a;padding:0;margin:0;line-height:0;">
-      <img src="{{bannerUrl}}" alt="${spec.heroTitle}" width="600" style="display:block;width:100%;max-width:600px;height:auto;border:0;outline:none;text-decoration:none;" />
-    </td>
-  </tr>
+${heroBannerHtml}
 
   <!-- Hero Title Bar -->
   <tr>
@@ -163,7 +215,7 @@ ${headerRowHtml}
     </td>
   </tr>
 
-  <!-- Konten Utama -->
+  <!-- Konten Utama (GlobalEmailContent & GlobalEmailCTA) -->
   <tr>
     <td style="padding:28px 26px 24px 26px;background-color:#ffffff;font-size:14px;line-height:1.65;color:#334155;">
       <p style="margin:0 0 14px 0;font-size:15px;font-weight:700;color:#0f172a;">${spec.greeting}</p>
@@ -195,19 +247,7 @@ ${headerRowHtml}
     </td>
   </tr>
 
-  <!-- Footer Resmi Shortlinku -->
-  <tr>
-    <td style="background-color:#f8fafc;padding:20px 26px;border-top:1px solid #e2e8f0;text-align:center;font-size:12px;line-height:1.55;color:#64748b;">
-      <p style="margin:0 0 6px 0;font-weight:700;color:#0f172a;">{{footerText}}</p>
-      <p style="margin:0;">
-        <a href="{{helpUrl}}" style="color:{{primaryColor}};text-decoration:none;margin:0 6px;">Pusat Bantuan</a> ·
-        <a href="{{privacyUrl}}" style="color:{{primaryColor}};text-decoration:none;margin:0 6px;">Kebijakan Privasi</a> ·
-        <a href="{{termsUrl}}" style="color:{{primaryColor}};text-decoration:none;margin:0 6px;">Syarat &amp; Ketentuan</a> ·
-        <a href="{{preferencesUrl}}" style="color:{{primaryColor}};text-decoration:none;margin:0 6px;">Preferensi Email</a>
-      </p>
-      ${promoFooterLine}
-    </td>
-  </tr>
+${footerHtml}
 </table>`;
 }
 
@@ -278,7 +318,7 @@ const TEMPLATE_SPECS: Record<EmailTemplateType, TemplateContentSpec> = {
     heroSubtitle: 'Kami menerima permintaan pengaturan ulang kata sandi untuk akun Anda.',
     greeting: 'Halo {{fullName}},',
     introHtml:
-      'Kami menerima permintaan reset kata sandi untuk akun <strong>{{siteName}}</strong> dengan alamat email <strong>{{email}}</strong>. Silakan ikuti tautan pemulihan kata sandi di kotak masuk Anda atau buka halaman keamanan akun melalui tombol di bawah.',
+      'Kami menerima permintaan reset kata sandi untuk akun <strong>{{siteName}}</strong> dengan alamat email <strong>{{email}}</strong>. Klik tombol di bawah ini untuk langsung menuju halaman Buat Kata Sandi Baru (tautan unik berlaku 60 menit dan hanya dapat digunakan satu kali).',
     rows: [
       { label: 'Email Akun', value: '{{email}}' },
       { label: 'Waktu Permintaan', value: '{{requestedAt}}' },
@@ -287,10 +327,11 @@ const TEMPLATE_SPECS: Record<EmailTemplateType, TemplateContentSpec> = {
     callout: {
       tone: 'warning',
       title: 'Peringatan Keamanan',
-      text: 'Demi keamanan akun, {{siteName}} tidak pernah mengirimkan kata sandi dalam bentuk teks biasa. Jika Anda tidak merasa meminta reset ini, segera amankan akun Anda.',
+      text: 'Demi keamanan akun, {{siteName}} tidak pernah mengirimkan kata sandi dalam bentuk teks biasa. Tautan ini bersifat rahasia dan hanya berlaku satu kali. Jika Anda tidak merasa meminta reset ini, abaikan email ini.',
     },
     ctaText: '{{ctaText}}',
-    ctaUrl: '{{resetUrl}}',
+    ctaUrl: '{{ctaUrl}}',
+    secondaryNote: 'Jika tombol tidak dapat diklik, salin dan buka tautan berikut di browser Anda: {{ctaUrl}}',
   },
   pub_password_changed: {
     subject: 'Kata Sandi Akun Publisher Berhasil Diubah — {{siteName}}',
@@ -299,7 +340,7 @@ const TEMPLATE_SPECS: Record<EmailTemplateType, TemplateContentSpec> = {
     heroSubtitle: 'Perubahan kata sandi akun Anda telah tersimpan dengan aman.',
     greeting: 'Halo {{fullName}} (@{{username}}),',
     introHtml:
-      'Kata sandi untuk akun Publisher <strong>{{email}}</strong> telah berhasil diubah. Anda kini dapat masuk menggunakan kata sandi baru Anda.',
+      'Kata sandi untuk akun Publisher <strong>{{email}}</strong> telah berhasil diperbarui. Anda kini dapat masuk menggunakan kata sandi baru Anda.',
     rows: [
       { label: 'Waktu Perubahan', value: '{{changedAt}}' },
       { label: 'Perangkat', value: '{{deviceInfo}}' },
@@ -307,11 +348,11 @@ const TEMPLATE_SPECS: Record<EmailTemplateType, TemplateContentSpec> = {
     ],
     callout: {
       tone: 'warning',
-      title: 'Bukan Anda yang Mengubah?',
-      text: 'Jika Anda tidak melakukan perubahan kata sandi ini, segera cabut seluruh sesi aktif dan hubungi tim support.',
+      title: 'Informasi Keamanan Akun',
+      text: 'Email ini hanya bersifat pemberitahuan keamanan dan tidak berisi tautan ubah kata sandi. Jika Anda tidak merasa melakukan perubahan kata sandi ini, segera hubungi tim dukungan Shortlinku.',
     },
     ctaText: '{{ctaText}}',
-    ctaUrl: '{{securityUrl}}',
+    ctaUrl: '{{ctaUrl}}',
   },
   suspicious_login: {
     subject: 'Notifikasi Login Baru Terdeteksi ({{country}}) — {{siteName}}',
@@ -732,7 +773,7 @@ const TEMPLATE_SPECS: Record<EmailTemplateType, TemplateContentSpec> = {
     heroSubtitle: 'Kami menerima permintaan pengaturan ulang kata sandi untuk akun Advertiser Anda.',
     greeting: 'Halo {{fullName}},',
     introHtml:
-      'Kami menerima permintaan pemulihan kata sandi untuk akun Advertiser <strong>{{email}}</strong>. Gunakan tautan reset di kotak masuk Anda atau masuk ke halaman keamanan melalui tombol di bawah.',
+      'Kami menerima permintaan pemulihan kata sandi untuk akun Advertiser <strong>{{email}}</strong>. Klik tombol di bawah ini untuk langsung menuju halaman Buat Kata Sandi Baru (tautan unik berlaku 60 menit dan hanya dapat digunakan satu kali).',
     rows: [
       { label: 'Email Advertiser', value: '{{email}}' },
       { label: 'Waktu Permintaan', value: '{{requestedAt}}' },
@@ -741,19 +782,20 @@ const TEMPLATE_SPECS: Record<EmailTemplateType, TemplateContentSpec> = {
     callout: {
       tone: 'warning',
       title: 'Keamanan Akun',
-      text: 'Jika Anda tidak mengajukan permintaan ini, abaikan email ini dan segera aktifkan 2FA di dashboard Advertiser.',
+      text: 'Tautan reset ini bersifat unik, rahasia, dan hanya berlaku satu kali. Jika Anda tidak mengajukan permintaan ini, abaikan email ini.',
     },
     ctaText: '{{ctaText}}',
-    ctaUrl: '{{resetUrl}}',
+    ctaUrl: '{{ctaUrl}}',
+    secondaryNote: 'Jika tombol tidak dapat diklik, salin dan buka tautan berikut di browser Anda: {{ctaUrl}}',
   },
   adv_password_changed: {
     subject: 'Password Akun Advertiser Berhasil Diubah — {{siteName}}',
     roleTag: 'Advertiser Security',
     heroTitle: 'Password Advertiser Diperbarui',
-    heroSubtitle: 'Kata sandi akun periklanan Anda telah berhasil diganti.',
+    heroSubtitle: 'Kata sandi akun periklanan Anda telah berhasil diperbarui.',
     greeting: 'Halo {{fullName}} (@{{username}}),',
     introHtml:
-      'Kata sandi akun Advertiser <strong>{{email}}</strong> baru saja diubah melalui pengaturan akun Anda.',
+      'Kata sandi akun Advertiser <strong>{{email}}</strong> telah berhasil diperbarui. Anda kini dapat masuk menggunakan kata sandi baru Anda.',
     rows: [
       { label: 'Waktu Perubahan', value: '{{changedAt}}' },
       { label: 'Perangkat', value: '{{deviceInfo}}' },
@@ -761,11 +803,11 @@ const TEMPLATE_SPECS: Record<EmailTemplateType, TemplateContentSpec> = {
     ],
     callout: {
       tone: 'warning',
-      title: 'Verifikasi Keamanan',
-      text: 'Jika perubahan ini bukan dilakukan oleh Anda, segera pulihkan akses akun atau hubungi tim support.',
+      title: 'Informasi Keamanan Akun',
+      text: 'Email ini hanya bersifat pemberitahuan keamanan dan tidak berisi tautan ubah kata sandi. Jika Anda tidak merasa melakukan perubahan kata sandi ini, segera hubungi tim dukungan Shortlinku.',
     },
     ctaText: '{{ctaText}}',
-    ctaUrl: '{{securityUrl}}',
+    ctaUrl: '{{ctaUrl}}',
   },
   adv_new_login: {
     subject: 'Notifikasi Login Baru Akun Advertiser ({{country}}) — {{siteName}}',
@@ -1490,6 +1532,14 @@ function cleanEmailBaseUrl(baseUrl?: string): string {
 
 export function upgradeEmailTemplateImgHtml(html: string): string {
   let out = String(html || '');
+  // Upgrade old dark header (#0f172a) to unified GlobalEmailHeader white brand bar
+  const oldDarkHeaderRegex =
+    /<!--\s*Header Brand Resmi Shortlinku\s*-->\s*<tr>\s*<td style="background-color:#0f172a;padding:16px 24px;border-bottom:1px solid #1e293b;">[\s\S]*?<span style="[^"]*">([\s\S]*?)<\/span>\s*<\/td>\s*<\/tr>\s*<\/table>\s*<\/td>\s*<\/tr>/i;
+  if (oldDarkHeaderRegex.test(out)) {
+    out = out.replace(oldDarkHeaderRegex, (_m, roleTagText) =>
+      buildGlobalEmailHeaderHtml(String(roleTagText || 'Official Notification').trim())
+    );
+  }
   out = out.replace(
     'style="display:inline-block;vertical-align:middle;width:34px;height:34px;border-radius:8px;border:0;object-fit:cover;"',
     'style="display:inline-block;vertical-align:middle;max-height:36px;width:auto;max-width:140px;height:auto;border-radius:8px;border:0;outline:none;text-decoration:none;"'
@@ -1509,20 +1559,65 @@ export function upgradeEmailTemplateImgHtml(html: string): string {
   return out;
 }
 
-export function createDefaultEmailTemplates(baseUrl = 'https://shortlinku.app'): AdminEmailTemplatesConfig {
+export function upgradeSecurityEmailTemplateHtml(key: EmailTemplateType, html: string): string {
+  let out = upgradeEmailTemplateImgHtml(html);
+  if (key === 'password_reset' || key === 'adv_password_reset') {
+    out = out.replace(/href="\{\{\s*resetUrl\s*\}\}"/g, 'href="{{ctaUrl}}"');
+    out = out.replace(
+      'Silakan ikuti tautan pemulihan kata sandi di kotak masuk Anda atau buka halaman keamanan akun melalui tombol di bawah.',
+      'Klik tombol di bawah ini untuk langsung menuju halaman Buat Kata Sandi Baru (tautan unik berlaku 60 menit dan hanya dapat digunakan satu kali).'
+    );
+    out = out.replace(
+      'Gunakan tautan reset di kotak masuk Anda atau masuk ke halaman keamanan melalui tombol di bawah.',
+      'Klik tombol di bawah ini untuk langsung menuju halaman Buat Kata Sandi Baru (tautan unik berlaku 60 menit dan hanya dapat digunakan satu kali).'
+    );
+  }
+  if (key === 'pub_password_changed' || key === 'adv_password_changed') {
+    out = out.replace(/href="\{\{\s*securityUrl\s*\}\}"/g, 'href="{{ctaUrl}}"');
+    out = out.replace(
+      'Jika Anda tidak melakukan perubahan kata sandi ini, segera cabut seluruh sesi aktif dan hubungi tim support.',
+      'Email ini hanya bersifat pemberitahuan keamanan dan tidak berisi tautan ubah kata sandi. Jika Anda tidak merasa melakukan perubahan kata sandi ini, segera hubungi tim dukungan Shortlinku.'
+    );
+    out = out.replace(
+      'Jika perubahan ini bukan dilakukan oleh Anda, segera pulihkan akses akun atau hubungi tim support.',
+      'Email ini hanya bersifat pemberitahuan keamanan dan tidak berisi tautan ubah kata sandi. Jika Anda tidak merasa melakukan perubahan kata sandi ini, segera hubungi tim dukungan Shortlinku.'
+    );
+  }
+  return out;
+}
+
+export function createDefaultEmailTemplates(
+  baseUrl = 'https://shortlinku.app',
+  globalBranding?: { logoUrl?: string; bannerUrl?: string; footerText?: string; applyGlobally?: boolean }
+): AdminEmailTemplatesConfig {
   const cleanBase = cleanEmailBaseUrl(baseUrl);
   const now = new Date().toISOString();
   const result = {} as AdminEmailTemplatesConfig;
+  const useGlobal = globalBranding?.applyGlobally !== false;
+  const sharedLogo =
+    useGlobal && globalBranding?.logoUrl
+      ? globalBranding.logoUrl
+      : `${cleanBase}/email-assets/${EMAIL_WELCOME_LOGO_FILE}`;
+  const sharedBanner =
+    useGlobal && globalBranding?.bannerUrl
+      ? globalBranding.bannerUrl
+      : `${cleanBase}/email-assets/banner-welcome-publisher.png`;
+  const sharedFooter =
+    (useGlobal && globalBranding?.footerText) ||
+    '© {{year}} {{siteName}} · Platform Shortlink & Jaringan Iklan Digital';
 
   for (const meta of EMAIL_TEMPLATE_META_LIST) {
     const spec = TEMPLATE_SPECS[meta.key];
+    const defaultCtaUrl = isPasswordResetTemplateKey(meta.key)
+      ? getDefaultPasswordResetCtaUrl(cleanBase)
+      : `${cleanBase}${meta.defaultCtaPath}`;
     const designConfig: EmailTemplateDesignConfig = {
-      logoUrl: `${cleanBase}/email-assets/${meta.logoFile || EMAIL_LOGO_FILE}`,
-      bannerUrl: `${cleanBase}/email-assets/${meta.bannerFile}`,
+      logoUrl: useGlobal ? sharedLogo : `${cleanBase}/email-assets/${meta.logoFile || EMAIL_WELCOME_LOGO_FILE}`,
+      bannerUrl: useGlobal ? sharedBanner : `${cleanBase}/email-assets/${meta.bannerFile}`,
       primaryColor: meta.primaryColor,
       ctaText: spec.ctaText === '{{ctaText}}' || !spec.ctaText ? meta.defaultCtaText : spec.ctaText,
-      ctaUrl: `${cleanBase}${meta.defaultCtaPath}`,
-      footerText: '© {{year}} {{siteName}} · Platform Shortlink & Jaringan Iklan Digital',
+      ctaUrl: defaultCtaUrl,
+      footerText: sharedFooter,
     };
     result[meta.key] = {
       subject: spec.subject,
@@ -1558,17 +1653,30 @@ export function isV2ShortlinkuTemplateHtml(html?: string): boolean {
   return s.includes('data-shortlinku-template-v2="1"') || s.includes('data-shortlinku-custom="1"');
 }
 
-export function getTemplateDefaultDesign(key: EmailTemplateType, baseUrl: string): Required<EmailTemplateDesignConfig> {
+export function getTemplateDefaultDesign(
+  key: EmailTemplateType,
+  baseUrl: string,
+  globalBranding?: { logoUrl?: string; bannerUrl?: string; footerText?: string; applyGlobally?: boolean }
+): Required<EmailTemplateDesignConfig> {
   const meta = EMAIL_TEMPLATE_META_MAP[key];
   const cleanBase = cleanEmailBaseUrl(baseUrl);
+  const useGlobal = globalBranding?.applyGlobally !== false;
   return {
-    logoUrl: `${cleanBase}/email-assets/${meta.logoFile || EMAIL_LOGO_FILE}`,
-    bannerUrl: `${cleanBase}/email-assets/${meta.bannerFile}`,
+    logoUrl:
+      (useGlobal && globalBranding?.logoUrl) ||
+      `${cleanBase}/email-assets/${meta.logoFile || EMAIL_WELCOME_LOGO_FILE}`,
+    bannerUrl:
+      (useGlobal && globalBranding?.bannerUrl) ||
+      `${cleanBase}/email-assets/${meta.bannerFile || 'banner-welcome-publisher.png'}`,
     primaryColor: meta.primaryColor,
     accentColor: meta.primaryColor,
     ctaText: meta.defaultCtaText,
-    ctaUrl: `${cleanBase}${meta.defaultCtaPath}`,
-    footerText: '© {{year}} {{siteName}} · Platform Shortlink & Jaringan Iklan Digital',
+    ctaUrl: isPasswordResetTemplateKey(key)
+      ? getDefaultPasswordResetCtaUrl(cleanBase)
+      : `${cleanBase}${meta.defaultCtaPath}`,
+    footerText:
+      (useGlobal && globalBranding?.footerText) ||
+      '© {{year}} {{siteName}} · Platform Shortlink & Jaringan Iklan Digital',
   };
 }
 

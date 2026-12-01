@@ -4919,7 +4919,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     category: String(row.category || 'Umum'),
     priority: String(row.priority || 'medium'),
     status: String(row.status || 'open'),
-    assignedTo: String(row.assigned_admin_id || row.extra_data?.assignedTo || ''),
+    assignedTo: String(row.assigned_to || row.extra_data?.assignedTo || ''),
     assignedAdminName: String(row.assigned_admin_name || row.extra_data?.assignedAdminName || ''),
     attachments: Array.isArray(row.attachments_json)
       ? row.attachments_json
@@ -4932,7 +4932,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   });
 
   const upsertTicketToPg = async (t: Record<string, any>) => {
-    if (!t?.id || !t?.userId) return;
+    if (!hasDatabaseUrl() || !t?.id || !t?.userId) return;
     const {
       id,
       ticketCode,
@@ -4952,10 +4952,26 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       updatedAt,
       ...rest
     } = t;
+    const normalizedExtra = {
+      ...rest,
+      assignedTo: assignedTo ?? null,
+      assignedAdminName: assignedAdminName ?? null,
+      ticketCode,
+      userName,
+      userEmail,
+      userRole,
+      attachments: Array.isArray(attachments) ? attachments : [],
+      resolvedAt: t.resolvedAt ?? null,
+      resolvedBy: t.resolvedBy ?? null,
+      resolvedByName: t.resolvedByName ?? null,
+      closedAt: closedAt ?? null,
+      closedBy: t.closedBy ?? null,
+      closedByName: t.closedByName ?? null,
+    };
     await pgDb.query(
       `INSERT INTO support_tickets (
         id, ticket_code, user_id, user_name, user_email, user_role,
-        subject, category, priority, status, assigned_admin_id, assigned_admin_name,
+        subject, category, priority, status, assigned_to, assigned_admin_name,
         attachments_json, closed_at, extra_data, created_at, updated_at
       )
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15::jsonb,$16,$17)
@@ -4968,11 +4984,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
          category = EXCLUDED.category,
          priority = EXCLUDED.priority,
          status = EXCLUDED.status,
-         assigned_admin_id = EXCLUDED.assigned_admin_id,
+         assigned_to = EXCLUDED.assigned_to,
          assigned_admin_name = EXCLUDED.assigned_admin_name,
          attachments_json = EXCLUDED.attachments_json,
          closed_at = EXCLUDED.closed_at,
-         extra_data = support_tickets.extra_data || EXCLUDED.extra_data,
+         extra_data = COALESCE(support_tickets.extra_data, '{}'::jsonb) || EXCLUDED.extra_data,
          updated_at = EXCLUDED.updated_at`,
       [
         String(id),
@@ -4989,11 +5005,70 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         String(assignedAdminName || ''),
         JSON.stringify(Array.isArray(attachments) ? attachments : []),
         closedAt || null,
-        JSON.stringify({ ...rest, assignedTo, assignedAdminName, ticketCode, userName, userEmail, userRole, attachments }),
+        JSON.stringify(normalizedExtra),
         createdAt || new Date().toISOString(),
         updatedAt || new Date().toISOString(),
       ]
     );
+  };
+
+  const notifyTicketOwner = async (params: {
+    ownerUid: string;
+    ticket: Record<string, any>;
+    title: string;
+    message: string;
+  }) => {
+    const ownerUid = String(params.ownerUid || '').trim();
+    if (!ownerUid) return;
+    const ownerUser = platformStore.users?.[ownerUid];
+    const ownerRoleRaw = String(params.ticket?.userRole || ownerUser?.role || 'publisher').toLowerCase();
+    const roleContext =
+      ownerRoleRaw === 'advertiser' ? 'advertiser' : ownerRoleRaw === 'both' ? 'both' : 'publisher';
+    const notif = {
+      id: idGen('ntf'),
+      userId: ownerUid,
+      type: 'system',
+      title: String(params.title).slice(0, 160),
+      message: String(params.message).slice(0, 2000),
+      roleContext,
+      category: 'support',
+      targetTab: 'support',
+      relatedId: String(params.ticket.id),
+      isRead: false,
+      createdAt: new Date().toISOString(),
+    };
+    platformStore.notifications = platformStore.notifications || {};
+    platformStore.notifications[notif.id] = notif;
+    if (hasDatabaseUrl()) {
+      await pgDb.pgUpsertNotification(notif).catch((err) => {
+        console.error('[support] Failed to persist ticket notification:', err?.message || err);
+      });
+    }
+    broadcastRealtime(`user:${ownerUid}`, 'notification:created', notif);
+  };
+
+  const recordTicketAuditLog = async (params: {
+    actorId: string;
+    actorRole: string;
+    action: string;
+    ticketId: string;
+    details: string;
+  }) => {
+    const auditEntry = {
+      id: idGen('aud'),
+      actorId: params.actorId,
+      actorRole: params.actorRole,
+      action: params.action,
+      targetType: 'support_ticket',
+      targetId: params.ticketId,
+      details: params.details,
+      createdAt: new Date().toISOString(),
+    };
+    platformStore.auditLogs = platformStore.auditLogs || {};
+    platformStore.auditLogs[auditEntry.id] = auditEntry;
+    if (hasDatabaseUrl()) {
+      await pgDb.pgInsertAuditLog(auditEntry).catch(() => {});
+    }
   };
 
   const ALLOWED_TICKET_STATUSES = ['open', 'in_progress', 'waiting_user', 'answered', 'resolved', 'closed'];
@@ -5003,9 +5078,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const userActor = await requireVerifiedUser(req, res);
     if (!userActor) return;
 
-    const pgRes = await pgDb
-      .query(`SELECT * FROM support_tickets WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`, [userActor.uid])
-      .catch(() => ({ rows: [] }));
+    const pgRes = hasDatabaseUrl()
+      ? await pgDb
+          .query(`SELECT * FROM support_tickets WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`, [userActor.uid])
+          .catch(() => ({ rows: [] }))
+      : { rows: [] };
     platformStore.tickets = platformStore.tickets || {};
     const merged = new Map<string, Record<string, any>>();
 
@@ -5031,9 +5108,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     if (!adminActor?.authorized) {
       return res.status(403).json({ error: 'Akses Admin diperlukan.' });
     }
-    const pgRes = await pgDb
-      .query(`SELECT * FROM support_tickets ORDER BY updated_at DESC LIMIT 300`)
-      .catch(() => ({ rows: [] }));
+    const pgRes = hasDatabaseUrl()
+      ? await pgDb
+          .query(`SELECT * FROM support_tickets ORDER BY updated_at DESC LIMIT 300`)
+          .catch(() => ({ rows: [] }))
+      : { rows: [] };
     platformStore.tickets = platformStore.tickets || {};
     const merged = new Map<string, Record<string, any>>();
     for (const r of pgRes.rows) {
@@ -5087,8 +5166,14 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       updatedAt: String(body.updatedAt || now),
     };
     platformStore.tickets = platformStore.tickets || {};
-    platformStore.tickets[id] = { ...(platformStore.tickets[id] || {}), ...ticket };
-    await upsertTicketToPg(platformStore.tickets[id]);
+    const nextTicket = { ...(platformStore.tickets[id] || {}), ...ticket };
+    try {
+      await upsertTicketToPg(nextTicket);
+    } catch (err: any) {
+      console.error('[POST /api/support/tickets] DB write error:', err?.message || err);
+      return res.status(500).json({ error: 'Gagal menyimpan tiket bantuan ke database.' });
+    }
+    platformStore.tickets[id] = nextTicket;
     if (saveStoreNow) saveStoreNow();
     else scheduleSaveStore();
 
@@ -5120,7 +5205,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const ticketId = String(req.params.ticketId || '').trim();
     const adminActor = await resolveAdminActor(req);
     if (!adminActor?.authorized) {
-      return res.status(403).json({ error: 'Akses Admin diperlukan untuk membalas tiket.' });
+      return res.status(403).json({ error: 'Akses Admin diperlukan untuk melakukan tindakan pada tiket.' });
     }
     if (!ticketId) {
       return res.status(400).json({ error: 'ID tiket tidak valid.' });
@@ -5128,7 +5213,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     platformStore.tickets = platformStore.tickets || {};
     let existing = platformStore.tickets[ticketId];
-    if (!existing) {
+    if (!existing && hasDatabaseUrl()) {
       const tRes = await pgDb.query('SELECT * FROM support_tickets WHERE id = $1 LIMIT 1', [ticketId]).catch(() => ({ rows: [] }));
       if (tRes.rows.length > 0) existing = mapTicketRow(tRes.rows[0]);
     }
@@ -5140,10 +5225,19 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     }
 
     const now = new Date().toISOString();
-    const nextStatusRaw = String(req.body?.status || (existing.status === 'closed' ? 'closed' : 'waiting_user'));
-    const nextStatus = ALLOWED_TICKET_STATUSES.includes(nextStatusRaw) ? nextStatusRaw : 'answered';
-    const nextReply =
-      req.body?.adminReply !== undefined ? String(req.body.adminReply || '').slice(0, 4000) : existing.adminReply || '';
+    const nextStatusRaw = String(req.body?.status || (existing.status === 'closed' ? 'closed' : 'waiting_user')).trim();
+    if (!ALLOWED_TICKET_STATUSES.includes(nextStatusRaw)) {
+      return res.status(400).json({ error: `Status tiket "${nextStatusRaw}" tidak valid.` });
+    }
+    const nextStatus = nextStatusRaw;
+    const rawSubmittedReply = req.body?.adminReply !== undefined ? String(req.body.adminReply || '').trim().slice(0, 4000) : '';
+    if (nextStatus === 'waiting_user' && !rawSubmittedReply) {
+      return res.status(400).json({
+        error: 'Kolom Balasan Resmi Admin wajib diisi sebelum mengirim balasan (Waiting User).',
+      });
+    }
+
+    const nextReply = rawSubmittedReply || String(existing.adminReply || '').trim();
     const nextPriority = ALLOWED_TICKET_PRIORITIES.includes(String(req.body?.priority || ''))
       ? String(req.body.priority)
       : existing.priority || 'medium';
@@ -5155,34 +5249,163 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       req.body?.internalNotes !== undefined
         ? String(req.body.internalNotes || '').trim().slice(0, 4000)
         : existing.internalNotes || '';
-    const closedAt = nextStatus === 'closed' || nextStatus === 'resolved' ? existing.closedAt || now : undefined;
+    const adminDisplayName = String(
+      platformStore.adminProfile?.fullName || adminActor.username || adminActor.email || 'Admin Support'
+    ).slice(0, 120);
 
-    const updatedTicket = {
+    const lifecyclePatch: Record<string, any> =
+      nextStatus === 'resolved'
+        ? {
+            resolvedAt: existing.resolvedAt || now,
+            resolvedBy: adminActor.uid,
+            resolvedByName: adminDisplayName,
+            closedAt: null,
+            closedBy: null,
+            closedByName: null,
+          }
+        : nextStatus === 'closed'
+        ? {
+            closedAt: existing.closedAt || now,
+            closedBy: adminActor.uid,
+            closedByName: adminDisplayName,
+          }
+        : {
+            resolvedAt: null,
+            resolvedBy: null,
+            resolvedByName: null,
+            closedAt: null,
+            closedBy: null,
+            closedByName: null,
+          };
+
+    const shouldAppendThreadMessage =
+      rawSubmittedReply.length > 0 &&
+      (nextStatus === 'waiting_user' || rawSubmittedReply !== String(existing.adminReply || '').trim());
+
+    let createdChatMsg: Record<string, any> | null = null;
+    if (shouldAppendThreadMessage) {
+      const msgId = idGen('cht');
+      createdChatMsg = {
+        id: msgId,
+        ticketId,
+        roomId: `ticket:${ticketId}`,
+        senderId: adminActor.uid,
+        senderName: adminDisplayName,
+        senderRole: 'admin',
+        message: rawSubmittedReply,
+        attachments: [],
+        isInternalNote: false,
+        createdAt: now,
+      };
+    }
+
+    const currentThread: any[] = Array.isArray(platformStore.liveChatMessages?.[ticketId])
+      ? [...platformStore.liveChatMessages[ticketId]]
+      : [];
+    if (createdChatMsg) {
+      currentThread.push(createdChatMsg);
+    }
+    const visibleCount = currentThread.filter((m) => !m?.isInternalNote).length;
+
+    const updatedTicket: Record<string, any> = {
       ...existing,
       id: ticketId,
       adminReply: nextReply,
       priority: nextPriority,
       assignedTo: nextAssignee,
-      assignedAdminName: String(req.body?.assignedAdminName || nextAssignee || adminActor.username || 'Admin'),
+      assignedAdminName: String(req.body?.assignedAdminName || nextAssignee || adminDisplayName),
       internalNotes: nextInternal,
       status: nextStatus,
-      ...(closedAt ? { closedAt } : { closedAt: undefined }),
+      ...lifecyclePatch,
+      ...(createdChatMsg
+        ? {
+            lastChatMessage: rawSubmittedReply.slice(0, 300),
+            lastChatRole: 'admin',
+            lastChatAt: now,
+            messageCount: visibleCount,
+          }
+        : {}),
       hasUnreadUserReply: false,
+      lastActionBy: adminActor.uid,
+      lastActionAt: now,
       updatedAt: now,
     };
+
+    try {
+      await upsertTicketToPg(updatedTicket);
+      if (createdChatMsg && hasDatabaseUrl()) {
+        await pgDb.query(
+          `INSERT INTO support_chat_messages (id, ticket_id, sender_id, sender_name, sender_role, message, is_internal_note, attachments_json, extra_data, created_at)
+           VALUES ($1,$2,$3,$4,'admin',$5,false,'[]'::jsonb,$6::jsonb,$7) ON CONFLICT (id) DO NOTHING`,
+          [
+            createdChatMsg.id,
+            ticketId,
+            createdChatMsg.senderId,
+            createdChatMsg.senderName,
+            createdChatMsg.message,
+            JSON.stringify({ roomId: createdChatMsg.roomId, officialReply: true }),
+            now,
+          ]
+        );
+      }
+    } catch (err: any) {
+      console.error('[POST /api/support/tickets/:ticketId/reply] DB write error:', err?.message || err);
+      return res.status(500).json({ error: `Gagal menyimpan perubahan tiket ke database: ${err?.message || 'DB Error'}` });
+    }
+
     platformStore.tickets[ticketId] = updatedTicket;
-    await upsertTicketToPg(updatedTicket);
+    if (createdChatMsg) {
+      platformStore.liveChatMessages = platformStore.liveChatMessages || {};
+      platformStore.liveChatMessages[ticketId] = currentThread;
+    }
+
+    const tCode = String(updatedTicket.ticketCode || ticketId);
+    await recordTicketAuditLog({
+      actorId: adminActor.uid,
+      actorRole: adminActor.actorRole,
+      action: `TICKET_STATUS_${nextStatus.toUpperCase()}`,
+      ticketId,
+      details: `Tiket ${tCode} diperbarui ke "${nextStatus}" oleh ${adminDisplayName}${createdChatMsg ? ' dengan balasan resmi' : ''}.`,
+    });
+
+    const ownerUid = String(updatedTicket.userId || req.body?.targetUserId || '').trim();
+    if (ownerUid) {
+      const statusLabelMap: Record<string, string> = {
+        waiting_user: 'Admin Membalas Tiket (Menunggu Balasan Anda)',
+        in_progress: 'Tiket Sedang Diproses',
+        resolved: 'Tiket Ditandai Selesai (Resolved)',
+        closed: 'Tiket Ditutup oleh Admin',
+        open: 'Tiket Dibuka Kembali',
+      };
+      await notifyTicketOwner({
+        ownerUid,
+        ticket: updatedTicket,
+        title: `[${tCode}] ${statusLabelMap[nextStatus] || `Status Tiket: ${nextStatus}`}`,
+        message: createdChatMsg
+          ? `Balasan Admin untuk "${updatedTicket.subject}": ${rawSubmittedReply.slice(0, 220)}`
+          : `Status tiket "${updatedTicket.subject}" telah diperbarui menjadi ${nextStatus}.`,
+      });
+    }
 
     if (saveStoreNow) saveStoreNow();
     else scheduleSaveStore();
 
     const enriched = enrichSupportTicket(updatedTicket);
-    const ownerUid = String(updatedTicket.userId || req.body?.targetUserId || '').trim();
     if (ownerUid) {
+      if (createdChatMsg) {
+        broadcastRealtime(`user:${ownerUid}`, 'chat:message', createdChatMsg);
+      }
       broadcastRealtime(`user:${ownerUid}`, 'support:ticket_updated', enriched);
     }
+    if (createdChatMsg) {
+      broadcastRealtime('admin', 'chat:message', createdChatMsg);
+    }
     broadcastRealtime('admin', 'support:ticket_updated', enriched);
-    res.json({ ticket: enriched });
+    return res.json({
+      ok: true,
+      ticket: enriched,
+      ...(createdChatMsg ? { message: createdChatMsg } : {}),
+    });
   });
 
   app.post('/api/support/tickets/:ticketId/user-reply', async (req: Request, res: Response) => {
@@ -5195,7 +5418,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     }
     platformStore.tickets = platformStore.tickets || {};
     let existing = platformStore.tickets[ticketId];
-    if (!existing) {
+    if (!existing && hasDatabaseUrl()) {
       const tRes = await pgDb.query('SELECT * FROM support_tickets WHERE id = $1 LIMIT 1', [ticketId]).catch(() => ({ rows: [] }));
       if (tRes.rows.length > 0) existing = mapTicketRow(tRes.rows[0]);
     }
@@ -5221,26 +5444,38 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       isInternalNote: false,
       createdAt: now,
     };
-    platformStore.liveChatMessages = platformStore.liveChatMessages || {};
-    platformStore.liveChatMessages[ticketId] = [...(platformStore.liveChatMessages[ticketId] || []), msgItem];
-    await pgDb.query(
-      `INSERT INTO support_chat_messages (id, ticket_id, sender_id, sender_name, sender_role, message, is_internal_note, attachments_json, extra_data, created_at)
-       VALUES ($1,$2,$3,$4,'user',$5,false,$6::jsonb,$7::jsonb,$8) ON CONFLICT (id) DO NOTHING`,
-      [msgId, ticketId, userActor.uid, senderName, message, JSON.stringify(attachments), JSON.stringify({ roomId: msgItem.roomId }), now]
-    ).catch(() => {});
 
     const updatedTicket = {
       ...existing,
       status: existing.status === 'closed' || existing.status === 'resolved' ? 'open' : existing.status === 'waiting_user' ? 'in_progress' : existing.status || 'open',
-      closedAt: undefined,
+      closedAt: null,
+      closedBy: null,
+      closedByName: null,
+      resolvedAt: null,
       lastChatMessage: message.slice(0, 300),
       lastChatRole: 'user',
       lastChatAt: now,
       hasUnreadUserReply: true,
       updatedAt: now,
     };
+
+    try {
+      await upsertTicketToPg(updatedTicket);
+      if (hasDatabaseUrl()) {
+        await pgDb.query(
+          `INSERT INTO support_chat_messages (id, ticket_id, sender_id, sender_name, sender_role, message, is_internal_note, attachments_json, extra_data, created_at)
+           VALUES ($1,$2,$3,$4,'user',$5,false,$6::jsonb,$7::jsonb,$8) ON CONFLICT (id) DO NOTHING`,
+          [msgId, ticketId, userActor.uid, senderName, message, JSON.stringify(attachments), JSON.stringify({ roomId: msgItem.roomId }), now]
+        );
+      }
+    } catch (err: any) {
+      console.error('[POST /api/support/tickets/:ticketId/user-reply] DB write error:', err?.message || err);
+      return res.status(500).json({ error: 'Gagal menyimpan balasan tiket ke database.' });
+    }
+
+    platformStore.liveChatMessages = platformStore.liveChatMessages || {};
+    platformStore.liveChatMessages[ticketId] = [...(platformStore.liveChatMessages[ticketId] || []), msgItem];
     platformStore.tickets[ticketId] = updatedTicket;
-    await upsertTicketToPg(updatedTicket);
     if (saveStoreNow) saveStoreNow();
     else scheduleSaveStore();
 
@@ -5268,9 +5503,12 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     platformStore.tickets = platformStore.tickets || {};
     let existing = platformStore.tickets[ticketId];
-    if (!existing) {
+    if (!existing && hasDatabaseUrl()) {
       const tRes = await pgDb.query('SELECT * FROM support_tickets WHERE id = $1 LIMIT 1', [ticketId]).catch(() => ({ rows: [] }));
       if (tRes.rows.length > 0) existing = mapTicketRow(tRes.rows[0]);
+    }
+    if (!existing && adminActor && req.body?.ticketSnapshot && typeof req.body.ticketSnapshot === 'object') {
+      existing = req.body.ticketSnapshot;
     }
     if (!existing) return res.status(404).json({ error: 'Tiket bantuan tidak ditemukan.' });
     if (!adminActor && String(existing.userId) !== userActor!.uid) {
@@ -5278,21 +5516,104 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     }
 
     const now = new Date().toISOString();
-    const updatedTicket = {
+    const actorName = adminActor
+      ? String(platformStore.adminProfile?.fullName || adminActor.username || adminActor.email || 'Admin Support').slice(0, 120)
+      : String(platformStore.users?.[userActor!.uid]?.fullName || userActor!.email || 'Pengguna').slice(0, 120);
+    const actorUid = adminActor ? adminActor.uid : userActor!.uid;
+
+    const nextPriority =
+      adminActor && ALLOWED_TICKET_PRIORITIES.includes(String(req.body?.priority || ''))
+        ? String(req.body.priority)
+        : existing.priority || 'medium';
+    const nextAssignee =
+      adminActor && req.body?.assignedTo !== undefined
+        ? String(req.body.assignedTo || '').trim().slice(0, 120)
+        : existing.assignedTo || '';
+    const nextInternal =
+      adminActor && req.body?.internalNotes !== undefined
+        ? String(req.body.internalNotes || '').trim().slice(0, 4000)
+        : existing.internalNotes || '';
+
+    const lifecyclePatch: Record<string, any> =
+      nextStatusRaw === 'resolved'
+        ? {
+            resolvedAt: existing.resolvedAt || now,
+            resolvedBy: actorUid,
+            resolvedByName: actorName,
+            closedAt: null,
+            closedBy: null,
+            closedByName: null,
+          }
+        : nextStatusRaw === 'closed'
+        ? {
+            closedAt: existing.closedAt || now,
+            closedBy: actorUid,
+            closedByName: actorName,
+          }
+        : {
+            resolvedAt: null,
+            resolvedBy: null,
+            resolvedByName: null,
+            closedAt: null,
+            closedBy: null,
+            closedByName: null,
+          };
+
+    const updatedTicket: Record<string, any> = {
       ...existing,
+      id: ticketId,
       status: nextStatusRaw,
-      closedAt: nextStatusRaw === 'closed' || nextStatusRaw === 'resolved' ? now : undefined,
+      priority: nextPriority,
+      assignedTo: nextAssignee,
+      assignedAdminName: nextAssignee || existing.assignedAdminName || '',
+      internalNotes: nextInternal,
+      ...lifecyclePatch,
+      lastActionBy: actorUid,
+      lastActionAt: now,
       updatedAt: now,
     };
+
+    try {
+      await upsertTicketToPg(updatedTicket);
+    } catch (err: any) {
+      console.error('[PATCH /api/support/tickets/:ticketId/status] DB write error:', err?.message || err);
+      return res.status(500).json({ error: `Gagal memperbarui status tiket ke database: ${err?.message || 'DB Error'}` });
+    }
+
     platformStore.tickets[ticketId] = updatedTicket;
-    await upsertTicketToPg(updatedTicket);
+
+    const tCode = String(updatedTicket.ticketCode || ticketId);
+    await recordTicketAuditLog({
+      actorId: actorUid,
+      actorRole: adminActor ? adminActor.actorRole : 'user',
+      action: `TICKET_STATUS_${nextStatusRaw.toUpperCase()}`,
+      ticketId,
+      details: `Status tiket ${tCode} diubah menjadi "${nextStatusRaw}" oleh ${actorName}.`,
+    });
+
+    if (adminActor && existing.userId) {
+      const statusLabelMap: Record<string, string> = {
+        in_progress: 'Tiket Sedang Diproses',
+        resolved: 'Tiket Ditandai Selesai (Resolved)',
+        closed: 'Tiket Ditutup oleh Admin',
+        open: 'Tiket Dibuka Kembali',
+        waiting_user: 'Menunggu Balasan Anda',
+      };
+      await notifyTicketOwner({
+        ownerUid: String(existing.userId),
+        ticket: updatedTicket,
+        title: `[${tCode}] ${statusLabelMap[nextStatusRaw] || `Status Tiket: ${nextStatusRaw}`}`,
+        message: `Tiket "${updatedTicket.subject}" kini berstatus ${nextStatusRaw} (diperbarui oleh ${actorName}).`,
+      });
+    }
+
     if (saveStoreNow) saveStoreNow();
     else scheduleSaveStore();
 
     const enriched = enrichSupportTicket(updatedTicket);
     broadcastRealtime(`user:${existing.userId}`, 'support:ticket_updated', enriched);
     broadcastRealtime('admin', 'support:ticket_updated', enriched);
-    res.json({ ok: true, ticket: enriched });
+    return res.json({ ok: true, ticket: enriched });
   });
 
   app.post('/api/support/tickets/:ticketId/rate', async (req: Request, res: Response) => {
@@ -5310,7 +5631,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     platformStore.tickets = platformStore.tickets || {};
     let existing = platformStore.tickets[ticketId];
-    if (!existing) {
+    if (!existing && hasDatabaseUrl()) {
       const tRes = await pgDb.query('SELECT * FROM support_tickets WHERE id = $1 LIMIT 1', [ticketId]).catch(() => ({ rows: [] }));
       if (tRes.rows.length > 0) existing = mapTicketRow(tRes.rows[0]);
     }
@@ -5329,8 +5650,12 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       csatRatedAt: now,
       updatedAt: now,
     };
+    try {
+      await upsertTicketToPg(updatedTicket);
+    } catch (err: any) {
+      return res.status(500).json({ error: 'Gagal menyimpan rating kepuasan ke database.' });
+    }
     platformStore.tickets[ticketId] = updatedTicket;
-    await upsertTicketToPg(updatedTicket);
 
     if (saveStoreNow) saveStoreNow();
     else scheduleSaveStore();

@@ -55,6 +55,13 @@ import {
   EMAIL_TEMPLATE_META_LIST,
   EMAIL_TEMPLATE_META_MAP,
   buildSampleTemplateVariables,
+  ensurePasswordResetCtaTemplate,
+  getDefaultPasswordResetCtaUrl,
+  isDefaultCatalogEmailAssetUrl,
+  isLoginRedirectUrl,
+  isPasswordChangedTemplateKey,
+  isPasswordResetTemplateKey,
+  resolvePasswordResetCtaWithToken,
   type EmailTemplateRoleGroup,
 } from '../../lib/emailTemplateMeta';
 import { VerificationBadge } from '../VerificationBadge';
@@ -248,19 +255,18 @@ export function AdminExtraTabs({
   });
 
   // Email Templates & Email Logs state (65 Templates across Publisher, Advertiser, Admin)
-  const getDefaultLogoFile = (type: EmailTemplateType) =>
-    type === 'welcome' ? EMAIL_WELCOME_LOGO_FILE : EMAIL_LOGO_FILE;
+  const getDefaultLogoFile = (_type: EmailTemplateType) => EMAIL_WELCOME_LOGO_FILE;
 
   const buildFallbackEmailTemplates = (): AdminEmailTemplatesConfig => {
     const origin = typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app';
     return EMAIL_TEMPLATE_META_LIST.reduce((acc, meta) => {
       acc[meta.key] = {
         subject: `${meta.label} — {{siteName}}`,
-        html: `<div style="max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"><div style="background:#0f172a;padding:18px 24px;color:#ffffff;"><img src="{{logoUrl}}" alt="{{siteName}}" height="32" style="display:block;height:32px;width:auto;border:0;outline:none;text-decoration:none;" /></div><img src="{{bannerUrl}}" alt="${meta.label}" width="600" style="display:block;width:100%;max-width:600px;height:auto;border:0;outline:none;text-decoration:none;" /><div style="padding:24px;color:#0f172a;font-size:14px;line-height:1.6;"><h2 style="margin:0 0 10px;">${meta.label}</h2><p style="margin:0 0 14px;">${meta.description}</p><a href="{{ctaUrl}}" style="display:inline-block;background:{{primaryColor}};color:#ffffff;padding:11px 22px;border-radius:8px;text-decoration:none;font-weight:700;">{{ctaText}}</a></div></div>`,
+        html: `<table data-shortlinku-template-v2="1" data-template-key="${meta.key}" role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"><tr><td data-global-brand-header="1" data-welcome-brand-header="1" style="background:#ffffff;padding:16px 24px;border-bottom:1px solid #e2e8f0;"><img src="{{logoUrl}}" alt="{{siteName}}" style="display:block;max-height:42px;width:auto;max-width:180px;height:auto;border:0;outline:none;text-decoration:none;" /></td></tr><tr><td data-global-hero-banner="1" style="background:#0f172a;padding:0;line-height:0;"><img src="{{bannerUrl}}" alt="${meta.label}" width="600" style="display:block;width:100%;max-width:600px;height:auto;border:0;outline:none;text-decoration:none;" /></td></tr><tr><td style="padding:24px;color:#0f172a;font-size:14px;line-height:1.6;"><h2 style="margin:0 0 10px;">${meta.label}</h2><p style="margin:0 0 14px;">${meta.description}</p><a href="{{ctaUrl}}" style="display:inline-block;background:{{primaryColor}};color:#ffffff;padding:11px 22px;border-radius:8px;text-decoration:none;font-weight:700;">{{ctaText}}</a></td></tr></table>`,
         enabled: true,
         designConfig: {
-          logoUrl: `${origin}/email-assets/${getDefaultLogoFile(meta.key)}`,
-          bannerUrl: `${origin}/email-assets/${meta.bannerFile}`,
+          logoUrl: `${origin}/email-assets/${EMAIL_WELCOME_LOGO_FILE}`,
+          bannerUrl: `${origin}/email-assets/banner-welcome-publisher.png`,
           primaryColor: meta.primaryColor,
           ctaText: meta.defaultCtaText,
           ctaUrl: `${origin}${meta.defaultCtaPath}`,
@@ -297,9 +303,9 @@ export function AdminExtraTabs({
     logoUrl: '',
     bannerUrl: '',
     primaryColor: '#2563eb',
-    headerBgColor: '#0f172a',
+    headerBgColor: '#ffffff',
     footerText: '© {{year}} {{siteName}} · Platform Shortlink & Jaringan Iklan Digital',
-    applyGlobally: false,
+    applyGlobally: true,
   });
   const [savingBranding, setSavingBranding] = useState(false);
   const [uploadingGlobalAsset, setUploadingGlobalAsset] = useState<'logo' | 'banner' | null>(null);
@@ -1701,14 +1707,39 @@ export function AdminExtraTabs({
       formSettings.contactEmail || 'support@shortlinku.app'
     );
     const design = tpl?.designConfig || {};
+    const defaultCtaForType = isPasswordResetTemplateKey(type)
+      ? resolvePasswordResetCtaWithToken(design.ctaUrl, origin, baseVars.resetToken, baseVars.resetUrl)
+      : isPasswordChangedTemplateKey(type)
+      ? design.ctaUrl && !/\/(reset-password|pengaturan-akun|login)\b/i.test(design.ctaUrl)
+        ? design.ctaUrl
+        : `${origin}/contact`
+      : design.ctaUrl || `${origin}${meta.defaultCtaPath}`;
+    const useGlobalBranding = emailBranding.applyGlobally !== false;
+    const effectiveLogoCandidate = useGlobalBranding
+      ? (!design.logoUrl || isDefaultCatalogEmailAssetUrl(design.logoUrl))
+        ? emailBranding.logoUrl || design.logoUrl
+        : emailBranding.logoUrl || design.logoUrl
+      : design.logoUrl || emailBranding.logoUrl;
+    const effectiveBannerCandidate = useGlobalBranding
+      ? (!design.bannerUrl || isDefaultCatalogEmailAssetUrl(design.bannerUrl))
+        ? emailBranding.bannerUrl || design.bannerUrl
+        : emailBranding.bannerUrl || design.bannerUrl
+      : design.bannerUrl || emailBranding.bannerUrl;
+    const rawFooter = design.footerText || emailBranding.footerText || baseVars.footerText;
+    const yearStr = String(new Date().getFullYear());
+    const resolvedSite = formSettings.siteName || 'SHORTLINKU';
     const sampleVars: Record<string, string> = {
       ...baseVars,
       role: meta.roleGroup.toUpperCase(),
-      logoUrl: resolveEditorAssetUrl(design.logoUrl, `/email-assets/${getDefaultLogoFile(type)}`),
-      bannerUrl: resolveEditorAssetUrl(design.bannerUrl, `/email-assets/${meta.bannerFile}`),
-      primaryColor: design.primaryColor || meta.primaryColor || '#2563eb',
+      logoUrl: resolveEditorAssetUrl(effectiveLogoCandidate, `/email-assets/${EMAIL_WELCOME_LOGO_FILE}`),
+      bannerUrl: resolveEditorAssetUrl(effectiveBannerCandidate, '/email-assets/banner-welcome-publisher.png'),
+      primaryColor: design.primaryColor || emailBranding.primaryColor || meta.primaryColor || '#2563eb',
+      footerText: String(rawFooter)
+        .replace(/\{\{\s*year\s*\}\}/g, yearStr)
+        .replace(/\{\{\s*siteName\s*\}\}/g, resolvedSite),
       ctaText: design.ctaText || meta.defaultCtaText,
-      ctaUrl: design.ctaUrl || `${origin}${meta.defaultCtaPath}`,
+      ctaUrl: defaultCtaForType,
+      ...(isPasswordResetTemplateKey(type) ? { resetUrl: defaultCtaForType } : {}),
       loginUrl: design.ctaUrl && type === 'welcome' ? design.ctaUrl : baseVars.loginUrl,
       dashboardUrl: design.ctaUrl || baseVars.dashboardUrl,
     };
@@ -1807,36 +1838,56 @@ export function AdminExtraTabs({
     return String(data.assetUrl || data.url || '');
   };
 
+  const syncAssetValueInEditorState = (
+    targetKey: EmailTemplateType,
+    assetType: 'logo' | 'banner',
+    nextUrl: string
+  ) => {
+    const syncGlobal = targetKey === 'welcome' || emailBranding.applyGlobally !== false;
+    setEmailTemplates((prev) => {
+      const nextMap = { ...prev } as AdminEmailTemplatesConfig;
+      const keysToUpdate =
+        targetKey === 'welcome' && emailBranding.applyGlobally !== false ? EMAIL_TEMPLATE_KEYS : [targetKey];
+      for (const k of keysToUpdate) {
+        const curr = nextMap[k] || defaultEmailTemplates[k] || FALLBACK_EMAIL_TEMPLATES[k];
+        const metaK = EMAIL_TEMPLATE_META_MAP[k];
+        nextMap[k] = {
+          ...curr,
+          designConfig: {
+            ...(curr.designConfig || {}),
+            logoUrl:
+              assetType === 'logo'
+                ? nextUrl
+                : curr.designConfig?.logoUrl || resolveEditorAssetUrl('', `/email-assets/${getDefaultLogoFile(k)}`),
+            bannerUrl:
+              assetType === 'banner'
+                ? nextUrl
+                : curr.designConfig?.bannerUrl || resolveEditorAssetUrl('', `/email-assets/${metaK.bannerFile}`),
+          },
+        };
+      }
+      return nextMap;
+    });
+    if (syncGlobal && targetKey === 'welcome') {
+      setEmailBranding((prev) => ({
+        ...prev,
+        ...(assetType === 'logo' ? { logoUrl: nextUrl } : { bannerUrl: nextUrl }),
+      }));
+    }
+    setServerPreview(null);
+  };
+
   const handleUploadTemplateAsset = async (assetType: 'logo' | 'banner', file: File | undefined) => {
     if (!file) return;
     setUploadingAsset(assetType);
     try {
       const nextUrl = await uploadEmailImageFile(assetType, file);
-      const activeMeta = EMAIL_TEMPLATE_META_MAP[activeTemplateTab];
-      setEmailTemplates((prev) => {
-        const curr = prev[activeTemplateTab] || defaultEmailTemplates[activeTemplateTab] || FALLBACK_EMAIL_TEMPLATES[activeTemplateTab];
-        return {
-          ...prev,
-          [activeTemplateTab]: {
-            ...curr,
-            designConfig: {
-              ...(curr.designConfig || {}),
-              logoUrl:
-                assetType === 'logo'
-                  ? nextUrl
-                  : resolveEditorAssetUrl(curr.designConfig?.logoUrl, `/email-assets/${getDefaultLogoFile(activeTemplateTab)}`),
-              bannerUrl:
-                assetType === 'banner'
-                  ? nextUrl
-                  : resolveEditorAssetUrl(curr.designConfig?.bannerUrl, `/email-assets/${activeMeta.bannerFile}`),
-            },
-          },
-        };
-      });
-      setServerPreview(null);
+      syncAssetValueInEditorState(activeTemplateTab, assetType, nextUrl);
       onNotify(
         'success',
-        `${assetType === 'logo' ? 'Logo' : 'Banner'} email berhasil diunggah ke URL publik HTTPS & Neon PostgreSQL. Klik Simpan Semua untuk menerapkan ke template.`
+        activeTemplateTab === 'welcome'
+          ? `${assetType === 'logo' ? 'Logo' : 'Banner'} Welcome Email Publisher berhasil diunggah & disinkronkan ke Branding Global. Klik Simpan Semua untuk menerapkan ke seluruh ${EMAIL_TEMPLATE_KEYS.length} template.`
+          : `${assetType === 'logo' ? 'Logo' : 'Banner'} email berhasil diunggah ke URL publik HTTPS & Neon PostgreSQL. Klik Simpan Semua untuk menerapkan ke template.`
       );
     } catch (err: any) {
       onNotify('error', err?.message || 'Gagal mengunggah gambar email.');
@@ -1854,9 +1905,26 @@ export function AdminExtraTabs({
         ...prev,
         ...(assetType === 'logo' ? { logoUrl: nextUrl } : { bannerUrl: nextUrl }),
       }));
+      if (emailBranding.applyGlobally !== false) {
+        setEmailTemplates((prev) => {
+          const nextMap = { ...prev } as AdminEmailTemplatesConfig;
+          for (const k of EMAIL_TEMPLATE_KEYS) {
+            const curr = nextMap[k] || defaultEmailTemplates[k] || FALLBACK_EMAIL_TEMPLATES[k];
+            nextMap[k] = {
+              ...curr,
+              designConfig: {
+                ...(curr.designConfig || {}),
+                ...(assetType === 'logo' ? { logoUrl: nextUrl } : { bannerUrl: nextUrl }),
+              },
+            };
+          }
+          return nextMap;
+        });
+      }
+      setServerPreview(null);
       onNotify(
         'success',
-        `${assetType === 'logo' ? 'Logo Global' : 'Banner Global'} berhasil diunggah ke Neon PostgreSQL. Klik "Terapkan ke Semua 65 Template" untuk memperbarui seluruh template.`
+        `${assetType === 'logo' ? 'Logo Global' : 'Banner Global'} berhasil diunggah ke Neon PostgreSQL. Klik "Terapkan ke Semua ${EMAIL_TEMPLATE_KEYS.length} Template" untuk menyimpan permanen.`
       );
     } catch (err: any) {
       onNotify('error', err?.message || 'Gagal mengunggah aset branding global.');
@@ -2013,10 +2081,10 @@ export function AdminExtraTabs({
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>
               <h4 className="text-xs font-bold text-slate-900 dark:text-white">
-                Branding Email Global (Logo Header &amp; Banner Hero Publik HTTPS — Single Source of Truth)
+                Branding Email Global (Logo Header &amp; Banner Hero Resmi Shortlinku — Single Source of Truth)
               </h4>
               <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                Upload atau masukkan URL HTTPS publik untuk Logo Header &amp; Banner Hero. File tersimpan permanen di Neon PostgreSQL dan langsung berlaku di Live Preview serta pengiriman SMTP nyata.
+                Seluruh {EMAIL_TEMPLATE_KEYS.length} email Shortlinku menggunakan desain header putih &amp; banner global yang sama dengan Welcome Email Publisher. Perubahan di sini atau di Welcome Email Publisher tersinkron otomatis ke Neon PostgreSQL, Live Preview, dan SMTP.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -2055,7 +2123,10 @@ export function AdminExtraTabs({
                   type="url"
                   value={emailBranding.logoUrl || ''}
                   placeholder={resolveEditorAssetUrl('', `/email-assets/${EMAIL_WELCOME_LOGO_FILE}`)}
-                  onChange={(e) => setEmailBranding((prev) => ({ ...prev, logoUrl: e.target.value }))}
+                  onChange={(e) => {
+                    setServerPreview(null);
+                    setEmailBranding((prev) => ({ ...prev, logoUrl: e.target.value }));
+                  }}
                   className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-slate-100"
                 />
                 <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-500 cursor-pointer shrink-0">
@@ -2090,7 +2161,10 @@ export function AdminExtraTabs({
                   type="url"
                   value={emailBranding.bannerUrl || ''}
                   placeholder={resolveEditorAssetUrl('', '/email-assets/banner-welcome-publisher.png')}
-                  onChange={(e) => setEmailBranding((prev) => ({ ...prev, bannerUrl: e.target.value }))}
+                  onChange={(e) => {
+                    setServerPreview(null);
+                    setEmailBranding((prev) => ({ ...prev, bannerUrl: e.target.value }));
+                  }}
                   className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-slate-100"
                 />
                 <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-500 cursor-pointer shrink-0">
@@ -2133,7 +2207,7 @@ export function AdminExtraTabs({
                   onChange={(e) => setEmailBranding((prev) => ({ ...prev, applyGlobally: e.target.checked }))}
                   className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
                 />
-                <span>Gunakan logo &amp; banner global sebagai fallback otomatis bila template belum di-override</span>
+                <span>Sinkronkan Logo &amp; Banner Global secara otomatis ke seluruh {EMAIL_TEMPLATE_KEYS.length} email Shortlinku</span>
               </label>
             </div>
           </div>
@@ -2284,7 +2358,9 @@ export function AdminExtraTabs({
                     throw new Error(data?.error || 'Gagal mereset template.');
                   }
                   if (data?.emailTemplates) setEmailTemplates(data.emailTemplates);
-                  onNotify('success', `Template ${activeMeta.label} dikembalikan ke desain SaaS default & disimpan.`);
+                  if (data?.emailBranding) setEmailBranding(data.emailBranding);
+                  setServerPreview(null);
+                  onNotify('success', `Template ${activeMeta.label} dikembalikan ke desain SaaS default (dengan Logo & Banner Global aktif).`);
                 } catch (err: any) {
                   onNotify('error', err?.message || 'Gagal mereset template.');
                 } finally {
@@ -2313,7 +2389,9 @@ export function AdminExtraTabs({
                     throw new Error(data?.error || 'Gagal mereset seluruh template.');
                   }
                   if (data?.emailTemplates) setEmailTemplates(data.emailTemplates);
-                  onNotify('success', `Seluruh ${EMAIL_TEMPLATE_KEYS.length} template telah direset ke default v2 & disimpan ke Neon PostgreSQL.`);
+                  if (data?.emailBranding) setEmailBranding(data.emailBranding);
+                  setServerPreview(null);
+                  onNotify('success', `Seluruh ${EMAIL_TEMPLATE_KEYS.length} template telah direset ke default v2 dengan Logo & Banner Global aktif di Neon PostgreSQL.`);
                 } catch (err: any) {
                   onNotify('error', err?.message || 'Gagal mereset seluruh template.');
                 } finally {
@@ -2402,56 +2480,96 @@ export function AdminExtraTabs({
               <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
                 URL Tujuan Tombol CTA
               </label>
-              <input
-                type="text"
-                value={design.ctaUrl ?? `${origin}${activeMeta.defaultCtaPath}`}
-                onChange={(e) =>
-                  setEmailTemplates((prev) => ({
-                    ...prev,
-                    [activeTemplateTab]: {
-                      ...(prev[activeTemplateTab] || defaultForActive),
-                      designConfig: {
-                        ...(prev[activeTemplateTab]?.designConfig || {}),
-                        ctaUrl: e.target.value,
-                      },
-                    },
-                  }))
-                }
-                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono text-slate-900 dark:text-slate-100"
-              />
+              {(() => {
+                const isResetTpl = isPasswordResetTemplateKey(activeTemplateTab);
+                const isChangedTpl = isPasswordChangedTemplateKey(activeTemplateTab);
+                const defaultCtaVal = isResetTpl
+                  ? getDefaultPasswordResetCtaUrl(origin)
+                  : `${origin}${activeMeta.defaultCtaPath}`;
+                const ctaVal = design.ctaUrl ?? defaultCtaVal;
+                const invalidLoginForReset = isResetTpl && isLoginRedirectUrl(ctaVal);
+                return (
+                  <div className="space-y-1">
+                    <input
+                      type="text"
+                      value={ctaVal}
+                      onChange={(e) => {
+                        setServerPreview(null);
+                        setEmailTemplates((prev) => ({
+                          ...prev,
+                          [activeTemplateTab]: {
+                            ...(prev[activeTemplateTab] || defaultForActive),
+                            designConfig: {
+                              ...(prev[activeTemplateTab]?.designConfig || {}),
+                              ctaUrl: e.target.value,
+                            },
+                          },
+                        }));
+                      }}
+                      className={`w-full px-2.5 py-1.5 rounded-lg border bg-white dark:bg-slate-800 text-xs font-mono text-slate-900 dark:text-slate-100 ${
+                        invalidLoginForReset
+                          ? 'border-red-500 dark:border-red-500'
+                          : 'border-slate-300 dark:border-slate-700'
+                      }`}
+                    />
+                    {isResetTpl && (
+                      <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
+                        <span className={invalidLoginForReset ? 'text-red-600 dark:text-red-400 font-semibold' : 'text-slate-500 dark:text-slate-400'}>
+                          {invalidLoginForReset
+                            ? 'Tidak boleh mengarah ke /login. Harus ke /reset-password dengan token unik.'
+                            : 'Wajib menyertakan {{resetToken}} atau {{resetUrl}} untuk tautan token sekali pakai.'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setServerPreview(null);
+                            setEmailTemplates((prev) => ({
+                              ...prev,
+                              [activeTemplateTab]: {
+                                ...(prev[activeTemplateTab] || defaultForActive),
+                                designConfig: {
+                                  ...(prev[activeTemplateTab]?.designConfig || {}),
+                                  ctaUrl: getDefaultPasswordResetCtaUrl(origin),
+                                },
+                              },
+                            }));
+                          }}
+                          className="text-blue-700 dark:text-blue-400 font-semibold hover:underline cursor-pointer"
+                        >
+                          Default Reset URL
+                        </button>
+                      </div>
+                    )}
+                    {isChangedTpl && (
+                      <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                        Email ini hanya bersifat informasi keamanan (dilarang memuat tautan ubah/reset password).
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div className="space-y-1.5">
               <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                URL Logo Header Email (Publik HTTPS)
+                URL Logo Header Email (Publik HTTPS){activeTemplateTab === 'welcome' ? ' · Sumber Logo Global' : ''}
               </label>
               <div className="flex items-center gap-2">
                 <img
-                  src={resolveEditorAssetUrl(design.logoUrl, `/email-assets/${getDefaultLogoFile(activeTemplateTab)}`)}
+                  src={resolveEditorAssetUrl(
+                    emailBranding.applyGlobally !== false ? emailBranding.logoUrl || design.logoUrl : design.logoUrl,
+                    `/email-assets/${EMAIL_WELCOME_LOGO_FILE}`
+                  )}
                   alt="Logo Email"
-                  className={`w-10 h-8 rounded border border-slate-300 dark:border-slate-700 object-contain shrink-0 ${
-                    activeTemplateTab === 'welcome' ? 'bg-white' : 'bg-slate-900'
-                  }`}
+                  className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 bg-white object-contain shrink-0"
                 />
                 <input
                   type="url"
                   value={design.logoUrl ?? ''}
-                  placeholder={resolveEditorAssetUrl('', `/email-assets/${getDefaultLogoFile(activeTemplateTab)}`)}
-                  onChange={(e) => {
-                    setServerPreview(null);
-                    setEmailTemplates((prev) => ({
-                      ...prev,
-                      [activeTemplateTab]: {
-                        ...(prev[activeTemplateTab] || defaultForActive),
-                        designConfig: {
-                          ...(prev[activeTemplateTab]?.designConfig || {}),
-                          logoUrl: e.target.value,
-                        },
-                      },
-                    }));
-                  }}
+                  placeholder={resolveEditorAssetUrl('', `/email-assets/${EMAIL_WELCOME_LOGO_FILE}`)}
+                  onChange={(e) => syncAssetValueInEditorState(activeTemplateTab, 'logo', e.target.value)}
                   className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono text-slate-900 dark:text-slate-100"
                 />
                 <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-500 cursor-pointer shrink-0">
@@ -2473,31 +2591,22 @@ export function AdminExtraTabs({
             </div>
             <div className="space-y-1.5">
               <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                URL Banner Hero Email (Publik HTTPS)
+                URL Banner Hero Email (Publik HTTPS){activeTemplateTab === 'welcome' ? ' · Sumber Banner Global' : ''}
               </label>
               <div className="flex items-center gap-2">
                 <img
-                  src={resolveEditorAssetUrl(design.bannerUrl, `/email-assets/${activeMeta.bannerFile}`)}
+                  src={resolveEditorAssetUrl(
+                    emailBranding.applyGlobally !== false ? emailBranding.bannerUrl || design.bannerUrl : design.bannerUrl,
+                    '/email-assets/banner-welcome-publisher.png'
+                  )}
                   alt="Banner Email"
                   className="w-12 h-8 rounded border border-slate-300 dark:border-slate-700 bg-slate-900 object-cover shrink-0"
                 />
                 <input
                   type="url"
                   value={design.bannerUrl ?? ''}
-                  placeholder={resolveEditorAssetUrl('', `/email-assets/${activeMeta.bannerFile}`)}
-                  onChange={(e) => {
-                    setServerPreview(null);
-                    setEmailTemplates((prev) => ({
-                      ...prev,
-                      [activeTemplateTab]: {
-                        ...(prev[activeTemplateTab] || defaultForActive),
-                        designConfig: {
-                          ...(prev[activeTemplateTab]?.designConfig || {}),
-                          bannerUrl: e.target.value,
-                        },
-                      },
-                    }));
-                  }}
+                  placeholder={resolveEditorAssetUrl('', '/email-assets/banner-welcome-publisher.png')}
+                  onChange={(e) => syncAssetValueInEditorState(activeTemplateTab, 'banner', e.target.value)}
                   className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono text-slate-900 dark:text-slate-100"
                 />
                 <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-500 cursor-pointer shrink-0">
@@ -2518,6 +2627,11 @@ export function AdminExtraTabs({
               </div>
             </div>
           </div>
+          {emailBranding.applyGlobally !== false && (
+            <p className="text-[10.5px] text-indigo-700 dark:text-indigo-300 font-medium">
+              Sinkronisasi Global Aktif: Logo &amp; Banner pada Welcome Email Publisher dan Branding Email Global otomatis berlaku untuk seluruh {EMAIL_TEMPLATE_KEYS.length} template email Shortlinku.
+            </p>
+          )}
         </div>
 
         {/* Subject + Placeholder Tokens */}
@@ -2778,13 +2892,35 @@ export function AdminExtraTabs({
                 onNotify('error', activeBannerErr);
                 return;
               }
+              const resetKeys: Array<'password_reset' | 'adv_password_reset'> = ['password_reset', 'adv_password_reset'];
+              const payloadToSave: AdminEmailTemplatesConfig = { ...emailTemplates };
+              for (const rk of resetKeys) {
+                const candidateTpl = payloadToSave[rk];
+                const rawResetCta = String(candidateTpl?.designConfig?.ctaUrl || '').trim();
+                if (rawResetCta && isLoginRedirectUrl(rawResetCta)) {
+                  onNotify(
+                    'error',
+                    `URL Tujuan Tombol CTA untuk ${EMAIL_TEMPLATE_META_MAP[rk].label} tidak boleh mengarah ke halaman Login.`
+                  );
+                  return;
+                }
+                if (candidateTpl) {
+                  payloadToSave[rk] = {
+                    ...candidateTpl,
+                    designConfig: {
+                      ...(candidateTpl.designConfig || {}),
+                      ctaUrl: ensurePasswordResetCtaTemplate(rawResetCta, origin),
+                    },
+                  };
+                }
+              }
               setSavingTemplates(true);
               try {
                 const headers = await getAdminAuthHeaders();
                 const resp = await fetch('/api/admin/email-templates', {
                   method: 'PUT',
                   headers,
-                  body: JSON.stringify({ emailTemplates }),
+                  body: JSON.stringify({ emailTemplates: payloadToSave }),
                 });
                 const data = await resp.json().catch(() => null);
                 if (!resp.ok) {

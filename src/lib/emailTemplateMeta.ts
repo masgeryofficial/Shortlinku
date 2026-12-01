@@ -193,7 +193,7 @@ export const EMAIL_TEMPLATE_META_LIST: EmailTemplateMeta[] = [
     label: 'Permintaan Reset Password',
     badge: 'Reset Sandi',
     description: 'Dikirim otomatis saat Publisher mengajukan permintaan reset kata sandi.',
-    placeholders: [...COMMON_VARS, '{{fullName}}', '{{email}}', '{{resetUrl}}', '{{requestedAt}}', '{{ipMasked}}', '{{ctaText}}', '{{ctaUrl}}'],
+    placeholders: [...COMMON_VARS, '{{fullName}}', '{{email}}', '{{resetUrl}}', '{{resetToken}}', '{{requestedAt}}', '{{ipMasked}}', '{{ctaText}}', '{{ctaUrl}}'],
     bannerFile: EMAIL_BANNER_FILES.security,
     primaryColor: '#1d4ed8',
     defaultCtaText: 'Atur Ulang Kata Sandi',
@@ -207,12 +207,12 @@ export const EMAIL_TEMPLATE_META_LIST: EmailTemplateMeta[] = [
     category: 'security',
     label: 'Password Berhasil Diubah',
     badge: 'Sandi Baru',
-    description: 'Pemberitahuan keamanan saat kata sandi Publisher selesai diperbarui.',
-    placeholders: [...COMMON_VARS, '{{fullName}}', '{{username}}', '{{email}}', '{{changedAt}}', '{{deviceInfo}}', '{{ipMasked}}', '{{securityUrl}}', '{{ctaText}}', '{{ctaUrl}}'],
+    description: 'Pemberitahuan keamanan saat kata sandi Publisher selesai diperbarui (bersifat informasi).',
+    placeholders: [...COMMON_VARS, '{{fullName}}', '{{username}}', '{{email}}', '{{changedAt}}', '{{deviceInfo}}', '{{ipMasked}}', '{{ctaText}}', '{{ctaUrl}}'],
     bannerFile: EMAIL_BANNER_FILES.security,
     primaryColor: '#0f766e',
-    defaultCtaText: 'Periksa Pengaturan Keamanan',
-    defaultCtaPath: '/dashboard/pengaturan-akun',
+    defaultCtaText: 'Hubungi Tim Dukungan',
+    defaultCtaPath: '/contact',
   },
   {
     key: 'suspicious_login',
@@ -534,10 +534,10 @@ export const EMAIL_TEMPLATE_META_LIST: EmailTemplateMeta[] = [
     label: 'Reset Password Advertiser',
     badge: 'Reset Sandi',
     description: 'Notifikasi permintaan pengaturan ulang kata sandi untuk akun Advertiser.',
-    placeholders: [...COMMON_VARS, '{{fullName}}', '{{email}}', '{{resetUrl}}', '{{requestedAt}}', '{{ipMasked}}', '{{ctaText}}', '{{ctaUrl}}'],
+    placeholders: [...COMMON_VARS, '{{fullName}}', '{{email}}', '{{resetUrl}}', '{{resetToken}}', '{{requestedAt}}', '{{ipMasked}}', '{{ctaText}}', '{{ctaUrl}}'],
     bannerFile: EMAIL_BANNER_FILES.security,
     primaryColor: '#1d4ed8',
-    defaultCtaText: 'Pulihkan Kata Sandi',
+    defaultCtaText: 'Atur Ulang Kata Sandi',
     defaultCtaPath: '/reset-password',
   },
   {
@@ -547,12 +547,12 @@ export const EMAIL_TEMPLATE_META_LIST: EmailTemplateMeta[] = [
     category: 'security',
     label: 'Password Diubah Advertiser',
     badge: 'Sandi Baru',
-    description: 'Konfirmasi keamanan ketika kata sandi Advertiser diperbarui.',
-    placeholders: [...COMMON_VARS, '{{fullName}}', '{{username}}', '{{email}}', '{{changedAt}}', '{{deviceInfo}}', '{{ipMasked}}', '{{securityUrl}}', '{{ctaText}}', '{{ctaUrl}}'],
+    description: 'Konfirmasi keamanan ketika kata sandi Advertiser diperbarui (bersifat informasi).',
+    placeholders: [...COMMON_VARS, '{{fullName}}', '{{username}}', '{{email}}', '{{changedAt}}', '{{deviceInfo}}', '{{ipMasked}}', '{{ctaText}}', '{{ctaUrl}}'],
     bannerFile: EMAIL_BANNER_FILES.security,
     primaryColor: '#0f766e',
-    defaultCtaText: 'Buka Pengaturan Keamanan',
-    defaultCtaPath: '/advertiser/dashboard/pengaturan-akun',
+    defaultCtaText: 'Hubungi Tim Dukungan',
+    defaultCtaPath: '/contact',
   },
   {
     key: 'adv_new_login',
@@ -1132,8 +1132,10 @@ export function buildSampleTemplateVariables(
     loginUrl: `${base}/login`,
     dashboardUrl: `${base}/dashboard`,
     activationUrl: `${base}/verify-email?token=demo-token`,
-    resetUrl: `${base}/login`,
+    resetToken: 'contoh-token-reset-unik-aman',
+    resetUrl: `${base}/reset-password?token=contoh-token-reset-unik-aman`,
     securityUrl: `${base}/dashboard/pengaturan-akun`,
+    supportUrl: `${base}/contact`,
     billingUrl: `${base}/advertiser/dashboard/saldo-invoice`,
     expiresHours: '24',
     verifiedAt: nowStr,
@@ -1284,4 +1286,137 @@ export function buildSampleTemplateVariables(
     actorInfo: 'Super Admin',
     activityDetail: 'Seluruh 65 template email SMTP berhasil disinkronkan ke Neon PostgreSQL.',
   };
+}
+
+export function isPasswordResetTemplateKey(key: string): boolean {
+  return key === 'password_reset' || key === 'adv_password_reset';
+}
+
+export function isPasswordChangedTemplateKey(key: string): boolean {
+  return key === 'pub_password_changed' || key === 'adv_password_changed';
+}
+
+export function isLoginRedirectUrl(rawUrl: string | undefined): boolean {
+  const s = String(rawUrl || '').trim();
+  if (!s) return false;
+  if (/^\/(login|admin\/login|admin\/log-in)(\?|#|\/|$)/i.test(s)) return true;
+  try {
+    const parsed = new URL(s.replace(/\{\{\s*[a-zA-Z0-9_]+\s*\}\}/g, 'placeholder'));
+    const path = parsed.pathname.replace(/\/+$/, '').toLowerCase();
+    return path === '/login' || path === '/admin/login' || path === '/admin/log-in';
+  } catch {
+    return /\/(login|admin\/login|admin\/log-in)(\?|#|\/|$)/i.test(s);
+  }
+}
+
+export function getDefaultPasswordResetCtaUrl(baseUrl = 'https://shortlinku.app'): string {
+  const cleanBase = String(baseUrl || 'https://shortlinku.app').trim().replace(/\/+$/, '');
+  return `${cleanBase}/reset-password?token={{resetToken}}`;
+}
+
+export function extractResetTokenFromUrl(rawUrl: string | undefined): string {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  try {
+    const parsed = new URL(s, 'https://shortlinku.app');
+    return String(parsed.searchParams.get('token') || '').trim();
+  } catch {
+    const m = s.match(/[?&]token=([^&#]+)/i);
+    return m ? decodeURIComponent(m[1]) : '';
+  }
+}
+
+export function ensurePasswordResetCtaTemplate(
+  rawUrl: string | undefined,
+  baseUrl = 'https://shortlinku.app'
+): string {
+  const defaultTemplate = getDefaultPasswordResetCtaUrl(baseUrl);
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed || isLoginRedirectUrl(trimmed)) {
+    return defaultTemplate;
+  }
+  if (/^(data:|javascript:|vbscript:)/i.test(trimmed)) {
+    return defaultTemplate;
+  }
+  if (trimmed === '{{resetUrl}}' || trimmed === '{{ctaUrl}}') {
+    return defaultTemplate;
+  }
+  const cleanBase = String(baseUrl || 'https://shortlinku.app').trim().replace(/\/+$/, '');
+  let candidate = trimmed;
+  if (/^\//.test(candidate) && !candidate.startsWith('//')) {
+    candidate = `${cleanBase}${candidate}`;
+  }
+  if (!/^https?:\/\//i.test(candidate) && !candidate.includes('{{resetUrl}}')) {
+    return defaultTemplate;
+  }
+  if (candidate.includes('{{resetUrl}}') || candidate.includes('{{resetToken}}')) {
+    return candidate;
+  }
+  // If Admin entered a static URL without a token placeholder, append ?token={{resetToken}}
+  if (!/[?&]token=/i.test(candidate)) {
+    return candidate.includes('?') ? `${candidate}&token={{resetToken}}` : `${candidate}?token={{resetToken}}`;
+  }
+  // Normalize static token value to {{resetToken}} if it's a static literal (preserving base path)
+  return candidate.replace(/([?&]token=)([^&#]*)/i, '$1{{resetToken}}');
+}
+
+export function resolvePasswordResetCtaWithToken(
+  configuredCtaUrl: string | undefined,
+  baseUrl: string,
+  tokenValue?: string,
+  fallbackResetUrl?: string
+): string {
+  const cleanBase = String(baseUrl || 'https://shortlinku.app').trim().replace(/\/+$/, '');
+  const rawToken = String(tokenValue || extractResetTokenFromUrl(fallbackResetUrl) || '').trim();
+  const templateUrl = ensurePasswordResetCtaTemplate(configuredCtaUrl, cleanBase);
+  const effectiveResetUrl =
+    fallbackResetUrl && !isLoginRedirectUrl(fallbackResetUrl)
+      ? fallbackResetUrl
+      : rawToken
+      ? `${cleanBase}/reset-password?token=${encodeURIComponent(rawToken)}`
+      : `${cleanBase}/reset-password?token={{resetToken}}`;
+
+  if (!rawToken) {
+    return templateUrl.includes('{{resetUrl}}')
+      ? templateUrl.replace(/\{\{\s*resetUrl\s*\}\}/g, effectiveResetUrl)
+      : templateUrl;
+  }
+
+  let resolved = templateUrl
+    .replace(/\{\{\s*resetUrl\s*\}\}/g, effectiveResetUrl)
+    .replace(/\{\{\s*resetToken\s*\}\}/g, encodeURIComponent(rawToken));
+
+  try {
+    const parsed = new URL(resolved);
+    if (!parsed.searchParams.get('token')) {
+      parsed.searchParams.set('token', rawToken);
+    }
+    return parsed.toString();
+  } catch {
+    return effectiveResetUrl;
+  }
+}
+
+const DEFAULT_CATALOG_ASSET_FILENAMES = new Set<string>([
+  EMAIL_LOGO_FILE.toLowerCase(),
+  EMAIL_WELCOME_LOGO_FILE.toLowerCase(),
+  'banner-welcome-publisher.png',
+  'banner-welcome-publisher.jpg',
+  'banner-welcome-advertiser.jpg',
+  'banner-payment.jpg',
+  'banner-balance-earnings.jpg',
+  'banner-withdraw.jpg',
+  'banner-campaign.jpg',
+  'banner-security.jpg',
+  'banner-announcement.jpg',
+]);
+
+export function isDefaultCatalogEmailAssetUrl(rawUrl: string | undefined): boolean {
+  const s = String(rawUrl || '').trim();
+  if (!s) return true;
+  if (s.includes('{{')) return true;
+  const clean = s.split('?')[0].split('#')[0].toLowerCase();
+  const match = clean.match(/\/email-assets\/([^/]+)$/);
+  if (!match) return false;
+  return DEFAULT_CATALOG_ASSET_FILENAMES.has(match[1]);
 }

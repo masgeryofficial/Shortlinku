@@ -85,6 +85,8 @@ import {
   queryCanonicalPublicStats,
   runPostgresMigrations,
   testPostgresConnection,
+  EXPECTED_SHORTLINKU_TABLES,
+  inspectPostgresReadOnly,
   txConfirmTopupPayment,
   txCreateTopup,
   txCreateWithdrawal,
@@ -123,6 +125,7 @@ import {
   normalizeSmtpSecurity,
   renderEmailTemplate,
   upgradeEmailTemplateImgHtml,
+  upgradeSecurityEmailTemplateHtml,
   type AdminEmailTemplatesConfig,
   type AdminSmtpConfig as AdminSmtpIntegrationConfig,
   type AutoSmtpConfig,
@@ -134,6 +137,11 @@ import {
   EMAIL_TEMPLATE_META_LIST,
   EMAIL_WELCOME_LOGO_FILE,
   buildSampleTemplateVariables,
+  ensurePasswordResetCtaTemplate,
+  isDefaultCatalogEmailAssetUrl,
+  isLoginRedirectUrl,
+  isPasswordChangedTemplateKey,
+  isPasswordResetTemplateKey,
 } from './src/lib/emailTemplateMeta.ts';
 import {
   SUPER_ADMIN_DEFAULT_UID,
@@ -2563,6 +2571,10 @@ const RESERVED_PREFIXES = new Set([
   'appeal',
   'login',
   'register',
+  'forgot',
+  'reset-password',
+  'reset-password-success',
+  'verify-email',
   'dashboard',
   'advertiser',
   'publisher',
@@ -2690,11 +2702,144 @@ async function startServer() {
     if (postHydrateInitFn) postHydrateInitFn();
   })();
 
-  app.get('/healthz', (_req: Request, res: Response) => {
-    res.status(200).json({ ok: true, dbReady: pgInitDone });
+  const ENV_AUDIT_KEYS = [
+    'DATABASE_URL',
+    'GEMINI_API_KEY',
+    'APP_URL',
+    'PORT',
+    'NODE_ENV',
+    'ADMIN_SESSION_SECRET',
+    'ADMIN_TOKEN_SECRET',
+    'USER_SESSION_SECRET',
+    'ADMIN_PANEL_USER',
+    'ADMIN_PANEL_PASS',
+    'KYC_ENCRYPTION_KEY',
+    'GOOGLE_APPLICATION_CREDENTIALS',
+    'SMTP_HOST',
+    'SMTP_PORT',
+    'SMTP_SECURE',
+    'SMTP_SECURITY',
+    'SMTP_USER',
+    'SMTP_PASS',
+    'SMTP_FROM_NAME',
+    'SMTP_FROM_EMAIL',
+    'SMTP_FROM',
+    'MIDTRANS_SERVER_KEY',
+    'XENDIT_SECRET_KEY',
+    'XENDIT_WEBHOOK_TOKEN',
+    'PAYPAL_CLIENT_ID',
+    'PAYPAL_CLIENT_SECRET',
+  ] as const;
+
+  async function buildServerRuntimeAudit(verifySmtp = false) {
+    const envPresence: Record<string, boolean> = {};
+    for (const key of ENV_AUDIT_KEYS) {
+      envPresence[key] = Boolean(String(process.env[key] || '').trim());
+    }
+
+    let pgInspection: Awaited<ReturnType<typeof inspectPostgresReadOnly>> | null = null;
+    let pgError: string | null = null;
+    let tableCounts: Record<string, number> = {};
+    if (hasDatabaseUrl()) {
+      try {
+        pgInspection = await inspectPostgresReadOnly();
+        tableCounts = await getPostgresTableCounts();
+      } catch (err: any) {
+        pgError = err?.message || 'PostgreSQL inspection failed';
+      }
+    }
+
+    let firebaseSdkLoadable = false;
+    try {
+      await import('firebase-admin');
+      firebaseSdkLoadable = true;
+    } catch {
+      firebaseSdkLoadable = false;
+    }
+
+    const smtpPublic = getPublicSmtpStatus();
+    let smtpVerify: { ok: boolean; detail: string; smtpMode?: string; host?: string; port?: number; security?: string } | null = null;
+    if (verifySmtp) {
+      try {
+        smtpVerify = await emailService.verifyConnection();
+      } catch (err: any) {
+        smtpVerify = { ok: false, detail: err?.message || 'SMTP verification failed' };
+      }
+    }
+
+    return {
+      auditedAt: new Date().toISOString(),
+      runtime: {
+        nodeVersion: process.version,
+        port: PORT,
+        pgInitDone,
+        primaryDatabaseMode: hasDatabaseUrl() && pgInspection?.select1Ok ? 'neon_postgresql' : 'in_memory_fallback',
+      },
+      envPresence,
+      postgres: {
+        configured: hasDatabaseUrl(),
+        connected: Boolean(pgInspection?.select1Ok),
+        select1Ok: Boolean(pgInspection?.select1Ok),
+        select1Value: pgInspection?.select1Value ?? null,
+        database: pgInspection?.database || null,
+        pgVersion: pgInspection?.pgVersion || null,
+        sslEnabled: pgInspection?.sslEnabled ?? false,
+        sslRejectUnauthorized: pgInspection?.sslRejectUnauthorized ?? false,
+        sslModeParam: pgInspection?.sslModeParam || null,
+        expectedTableCount: EXPECTED_SHORTLINKU_TABLES.length,
+        existingTableCount: pgInspection?.existingTables.length ?? 0,
+        missingExpectedTables: pgInspection?.missingExpectedTables ?? [...EXPECTED_SHORTLINKU_TABLES],
+        existingTables: pgInspection?.existingTables ?? [],
+        tableColumnCounts: pgInspection?.tableColumnCounts ?? {},
+        keyTableColumns: pgInspection?.keyTableColumns ?? {},
+        tableCounts,
+        error: pgError,
+      },
+      firebaseAdmin: {
+        projectId: firebaseConfig.projectId,
+        firestoreDatabaseId: firebaseConfig.firestoreDatabaseId,
+        googleApplicationCredentialsConfigured: Boolean(String(process.env.GOOGLE_APPLICATION_CREDENTIALS || '').trim()),
+        sdkLoadable: firebaseSdkLoadable,
+        passwordSyncMode: String(process.env.GOOGLE_APPLICATION_CREDENTIALS || '').trim()
+          ? 'firebase_admin_plus_pg'
+          : 'neon_pg_local_password_override',
+      },
+      smtp: {
+        publicStatus: smtpPublic,
+        verifyResult: smtpVerify,
+      },
+    };
+  }
+
+  app.get('/healthz', async (_req: Request, res: Response) => {
+    let select1 = false;
+    let sslEnabled = false;
+    if (hasDatabaseUrl() && pgInitDone) {
+      try {
+        const probe = await pgQuery<{ ok: number }>('SELECT 1 AS ok');
+        select1 = Number(probe.rows[0]?.ok) === 1;
+        const connStr = String(process.env.DATABASE_URL || '');
+        sslEnabled = !(connStr.includes('localhost') || connStr.includes('127.0.0.1') || connStr.includes('sslmode=disable'));
+      } catch {
+        select1 = false;
+      }
+    }
+    res.status(200).json({ ok: true, dbReady: pgInitDone, select1, sslEnabled });
   });
-  app.get('/api/healthz', (_req: Request, res: Response) => {
-    res.status(200).json({ ok: true, dbReady: pgInitDone });
+  app.get('/api/healthz', async (_req: Request, res: Response) => {
+    let select1 = false;
+    let sslEnabled = false;
+    if (hasDatabaseUrl() && pgInitDone) {
+      try {
+        const probe = await pgQuery<{ ok: number }>('SELECT 1 AS ok');
+        select1 = Number(probe.rows[0]?.ok) === 1;
+        const connStr = String(process.env.DATABASE_URL || '');
+        sslEnabled = !(connStr.includes('localhost') || connStr.includes('127.0.0.1') || connStr.includes('sslmode=disable'));
+      } catch {
+        select1 = false;
+      }
+    }
+    res.status(200).json({ ok: true, dbReady: pgInitDone, select1, sslEnabled });
   });
 
   // Track external host + Security headers + Wait for PostgreSQL hydration on DB-backed routes
@@ -4257,6 +4402,8 @@ async function startServer() {
   // 0a2. SMTP Hosting Integration, Auto-Provisioning, Registration Approval Emails & Payment Gateway Config
   function getDefaultIntegrationsConfig(): PlatformIntegrationsConfig {
     const now = new Date().toISOString();
+    const baseUrl = resolveAppBaseUrl();
+    const branding = getDefaultEmailBrandingConfig(baseUrl);
     return {
       smtp: {
         mode: 'auto',
@@ -4294,7 +4441,8 @@ async function startServer() {
         },
         updatedAt: now,
       },
-      emailTemplates: createDefaultEmailTemplates(resolveAppBaseUrl()),
+      emailTemplates: createDefaultEmailTemplates(baseUrl, branding),
+      emailBranding: branding,
     };
   }
 
@@ -4349,11 +4497,37 @@ async function startServer() {
       logoUrl: `${baseUrl}/email-assets/${EMAIL_WELCOME_LOGO_FILE}`,
       bannerUrl: `${baseUrl}/email-assets/banner-welcome-publisher.png`,
       primaryColor: '#2563eb',
-      headerBgColor: '#0f172a',
+      headerBgColor: '#ffffff',
       footerText: '© {{year}} {{siteName}} · Platform Shortlink & Jaringan Iklan Digital',
-      applyGlobally: false,
+      applyGlobally: true,
       updatedAt: new Date().toISOString(),
     };
+  }
+
+  function reconcileGlobalEmailBranding(
+    rawBranding: EmailBrandingStoreConfig | undefined,
+    templates: Partial<AdminEmailTemplatesConfig> | undefined,
+    baseUrl: string
+  ): EmailBrandingStoreConfig {
+    const def = getDefaultEmailBrandingConfig(baseUrl);
+    const resolved: EmailBrandingStoreConfig = rawBranding
+      ? {
+          ...def,
+          ...rawBranding,
+          applyGlobally: rawBranding.applyGlobally !== false,
+          logoUrl: normalizeEmailAssetUrl(rawBranding.logoUrl, baseUrl, def.logoUrl),
+          bannerUrl: normalizeEmailAssetUrl(rawBranding.bannerUrl, baseUrl, def.bannerUrl),
+        }
+      : def;
+
+    const welcomeDesign = templates?.welcome?.designConfig;
+    if (welcomeDesign?.logoUrl && isDefaultCatalogEmailAssetUrl(resolved.logoUrl) && !isDefaultCatalogEmailAssetUrl(welcomeDesign.logoUrl)) {
+      resolved.logoUrl = normalizeEmailAssetUrl(welcomeDesign.logoUrl, baseUrl, def.logoUrl);
+    }
+    if (welcomeDesign?.bannerUrl && isDefaultCatalogEmailAssetUrl(resolved.bannerUrl) && !isDefaultCatalogEmailAssetUrl(welcomeDesign.bannerUrl)) {
+      resolved.bannerUrl = normalizeEmailAssetUrl(welcomeDesign.bannerUrl, baseUrl, def.bannerUrl);
+    }
+    return resolved;
   }
 
   function upgradeTemplateDesignAssets(
@@ -4361,7 +4535,8 @@ async function startServer() {
     rawDesign: Record<string, any> | undefined,
     baseUrl: string,
     defaultDesign: Required<EmailTemplateConfig['designConfig']>,
-    isAlreadyV2 = false
+    isAlreadyV2 = false,
+    globalBranding?: EmailBrandingStoreConfig | null
   ) {
     let rawLogo = String(rawDesign?.logoUrl || '').trim();
     let rawBanner = String(rawDesign?.bannerUrl || '').trim();
@@ -4373,19 +4548,35 @@ async function startServer() {
         rawBanner = `${baseUrl}/email-assets/banner-welcome-publisher.png`;
       }
     }
+    if (globalBranding && globalBranding.applyGlobally !== false) {
+      if (globalBranding.logoUrl && (!rawLogo || isDefaultCatalogEmailAssetUrl(rawLogo))) {
+        rawLogo = globalBranding.logoUrl;
+      }
+      if (globalBranding.bannerUrl && (!rawBanner || isDefaultCatalogEmailAssetUrl(rawBanner))) {
+        rawBanner = globalBranding.bannerUrl;
+      }
+    }
+    let nextCtaUrl = normalizeEmailLinkUrl(rawDesign?.ctaUrl, baseUrl, defaultDesign?.ctaUrl || baseUrl);
+    if (isPasswordResetTemplateKey(tKey)) {
+      nextCtaUrl = ensurePasswordResetCtaTemplate(nextCtaUrl, baseUrl);
+    } else if (isPasswordChangedTemplateKey(tKey)) {
+      const lowered = nextCtaUrl.toLowerCase();
+      if (lowered.includes('/reset-password') || lowered.includes('/pengaturan-akun') || isLoginRedirectUrl(nextCtaUrl)) {
+        nextCtaUrl = defaultDesign?.ctaUrl || `${baseUrl}/contact`;
+      }
+    }
     return {
       ...(defaultDesign || {}),
       ...(rawDesign || {}),
-      logoUrl: normalizeEmailAssetUrl(rawLogo, baseUrl, defaultDesign?.logoUrl || ''),
-      bannerUrl: normalizeEmailAssetUrl(rawBanner, baseUrl, defaultDesign?.bannerUrl || ''),
-      ctaUrl: normalizeEmailLinkUrl(rawDesign?.ctaUrl, baseUrl, defaultDesign?.ctaUrl || baseUrl),
+      logoUrl: normalizeEmailAssetUrl(rawLogo, baseUrl, globalBranding?.applyGlobally !== false ? globalBranding?.logoUrl || defaultDesign?.logoUrl || '' : defaultDesign?.logoUrl || ''),
+      bannerUrl: normalizeEmailAssetUrl(rawBanner, baseUrl, globalBranding?.applyGlobally !== false ? globalBranding?.bannerUrl || defaultDesign?.bannerUrl || '' : defaultDesign?.bannerUrl || ''),
+      ctaUrl: nextCtaUrl,
     };
   }
 
   function ensureIntegrationsStore(): PlatformIntegrationsConfig {
     const defaults = getDefaultIntegrationsConfig();
     const baseUrl = resolveAppBaseUrl();
-    const freshDefaults = createDefaultEmailTemplates(baseUrl);
     const current = platformStore.integrations;
     if (!current || typeof current !== 'object') {
       platformStore.integrations = defaults;
@@ -4399,27 +4590,29 @@ async function startServer() {
       mergedPort
     );
     const curTpls = (current.emailTemplates || {}) as Partial<AdminEmailTemplatesConfig>;
+    const resolvedBranding = reconcileGlobalEmailBranding(current.emailBranding, curTpls, baseUrl);
+    const freshDefaults = createDefaultEmailTemplates(baseUrl, resolvedBranding);
     const mergedTemplates = {} as AdminEmailTemplatesConfig;
     for (const tKey of ALL_EMAIL_TEMPLATE_KEYS) {
       const existing = curTpls[tKey];
       const existingHtml = String(existing?.html || '').trim();
       const isV2 = isV2ShortlinkuTemplateHtml(existingHtml);
       const defEntry = freshDefaults[tKey];
-      const defaultDesign = getTemplateDefaultDesign(tKey, baseUrl);
+      const defaultDesign = getTemplateDefaultDesign(tKey, baseUrl, resolvedBranding);
       if (!existing || !existingHtml || !isV2) {
         mergedTemplates[tKey] = {
           subject: defEntry.subject,
           html: defEntry.html,
           enabled: existing?.enabled !== false,
-          designConfig: upgradeTemplateDesignAssets(tKey, existing?.designConfig, baseUrl, defaultDesign),
+          designConfig: upgradeTemplateDesignAssets(tKey, existing?.designConfig, baseUrl, defaultDesign, false, resolvedBranding),
           updatedAt: defEntry.updatedAt,
         };
       } else {
         mergedTemplates[tKey] = {
           subject: String(existing.subject || '').trim() || defEntry.subject,
-          html: upgradeEmailTemplateImgHtml(existingHtml),
+          html: upgradeEmailTemplateImgHtml(upgradeSecurityEmailTemplateHtml(tKey, existingHtml)),
           enabled: existing.enabled !== false,
-          designConfig: upgradeTemplateDesignAssets(tKey, existing.designConfig, baseUrl, defaultDesign),
+          designConfig: upgradeTemplateDesignAssets(tKey, existing.designConfig, baseUrl, defaultDesign, true, resolvedBranding),
           updatedAt: existing.updatedAt || defEntry.updatedAt,
         };
       }
@@ -4450,22 +4643,7 @@ async function startServer() {
         updatedAt: current.paymentGateways?.updatedAt || defaults.paymentGateways.updatedAt,
       },
       emailTemplates: mergedTemplates,
-      emailBranding: current.emailBranding
-        ? {
-            ...getDefaultEmailBrandingConfig(baseUrl),
-            ...current.emailBranding,
-            logoUrl: normalizeEmailAssetUrl(
-              current.emailBranding.logoUrl,
-              baseUrl,
-              getDefaultEmailBrandingConfig(baseUrl).logoUrl
-            ),
-            bannerUrl: normalizeEmailAssetUrl(
-              current.emailBranding.bannerUrl,
-              baseUrl,
-              getDefaultEmailBrandingConfig(baseUrl).bannerUrl
-            ),
-          }
-        : getDefaultEmailBrandingConfig(baseUrl),
+      emailBranding: resolvedBranding,
     };
     platformStore.integrations = merged;
     return merged;
@@ -4475,7 +4653,6 @@ async function startServer() {
     if (!hasDatabaseUrl()) return;
     try {
       const baseUrl = resolveAppBaseUrl();
-      const freshDefaults = createDefaultEmailTemplates(baseUrl);
       const [pgRowsList, pgBranding] = await Promise.all([
         pgGetAllEmailTemplates(),
         pgGetEmailBrandingConfig().catch(() => null),
@@ -4484,31 +4661,44 @@ async function startServer() {
         pgRowsList.map((row) => [row.templateKey, row])
       ) as Record<string, (typeof pgRowsList)[number]>;
       const integ = ensureIntegrationsStore();
+
+      const pgWelcomeDesign = pgRows.welcome?.designConfig as Partial<EmailTemplateConfig['designConfig']> | undefined;
+      const storeWelcomeDesign = integ.emailTemplates?.welcome?.designConfig;
+      const mergedWelcomeSource: Partial<AdminEmailTemplatesConfig> = {
+        welcome: {
+          ...(integ.emailTemplates?.welcome || DEFAULT_EMAIL_TEMPLATES.welcome),
+          designConfig: {
+            ...(storeWelcomeDesign || {}),
+            ...(pgWelcomeDesign || {}),
+          },
+        },
+      };
+      const resolvedBranding = reconcileGlobalEmailBranding(
+        pgBranding || integ.emailBranding,
+        mergedWelcomeSource,
+        baseUrl
+      );
+      integ.emailBranding = resolvedBranding;
+      if (!pgBranding || pgBranding.logoUrl !== resolvedBranding.logoUrl || pgBranding.bannerUrl !== resolvedBranding.bannerUrl) {
+        await pgUpsertEmailBrandingConfig(resolvedBranding).catch(() => {});
+      }
+
+      const freshDefaults = createDefaultEmailTemplates(baseUrl, resolvedBranding);
       const merged = { ...(integ.emailTemplates || freshDefaults) } as AdminEmailTemplatesConfig;
       let upgradedCount = 0;
-
-      if (pgBranding) {
-        integ.emailBranding = {
-          ...pgBranding,
-          logoUrl: normalizeEmailAssetUrl(pgBranding.logoUrl, baseUrl, getDefaultEmailBrandingConfig(baseUrl).logoUrl),
-          bannerUrl: normalizeEmailAssetUrl(pgBranding.bannerUrl, baseUrl, getDefaultEmailBrandingConfig(baseUrl).bannerUrl),
-        };
-      } else if (!integ.emailBranding) {
-        integ.emailBranding = getDefaultEmailBrandingConfig(baseUrl);
-      }
 
       for (const tKey of ALL_EMAIL_TEMPLATE_KEYS) {
         const meta = EMAIL_TEMPLATE_META_MAP[tKey];
         const pgRow = pgRows[tKey];
         const storeRow = merged[tKey];
         const defEntry = freshDefaults[tKey];
-        const defaultDesign = getTemplateDefaultDesign(tKey, baseUrl);
+        const defaultDesign = getTemplateDefaultDesign(tKey, baseUrl, resolvedBranding);
 
         let chosen: EmailTemplateConfig;
         if (pgRow && isV2ShortlinkuTemplateHtml(pgRow.html)) {
           const rawDesign = pgRow.designConfig || {};
-          const normDesign = upgradeTemplateDesignAssets(tKey, rawDesign, baseUrl, defaultDesign, true);
-          const normHtml = upgradeEmailTemplateImgHtml(pgRow.html);
+          const normDesign = upgradeTemplateDesignAssets(tKey, rawDesign, baseUrl, defaultDesign, true, resolvedBranding);
+          const normHtml = upgradeEmailTemplateImgHtml(upgradeSecurityEmailTemplateHtml(tKey, pgRow.html));
           chosen = {
             subject: String(pgRow.subject || '').trim() || defEntry.subject,
             html: normHtml,
@@ -4536,16 +4726,10 @@ async function startServer() {
           }
         } else if (storeRow && isV2ShortlinkuTemplateHtml(storeRow.html)) {
           const rawDesign = storeRow.designConfig || {};
-          const normDesign = {
-            ...defaultDesign,
-            ...rawDesign,
-            logoUrl: normalizeEmailAssetUrl(rawDesign.logoUrl, baseUrl, defaultDesign.logoUrl),
-            bannerUrl: normalizeEmailAssetUrl(rawDesign.bannerUrl, baseUrl, defaultDesign.bannerUrl),
-            ctaUrl: normalizeEmailLinkUrl(rawDesign.ctaUrl, baseUrl, defaultDesign.ctaUrl),
-          };
+          const normDesign = upgradeTemplateDesignAssets(tKey, rawDesign, baseUrl, defaultDesign, true, resolvedBranding);
           chosen = {
             ...storeRow,
-            html: upgradeEmailTemplateImgHtml(storeRow.html),
+            html: upgradeEmailTemplateImgHtml(upgradeSecurityEmailTemplateHtml(tKey, storeRow.html)),
             designConfig: normDesign,
           };
           await pgUpsertEmailTemplate({
@@ -4562,13 +4746,7 @@ async function startServer() {
         } else {
           const keepEnabled = pgRow?.enabled ?? storeRow?.enabled ?? true;
           const rawDesign = pgRow?.designConfig || storeRow?.designConfig || {};
-          const normDesign = {
-            ...defaultDesign,
-            ...rawDesign,
-            logoUrl: normalizeEmailAssetUrl(rawDesign.logoUrl, baseUrl, defaultDesign.logoUrl),
-            bannerUrl: normalizeEmailAssetUrl(rawDesign.bannerUrl, baseUrl, defaultDesign.bannerUrl),
-            ctaUrl: normalizeEmailLinkUrl(rawDesign.ctaUrl, baseUrl, defaultDesign.ctaUrl),
-          };
+          const normDesign = upgradeTemplateDesignAssets(tKey, rawDesign, baseUrl, defaultDesign, false, resolvedBranding);
           chosen = {
             ...defEntry,
             enabled: keepEnabled !== false,
@@ -5349,14 +5527,15 @@ async function startServer() {
       }
       integ.emailBranding = nextBranding;
 
-      if (applyToAllTemplates) {
-        const freshDefaults = createDefaultEmailTemplates(baseUrl);
+      const syncAllGlobal = applyToAllTemplates || nextBranding.applyGlobally !== false;
+      if (syncAllGlobal) {
+        const freshDefaults = createDefaultEmailTemplates(baseUrl, nextBranding);
         const current = { ...(integ.emailTemplates || freshDefaults) } as AdminEmailTemplatesConfig;
         for (const k of ALL_EMAIL_TEMPLATE_KEYS) {
           const curTpl = current[k] || freshDefaults[k];
           const meta = EMAIL_TEMPLATE_META_MAP[k];
           const nextDesign = {
-            ...(curTpl.designConfig || getTemplateDefaultDesign(k, baseUrl)),
+            ...(curTpl.designConfig || getTemplateDefaultDesign(k, baseUrl, nextBranding)),
             ...(logoCheck.url ? { logoUrl: logoCheck.url } : {}),
             ...(bannerCheck.url ? { bannerUrl: bannerCheck.url } : {}),
             ...(body.primaryColor && /^#[0-9a-fA-F]{6}$/.test(String(body.primaryColor)) ? { primaryColor: nextPrimary } : {}),
@@ -5364,6 +5543,7 @@ async function startServer() {
           };
           current[k] = {
             ...curTpl,
+            html: upgradeEmailTemplateImgHtml(curTpl.html),
             designConfig: nextDesign,
             updatedAt: now,
           };
@@ -5391,7 +5571,7 @@ async function startServer() {
       return res.json({
         ok: true,
         emailBranding: nextBranding,
-        appliedToAllCount: applyToAllTemplates ? ALL_EMAIL_TEMPLATE_KEYS.length : 0,
+        appliedToAllCount: syncAllGlobal ? ALL_EMAIL_TEMPLATE_KEYS.length : 0,
         emailTemplates: integ.emailTemplates,
         activePublicBaseUrl: baseUrl,
       });
@@ -5407,7 +5587,8 @@ async function startServer() {
     if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
     const integ = ensureIntegrationsStore();
     const baseUrl = resolveAppBaseUrl(req);
-    const defaultsForReq = createDefaultEmailTemplates(baseUrl);
+    const activeBranding = integ.emailBranding || getDefaultEmailBrandingConfig(baseUrl);
+    const defaultsForReq = createDefaultEmailTemplates(baseUrl, activeBranding);
     const merged = { ...(integ.emailTemplates || defaultsForReq) } as AdminEmailTemplatesConfig;
 
     if (hasDatabaseUrl()) {
@@ -5416,22 +5597,22 @@ async function startServer() {
           pgGetAllEmailTemplates(),
           pgGetEmailBrandingConfig(),
         ]);
-        if (pgBranding) {
-          integ.emailBranding = {
-            ...pgBranding,
-            logoUrl: normalizeEmailAssetUrl(pgBranding.logoUrl, baseUrl, getDefaultEmailBrandingConfig(baseUrl).logoUrl),
-            bannerUrl: normalizeEmailAssetUrl(pgBranding.bannerUrl, baseUrl, getDefaultEmailBrandingConfig(baseUrl).bannerUrl),
-          };
-        }
         const pgByKey = Object.fromEntries(pgRows.map((r) => [r.templateKey, r]));
+        const resolvedBranding = reconcileGlobalEmailBranding(
+          pgBranding || integ.emailBranding,
+          { welcome: pgByKey.welcome ? { ...(merged.welcome || defaultsForReq.welcome), designConfig: pgByKey.welcome.designConfig } : merged.welcome },
+          baseUrl
+        );
+        integ.emailBranding = resolvedBranding;
+
         for (const k of ALL_EMAIL_TEMPLATE_KEYS) {
           const row = pgByKey[k];
           const meta = EMAIL_TEMPLATE_META_MAP[k];
-          const defDesign = getTemplateDefaultDesign(k, baseUrl);
+          const defDesign = getTemplateDefaultDesign(k, baseUrl, resolvedBranding);
           if (row && isV2ShortlinkuTemplateHtml(row.html)) {
             const rawDesign = row.designConfig || {};
-            const normDesign = upgradeTemplateDesignAssets(k, rawDesign, baseUrl, defDesign, true);
-            const normHtml = upgradeEmailTemplateImgHtml(row.html);
+            const normDesign = upgradeTemplateDesignAssets(k, rawDesign, baseUrl, defDesign, true, resolvedBranding);
+            const normHtml = upgradeEmailTemplateImgHtml(upgradeSecurityEmailTemplateHtml(k, row.html));
             merged[k] = {
               subject: String(row.subject || '').trim() || defaultsForReq[k].subject,
               html: normHtml,
@@ -5442,7 +5623,8 @@ async function startServer() {
             if (
               normHtml !== row.html ||
               normDesign.logoUrl !== rawDesign.logoUrl ||
-              normDesign.bannerUrl !== rawDesign.bannerUrl
+              normDesign.bannerUrl !== rawDesign.bannerUrl ||
+              normDesign.ctaUrl !== rawDesign.ctaUrl
             ) {
               await pgUpsertEmailTemplate({
                 templateKey: k,
@@ -5459,8 +5641,8 @@ async function startServer() {
             const cur = merged[k] || defaultsForReq[k];
             merged[k] = {
               ...cur,
-              html: upgradeEmailTemplateImgHtml(cur.html),
-              designConfig: upgradeTemplateDesignAssets(k, cur.designConfig, baseUrl, defDesign, false),
+              html: upgradeEmailTemplateImgHtml(upgradeSecurityEmailTemplateHtml(k, cur.html)),
+              designConfig: upgradeTemplateDesignAssets(k, cur.designConfig, baseUrl, defDesign, false, resolvedBranding),
             };
             await pgUpsertEmailTemplate({
               templateKey: k,
@@ -5504,8 +5686,11 @@ async function startServer() {
     const incoming = req.body?.emailTemplates || req.body || {};
     const now = new Date().toISOString();
     const baseUrl = resolveAppBaseUrl(req);
-    const freshDefaults = createDefaultEmailTemplates(baseUrl);
+    const activeBranding = integ.emailBranding || getDefaultEmailBrandingConfig(baseUrl);
+    const freshDefaults = createDefaultEmailTemplates(baseUrl, activeBranding);
     const current = { ...(integ.emailTemplates || {}) } as AdminEmailTemplatesConfig;
+    const prevWelcomeLogo = String(current.welcome?.designConfig?.logoUrl || '').trim();
+    const prevWelcomeBanner = String(current.welcome?.designConfig?.bannerUrl || '').trim();
     const updatedKeys: EmailTemplateType[] = [];
 
     for (const k of ALL_EMAIL_TEMPLATE_KEYS) {
@@ -5522,7 +5707,7 @@ async function startServer() {
         if (/<script\b|<iframe\b/i.test(nextHtml)) {
           return res.status(400).json({ error: `Template '${k}' tidak boleh mengandung tag <script> atau <iframe>.` });
         }
-        const defaultDesign = getTemplateDefaultDesign(k, baseUrl);
+        const defaultDesign = getTemplateDefaultDesign(k, baseUrl, activeBranding);
         const rawDesign = patch.designConfig && typeof patch.designConfig === 'object' ? patch.designConfig : {};
         const prevDesign = current[k]?.designConfig || {};
 
@@ -5540,6 +5725,29 @@ async function startServer() {
         );
         if (!bannerCheck.ok) return res.status(400).json({ error: bannerCheck.error });
 
+        const rawCtaCandidate = String(rawDesign.ctaUrl ?? prevDesign.ctaUrl ?? defaultDesign.ctaUrl).trim().slice(0, 600);
+        if (/^(data:|javascript:|vbscript:)/i.test(rawCtaCandidate)) {
+          return res.status(400).json({ error: `URL Tujuan Tombol CTA untuk '${k}' tidak valid.` });
+        }
+        if (isPasswordResetTemplateKey(k) && isLoginRedirectUrl(rawCtaCandidate)) {
+          return res.status(400).json({
+            error: `URL Tujuan Tombol CTA untuk '${k}' tidak boleh mengarah ke halaman Login. Gunakan URL halaman reset password dengan token, misalnya ${baseUrl}/reset-password?token={{resetToken}}.`,
+          });
+        }
+        if (
+          isPasswordChangedTemplateKey(k) &&
+          (/\/reset-password\b/i.test(rawCtaCandidate) || /\/pengaturan-akun\b/i.test(rawCtaCandidate))
+        ) {
+          return res.status(400).json({
+            error: `Email notifikasi perubahan password ('${k}') hanya bersifat informasi dan tidak boleh berisi tautan ubah/reset kata sandi.`,
+          });
+        }
+
+        let nextCtaUrl = normalizeEmailLinkUrl(rawCtaCandidate, baseUrl, defaultDesign.ctaUrl);
+        if (isPasswordResetTemplateKey(k)) {
+          nextCtaUrl = ensurePasswordResetCtaTemplate(nextCtaUrl, baseUrl);
+        }
+
         const nextDesign = {
           logoUrl: logoCheck.url || defaultDesign.logoUrl,
           bannerUrl: bannerCheck.url || defaultDesign.bannerUrl,
@@ -5547,11 +5755,7 @@ async function startServer() {
             ? String(rawDesign.primaryColor)
             : prevDesign.primaryColor || defaultDesign.primaryColor,
           ctaText: String(rawDesign.ctaText ?? prevDesign.ctaText ?? defaultDesign.ctaText).trim().slice(0, 80),
-          ctaUrl: normalizeEmailLinkUrl(
-            String(rawDesign.ctaUrl ?? prevDesign.ctaUrl ?? defaultDesign.ctaUrl).trim().slice(0, 600),
-            baseUrl,
-            defaultDesign.ctaUrl
-          ),
+          ctaUrl: nextCtaUrl,
           footerText: String(rawDesign.footerText ?? prevDesign.footerText ?? defaultDesign.footerText).trim().slice(0, 300),
         };
         current[k] = {
@@ -5565,9 +5769,48 @@ async function startServer() {
       }
     }
 
+    // Sinkronisasi otomatis Logo & Banner dari Welcome Email Publisher ke Branding Email Global & seluruh 65 template
+    const newWelcomeLogo = String(current.welcome?.designConfig?.logoUrl || '').trim();
+    const newWelcomeBanner = String(current.welcome?.designConfig?.bannerUrl || '').trim();
+    const welcomeLogoChanged = updatedKeys.includes('welcome') && Boolean(newWelcomeLogo) && newWelcomeLogo !== prevWelcomeLogo;
+    const welcomeBannerChanged = updatedKeys.includes('welcome') && Boolean(newWelcomeBanner) && newWelcomeBanner !== prevWelcomeBanner;
+    const nextBranding: EmailBrandingStoreConfig = {
+      ...activeBranding,
+      ...(welcomeLogoChanged ? { logoUrl: newWelcomeLogo } : {}),
+      ...(welcomeBannerChanged ? { bannerUrl: newWelcomeBanner } : {}),
+      ...(welcomeLogoChanged || welcomeBannerChanged ? { updatedAt: now } : {}),
+    };
+    const keysToPersist = new Set<EmailTemplateType>(updatedKeys);
+
+    if (nextBranding.applyGlobally !== false && (welcomeLogoChanged || welcomeBannerChanged)) {
+      for (const k of ALL_EMAIL_TEMPLATE_KEYS) {
+        if (k === 'welcome') continue;
+        const tplDesign = current[k]?.designConfig || getTemplateDefaultDesign(k, baseUrl, nextBranding);
+        const curLogo = String(tplDesign.logoUrl || '').trim();
+        const curBanner = String(tplDesign.bannerUrl || '').trim();
+        const shouldSyncLogo = welcomeLogoChanged && (!curLogo || curLogo === prevWelcomeLogo || isDefaultCatalogEmailAssetUrl(curLogo) || curLogo !== newWelcomeLogo);
+        const shouldSyncBanner = welcomeBannerChanged && (!curBanner || curBanner === prevWelcomeBanner || isDefaultCatalogEmailAssetUrl(curBanner) || curBanner !== newWelcomeBanner);
+        if (shouldSyncLogo || shouldSyncBanner) {
+          current[k] = {
+            ...current[k],
+            designConfig: {
+              ...tplDesign,
+              ...(shouldSyncLogo ? { logoUrl: newWelcomeLogo } : {}),
+              ...(shouldSyncBanner ? { bannerUrl: newWelcomeBanner } : {}),
+            },
+            updatedAt: now,
+          };
+          keysToPersist.add(k);
+        }
+      }
+    }
+
     try {
       if (hasDatabaseUrl()) {
-        for (const k of updatedKeys) {
+        if (welcomeLogoChanged || welcomeBannerChanged) {
+          await pgUpsertEmailBrandingConfig(nextBranding);
+        }
+        for (const k of keysToPersist) {
           const meta = EMAIL_TEMPLATE_META_MAP[k];
           await pgUpsertEmailTemplate({
             templateKey: k,
@@ -5580,10 +5823,12 @@ async function startServer() {
             version: 2,
           });
         }
+        integ.emailBranding = nextBranding;
         integ.emailTemplates = current;
         platformStore.integrations = integ;
         await pgUpsertKv('integrations', integ);
       } else {
+        integ.emailBranding = nextBranding;
         integ.emailTemplates = current;
         platformStore.integrations = integ;
       }
@@ -5602,13 +5847,13 @@ async function startServer() {
       action: 'EMAIL_TEMPLATES_UPDATED',
       targetType: 'integrations',
       targetId: 'emailTemplates',
-      details: `Updated ${updatedKeys.length} SMTP email template(s)`,
+      details: `Updated ${keysToPersist.size} SMTP email template(s)`,
       createdAt: now,
     };
     saveStoreNow();
     return res.json({
       ok: true,
-      updatedCount: updatedKeys.length,
+      updatedCount: keysToPersist.size,
       emailTemplates: integ.emailTemplates,
       emailBranding: integ.emailBranding,
       activePublicBaseUrl: baseUrl,
@@ -5631,12 +5876,19 @@ async function startServer() {
     const contactEmail = String(platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
     const sampleVars = buildSampleTemplateVariables(baseUrl, siteName, contactEmail);
 
+    const {
+      logoUrl: _sampleLogo,
+      bannerUrl: _sampleBanner,
+      primaryColor: _samplePrimary,
+      ...restSampleVars
+    } = sampleVars;
+
     const preview = emailService.renderTemplatePreview(tType, {
       to: contactEmail,
       baseUrl,
       draftTemplate,
       vars: {
-        ...sampleVars,
+        ...restSampleVars,
         email: contactEmail,
         fullName: actor.username || sampleVars.fullName,
         unsubscribeUrl: buildSignedUnsubscribeUrl(contactEmail, baseUrl),
@@ -5654,8 +5906,12 @@ async function startServer() {
     if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
 
     const baseUrl = resolveAppBaseUrl(req);
-    const freshDefaults = createDefaultEmailTemplates(baseUrl);
     const integ = ensureIntegrationsStore();
+    const activeBranding =
+      req.body?.resetBranding === true || integ.emailBranding?.applyGlobally === false
+        ? undefined
+        : integ.emailBranding;
+    const freshDefaults = createDefaultEmailTemplates(baseUrl, activeBranding);
     const targetKey = String(req.body?.templateType || '').trim() as EmailTemplateType;
     const resetAll = req.body?.all === true;
 
@@ -5695,6 +5951,7 @@ async function startServer() {
         ok: true,
         resetCount: keysToReset.length,
         emailTemplates: integ.emailTemplates,
+        emailBranding: integ.emailBranding,
         activePublicBaseUrl: baseUrl,
       });
     } catch (err: any) {
@@ -5805,6 +6062,13 @@ async function startServer() {
     const contactEmail = String(platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
     const sampleVars = buildSampleTemplateVariables(baseUrl, siteName, contactEmail);
 
+    const {
+      logoUrl: _sampleLogo,
+      bannerUrl: _sampleBanner,
+      primaryColor: _samplePrimary,
+      ...restSampleVars
+    } = sampleVars;
+
     const result = await emailService.sendTemplatedEmail(tType, {
       to: targetEmail,
       baseUrl,
@@ -5812,7 +6076,7 @@ async function startServer() {
       skipPromoOptOutCheck: true,
       skipEnabledCheck: true,
       vars: {
-        ...sampleVars,
+        ...restSampleVars,
         email: targetEmail,
         fullName: actor.username || sampleVars.fullName,
         unsubscribeUrl: buildSignedUnsubscribeUrl(targetEmail, baseUrl),
@@ -6518,6 +6782,7 @@ async function startServer() {
       to: cleanEmail,
       fullName: String(matchedUser?.fullName || matchedUser?.username || cleanEmail.split('@')[0] || 'Pengguna'),
       resetUrl,
+      resetToken: rawToken,
       requestedAt: new Date().toLocaleString('id-ID'),
       ipMasked,
       role: String(matchedUser?.role || 'publisher'),
@@ -6552,11 +6817,20 @@ async function startServer() {
           localPasswordOverride: false,
         }).catch(() => {});
       }
-      if (platformStore.users?.[tokenUser.uid]) {
-        platformStore.users[tokenUser.uid].passwordHash = passwordHash;
-        platformStore.users[tokenUser.uid].localPasswordOverride = false;
-        scheduleSaveStore();
-      }
+      platformStore.users = platformStore.users || {};
+      platformStore.users[tokenUser.uid] = {
+        ...(platformStore.users[tokenUser.uid] || {
+          uid: tokenUser.uid,
+          email: String(tokenUser.email || '').trim().toLowerCase(),
+          fullName: String(tokenUser.email || 'Pengguna').split('@')[0],
+          role: 'publisher',
+          createdAt: new Date().toISOString(),
+        }),
+        ...(tokenUser.email ? { email: String(tokenUser.email).trim().toLowerCase() } : {}),
+        passwordHash,
+        localPasswordOverride: false,
+      };
+      scheduleSaveStore();
       return res.json({ ok: true });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Gagal menyimpan kredensial.' });
@@ -6903,32 +7177,34 @@ async function startServer() {
       const baseUrl = resolveAppBaseUrl(req);
       const contactEmail = String(liveSettings?.contactEmail || platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
       const integ = ensureIntegrationsStore();
-      const pendingTpl = integ.emailTemplates?.admin_important_activity || createDefaultEmailTemplates(baseUrl).admin_important_activity;
+      const pendingTpl = integ.emailTemplates?.admin_important_activity || createDefaultEmailTemplates(baseUrl, integ.emailBranding).admin_important_activity;
       const brandingCfg = integ.emailBranding;
+      const useGlobalPending = brandingCfg?.applyGlobally !== false;
       const resolvedPendingLogo = normalizeEmailAssetUrl(
-        pendingTpl.designConfig?.logoUrl || (brandingCfg?.applyGlobally ? brandingCfg.logoUrl : ''),
+        useGlobalPending ? brandingCfg?.logoUrl || pendingTpl.designConfig?.logoUrl : pendingTpl.designConfig?.logoUrl || brandingCfg?.logoUrl,
         baseUrl,
         `${baseUrl}/email-assets/${EMAIL_WELCOME_LOGO_FILE}`
       );
       const resolvedPendingBanner = normalizeEmailAssetUrl(
-        pendingTpl.designConfig?.bannerUrl || (brandingCfg?.applyGlobally ? brandingCfg.bannerUrl : ''),
+        useGlobalPending ? brandingCfg?.bannerUrl || pendingTpl.designConfig?.bannerUrl : pendingTpl.designConfig?.bannerUrl || brandingCfg?.bannerUrl,
         baseUrl,
-        `${baseUrl}/email-assets/${nextUser.role === 'advertiser' ? 'banner-welcome-advertiser.jpg' : 'banner-welcome-publisher.png'}`
+        `${baseUrl}/email-assets/banner-welcome-publisher.png`
       );
       if (isValidEmailAddress(cleanEmail)) {
         const renderedUser = renderEmailTemplate(
           {
             ...pendingTpl,
+            html: upgradeEmailTemplateImgHtml(pendingTpl.html),
             subject: `Pendaftaran Akun Anda Sedang Ditinjau — ${siteName}`,
           },
           {
             siteName,
             contactEmail,
             year: String(new Date().getFullYear()),
-            footerText: pendingTpl.designConfig?.footerText || `© ${new Date().getFullYear()} ${siteName} · Platform Shortlink & Jaringan Iklan Digital`,
+            footerText: pendingTpl.designConfig?.footerText || brandingCfg?.footerText || `© ${new Date().getFullYear()} ${siteName} · Platform Shortlink & Jaringan Iklan Digital`,
             logoUrl: resolvedPendingLogo,
             bannerUrl: resolvedPendingBanner,
-            primaryColor: pendingTpl.designConfig?.primaryColor || '#2563eb',
+            primaryColor: pendingTpl.designConfig?.primaryColor || brandingCfg?.primaryColor || '#2563eb',
             activityTitle: 'Pendaftaran Menunggu Persetujuan Admin',
             actorInfo: `${fullName} (@${username}) · ${String(nextUser.role).toUpperCase()}`,
             occurredAt: new Date().toLocaleString('id-ID'),
@@ -9789,17 +10065,19 @@ async function startServer() {
     const actor = await resolveAdminActor(req);
     if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
     try {
+      const verifySmtp = String(req.query?.verifySmtp || '') === '1';
+      const audit = await buildServerRuntimeAudit(verifySmtp);
       const health = hasDatabaseUrl()
         ? await testPostgresConnection()
         : { connected: false, database: 'none', now: new Date().toISOString(), sslEnabled: false };
-      const tableCounts = health.connected ? await getPostgresTableCounts() : {};
       return res.json({
         ok: true,
         primaryDatabase: 'neon_postgresql',
         databaseConfigured: hasDatabaseUrl(),
         health,
-        tableCounts,
+        tableCounts: audit.postgres.tableCounts,
         migrationReport: lastPgMigrationReport || null,
+        readOnlyAudit: audit,
       });
     } catch (err: any) {
       return res.status(500).json({ ok: false, error: err?.message || 'Gagal memeriksa status PostgreSQL.' });
@@ -12154,11 +12432,23 @@ Tugas evaluasi:
       const tickets = ticketsRes.rows.map((r: any) => ({
         ...(r.extra_data && typeof r.extra_data === 'object' ? r.extra_data : {}),
         id: String(r.id),
+        ticketCode: String(r.ticket_code || r.extra_data?.ticketCode || `TKT-${String(r.id || '').slice(-6).toUpperCase()}`),
         userId: String(r.user_id),
+        userName: String(r.user_name || r.extra_data?.userName || ''),
+        userEmail: String(r.user_email || r.extra_data?.userEmail || ''),
+        userRole: String(r.user_role || r.extra_data?.userRole || 'publisher'),
         subject: String(r.subject || ''),
         category: String(r.category || 'general'),
         priority: String(r.priority || 'medium'),
         status: String(r.status || 'open'),
+        assignedTo: String(r.assigned_to || r.extra_data?.assignedTo || ''),
+        assignedAdminName: String(r.assigned_admin_name || r.extra_data?.assignedAdminName || ''),
+        attachments: Array.isArray(r.attachments_json)
+          ? r.attachments_json
+          : Array.isArray(r.extra_data?.attachments)
+          ? r.extra_data.attachments
+          : [],
+        ...(r.closed_at ? { closedAt: new Date(r.closed_at).toISOString() } : {}),
         createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
         updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
       }));
