@@ -18,6 +18,11 @@ import {
   selectDirectLinkAdSlotsPayload,
 } from './server/adNetworkExtension.ts';
 import {
+  evaluateStagingIsolation,
+  inspectStagingDatabaseReadOnly,
+  runStagingCrudVerification,
+} from './server/stagingVerifier.ts';
+import {
   getPool,
   getPostgresTableCounts,
   hasDatabaseUrl,
@@ -964,7 +969,7 @@ function markNotificationReadInStore(
   readAt: string,
   roleContext?: 'publisher' | 'advertiser',
   itemSnapshot?: Record<string, any>
-): { marked: boolean; syncPersonalFs: boolean } {
+): { marked: boolean; syncPersonalFs: boolean; pgPromise?: Promise<unknown> } {
   platformStore.userNotificationReads = platformStore.userNotificationReads || {};
   platformStore.userNotificationReads[uid] = platformStore.userNotificationReads[uid] || {};
   platformStore.userNotificationReadAt = platformStore.userNotificationReadAt || {};
@@ -987,17 +992,22 @@ function markNotificationReadInStore(
 
   const itemRole = targetItem?.roleContext;
   const isSharedOrGlobal = targetItem?.userId === 'all' || (roleContext && (!itemRole || itemRole === 'both'));
+  const pgOps: Promise<unknown>[] = [];
 
   if (roleContext) {
     platformStore.userNotificationReadRoles[uid][roleContext] =
       platformStore.userNotificationReadRoles[uid][roleContext] || {};
     platformStore.userNotificationReadRoles[uid][roleContext]![nid] =
       platformStore.userNotificationReadRoles[uid][roleContext]![nid] || readAt;
-    void pgQuery(
-      `INSERT INTO notification_reads (user_id, notification_id, role_context, read_at)
-       VALUES ($1,$2,$3,$4) ON CONFLICT (user_id, notification_id, role_context) DO NOTHING`,
-      [uid, nid, roleContext, readAt]
-    ).catch(() => {});
+    if (hasDatabaseUrl()) {
+      pgOps.push(
+        pgQuery(
+          `INSERT INTO notification_reads (user_id, notification_id, role_context, read_at)
+           VALUES ($1,$2,$3,$4) ON CONFLICT (user_id, notification_id, role_context) DO NOTHING`,
+          [uid, nid, roleContext, readAt]
+        )
+      );
+    }
   }
 
   if (!isSharedOrGlobal) {
@@ -1008,28 +1018,37 @@ function markNotificationReadInStore(
       existing.isRead = true;
       existing.readAt = existing.readAt || readAt;
     }
-    if (!roleContext) {
-      void pgQuery(
+    if (!roleContext && hasDatabaseUrl()) {
+      pgOps.push(
+        pgQuery(
+          `INSERT INTO notification_reads (user_id, notification_id, role_context, read_at)
+           VALUES ($1,$2,'both',$3) ON CONFLICT (user_id, notification_id, role_context) DO NOTHING`,
+          [uid, nid, readAt]
+        )
+      );
+    }
+    return {
+      marked: true,
+      syncPersonalFs: !existing || existing.userId === uid,
+      pgPromise: pgOps.length > 0 ? Promise.all(pgOps) : undefined,
+    };
+  }
+
+  if (!roleContext && hasDatabaseUrl()) {
+    pgOps.push(
+      pgQuery(
         `INSERT INTO notification_reads (user_id, notification_id, role_context, read_at)
          VALUES ($1,$2,'both',$3) ON CONFLICT (user_id, notification_id, role_context) DO NOTHING`,
         [uid, nid, readAt]
-      ).catch(() => {});
-    }
-    return { marked: true, syncPersonalFs: !existing || existing.userId === uid };
+      )
+    );
   }
 
-  if (!roleContext) {
-    platformStore.userNotificationReads[uid][nid] = true;
-    platformStore.userNotificationReadAt[uid][nid] =
-      platformStore.userNotificationReadAt[uid][nid] || readAt;
-    void pgQuery(
-      `INSERT INTO notification_reads (user_id, notification_id, role_context, read_at)
-       VALUES ($1,$2,'both',$3) ON CONFLICT (user_id, notification_id, role_context) DO NOTHING`,
-      [uid, nid, readAt]
-    ).catch(() => {});
-  }
-
-  return { marked: true, syncPersonalFs: false };
+  return {
+    marked: true,
+    syncPersonalFs: false,
+    pgPromise: pgOps.length > 0 ? Promise.all(pgOps) : undefined,
+  };
 }
 
 function upsertPlatformNotification(input: {
@@ -2698,12 +2717,18 @@ async function startServer() {
       console.warn('[pg] DATABASE_URL not set; running without PostgreSQL.');
     }
     pgInitDone = true;
-    if (syncTemplatesFn) void syncTemplatesFn();
+    if (syncTemplatesFn) {
+      void syncTemplatesFn().catch((err) => {
+        console.error('[email-templates] Background sync error:', err?.message || err);
+      });
+    }
     if (postHydrateInitFn) postHydrateInitFn();
   })();
 
   const ENV_AUDIT_KEYS = [
     'DATABASE_URL',
+    'DATABASE_URL_STAGING',
+    'STAGING_DATABASE_URL',
     'GEMINI_API_KEY',
     'APP_URL',
     'PORT',
@@ -2824,7 +2849,15 @@ async function startServer() {
         select1 = false;
       }
     }
-    res.status(200).json({ ok: true, dbReady: pgInitDone, select1, sslEnabled });
+    const stagingIso = evaluateStagingIsolation();
+    res.status(200).json({
+      ok: true,
+      dbReady: pgInitDone,
+      select1,
+      sslEnabled,
+      stagingConfigured: stagingIso.stagingTarget.configured,
+      stagingIsolatedFromProd: stagingIso.isDistinctFromProduction,
+    });
   });
   app.get('/api/healthz', async (_req: Request, res: Response) => {
     let select1 = false;
@@ -2839,7 +2872,15 @@ async function startServer() {
         select1 = false;
       }
     }
-    res.status(200).json({ ok: true, dbReady: pgInitDone, select1, sslEnabled });
+    const stagingIso = evaluateStagingIsolation();
+    res.status(200).json({
+      ok: true,
+      dbReady: pgInitDone,
+      select1,
+      sslEnabled,
+      stagingConfigured: stagingIso.stagingTarget.configured,
+      stagingIsolatedFromProd: stagingIso.isDistinctFromProduction,
+    });
   });
 
   // Track external host + Security headers + Wait for PostgreSQL hydration on DB-backed routes
@@ -4784,7 +4825,9 @@ async function startServer() {
 
   syncTemplatesFn = syncEmailTemplatesWithPostgres;
   if (pgInitDone) {
-    void syncEmailTemplatesWithPostgres();
+    void syncEmailTemplatesWithPostgres().catch((err) => {
+      console.error('[email-templates] Initial sync error:', err?.message || err);
+    });
   }
 
   function isPlaceholderPaymentKey(value?: string): boolean {
@@ -5297,6 +5340,15 @@ async function startServer() {
   app.get('/api/admin/integrations-config', async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
     if (!actor) return res.status(403).json({ error: 'Akses ditolak. Hanya Admin yang dapat mengakses konfigurasi integrasi.' });
+    if (hasDatabaseUrl()) {
+      const pgInteg = await pgGetKv<PlatformIntegrationsConfig>('integrations').catch(() => null);
+      if (pgInteg && typeof pgInteg === 'object') {
+        platformStore.integrations = {
+          ...(platformStore.integrations || {}),
+          ...pgInteg,
+        };
+      }
+    }
     const integ = ensureIntegrationsStore();
     return res.json({
       smtp: sanitizeSmtpConfigForClient(integ.smtp),
@@ -5385,7 +5437,7 @@ async function startServer() {
 
     platformStore.integrations = integ;
     const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
-    platformStore.auditLogs[auditId] = {
+    const auditEntry = {
       id: auditId,
       actorId: actor.uid || actor.username,
       actorRole: actor.actorRole,
@@ -5395,6 +5447,15 @@ async function startServer() {
       details: `smtpMode=${integ.smtp.mode} midtrans=${integ.paymentGateways.midtrans.environment} xendit=${integ.paymentGateways.xendit.environment} paypal=${integ.paymentGateways.paypal.environment}`,
       createdAt: now,
     };
+    platformStore.auditLogs[auditId] = auditEntry;
+    if (hasDatabaseUrl()) {
+      try {
+        await pgUpsertKv('integrations', integ);
+        await pgInsertAuditLog(auditEntry).catch(() => {});
+      } catch (err: any) {
+        return res.status(500).json({ error: `Gagal menyimpan konfigurasi integrasi ke Neon PostgreSQL: ${err?.message || 'DB error'}` });
+      }
+    }
     saveStoreNow();
     return res.json({
       ok: true,
@@ -10067,6 +10128,7 @@ async function startServer() {
     try {
       const verifySmtp = String(req.query?.verifySmtp || '') === '1';
       const audit = await buildServerRuntimeAudit(verifySmtp);
+      const stagingIso = evaluateStagingIsolation();
       const health = hasDatabaseUrl()
         ? await testPostgresConnection()
         : { connected: false, database: 'none', now: new Date().toISOString(), sslEnabled: false };
@@ -10078,9 +10140,51 @@ async function startServer() {
         tableCounts: audit.postgres.tableCounts,
         migrationReport: lastPgMigrationReport || null,
         readOnlyAudit: audit,
+        stagingIsolation: {
+          stagingTarget: stagingIso.stagingTarget,
+          productionTarget: stagingIso.productionTarget,
+          isDistinctFromProduction: stagingIso.isDistinctFromProduction,
+          message: stagingIso.message,
+        },
       });
     } catch (err: any) {
       return res.status(500).json({ ok: false, error: err?.message || 'Gagal memeriksa status PostgreSQL.' });
+    }
+  });
+
+  app.get('/api/admin/staging/inspect', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      const iso = evaluateStagingIsolation();
+      if (!iso.ok) {
+        return res.status(400).json({
+          ok: false,
+          error: iso.message,
+          stagingTarget: iso.stagingTarget,
+          productionTarget: iso.productionTarget,
+          isDistinctFromProduction: iso.isDistinctFromProduction,
+        });
+      }
+      const inspection = await inspectStagingDatabaseReadOnly();
+      return res.json({ ok: true, inspection });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Gagal memeriksa branch staging.' });
+    }
+  });
+
+  app.post('/api/admin/staging/verify-crud', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      const approveNonDestructiveMigration = Boolean(req.body?.approveNonDestructiveMigration);
+      const result = await runStagingCrudVerification({ approveNonDestructiveMigration });
+      return res.status(result.overallPassed ? 200 : result.abortedNeedsApproval ? 409 : 400).json({
+        ok: result.overallPassed,
+        result,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Gagal menjalankan verifikasi CRUD staging.' });
     }
   });
 
@@ -10256,6 +10360,14 @@ async function startServer() {
       emitRealtime: body.emitRealtime !== false,
     });
 
+    if (created && hasDatabaseUrl()) {
+      try {
+        await pgUpsertNotification(created);
+      } catch (err: any) {
+        return res.status(500).json({ error: `Gagal menyimpan notifikasi ke Neon PostgreSQL: ${err?.message || 'DB error'}` });
+      }
+    }
+
     saveStoreNow();
     notifFsFetchCache.delete(uid);
     return res.json({ ok: true, item: created });
@@ -10288,11 +10400,20 @@ async function startServer() {
     }
 
     const markedIds: string[] = [];
+    const pgWaiters: Promise<unknown>[] = [];
     for (const id of rawIds.slice(0, 300)) {
       const snapshot = byId.get(id) || platformStore.notifications?.[id];
       const result = markNotificationReadInStore(uid, id, now, roleContext, snapshot);
       if (result.marked) {
         markedIds.push(id);
+        if (result.pgPromise) pgWaiters.push(result.pgPromise);
+      }
+    }
+    if (pgWaiters.length > 0) {
+      try {
+        await Promise.all(pgWaiters);
+      } catch (err: any) {
+        return res.status(500).json({ error: `Gagal menyimpan status baca notifikasi ke database: ${err?.message || 'DB error'}` });
       }
     }
 
@@ -10337,11 +10458,20 @@ async function startServer() {
     }
 
     const markedIds: string[] = [];
+    const pgWaiters: Promise<unknown>[] = [];
     for (const nid of candidateIds) {
       const snapshot = byId.get(nid) || platformStore.notifications?.[nid];
       const result = markNotificationReadInStore(uid, nid, now, roleContext, snapshot);
       if (result.marked) {
         markedIds.push(nid);
+        if (result.pgPromise) pgWaiters.push(result.pgPromise);
+      }
+    }
+    if (pgWaiters.length > 0) {
+      try {
+        await Promise.all(pgWaiters);
+      } catch (err: any) {
+        return res.status(500).json({ error: `Gagal menyimpan status baca seluruh notifikasi ke database: ${err?.message || 'DB error'}` });
       }
     }
 
@@ -16472,8 +16602,8 @@ Tugas evaluasi:
   }
 
   postHydrateInitFn = () => {
-    void sweepExpiredAccountDeletions();
-    void ensureAutoSmtpConfig(false);
+    void sweepExpiredAccountDeletions().catch(() => {});
+    void ensureAutoSmtpConfig(false).catch(() => {});
   };
   if (pgInitDone) {
     postHydrateInitFn();
@@ -16481,13 +16611,13 @@ Tugas evaluasi:
 
   const deletionSweepTimer = setInterval(() => {
     if (!pgInitDone) return;
-    void sweepExpiredAccountDeletions();
+    void sweepExpiredAccountDeletions().catch(() => {});
   }, 60 * 1000);
   deletionSweepTimer.unref?.();
 
   const lowBalanceSweepTimer = setInterval(() => {
     if (!pgInitDone) return;
-    void sweepAdvertiserLowBalanceAlerts();
+    void sweepAdvertiserLowBalanceAlerts().catch(() => {});
     sweepCampaignBudgetAlerts();
   }, 5 * 60 * 1000);
   lowBalanceSweepTimer.unref?.();

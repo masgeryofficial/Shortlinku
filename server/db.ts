@@ -53,22 +53,33 @@ export async function query<T extends QueryResultRow = any>(
   return { rows: res.rows, rowCount: res.rowCount || 0 };
 }
 
-export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
-  const client = await getPool().connect();
-  try {
-    await client.query('BEGIN');
-    const result = await fn(client);
-    await client.query('COMMIT');
-    return result;
-  } catch (err) {
+export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>, maxRetries = 4): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    attempt += 1;
+    const client = await getPool().connect();
     try {
-      await client.query('ROLLBACK');
-    } catch {
-      // ignore rollback failure
+      await client.query('BEGIN');
+      const result = await fn(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (err: any) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // ignore rollback failure
+      }
+      const code = String(err?.code || '');
+      const isRetryableLock = code === '40P01' || code === '40001';
+      if (isRetryableLock && attempt < maxRetries) {
+        const delayMs = Math.min(400, 35 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 45));
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+      throw err;
+    } finally {
+      client.release();
     }
-    throw err;
-  } finally {
-    client.release();
   }
 }
 
@@ -1148,23 +1159,48 @@ const MIGRATION_STATEMENTS: string[] = [
     config_json JSONB NOT NULL DEFAULT '{}'::jsonb,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `CREATE INDEX IF NOT EXISTS idx_support_tickets_updated_at ON support_tickets (updated_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_expires ON password_reset_tokens (expires_at)`,
 ];
 
 export async function runPostgresMigrations(): Promise<void> {
   if (!hasDatabaseUrl()) {
     throw new Error('DATABASE_URL tidak ditemukan. Tidak dapat menjalankan migrasi PostgreSQL.');
   }
+  const MIGRATION_LOCK_KEY = 8842101;
   const client = await getPool().connect();
+  let lockAcquired = false;
   try {
     try {
-      await client.query(MIGRATION_STATEMENTS.join(';\n'));
+      await client.query('SELECT pg_advisory_lock($1)', [MIGRATION_LOCK_KEY]);
+      lockAcquired = true;
     } catch {
-      for (const stmt of MIGRATION_STATEMENTS) {
-        await client.query(stmt);
+      // Proceed even if advisory locks are restricted
+    }
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        try {
+          await client.query(MIGRATION_STATEMENTS.join(';\n'));
+        } catch {
+          for (const stmt of MIGRATION_STATEMENTS) {
+            await client.query(stmt);
+          }
+        }
+        break;
+      } catch (err: any) {
+        const code = String(err?.code || '');
+        if ((code === '40P01' || code === '40001') && attempt < 3) {
+          await new Promise((resolve) => setTimeout(resolve, 100 * attempt));
+          continue;
+        }
+        throw err;
       }
     }
     schemaInitialized = true;
   } finally {
+    if (lockAcquired) {
+      await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY]).catch(() => {});
+    }
     client.release();
   }
 }
@@ -2518,7 +2554,7 @@ export async function txCreateWithdrawal(
     const recentDupRes = await client.query(
       `SELECT id FROM withdrawals
        WHERE user_id = $1 AND amount = $2 AND account_number = $3 AND status = 'pending'
-         AND created_at >= (NOW() - INTERVAL '15 seconds')::text
+         AND created_at >= NOW() - INTERVAL '15 seconds'
        LIMIT 1`,
       [uid, amount, String(payload.accountNumber)]
     );
@@ -3801,13 +3837,31 @@ export async function flushStoreMetadataToPostgres(store: Record<string, any>): 
     return;
   }
   flushInFlight = true;
+  const client = getPool();
+  const runStep = async (fn: () => Promise<unknown>) => {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        await fn();
+        return;
+      } catch (err: any) {
+        const code = String(err?.code || '');
+        if ((code === '40P01' || code === '40001') && attempt < 3) {
+          await new Promise((r) => setTimeout(r, 40 * attempt + Math.floor(Math.random() * 30)));
+          continue;
+        }
+        throw err;
+      }
+    }
+  };
   try {
-    await withTransaction(async (client) => {
-      if (store.settings) await pgUpsertSettings(store.settings, client);
+    if (store.settings) await runStep(() => pgUpsertSettings(store.settings, client));
 
-      for (const r of Object.values(store.cpmRates || {}) as any[]) {
-        if (!r?.countryCode) continue;
-        await client.query(
+    const cpmRates = (Object.values(store.cpmRates || {}) as any[])
+      .filter((r) => Boolean(r?.countryCode))
+      .sort((a, b) => String(a.countryCode).localeCompare(String(b.countryCode)));
+    for (const r of cpmRates) {
+      await runStep(() =>
+        client.query(
           `INSERT INTO country_cpm_rates (country_code, country_name, cpm_rate, cpc_rate, mobile_multiplier, desktop_multiplier, updated_at)
            VALUES ($1,$2,$3,$4,$5,$6,$7)
            ON CONFLICT (country_code) DO UPDATE SET
@@ -3826,45 +3880,62 @@ export async function flushStoreMetadataToPostgres(store: Record<string, any>): 
             toNum(r.desktopMultiplier, 1.05),
             toTimestampOrNull(r.updatedAt) || new Date().toISOString(),
           ]
-        );
-      }
+        )
+      );
+    }
 
-      for (const a of Object.values(store.auditLogs || {}) as any[]) {
-        if (a?.id) await pgInsertAuditLog(a, client);
-      }
+    const auditItems = (Object.values(store.auditLogs || {}) as any[])
+      .filter((a) => Boolean(a?.id))
+      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    for (const a of auditItems) {
+      await runStep(() => pgInsertAuditLog(a, client));
+    }
 
-      for (const n of Object.values(store.notifications || {}) as any[]) {
-        if (n?.id) await pgUpsertNotification(n, client);
-      }
+    const notifItems = (Object.values(store.notifications || {}) as any[])
+      .filter((n) => Boolean(n?.id))
+      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    for (const n of notifItems) {
+      await runStep(() => pgUpsertNotification(n, client));
+    }
 
-      // Sync notification reads
-      for (const [uid, map] of Object.entries(store.userNotificationReads || {}) as [string, Record<string, boolean>][]) {
-        for (const [nid, isRead] of Object.entries(map || {})) {
-          if (!isRead) continue;
-          const ts = toTimestampOrNull(store.userNotificationReadAt?.[uid]?.[nid]) || new Date().toISOString();
-          await client.query(
+    // Sync notification reads (sorted deterministically to prevent lock inversion)
+    for (const uid of Object.keys(store.userNotificationReads || {}).sort()) {
+      const map = store.userNotificationReads[uid] || {};
+      for (const nid of Object.keys(map).sort()) {
+        if (!map[nid]) continue;
+        const ts = toTimestampOrNull(store.userNotificationReadAt?.[uid]?.[nid]) || new Date().toISOString();
+        await runStep(() =>
+          client.query(
             `INSERT INTO notification_reads (user_id, notification_id, role_context, read_at)
              VALUES ($1,$2,'both',$3) ON CONFLICT (user_id, notification_id, role_context) DO NOTHING`,
             [uid, nid, ts]
-          );
-        }
+          )
+        );
       }
-      for (const [uid, roleObj] of Object.entries(store.userNotificationReadRoles || {}) as [string, any][]) {
-        for (const roleCtx of ['publisher', 'advertiser'] as const) {
-          for (const [nid, readAt] of Object.entries(roleObj?.[roleCtx] || {})) {
-            const ts = toTimestampOrNull(readAt) || new Date().toISOString();
-            await client.query(
+    }
+    for (const uid of Object.keys(store.userNotificationReadRoles || {}).sort()) {
+      const roleObj = store.userNotificationReadRoles[uid] || {};
+      for (const roleCtx of ['publisher', 'advertiser'] as const) {
+        const roleMap = roleObj?.[roleCtx] || {};
+        for (const nid of Object.keys(roleMap).sort()) {
+          const ts = toTimestampOrNull(roleMap[nid]) || new Date().toISOString();
+          await runStep(() =>
+            client.query(
               `INSERT INTO notification_reads (user_id, notification_id, role_context, read_at)
                VALUES ($1,$2,$3,$4) ON CONFLICT (user_id, notification_id, role_context) DO NOTHING`,
               [uid, nid, roleCtx, ts]
-            );
-          }
+            )
+          );
         }
       }
+    }
 
-      for (const art of Object.values(store.articles || {}) as any[]) {
-        if (!art?.id) continue;
-        await client.query(
+    const articleItems = (Object.values(store.articles || {}) as any[])
+      .filter((art) => Boolean(art?.id))
+      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    for (const art of articleItems) {
+      await runStep(() =>
+        client.query(
           `INSERT INTO articles (id, slug, title, category, status, data, created_at, updated_at)
            VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)
            ON CONFLICT (id) DO UPDATE SET
@@ -3876,12 +3947,16 @@ export async function flushStoreMetadataToPostgres(store: Record<string, any>): 
             toTimestampOrNull(art.createdAt) || new Date().toISOString(),
             toTimestampOrNull(art.updatedAt) || new Date().toISOString(),
           ]
-        );
-      }
+        )
+      );
+    }
 
-      for (const hArt of Object.values(store.helpArticles || {}) as any[]) {
-        if (!hArt?.id) continue;
-        await client.query(
+    const helpItems = (Object.values(store.helpArticles || {}) as any[])
+      .filter((hArt) => Boolean(hArt?.id))
+      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    for (const hArt of helpItems) {
+      await runStep(() =>
+        client.query(
           `INSERT INTO help_articles (id, slug, title, category, status, data, created_at, updated_at)
            VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)
            ON CONFLICT (id) DO UPDATE SET
@@ -3893,13 +3968,17 @@ export async function flushStoreMetadataToPostgres(store: Record<string, any>): 
             toTimestampOrNull(hArt.createdAt) || new Date().toISOString(),
             toTimestampOrNull(hArt.updatedAt) || new Date().toISOString(),
           ]
-        );
-      }
+        )
+      );
+    }
 
-      if (store.themeState?.themes && typeof store.themeState.themes === 'object') {
-        for (const t of Object.values(store.themeState.themes) as any[]) {
-          if (!t?.id) continue;
-          await client.query(
+    if (store.themeState?.themes && typeof store.themeState.themes === 'object') {
+      const themes = (Object.values(store.themeState.themes) as any[])
+        .filter((t) => Boolean(t?.id))
+        .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+      for (const t of themes) {
+        await runStep(() =>
+          client.query(
             `INSERT INTO website_themes (id, name, category, is_default, data, created_at, updated_at)
              VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7)
              ON CONFLICT (id) DO UPDATE SET
@@ -3911,9 +3990,11 @@ export async function flushStoreMetadataToPostgres(store: Record<string, any>): 
               toTimestampOrNull(t.createdAt) || new Date().toISOString(),
               toTimestampOrNull(t.updatedAt) || new Date().toISOString(),
             ]
-          );
-        }
-        await pgUpsertKv(
+          )
+        );
+      }
+      await runStep(() =>
+        pgUpsertKv(
           'theme_meta',
           {
             activeThemeId: store.themeState.activeThemeId,
@@ -3923,81 +4004,113 @@ export async function flushStoreMetadataToPostgres(store: Record<string, any>): 
             updatedAt: store.themeState.updatedAt || new Date().toISOString(),
           },
           client
-        );
-      }
+        )
+      );
+    }
 
-      for (const gl of Object.values(store.guestLinks || {}) as any[]) {
-        if (!gl?.slug) continue;
-        await client.query(
+    const guestList = (Object.values(store.guestLinks || {}) as any[])
+      .filter((gl) => Boolean(gl?.slug))
+      .sort((a, b) => String(a.slug).localeCompare(String(b.slug)));
+    for (const gl of guestList) {
+      await runStep(() =>
+        client.query(
           `INSERT INTO guest_links (slug, original_url, redirect_mode, clicks, created_at)
            VALUES ($1,$2,$3,$4,$5)
            ON CONFLICT (slug) DO UPDATE SET clicks = GREATEST(guest_links.clicks, EXCLUDED.clicks)`,
           [String(gl.slug), String(gl.originalUrl), String(gl.redirectMode || 'direct'), toInt(gl.clicks, 0), toTimestampOrNull(gl.createdAt) || new Date().toISOString()]
-        );
-      }
+        )
+      );
+    }
 
-      for (const b of Object.values(store.blockedAds || {}) as any[]) {
-        if (!b?.id) continue;
-        await client.query(
+    const blockedList = (Object.values(store.blockedAds || {}) as any[])
+      .filter((b) => Boolean(b?.id))
+      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    for (const b of blockedList) {
+      await runStep(() =>
+        client.query(
           `INSERT INTO blocked_ads (id, user_id, campaign_id, advertiser_id, reason, source_path, created_at)
            VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING`,
           [String(b.id), String(b.userId || ''), String(b.campaignId || ''), String(b.advertiserId || ''), String(b.reason || ''), String(b.sourcePath || ''), toTimestampOrNull(b.createdAt) || new Date().toISOString()]
-        );
-      }
+        )
+      );
+    }
 
-      for (const rpt of Object.values(store.adReports || {}) as any[]) {
-        if (!rpt?.id) continue;
-        await client.query(
+    const adReportList = (Object.values(store.adReports || {}) as any[])
+      .filter((rpt) => Boolean(rpt?.id))
+      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    for (const rpt of adReportList) {
+      await runStep(() =>
+        client.query(
           `INSERT INTO ad_reports (id, campaign_id, reporter_user_id, status, data, created_at, updated_at)
            VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7)
            ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
           [String(rpt.id), String(rpt.campaignId || ''), String(rpt.reporterUserId || ''), String(rpt.status || 'open'), JSON.stringify(rpt), toTimestampOrNull(rpt.createdAt) || new Date().toISOString(), toTimestampOrNull(rpt.updatedAt) || new Date().toISOString()]
-        );
-      }
+        )
+      );
+    }
 
-      for (const fa of Array.isArray(store.fraudAlerts) ? store.fraudAlerts : []) {
-        if (!fa?.id) continue;
-        await client.query(
+    const fraudList = (Array.isArray(store.fraudAlerts) ? store.fraudAlerts : [])
+      .filter((fa: any) => Boolean(fa?.id))
+      .sort((a: any, b: any) => String(a.id).localeCompare(String(b.id)));
+    for (const fa of fraudList) {
+      await runStep(() =>
+        client.query(
           `INSERT INTO fraud_alerts (id, target_user_id, ad_unit_id, campaign_id, severity, status, data, created_at, updated_at)
            VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9)
            ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
           [String(fa.id), String(fa.targetUserId || ''), String(fa.adUnitId || ''), String(fa.campaignId || ''), String(fa.severity || 'medium'), String(fa.status || 'open'), JSON.stringify(fa), toTimestampOrNull(fa.createdAt) || new Date().toISOString(), toTimestampOrNull(fa.updatedAt) || new Date().toISOString()]
-        );
-      }
+        )
+      );
+    }
 
-      for (const ap of Array.isArray(store.trafficAppeals) ? store.trafficAppeals : []) {
-        if (!ap?.id) continue;
-        await client.query(
+    const appealList = (Array.isArray(store.trafficAppeals) ? store.trafficAppeals : [])
+      .filter((ap: any) => Boolean(ap?.id))
+      .sort((a: any, b: any) => String(a.id).localeCompare(String(b.id)));
+    for (const ap of appealList) {
+      await runStep(() =>
+        client.query(
           `INSERT INTO traffic_appeals (id, user_id, status, data, created_at, updated_at)
            VALUES ($1,$2,$3,$4::jsonb,$5,$6)
            ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
           [String(ap.id), String(ap.userId || ''), String(ap.status || 'pending'), JSON.stringify(ap), toTimestampOrNull(ap.createdAt) || new Date().toISOString(), toTimestampOrNull(ap.updatedAt) || new Date().toISOString()]
-        );
-      }
+        )
+      );
+    }
 
-      for (const ipItem of Object.values(store.blacklistedIps || {}) as any[]) {
-        if (!ipItem?.id) continue;
-        await client.query(
+    const ipList = (Object.values(store.blacklistedIps || {}) as any[])
+      .filter((ipItem) => Boolean(ipItem?.id))
+      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    for (const ipItem of ipList) {
+      await runStep(() =>
+        client.query(
           `INSERT INTO blacklisted_ips (id, ip, ip_hash, active, data, created_at)
            VALUES ($1,$2,$3,$4,$5::jsonb,$6)
            ON CONFLICT (id) DO UPDATE SET active = EXCLUDED.active, data = EXCLUDED.data`,
           [String(ipItem.id), String(ipItem.ip || ''), String(ipItem.ipHash || ''), ipItem.active !== false, JSON.stringify(ipItem), toTimestampOrNull(ipItem.createdAt) || new Date().toISOString()]
-        );
-      }
+        )
+      );
+    }
 
-      for (const sess of Object.values(store.userSessions || {}) as any[]) {
-        if (!sess?.sessionId) continue;
-        await client.query(
+    const sessList = (Object.values(store.userSessions || {}) as any[])
+      .filter((sess) => Boolean(sess?.sessionId))
+      .sort((a, b) => String(a.sessionId).localeCompare(String(b.sessionId)));
+    for (const sess of sessList) {
+      await runStep(() =>
+        client.query(
           `INSERT INTO user_sessions (session_id, uid, revoked, data, created_at, last_active_at)
            VALUES ($1,$2,$3,$4::jsonb,$5,$6)
            ON CONFLICT (session_id) DO UPDATE SET revoked = EXCLUDED.revoked, data = EXCLUDED.data, last_active_at = EXCLUDED.last_active_at`,
           [String(sess.sessionId), String(sess.uid || ''), Boolean(sess.revoked), JSON.stringify(sess), toTimestampOrNull(sess.createdAt) || new Date().toISOString(), toTimestampOrNull(sess.lastActiveAt) || new Date().toISOString()]
-        );
-      }
+        )
+      );
+    }
 
-      for (const ea of Object.values(store.emailActivations || {}) as any[]) {
-        if (!ea?.uid) continue;
-        await client.query(
+    const actList = (Object.values(store.emailActivations || {}) as any[])
+      .filter((ea) => Boolean(ea?.uid))
+      .sort((a, b) => String(a.uid).localeCompare(String(b.uid)));
+    for (const ea of actList) {
+      await runStep(() =>
+        client.query(
           `INSERT INTO email_activations (uid, email, token_hash, expires_at_ms, used_at, data, created_at)
            VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)
            ON CONFLICT (uid) DO UPDATE SET
@@ -4014,44 +4127,58 @@ export async function flushStoreMetadataToPostgres(store: Record<string, any>): 
             JSON.stringify(ea),
             toTimestampOrNull(ea.createdAt) || new Date().toISOString(),
           ]
-        );
-      }
+        )
+      );
+    }
 
-      for (const el of Array.isArray(store.emailLogs) ? store.emailLogs.slice(0, 300) : []) {
-        if (!el?.id) continue;
-        await client.query(
+    const emailLogList = (Array.isArray(store.emailLogs) ? store.emailLogs.slice(0, 300) : [])
+      .filter((el: any) => Boolean(el?.id))
+      .sort((a: any, b: any) => String(a.id).localeCompare(String(b.id)));
+    for (const el of emailLogList) {
+      await runStep(() =>
+        client.query(
           `INSERT INTO email_logs (id, template_type, recipient, subject, status, data, timestamp)
            VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7) ON CONFLICT (id) DO NOTHING`,
           [String(el.id), String(el.templateType || 'system'), String(el.recipient || ''), String(el.subject || ''), String(el.status || 'success'), JSON.stringify(el), toTimestampOrNull(el.timestamp) || new Date().toISOString()]
-        );
-      }
+        )
+      );
+    }
 
-      for (const t of Object.values(store.tickets || {}) as any[]) {
-        if (!t?.id) continue;
-        await client.query(
+    const ticketList = (Object.values(store.tickets || {}) as any[])
+      .filter((t) => Boolean(t?.id))
+      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    for (const t of ticketList) {
+      await runStep(() =>
+        client.query(
           `INSERT INTO support_tickets (id, user_id, subject, category, priority, status, extra_data, created_at, updated_at)
            VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9)
            ON CONFLICT (id) DO UPDATE SET
              subject = EXCLUDED.subject, category = EXCLUDED.category, priority = EXCLUDED.priority,
              status = EXCLUDED.status, extra_data = EXCLUDED.extra_data, updated_at = EXCLUDED.updated_at`,
           [String(t.id), String(t.userId || ''), String(t.subject || ''), String(t.category || 'general'), String(t.priority || 'medium'), String(t.status || 'open'), JSON.stringify(t), toTimestampOrNull(t.createdAt) || new Date().toISOString(), toTimestampOrNull(t.updatedAt) || new Date().toISOString()]
-        );
-      }
+        )
+      );
+    }
 
-      for (const [tid, msgs] of Object.entries(store.liveChatMessages || {}) as [string, any[]][]) {
-        if (!store.tickets?.[tid]) continue;
-        for (const m of Array.isArray(msgs) ? msgs : []) {
-          if (!m?.id) continue;
-          await client.query(
+    for (const tid of Object.keys(store.liveChatMessages || {}).sort()) {
+      if (!store.tickets?.[tid]) continue;
+      const msgs = (Array.isArray(store.liveChatMessages[tid]) ? store.liveChatMessages[tid] : [])
+        .filter((m: any) => Boolean(m?.id))
+        .sort((a: any, b: any) => String(a.id).localeCompare(String(b.id)));
+      for (const m of msgs) {
+        await runStep(() =>
+          client.query(
             `INSERT INTO support_chat_messages (id, ticket_id, sender_id, sender_name, sender_role, message, is_internal_note, extra_data, created_at)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9) ON CONFLICT (id) DO NOTHING`,
             [String(m.id), tid, String(m.senderId || ''), String(m.senderName || ''), String(m.senderRole || 'user'), String(m.message || ''), Boolean(m.isInternalNote), JSON.stringify(m), toTimestampOrNull(m.createdAt) || new Date().toISOString()]
-          );
-        }
+          )
+        );
       }
+    }
 
-      // Sync operational KV buckets
-      const kvPairs: Array<[string, unknown]> = [
+    // Sync operational KV buckets in deterministic alphabetical order
+    const kvPairs: Array<[string, unknown]> = (
+      [
         ['admin_profile', store.adminProfile || null],
         ['admin_login_logs', Array.isArray(store.adminLoginLogs) ? store.adminLoginLogs.slice(0, 500) : []],
         ['user_two_factor', store.userTwoFactor || {}],
@@ -4077,16 +4204,18 @@ export async function flushStoreMetadataToPostgres(store: Record<string, any>): 
         ['processed_public_ad_event_ids', Array.isArray(store.processedPublicAdEventIds) ? store.processedPublicAdEventIds.slice(-1000) : []],
         ['deleted_accounts', store.deletedAccounts || {}],
         ['deleted_email_hashes', store.deletedEmailHashes || {}],
-      ];
-      for (const [k, v] of kvPairs) {
-        if (v !== undefined) await pgUpsertKv(k, v, client);
-      }
-    });
+      ] as Array<[string, unknown]>
+    ).sort((a, b) => a[0].localeCompare(b[0]));
+    for (const [k, v] of kvPairs) {
+      if (v !== undefined) await runStep(() => pgUpsertKv(k, v, client));
+    }
   } finally {
     flushInFlight = false;
     if (flushQueued) {
       flushQueued = false;
-      void flushStoreMetadataToPostgres(store);
+      void flushStoreMetadataToPostgres(store).catch((err) => {
+        console.error('[pg] Queued store metadata flush error:', err?.message || err);
+      });
     }
   }
 }
@@ -5424,15 +5553,20 @@ export async function txFinalizePermanentAccountDeletion(
     // Record final financial closure entry in immutable wallet_ledger BEFORE clearing active wallet balances.
     // Note: Financial tables (wallet_ledger, withdrawals, advertiser_topups) are retained for legal accounting audit.
     if (availBal > 0 || pendBal > 0 || advBal > 0) {
-      await client.query(
-        `INSERT INTO wallet_ledger (id, user_id, wallet_type, direction, amount, balance_before, balance_after, category, ref_id, description)
-         VALUES ($1, $2, 'account_closure', 'debit', $3, $3, 0, 'account_permanent_deletion_closure', $2, $4)`,
-        [
-          genId('ldg'),
-          uid,
-          roundMoney(availBal + pendBal + advBal),
-          `Penutupan saldo permanen saat penghapusan akun (avail=${availBal.toFixed(6)}, pending=${pendBal.toFixed(6)}, adv=${advBal.toFixed(6)})`,
-        ]
+      await pgInsertLedger(
+        {
+          id: genId('ldg'),
+          userId: uid,
+          roleContext: 'account_closure',
+          type: 'account_permanent_deletion_closure',
+          amountUsd: -roundMoney(availBal + pendBal + advBal),
+          platformFeeUsd: 0,
+          balanceAfterUsd: 0,
+          referenceId: uid,
+          description: `Penutupan saldo permanen saat penghapusan akun (avail=${availBal.toFixed(6)}, pending=${pendBal.toFixed(6)}, adv=${advBal.toFixed(6)})`,
+          status: 'completed',
+        },
+        client
       );
     }
 
@@ -5446,7 +5580,7 @@ export async function txFinalizePermanentAccountDeletion(
     await client.query(`DELETE FROM identity_verifications WHERE user_id = $1`, [uid]);
     await client.query(`DELETE FROM blocked_ads WHERE user_id = $1`, [uid]);
     await client.query(`DELETE FROM support_tickets WHERE user_id = $1`, [uid]);
-    await client.query(`DELETE FROM user_sessions WHERE user_id = $1`, [uid]);
+    await client.query(`DELETE FROM user_sessions WHERE uid = $1`, [uid]);
     await client.query(`DELETE FROM notifications WHERE user_id = $1`, [uid]);
 
     const upd = await client.query(

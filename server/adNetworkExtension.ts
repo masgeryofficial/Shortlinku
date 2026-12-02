@@ -5789,14 +5789,21 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       platformStore.liveChatMessages[ticketId].push(msgItem);
     }
 
-    if (ticket) {
-      await upsertTicketToPg(ticket);
+    try {
+      if (ticket) {
+        await upsertTicketToPg(ticket);
+      }
+      if (hasDatabaseUrl()) {
+        await pgDb.query(
+          `INSERT INTO support_chat_messages (id, ticket_id, sender_id, sender_name, sender_role, message, is_internal_note, attachments_json, extra_data, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10) ON CONFLICT (id) DO NOTHING`,
+          [msgItem.id, ticketId, msgItem.senderId, msgItem.senderName, msgItem.senderRole, msgItem.message, msgItem.isInternalNote, JSON.stringify(attachments), JSON.stringify({ roomId: msgItem.roomId }), msgItem.createdAt]
+        );
+      }
+    } catch (err: any) {
+      console.error('[POST /api/support/chat/:ticketId] DB write error:', err?.message || err);
+      return res.status(500).json({ error: `Gagal menyimpan pesan tiket ke database: ${err?.message || 'DB Error'}` });
     }
-    await pgDb.query(
-      `INSERT INTO support_chat_messages (id, ticket_id, sender_id, sender_name, sender_role, message, is_internal_note, attachments_json, extra_data, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10) ON CONFLICT (id) DO NOTHING`,
-      [msgItem.id, ticketId, msgItem.senderId, msgItem.senderName, msgItem.senderRole, msgItem.message, msgItem.isInternalNote, JSON.stringify(attachments), JSON.stringify({ roomId: msgItem.roomId }), msgItem.createdAt]
-    ).catch(() => {});
 
     let enrichedTicket: Record<string, any> | null = null;
     if (ticket) {
@@ -5825,9 +5832,14 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         id: ticketId,
         ...ticketMetaPatch,
       };
+      try {
+        await upsertTicketToPg(updatedTicket);
+      } catch (err: any) {
+        console.error('[POST /api/support/chat/:ticketId] Ticket metadata DB write error:', err?.message || err);
+        return res.status(500).json({ error: `Gagal memperbarui metadata tiket di database: ${err?.message || 'DB Error'}` });
+      }
       platformStore.tickets[ticketId] = updatedTicket;
       enrichedTicket = enrichSupportTicket(updatedTicket);
-      await upsertTicketToPg(updatedTicket).catch(() => {});
     }
 
     if (saveStoreNow) saveStoreNow();

@@ -37,6 +37,7 @@ import {
   Smartphone,
   Palette,
   Power,
+  Database,
 } from 'lucide-react';
 import { auth } from '../../lib/firebase';
 import { getAdminAuthHeaders, writeAuditLog } from '../../lib/dbService';
@@ -322,6 +323,12 @@ export function AdminExtraTabs({
   const [emailLogsStatusFilter, setEmailLogsStatusFilter] = useState<'all' | 'success' | 'failed'>('all');
   const [emailLogsSearch, setEmailLogsSearch] = useState('');
   const [clearingEmailLogs, setClearingEmailLogs] = useState(false);
+
+  const [stagingInspecting, setStagingInspecting] = useState(false);
+  const [stagingVerifyingCrud, setStagingVerifyingCrud] = useState(false);
+  const [stagingInspection, setStagingInspection] = useState<any | null>(null);
+  const [stagingCrudResult, setStagingCrudResult] = useState<any | null>(null);
+  const [stagingError, setStagingError] = useState<string>('');
 
   const getAdminAuthHeaders = async (): Promise<Record<string, string>> => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -4319,6 +4326,353 @@ export function AdminExtraTabs({
 
         {/* 2b-3. Email Logs (Audit Riwayat Email Keluar) */}
         {renderEmailLogsSection()}
+
+        {/* 2b-4. Verifikasi Neon PostgreSQL Staging Terisolasi (DATABASE_URL_STAGING) */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+            <div className="flex items-start gap-2.5">
+              <div className="p-2 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200">
+                <Database className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Verifikasi CRUD Neon Staging Terisolasi (DATABASE_URL_STAGING)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Menguji koneksi, struktur tabel, INSERT, SELECT, UPDATE, persistensi koneksi ulang, dan pembersihan DELETE khusus ke branch staging-audit tanpa menyentuh DATABASE_URL produksi.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={stagingInspecting || stagingVerifyingCrud}
+                onClick={async () => {
+                  setStagingInspecting(true);
+                  setStagingError('');
+                  try {
+                    const headers = await getAdminAuthHeaders();
+                    const resp = await fetch('/api/admin/staging/inspect', { headers });
+                    const data = await resp.json().catch(() => null);
+                    if (!resp.ok || !data?.ok) {
+                      throw new Error(data?.error || 'Gagal memeriksa DATABASE_URL_STAGING.');
+                    }
+                    setStagingInspection(data.inspection);
+                    onNotify('success', 'Inspeksi read-only branch staging berhasil.');
+                  } catch (err: any) {
+                    const msg = err?.message || 'Gagal memeriksa branch staging.';
+                    setStagingError(msg);
+                    onNotify('error', msg);
+                  } finally {
+                    setStagingInspecting(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-60 text-slate-800 dark:text-slate-200 text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${stagingInspecting ? 'animate-spin' : ''}`} />
+                <span>{stagingInspecting ? 'Memeriksa...' : 'Periksa Koneksi & Struktur Staging'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={stagingInspecting || stagingVerifyingCrud}
+                onClick={async () => {
+                  setStagingVerifyingCrud(true);
+                  setStagingError('');
+                  try {
+                    const headers = await getAdminAuthHeaders();
+                    const resp = await fetch('/api/admin/staging/verify-crud', {
+                      method: 'POST',
+                      headers,
+                      body: JSON.stringify({ approveNonDestructiveMigration: false }),
+                    });
+                    const data = await resp.json().catch(() => null);
+                    if (data?.result) {
+                      setStagingCrudResult(data.result);
+                    }
+                    if (!resp.ok && !data?.result?.abortedNeedsApproval) {
+                      throw new Error(data?.result?.error || data?.error || 'Pengujian CRUD staging gagal.');
+                    }
+                    if (data?.result?.abortedNeedsApproval) {
+                      onNotify('error', 'Struktur tabel staging belum lengkap. Tinjau rencana migrasi non-destruktif.');
+                    } else if (data?.result?.overallPassed) {
+                      onNotify('success', 'Seluruh pengujian CRUD staging-audit & pembersihan berhasil!');
+                    }
+                  } catch (err: any) {
+                    const msg = err?.message || 'Gagal menjalankan verifikasi CRUD staging.';
+                    setStagingError(msg);
+                    onNotify('error', msg);
+                  } finally {
+                    setStagingVerifyingCrud(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-slate-900 dark:bg-blue-700 hover:bg-slate-800 dark:hover:bg-blue-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>{stagingVerifyingCrud ? 'Menguji CRUD...' : 'Jalankan Uji CRUD Staging'}</span>
+              </button>
+            </div>
+          </div>
+
+          {stagingError && (
+            <div className="p-3 rounded-lg border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-xs text-red-800 dark:text-red-200">
+              {stagingError}
+            </div>
+          )}
+
+          {stagingInspection && (
+            <div className="space-y-3 text-xs">
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 space-y-2">
+                <p className="font-semibold text-slate-900 dark:text-white">
+                  {stagingInspection.isolationMessage}
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                  <div>
+                    Staging Host: <span className="font-bold">{stagingInspection.stagingTarget?.host || '-'}</span> / db:{' '}
+                    <span className="font-bold">{stagingInspection.connectedDatabase || stagingInspection.stagingTarget?.database || '-'}</span>
+                  </div>
+                  <div>
+                    Prod Host: <span className="font-bold">{stagingInspection.productionTarget?.host || '-'}</span> / db:{' '}
+                    <span className="font-bold">{stagingInspection.productionTarget?.database || '-'}</span>
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                  SELECT 1: <span className="font-bold">{stagingInspection.select1Ok ? 'OK (1)' : 'GAGAL'}</span> |{' '}
+                  {stagingInspection.pgVersion || 'PostgreSQL'} | SSL:{' '}
+                  <span className="font-bold">{stagingInspection.stagingTarget?.sslMode || 'require'}</span> |{' '}
+                  schema_migrations:{' '}
+                  <span className="font-bold">
+                    {stagingInspection.schemaMigrationsTableExists
+                      ? `${stagingInspection.appliedSchemaMigrationsCount ?? 0} tercatat`
+                      : 'belum dibuat'}
+                  </span>
+                </p>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1">
+                  <div className="p-2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">Tabel Tersedia</div>
+                    <div className="font-bold text-slate-900 dark:text-white">
+                      {stagingInspection.existingExpectedTables ?? 0}/{stagingInspection.totalExpectedTables ?? 50}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">Kolom Hilang</div>
+                    <div className="font-bold text-slate-900 dark:text-white">
+                      {stagingInspection.missingColumnsTotal ?? 0}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">Indeks Hilang</div>
+                    <div className="font-bold text-slate-900 dark:text-white">
+                      {stagingInspection.missingIndexesTotal ?? 0}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">Smoke SELECT</div>
+                    <div className="font-bold text-slate-900 dark:text-white">
+                      {stagingInspection.selectSmokePassedCount ?? 0}/{stagingInspection.existingExpectedTables ?? 0}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">Duplikat / Tak Terduga</div>
+                    <div className="font-bold text-slate-900 dark:text-white">
+                      {(stagingInspection.unexpectedOrDuplicateTables || []).length}
+                    </div>
+                  </div>
+                </div>
+                {(stagingInspection.unexpectedOrDuplicateTables || []).length > 0 && (
+                  <p className="text-[11px] font-mono text-amber-800 dark:text-amber-300">
+                    Tabel tak terduga di public: {stagingInspection.unexpectedOrDuplicateTables.join(', ')}
+                  </p>
+                )}
+                {(stagingInspection.selectSmokeFailedTables || []).length > 0 && (
+                  <p className="text-[11px] font-mono text-red-700 dark:text-red-300">
+                    Smoke SELECT gagal:{' '}
+                    {stagingInspection.selectSmokeFailedTables
+                      .map((f: any) => `${f.table} (${f.error})`)
+                      .join('; ')}
+                  </p>
+                )}
+              </div>
+
+              {Array.isArray(stagingInspection.modules) && stagingInspection.modules.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                  {stagingInspection.modules.map((m: any) => (
+                    <div
+                      key={m.module}
+                      className={`p-2.5 rounded-lg border text-[11px] ${
+                        m.ready
+                          ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/50 dark:bg-emerald-950/20'
+                          : 'border-amber-200 dark:border-amber-800 bg-amber-50/50 dark:bg-amber-950/20'
+                      }`}
+                    >
+                      <div className="font-semibold text-slate-900 dark:text-white truncate" title={m.module}>
+                        {m.module}
+                      </div>
+                      <div className="text-slate-600 dark:text-slate-300 mt-0.5 font-mono">
+                        Tabel {m.existingCount}/{m.totalTables} | Kolom -:{m.missingColumnsCount} | Idx -:{m.missingIndexesCount}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="overflow-x-auto max-h-80 border border-slate-200 dark:border-slate-700 rounded-lg">
+                <table className="w-full text-left text-[11px]">
+                  <thead className="bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 sticky top-0">
+                    <tr>
+                      <th className="px-3 py-2">Tabel</th>
+                      <th className="px-3 py-2">Status</th>
+                      <th className="px-3 py-2">Kolom</th>
+                      <th className="px-3 py-2">PK / FK</th>
+                      <th className="px-3 py-2">Kolom Hilang</th>
+                      <th className="px-3 py-2">Indeks Hilang</th>
+                      <th className="px-3 py-2">SELECT</th>
+                      <th className="px-3 py-2">Baris</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-700">
+                    {(stagingInspection.tables || []).map((t: any) => (
+                      <tr key={t.table}>
+                        <td className="px-3 py-1.5 font-mono">{t.table}</td>
+                        <td className="px-3 py-1.5">{t.exists ? 'Tersedia' : 'Belum Ada'}</td>
+                        <td className="px-3 py-1.5">{t.columnCount}</td>
+                        <td className="px-3 py-1.5 font-mono">
+                          {t.hasPrimaryKey ? 'PK' : '-'} / {(t.foreignKeys || []).length} FK
+                        </td>
+                        <td className="px-3 py-1.5 font-mono">{(t.missingColumns || []).join(', ') || '-'}</td>
+                        <td className="px-3 py-1.5 font-mono">{(t.missingIndexes || []).join(', ') || '-'}</td>
+                        <td className="px-3 py-1.5">{t.exists ? (t.selectSmokeOk ? 'OK' : 'FAIL') : '-'}</td>
+                        <td className="px-3 py-1.5">{t.rowCount ?? '-'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {stagingCrudResult?.abortedNeedsApproval && (
+            <div className="p-4 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 space-y-3 text-xs">
+              <p className="font-bold text-amber-900 dark:text-amber-200">
+                Rencana Migrasi Non-Destruktif ({(stagingCrudResult.migrationPlan || []).length} Langkah — Menunggu Persetujuan Anda)
+              </p>
+              <div className="space-y-2 max-h-64 overflow-y-auto">
+                {(stagingCrudResult.migrationPlan || []).map((m: any, idx: number) => (
+                  <div key={m.id || idx} className="p-2 rounded bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800">
+                    <p className="font-semibold">
+                      [{m.statementType}] {m.table} — {m.reason}
+                    </p>
+                    <pre className="mt-1 text-[10px] font-mono whitespace-pre-wrap text-slate-700 dark:text-slate-300">{m.sql}</pre>
+                  </div>
+                ))}
+              </div>
+              <button
+                type="button"
+                disabled={stagingVerifyingCrud}
+                onClick={async () => {
+                  setStagingVerifyingCrud(true);
+                  setStagingError('');
+                  try {
+                    const headers = await getAdminAuthHeaders();
+                    const resp = await fetch('/api/admin/staging/verify-crud', {
+                      method: 'POST',
+                      headers,
+                      body: JSON.stringify({ approveNonDestructiveMigration: true }),
+                    });
+                    const data = await resp.json().catch(() => null);
+                    if (data?.result) {
+                      setStagingCrudResult(data.result);
+                      if (data.result.inspectionAfter) {
+                        setStagingInspection(data.result.inspectionAfter);
+                      }
+                    }
+                    if (!resp.ok || !data?.result?.overallPassed) {
+                      throw new Error(data?.result?.error || data?.error || 'Migrasi/CRUD staging gagal.');
+                    }
+                    onNotify('success', 'Migrasi non-destruktif & uji CRUD staging berhasil!');
+                  } catch (err: any) {
+                    const msg = err?.message || 'Gagal menjalankan migrasi & CRUD staging.';
+                    setStagingError(msg);
+                    onNotify('error', msg);
+                  } finally {
+                    setStagingVerifyingCrud(false);
+                  }
+                }}
+                className="px-3.5 py-2 bg-amber-700 hover:bg-amber-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                Setujui Migrasi Non-Destruktif &amp; Jalankan Uji CRUD
+              </button>
+            </div>
+          )}
+
+          {stagingCrudResult && !stagingCrudResult.abortedNeedsApproval && (
+            <div className="space-y-2 text-xs">
+              <div
+                className={`p-3 rounded-lg border ${
+                  stagingCrudResult.overallPassed
+                    ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200'
+                    : 'border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/30 text-red-900 dark:text-red-200'
+                }`}
+              >
+                <p className="font-bold">
+                  {stagingCrudResult.overallPassed
+                    ? 'SEMUA UJI CRUD STAGING & PEMBERSIHAN BERHASIL'
+                    : stagingCrudResult.error || 'Uji CRUD staging menemukan kegagalan'}
+                </p>
+                <p className="text-[11px] font-mono mt-1">
+                  Run ID: {stagingCrudResult.runId} | Target: {stagingCrudResult.stagingTarget?.host}/
+                  {stagingCrudResult.stagingTarget?.database} | Reconnect Persist:{' '}
+                  {String(stagingCrudResult.reconnectPersistenceOk)} | Sisa Dummy:{' '}
+                  {stagingCrudResult.remainingDummyRows}
+                </p>
+                {stagingCrudResult.migrationExecuted && (
+                  <p className="text-[11px] font-mono mt-1">
+                    Migrasi Non-Destruktif: berhasil={stagingCrudResult.appliedMigrations?.length ?? 0}, gagal=
+                    {stagingCrudResult.failedMigrations?.length ?? 0}, schemaReadyAfterMigration=
+                    {String(stagingCrudResult.schemaReadyAfterMigration)}
+                  </p>
+                )}
+              </div>
+              {Array.isArray(stagingCrudResult.failedMigrations) && stagingCrudResult.failedMigrations.length > 0 && (
+                <div className="p-2.5 rounded-lg border border-red-200 dark:border-red-800 bg-red-50/70 dark:bg-red-950/30 text-[11px] font-mono text-red-800 dark:text-red-200 space-y-1">
+                  <p className="font-bold">Migrasi Gagal:</p>
+                  {stagingCrudResult.failedMigrations.map((fm: any) => (
+                    <div key={fm.id}>
+                      [{fm.statementType}] {fm.table}: {fm.error}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {Array.isArray(stagingCrudResult.steps) && stagingCrudResult.steps.length > 0 && (
+                <div className="overflow-x-auto border border-slate-200 dark:border-slate-700 rounded-lg">
+                  <table className="w-full text-left text-[11px]">
+                    <thead className="bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
+                      <tr>
+                        <th className="px-3 py-2">Tabel / Entitas</th>
+                        <th className="px-3 py-2">INSERT</th>
+                        <th className="px-3 py-2">SELECT</th>
+                        <th className="px-3 py-2">UPDATE</th>
+                        <th className="px-3 py-2">RECONNECT</th>
+                        <th className="px-3 py-2">DELETE</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-700">
+                      {stagingCrudResult.steps.map((s: any) => (
+                        <tr key={s.entity}>
+                          <td className="px-3 py-1.5 font-mono">{s.entity}</td>
+                          <td className="px-3 py-1.5">{s.insertOk ? 'PASS' : 'FAIL'}</td>
+                          <td className="px-3 py-1.5">{s.selectOk ? 'PASS' : 'FAIL'}</td>
+                          <td className="px-3 py-1.5">{s.updateOk ? 'PASS' : 'FAIL'}</td>
+                          <td className="px-3 py-1.5">{s.reconnectSelectOk ? 'PASS' : 'FAIL'}</td>
+                          <td className="px-3 py-1.5">{s.deleteOk ? 'PASS' : 'FAIL'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
 
         {/* 2c. API Key Payment Gateway (Midtrans, Xendit & PayPal) */}
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
