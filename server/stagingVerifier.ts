@@ -2111,6 +2111,85 @@ export function getExpectedTableSpecsSummary() {
   }));
 }
 
+export interface StagingAvailabilityStatus {
+  configured: boolean;
+  isolatedFromProduction: boolean;
+  reachable: boolean;
+  available: boolean;
+  reason: 'available' | 'not_configured' | 'blocked_or_invalid' | 'unreachable_or_expired';
+  message: string;
+}
+
+export async function probeStagingAvailability(timeoutMs = 3500): Promise<StagingAvailabilityStatus> {
+  const iso = evaluateStagingIsolation();
+  if (!iso.stagingTarget.configured) {
+    return {
+      configured: false,
+      isolatedFromProduction: false,
+      reachable: false,
+      available: false,
+      reason: 'not_configured',
+      message: 'Konfigurasi DATABASE_URL_STAGING tidak tersedia.',
+    };
+  }
+  if (!iso.ok) {
+    return {
+      configured: true,
+      isolatedFromProduction: iso.isDistinctFromProduction,
+      reachable: false,
+      available: false,
+      reason: 'blocked_or_invalid',
+      message: iso.message,
+    };
+  }
+
+  const isLocal =
+    iso.stagingRaw.includes('localhost') ||
+    iso.stagingRaw.includes('127.0.0.1') ||
+    iso.stagingRaw.includes('sslmode=disable');
+  const pool = new Pool({
+    connectionString: iso.stagingRaw,
+    ssl: isLocal ? undefined : { rejectUnauthorized: true },
+    max: 1,
+    idleTimeoutMillis: timeoutMs,
+    connectionTimeoutMillis: timeoutMs,
+  });
+  try {
+    const res = await pool.query<{ ok: number }>('SELECT 1 AS ok');
+    const ok = Number(res.rows[0]?.ok) === 1;
+    if (!ok) {
+      return {
+        configured: true,
+        isolatedFromProduction: true,
+        reachable: false,
+        available: false,
+        reason: 'unreachable_or_expired',
+        message: 'Branch staging tidak merespons SELECT 1.',
+      };
+    }
+    return {
+      configured: true,
+      isolatedFromProduction: true,
+      reachable: true,
+      available: true,
+      reason: 'available',
+      message: 'Endpoint staging terisolasi aktif dan siap digunakan.',
+    };
+  } catch {
+    return {
+      configured: true,
+      isolatedFromProduction: true,
+      reachable: false,
+      available: false,
+      reason: 'unreachable_or_expired',
+      message:
+        'Secret DATABASE_URL_STAGING masih terpasang, tetapi branch staging sudah tidak tersedia/kedaluwarsa.',
+    };
+  } finally {
+    await pool.end().catch(() => {});
+  }
+}
+
 export async function inspectStagingDatabaseReadOnly(): Promise<StagingInspectionResult> {
   const iso = evaluateStagingIsolation();
   if (!iso.ok) {

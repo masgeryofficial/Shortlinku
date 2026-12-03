@@ -4173,21 +4173,27 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   });
 
   app.delete('/api/publisher/ad-units/:id', async (req: Request, res: Response) => {
-    const u = await requireVerifiedUser(req, res);
-    if (!u) return;
-    const id = String(req.params.id || '');
-    let existing = platformStore.publisherAdUnits?.[id];
-    if (!existing) {
-      const uRes = await pgDb.query('SELECT * FROM ad_units WHERE id = $1 LIMIT 1', [id]).catch(() => ({ rows: [] }));
-      if (uRes.rows.length > 0) existing = pgDb.mapAdUnitRow(uRes.rows[0]);
+    try {
+      const u = await requireVerifiedUser(req, res);
+      if (!u) return;
+      const id = String(req.params.id || '');
+      let existing = platformStore.publisherAdUnits?.[id];
+      if (!existing && hasDatabaseUrl()) {
+        const uRes = await pgDb.query('SELECT * FROM ad_units WHERE id = $1 LIMIT 1', [id]).catch(() => ({ rows: [] }));
+        if (uRes.rows.length > 0) existing = pgDb.mapAdUnitRow(uRes.rows[0]);
+      }
+      if (!existing || existing.userId !== u.uid) {
+        return res.status(404).json({ error: 'Unit iklan tidak ditemukan.' });
+      }
+      delete platformStore.publisherAdUnits[id];
+      scheduleSaveStore();
+      if (hasDatabaseUrl()) {
+        await pgDb.query('DELETE FROM ad_units WHERE id = $1 AND user_id = $2', [id, u.uid]);
+      }
+      res.json({ ok: true });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Gagal menghapus unit iklan.' });
     }
-    if (!existing || existing.userId !== u.uid) {
-      return res.status(404).json({ error: 'Unit iklan tidak ditemukan.' });
-    }
-    delete platformStore.publisherAdUnits[id];
-    scheduleSaveStore();
-    await pgDb.query('DELETE FROM ad_units WHERE id = $1 AND user_id = $2', [id, u.uid]);
-    res.json({ ok: true });
   });
 
   // --- Admin Ad Units Oversight ---
@@ -4249,13 +4255,19 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   });
 
   app.delete('/api/admin/ad-units/:id', async (req: Request, res: Response) => {
-    const actor = await resolveAdminActor(req);
-    if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
-    const id = String(req.params.id || '');
-    delete platformStore.publisherAdUnits[id];
-    scheduleSaveStore();
-    await pgDb.query('DELETE FROM ad_units WHERE id = $1', [id]);
-    res.json({ ok: true });
+    try {
+      const actor = await resolveAdminActor(req);
+      if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
+      const id = String(req.params.id || '');
+      delete platformStore.publisherAdUnits[id];
+      scheduleSaveStore();
+      if (hasDatabaseUrl()) {
+        await pgDb.query('DELETE FROM ad_units WHERE id = $1', [id]);
+      }
+      res.json({ ok: true });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Gagal menghapus unit iklan.' });
+    }
   });
 
   // --- Admin & Role Delivery Diagnostics & Insights ---
@@ -4450,43 +4462,51 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   });
 
   app.post('/api/publisher/appeals', async (req: Request, res: Response) => {
-    const u = await requireVerifiedUser(req, res);
-    if (!u) return;
-    const { fraudAlertId, websiteDomain, message, evidenceUrl } = req.body || {};
-    if (!message || String(message).trim().length < 10) {
-      return res.status(400).json({ error: 'Penjelasan banding minimal 10 karakter.' });
-    }
-    const now = new Date().toISOString();
-    const userDoc = platformStore.users?.[u.uid] || {};
-    const appeal = {
-      id: idGen('apl'),
-      userId: u.uid,
-      username: userDoc.username || u.email || u.uid,
-      fraudAlertId: fraudAlertId ? String(fraudAlertId) : undefined,
-      websiteDomain: websiteDomain ? String(websiteDomain).trim() : undefined,
-      message: String(message).trim().slice(0, 2000),
-      evidenceUrl: evidenceUrl ? String(evidenceUrl).trim().slice(0, 512) : undefined,
-      status: 'pending',
-      createdAt: now,
-      updatedAt: now,
-    };
-    platformStore.trafficAppeals.unshift(appeal);
-    await pgDb.query(
-      `INSERT INTO traffic_appeals (id, user_id, status, data, created_at, updated_at)
-       VALUES ($1,$2,$3,$4::jsonb,$5,$6) ON CONFLICT (id) DO UPDATE SET status=EXCLUDED.status, data=EXCLUDED.data, updated_at=EXCLUDED.updated_at`,
-      [appeal.id, appeal.userId, appeal.status, JSON.stringify(appeal), appeal.createdAt, appeal.updatedAt]
-    );
-    if (fraudAlertId) {
-      const targetAlert = platformStore.fraudAlerts.find((a: any) => a.id === fraudAlertId && a.targetUserId === u.uid);
-      if (targetAlert) {
-        targetAlert.status = 'appealed';
-        targetAlert.updatedAt = now;
-        void pgDb.query(`UPDATE fraud_alerts SET status = 'appealed', updated_at = $2 WHERE id = $1`, [fraudAlertId, now]).catch(() => {});
+    try {
+      const u = await requireVerifiedUser(req, res);
+      if (!u) return;
+      const { fraudAlertId, websiteDomain, message, evidenceUrl } = req.body || {};
+      if (!message || String(message).trim().length < 10) {
+        return res.status(400).json({ error: 'Penjelasan banding minimal 10 karakter.' });
       }
+      const now = new Date().toISOString();
+      const userDoc = platformStore.users?.[u.uid] || {};
+      const appeal = {
+        id: idGen('apl'),
+        userId: u.uid,
+        username: userDoc.username || u.email || u.uid,
+        fraudAlertId: fraudAlertId ? String(fraudAlertId) : undefined,
+        websiteDomain: websiteDomain ? String(websiteDomain).trim() : undefined,
+        message: String(message).trim().slice(0, 2000),
+        evidenceUrl: evidenceUrl ? String(evidenceUrl).trim().slice(0, 512) : undefined,
+        status: 'pending',
+        createdAt: now,
+        updatedAt: now,
+      };
+      platformStore.trafficAppeals.unshift(appeal);
+      if (hasDatabaseUrl()) {
+        await pgDb.query(
+          `INSERT INTO traffic_appeals (id, user_id, status, data, created_at, updated_at)
+           VALUES ($1,$2,$3,$4::jsonb,$5,$6) ON CONFLICT (id) DO UPDATE SET status=EXCLUDED.status, data=EXCLUDED.data, updated_at=EXCLUDED.updated_at`,
+          [appeal.id, appeal.userId, appeal.status, JSON.stringify(appeal), appeal.createdAt, appeal.updatedAt]
+        );
+      }
+      if (fraudAlertId) {
+        const targetAlert = platformStore.fraudAlerts.find((a: any) => a.id === fraudAlertId && a.targetUserId === u.uid);
+        if (targetAlert) {
+          targetAlert.status = 'appealed';
+          targetAlert.updatedAt = now;
+          if (hasDatabaseUrl()) {
+            void pgDb.query(`UPDATE fraud_alerts SET status = 'appealed', updated_at = $2 WHERE id = $1`, [fraudAlertId, now]).catch(() => {});
+          }
+        }
+      }
+      scheduleSaveStore();
+      broadcastRealtime('admin', 'fraud:alert', { appeal });
+      res.json({ appeal });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Gagal mengajukan banding.' });
     }
-    scheduleSaveStore();
-    broadcastRealtime('admin', 'fraud:alert', { appeal });
-    res.json({ appeal });
   });
 
   app.get('/api/publisher/webhooks', async (req: Request, res: Response) => {
@@ -6449,6 +6469,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     appeal.updatedAt = new Date().toISOString();
 
     const releaseNum = Number(releaseUsd || 0);
+    if (!hasDatabaseUrl()) {
+      return res.status(503).json({ error: 'DATABASE_URL_DEVELOPMENT belum dikonfigurasi untuk memproses review banding dengan pelepasan dana.' });
+    }
     await pgDb.withTransaction(async (client: any) => {
       await client.query(
         `UPDATE traffic_appeals SET status = $2, data = $3::jsonb, updated_at = $4 WHERE id = $1`,
@@ -6837,19 +6860,39 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       }
 
       const prevGateStatus = String(campaign.status || 'active');
-      const txRes = await pgDb.txProcessMonetizedGateSpend({
-        campaignId: cid,
-        eventType: type,
-        isValid: visitor.isValid,
-        advertiserCost,
-        sourceLabel: cleanSource || 'monetized-gate',
-        idempotencyKey,
-        ipHash: visitor.ipHash,
-        country: visitor.country,
-        device: visitor.device,
-        viewDurationMs: viewDurationMs || (type === 'impression' ? 1000 : 0),
-        sourceDomain: 'shortlinku.gate',
-      });
+      const txRes: {
+        campaign?: Record<string, any>;
+        advUser?: Record<string, any>;
+        ledgerEntry?: Record<string, any>;
+        deduplicated?: boolean;
+        blockedReason?: string;
+      } = hasDatabaseUrl()
+        ? await pgDb.txProcessMonetizedGateSpend({
+            campaignId: cid,
+            eventType: type,
+            isValid: visitor.isValid,
+            advertiserCost,
+            sourceLabel: cleanSource || 'monetized-gate',
+            idempotencyKey,
+            ipHash: visitor.ipHash,
+            country: visitor.country,
+            device: visitor.device,
+            viewDurationMs: viewDurationMs || (type === 'impression' ? 1000 : 0),
+            sourceDomain: 'shortlinku.gate',
+          })
+        : (() => {
+            const nextCmp = { ...campaign };
+            if (visitor.isValid) {
+              if (type === 'impression') {
+                nextCmp.impressions = Number(nextCmp.impressions || 0) + 1;
+              } else {
+                nextCmp.validClicks = Number(nextCmp.validClicks || 0) + 1;
+              }
+              nextCmp.spentBudget = Number((Number(nextCmp.spentBudget || 0) + advertiserCost).toFixed(6));
+            }
+            nextCmp.updatedAt = now;
+            return { campaign: nextCmp };
+          })();
 
       if (txRes.deduplicated) {
         return { ok: true, valid: false, deduplicated: true, reason: 'duplicate_event_ignored', id: evtId };
@@ -6967,27 +7010,31 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   }
 
   app.post('/api/public/monetized-ad-event', async (req: Request, res: Response) => {
-    const { campaignId, eventType, adType, sourcePath, slotPosition, impressionToken, token, viewMs } = parseBodySafe(req);
-    const cid = String(campaignId || '').trim();
-    if (!cid) return res.status(400).json({ error: 'campaignId diperlukan.' });
-    const result = await recordMonetizedGateEvent({
-      req,
-      campaignId: cid,
-      eventType: eventType === 'click' ? 'click' : 'impression',
-      adType,
-      sourcePath,
-      slotPosition,
-      token: String(impressionToken || token || ''),
-      viewMs: Number(viewMs || 0),
-    });
-    res.json({
-      ok: result.ok,
-      id: result.id,
-      valid: result.valid,
-      ...(result.reason ? { reason: result.reason } : {}),
-      impressions: result.impressions || 0,
-      validClicks: result.validClicks || 0,
-    });
+    try {
+      const { campaignId, eventType, adType, sourcePath, slotPosition, impressionToken, token, viewMs } = parseBodySafe(req);
+      const cid = String(campaignId || '').trim();
+      if (!cid) return res.status(400).json({ error: 'campaignId diperlukan.' });
+      const result = await recordMonetizedGateEvent({
+        req,
+        campaignId: cid,
+        eventType: eventType === 'click' ? 'click' : 'impression',
+        adType,
+        sourcePath,
+        slotPosition,
+        token: String(impressionToken || token || ''),
+        viewMs: Number(viewMs || 0),
+      });
+      res.json({
+        ok: result.ok,
+        id: result.id,
+        valid: result.valid,
+        ...(result.reason ? { reason: result.reason } : {}),
+        impressions: result.impressions || 0,
+        validClicks: result.validClicks || 0,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Gagal mencatat event iklan.' });
+    }
   });
 
   // Google AdSense / Adsterra style click-through redirect: logs click & opens advertiser promoted website in new tab

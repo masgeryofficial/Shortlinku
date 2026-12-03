@@ -12,10 +12,189 @@ export interface DbHealthInfo {
 let pool: Pool | null = null;
 let schemaInitialized = false;
 
+export type AppRuntimeEnvironment = 'production' | 'preview' | 'local' | 'ambiguous';
+
+export interface ActiveDbResolution {
+  runtimeEnv: AppRuntimeEnvironment;
+  envVarUsed: 'DATABASE_URL' | 'DATABASE_URL_DEVELOPMENT' | 'DATABASE_URL_PREVIEW' | 'DEV_DATABASE_URL' | 'none';
+  connectionString: string;
+  isolatedFromProduction: boolean;
+  blockedReason: string | null;
+}
+
+function isPreviewHostnameUrl(rawUrl: string): boolean {
+  const lower = String(rawUrl || '').trim().toLowerCase();
+  if (!lower || lower === 'my_app_url' || lower === 'null' || lower === 'undefined') {
+    return false;
+  }
+  try {
+    const parsed = new URL(/^https?:\/\//i.test(lower) ? lower : `https://${lower}`);
+    const host = parsed.hostname.toLowerCase();
+    if (host.includes('ais-pre-') || host.includes('ais-dev-')) {
+      return true;
+    }
+  } catch {
+    // fallback to substring check if URL lacks valid syntax
+  }
+  return lower.includes('ais-pre-') || lower.includes('ais-dev-');
+}
+
+function isPlaceholderUrl(rawUrl: string): boolean {
+  const lower = String(rawUrl || '').trim().toLowerCase();
+  return lower === 'my_app_url' || lower === 'null' || lower === 'undefined';
+}
+
+function normalizeNeonHost(hostname: string): string {
+  return String(hostname || '')
+    .trim()
+    .toLowerCase()
+    .replace(/-pooler(?=\.)/, '');
+}
+
+export function resolveRuntimeEnvironment(): AppRuntimeEnvironment {
+  const explicit = String(process.env.APP_RUNTIME_ENV || '').trim().toLowerCase();
+  const nodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
+  const candidateUrls = [
+    process.env.APP_URL || '',
+    process.env.PUBLIC_APP_URL || '',
+    process.env.VITE_APP_URL || '',
+  ];
+  const isPreviewUrl = candidateUrls.some((u) => isPreviewHostnameUrl(u));
+  const hasPlaceholderAppUrl = isPlaceholderUrl(process.env.APP_URL || '');
+
+  // 1. Explicit preview marker or Preview URL (ais-pre- / ais-dev-) ALWAYS takes priority over NODE_ENV
+  if (isPreviewUrl) {
+    if (explicit === 'production') {
+      return 'ambiguous';
+    }
+    return 'preview';
+  }
+  if (explicit === 'preview') {
+    return 'preview';
+  }
+  if (explicit === 'local') {
+    return 'local';
+  }
+  if (explicit === 'production') {
+    if ((nodeEnv && nodeEnv !== 'production') || hasPlaceholderAppUrl) {
+      return 'ambiguous';
+    }
+    return 'production';
+  }
+  if (explicit) {
+    return 'ambiguous';
+  }
+
+  // 2. Fallback classification based on NODE_ENV (never using K_SERVICE alone to mark Preview)
+  if (nodeEnv === 'production') {
+    if (hasPlaceholderAppUrl) {
+      return 'ambiguous';
+    }
+    return 'production';
+  }
+  if (nodeEnv === 'development' || nodeEnv === 'test') {
+    return 'local';
+  }
+
+  // 3. Ambiguous / unmarked runtime (neither APP_RUNTIME_ENV, preview URL, nor standard NODE_ENV)
+  return 'ambiguous';
+}
+
+export function resolveActiveDatabaseConfig(): ActiveDbResolution {
+  const runtimeEnv = resolveRuntimeEnvironment();
+  const prodUrl = String(process.env.DATABASE_URL || '').trim();
+
+  if (runtimeEnv === 'ambiguous') {
+    return {
+      runtimeEnv,
+      envVarUsed: 'none',
+      connectionString: '',
+      isolatedFromProduction: true,
+      blockedReason:
+        'DIBLOKIR OLEH ENVIRONMENT GUARD: Identitas runtime ambigu atau saling bertentangan. Koneksi database diblokir otomatis tanpa fallback ke DATABASE_URL Production.',
+    };
+  }
+
+  if (runtimeEnv === 'production') {
+    return {
+      runtimeEnv,
+      envVarUsed: prodUrl ? 'DATABASE_URL' : 'none',
+      connectionString: prodUrl,
+      isolatedFromProduction: true,
+      blockedReason: prodUrl ? null : 'DATABASE_URL belum dikonfigurasi pada environment Production.',
+    };
+  }
+
+  const devCandidates: Array<{
+    key: 'DATABASE_URL_DEVELOPMENT' | 'DATABASE_URL_PREVIEW' | 'DEV_DATABASE_URL';
+    val: string;
+  }> = [
+    { key: 'DATABASE_URL_DEVELOPMENT', val: String(process.env.DATABASE_URL_DEVELOPMENT || '').trim() },
+    { key: 'DATABASE_URL_PREVIEW', val: String(process.env.DATABASE_URL_PREVIEW || '').trim() },
+    { key: 'DEV_DATABASE_URL', val: String(process.env.DEV_DATABASE_URL || '').trim() },
+  ];
+  const chosen = devCandidates.find((c) => Boolean(c.val));
+
+  if (!chosen) {
+    return {
+      runtimeEnv,
+      envVarUsed: 'none',
+      connectionString: '',
+      isolatedFromProduction: true,
+      blockedReason:
+        'DATABASE_URL_DEVELOPMENT belum dikonfigurasi untuk AI Studio Preview. Koneksi ke DATABASE_URL Production diblokir otomatis.',
+    };
+  }
+
+  if (prodUrl) {
+    let sameTarget = chosen.val === prodUrl;
+    if (!sameTarget) {
+      try {
+        const uDev = new URL(chosen.val);
+        const uProd = new URL(prodUrl);
+        if (
+          normalizeNeonHost(uDev.hostname) === normalizeNeonHost(uProd.hostname) &&
+          uDev.pathname.replace(/^\/+/, '').toLowerCase() === uProd.pathname.replace(/^\/+/, '').toLowerCase()
+        ) {
+          sameTarget = true;
+        }
+      } catch {
+        // ignore URL parse error
+      }
+    }
+    if (sameTarget) {
+      return {
+        runtimeEnv,
+        envVarUsed: 'none',
+        connectionString: '',
+        isolatedFromProduction: false,
+        blockedReason: `DIBLOKIR OLEH ENVIRONMENT GUARD: ${chosen.key} identik dengan endpoint/database Production.`,
+      };
+    }
+  }
+
+  return {
+    runtimeEnv,
+    envVarUsed: chosen.key,
+    connectionString: chosen.val,
+    isolatedFromProduction: true,
+    blockedReason: null,
+  };
+}
+
+export function isBackgroundJobsEnabled(): boolean {
+  const runtimeEnv = resolveRuntimeEnvironment();
+  if (runtimeEnv !== 'production') {
+    return false;
+  }
+  return String(process.env.ENABLE_BACKGROUND_JOBS || 'true').trim().toLowerCase() !== 'false';
+}
+
 function buildPoolConfig() {
-  const connectionString = String(process.env.DATABASE_URL || '').trim();
+  const resolved = resolveActiveDatabaseConfig();
+  const connectionString = resolved.connectionString;
   if (!connectionString) {
-    throw new Error('DATABASE_URL belum dikonfigurasi pada environment server.');
+    throw new Error(resolved.blockedReason || 'DATABASE_URL belum dikonfigurasi pada environment server.');
   }
   const isLocalHost =
     connectionString.includes('localhost') ||
@@ -42,7 +221,7 @@ export function getPool(): Pool {
 }
 
 export function hasDatabaseUrl(): boolean {
-  return Boolean(String(process.env.DATABASE_URL || '').trim());
+  return Boolean(resolveActiveDatabaseConfig().connectionString);
 }
 
 export async function query<T extends QueryResultRow = any>(
@@ -88,7 +267,7 @@ export async function testPostgresConnection(): Promise<DbHealthInfo> {
     'SELECT NOW()::text AS now, current_database() AS current_database'
   );
   const row = res.rows[0] || { now: new Date().toISOString(), current_database: 'unknown' };
-  const connStr = String(process.env.DATABASE_URL || '');
+  const connStr = resolveActiveDatabaseConfig().connectionString;
   const sslEnabled = !(connStr.includes('localhost') || connStr.includes('127.0.0.1') || connStr.includes('sslmode=disable'));
   return {
     connected: true,
@@ -167,7 +346,7 @@ export interface ReadOnlyPostgresInspection {
 }
 
 export async function inspectPostgresReadOnly(): Promise<ReadOnlyPostgresInspection> {
-  const connStr = String(process.env.DATABASE_URL || '').trim();
+  const connStr = resolveActiveDatabaseConfig().connectionString;
   const isLocalHost =
     connStr.includes('localhost') ||
     connStr.includes('127.0.0.1') ||
@@ -1573,8 +1752,10 @@ function extractExtra(obj: Record<string, any>, excludedKeys: string[]): Record<
   return out;
 }
 
-export async function pgUpsertUser(u: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+export async function pgUpsertUser(u: Record<string, any>, runner?: SqlRunner): Promise<void> {
   if (!u?.uid) return;
+  if (!runner && !hasDatabaseUrl()) return;
+  const sqlRunner = runner || getPool();
   const uid = String(u.uid);
   const createdAt = toTimestampOrNull(u.createdAt) || new Date().toISOString();
   const updatedAt = toTimestampOrNull(u.updatedAt) || new Date().toISOString();
@@ -1623,7 +1804,7 @@ export async function pgUpsertUser(u: Record<string, any>, runner: SqlRunner = g
   const deletionCancelledAt = toTimestampOrNull(u.deletionCancelledAt);
   const deletedAt = toTimestampOrNull(u.deletedAt);
 
-  await runner.query(
+  await sqlRunner.query(
     `INSERT INTO users (
       uid, username, email, full_name, role, admin_sub_role, active_workspace, status, account_status,
       available_balance, pending_balance, total_paid, total_earnings, advertiser_balance, promo_credit_balance,
@@ -1852,14 +2033,16 @@ export async function pgUpsertUserProfileSafe(
   });
 }
 
-export async function pgUpsertShortLink(item: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+export async function pgUpsertShortLink(item: Record<string, any>, runner?: SqlRunner): Promise<void> {
   if (!item?.id || !item?.userId || !item?.slug) return;
+  if (!runner && !hasDatabaseUrl()) return;
+  const sqlRunner = runner || getPool();
   const extra = extractExtra(item, [
     'id', 'userId', 'slug', 'originalUrl', 'title', 'redirectMode', 'status', 'securityStatus',
     'hasPassword', 'passwordHash', 'totalClicks', 'validClicks', 'uniqueVisitors', 'earnings',
     'expiresAt', 'countryRules', 'deviceRules', 'createdAt', 'updatedAt',
   ]);
-  await runner.query(
+  await sqlRunner.query(
     `INSERT INTO short_links (
       id, user_id, slug, original_url, title, redirect_mode, status, security_status,
       has_password, password_hash, total_clicks, valid_clicks, unique_visitors, earnings,
@@ -1906,13 +2089,15 @@ export async function pgUpsertShortLink(item: Record<string, any>, runner: SqlRu
   );
 }
 
-export async function pgUpsertDirectLink(item: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+export async function pgUpsertDirectLink(item: Record<string, any>, runner?: SqlRunner): Promise<void> {
   if (!item?.id || !item?.userId || !item?.code) return;
+  if (!runner && !hasDatabaseUrl()) return;
+  const sqlRunner = runner || getPool();
   const extra = extractExtra(item, [
     'id', 'userId', 'code', 'websiteId', 'websiteName', 'destinationUrl', 'mode', 'status',
     'totalClicks', 'validClicks', 'earnings', 'expiresAt', 'createdAt', 'updatedAt',
   ]);
-  await runner.query(
+  await sqlRunner.query(
     `INSERT INTO direct_links (
       id, user_id, code, website_id, website_name, destination_url, mode, status,
       total_clicks, valid_clicks, earnings, expires_at, extra_data, created_at, updated_at
@@ -1947,14 +2132,16 @@ export async function pgUpsertDirectLink(item: Record<string, any>, runner: SqlR
   );
 }
 
-export async function pgUpsertWebsite(item: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+export async function pgUpsertWebsite(item: Record<string, any>, runner?: SqlRunner): Promise<void> {
   if (!item?.id || !item?.userId) return;
+  if (!runner && !hasDatabaseUrl()) return;
+  const sqlRunner = runner || getPool();
   const extra = extractExtra(item, [
     'id', 'userId', 'name', 'domain', 'url', 'category', 'verificationMethod',
     'verificationToken', 'verificationStatus', 'rejectionReason', 'trackingEnabled',
     'webhookUrl', 'createdAt', 'updatedAt',
   ]);
-  await runner.query(
+  await sqlRunner.query(
     `INSERT INTO websites (
       id, user_id, name, domain, url, category, verification_method, verification_token,
       verification_status, rejection_reason, tracking_enabled, webhook_url, extra_data, created_at, updated_at
@@ -1992,8 +2179,10 @@ export async function pgUpsertWebsite(item: Record<string, any>, runner: SqlRunn
   );
 }
 
-export async function pgUpsertAdUnit(item: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+export async function pgUpsertAdUnit(item: Record<string, any>, runner?: SqlRunner): Promise<void> {
   if (!item?.id || !item?.userId) return;
+  if (!runner && !hasDatabaseUrl()) return;
+  const sqlRunner = runner || getPool();
   const extra = extractExtra(item, [
     'id', 'userId', 'websiteId', 'websiteName', 'websiteDomain', 'name', 'format', 'size',
     'category', 'status', 'approvalStatus', 'embedToken', 'codeVersion', 'impressions', 'validImpressions',
@@ -2002,10 +2191,10 @@ export async function pgUpsertAdUnit(item: Record<string, any>, runner: SqlRunne
   ]);
   let websiteIdParam: string | null = item.websiteId ? String(item.websiteId) : null;
   if (websiteIdParam) {
-    const wCheck = await runner.query('SELECT id FROM websites WHERE id = $1', [websiteIdParam]);
+    const wCheck = await sqlRunner.query('SELECT id FROM websites WHERE id = $1', [websiteIdParam]);
     if (wCheck.rows.length === 0) websiteIdParam = null;
   }
-  await runner.query(
+  await sqlRunner.query(
     `INSERT INTO ad_units (
       id, user_id, website_id, website_name, website_domain, name, format, size,
       category, status, approval_status, embed_token, code_version, impressions, valid_impressions,
@@ -2055,8 +2244,10 @@ export async function pgUpsertAdUnit(item: Record<string, any>, runner: SqlRunne
   );
 }
 
-export async function pgUpsertCampaign(item: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+export async function pgUpsertCampaign(item: Record<string, any>, runner?: SqlRunner): Promise<void> {
   if (!item?.id || !item?.advertiserId) return;
+  if (!runner && !hasDatabaseUrl()) return;
+  const sqlRunner = runner || getPool();
   const extra = extractExtra(item, [
     'id', 'advertiserId', 'name', 'campaignObjective', 'adType', 'bannerSize', 'pricingModel',
     'title', 'description', 'callToAction', 'destinationUrl', 'imageUrl', 'videoUrl',
@@ -2065,7 +2256,7 @@ export async function pgUpsertCampaign(item: Record<string, any>, runner: SqlRun
     'priorityWeight', 'qualityScore', 'geoTargetingMode', 'geoTargetCountries', 'startDate', 'endDate',
     'createdAt', 'updatedAt',
   ]);
-  await runner.query(
+  await sqlRunner.query(
     `INSERT INTO ad_campaigns (
       id, advertiser_id, name, campaign_objective, ad_type, banner_size, pricing_model,
       title, description, call_to_action, destination_url, image_url, video_url,
@@ -2146,14 +2337,16 @@ export async function pgUpsertCampaign(item: Record<string, any>, runner: SqlRun
   );
 }
 
-export async function pgInsertLedger(entry: Record<string, any>, runner: SqlRunner = getPool()): Promise<Record<string, any>> {
+export async function pgInsertLedger(entry: Record<string, any>, runner?: SqlRunner): Promise<Record<string, any>> {
   const id = String(entry.id || genId('tx'));
   const createdAt = toTimestampOrNull(entry.createdAt) || new Date().toISOString();
+  if (!runner && !hasDatabaseUrl()) return { ...entry, id, createdAt };
+  const sqlRunner = runner || getPool();
   const extra = extractExtra(entry, [
     'id', 'userId', 'roleContext', 'type', 'amountUsd', 'platformFeeUsd',
     'balanceAfterUsd', 'referenceId', 'description', 'status', 'createdAt',
   ]);
-  await runner.query(
+  await sqlRunner.query(
     `INSERT INTO wallet_ledger (
       id, user_id, role_context, type, amount_usd, platform_fee_usd,
       balance_after_usd, reference_id, description, status, extra_data, created_at
@@ -2177,12 +2370,14 @@ export async function pgInsertLedger(entry: Record<string, any>, runner: SqlRunn
   return { ...entry, id, createdAt };
 }
 
-export async function pgUpsertNotification(item: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+export async function pgUpsertNotification(item: Record<string, any>, runner?: SqlRunner): Promise<void> {
   if (!item?.id || !item?.title) return;
+  if (!runner && !hasDatabaseUrl()) return;
+  const sqlRunner = runner || getPool();
   const extra = extractExtra(item, [
     'id', 'userId', 'type', 'title', 'message', 'roleContext', 'category', 'targetTab', 'relatedId', 'createdAt',
   ]);
-  await runner.query(
+  await sqlRunner.query(
     `INSERT INTO notifications (
       id, user_id, type, title, message, role_context, category, target_tab, related_id, extra_data, created_at
     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11)
@@ -2211,10 +2406,12 @@ export async function pgUpsertNotification(item: Record<string, any>, runner: Sq
   );
 }
 
-export async function pgInsertAuditLog(entry: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+export async function pgInsertAuditLog(entry: Record<string, any>, runner?: SqlRunner): Promise<void> {
   if (!entry?.id || !entry?.action) return;
+  if (!runner && !hasDatabaseUrl()) return;
+  const sqlRunner = runner || getPool();
   const extra = extractExtra(entry, ['id', 'actorId', 'actorRole', 'action', 'targetType', 'targetId', 'details', 'createdAt']);
-  await runner.query(
+  await sqlRunner.query(
     `INSERT INTO audit_logs (
       id, actor_id, actor_role, action, target_type, target_id, details, extra_data, created_at
     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9)
@@ -2233,14 +2430,16 @@ export async function pgInsertAuditLog(entry: Record<string, any>, runner: SqlRu
   );
 }
 
-export async function pgUpsertIdentityVerification(rec: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+export async function pgUpsertIdentityVerification(rec: Record<string, any>, runner?: SqlRunner): Promise<void> {
   if (!rec?.id || !rec?.userId) return;
+  if (!runner && !hasDatabaseUrl()) return;
+  const sqlRunner = runner || getPool();
   const extra = extractExtra(rec, [
     'id', 'userId', 'username', 'email', 'nik', 'fullName', 'birthDate', 'address',
     'ktpImageUrl', 'selfieImageUrl', 'status', 'reviewedByType', 'reviewedById',
     'reviewNote', 'systemScore', 'systemDetectedSummary', 'faceMatched', 'createdAt', 'updatedAt',
   ]);
-  await runner.query(
+  await sqlRunner.query(
     `INSERT INTO identity_verifications (
       id, user_id, username, email, nik, full_name, birth_date, address,
       ktp_image_url, selfie_image_url, status, reviewed_by_type, reviewed_by_id,
@@ -2283,10 +2482,12 @@ export async function pgUpsertIdentityVerification(rec: Record<string, any>, run
   );
 }
 
-export async function pgUpsertSettings(settingsObj: Record<string, any>, runner: SqlRunner = getPool()): Promise<void> {
+export async function pgUpsertSettings(settingsObj: Record<string, any>, runner?: SqlRunner): Promise<void> {
   if (!settingsObj || typeof settingsObj !== 'object') return;
+  if (!runner && !hasDatabaseUrl()) return;
+  const sqlRunner = runner || getPool();
   const updatedAt = toTimestampOrNull(settingsObj.updatedAt) || new Date().toISOString();
-  await runner.query(
+  await sqlRunner.query(
     `INSERT INTO settings (id, site_name, maintenance_mode, publisher_revenue_share_pct, min_withdrawal_idr, usd_to_idr_rate, data, updated_at)
      VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8)
      ON CONFLICT (id) DO UPDATE SET
@@ -2310,8 +2511,10 @@ export async function pgUpsertSettings(settingsObj: Record<string, any>, runner:
   );
 }
 
-export async function pgUpsertKv(key: string, value: unknown, runner: SqlRunner = getPool()): Promise<void> {
-  await runner.query(
+export async function pgUpsertKv(key: string, value: unknown, runner?: SqlRunner): Promise<void> {
+  if (!runner && !hasDatabaseUrl()) return;
+  const sqlRunner = runner || getPool();
+  await sqlRunner.query(
     `INSERT INTO platform_state_kv (key, value, updated_at)
      VALUES ($1, $2::jsonb, NOW())
      ON CONFLICT (key) DO UPDATE SET
@@ -2322,6 +2525,7 @@ export async function pgUpsertKv(key: string, value: unknown, runner: SqlRunner 
 }
 
 export async function pgGetKv<T = any>(key: string): Promise<T | null> {
+  if (!hasDatabaseUrl()) return null;
   const res = await query<{ value: T }>('SELECT value FROM platform_state_kv WHERE key = $1', [key]);
   return res.rows.length > 0 ? res.rows[0].value : null;
 }
@@ -4657,6 +4861,7 @@ export async function pgGetAllEmailTemplates(): Promise<
     updatedAt: string;
   }>
 > {
+  if (!hasDatabaseUrl()) return [];
   const res = await query(
     `SELECT template_key, role_group, category, subject, html, enabled, design_config, version, updated_at FROM email_templates ORDER BY template_key ASC`
   );
@@ -4684,6 +4889,7 @@ export async function pgUpsertEmailTemplate(input: {
   version?: number;
   updatedAt?: string;
 }): Promise<void> {
+  if (!hasDatabaseUrl()) return;
   await query(
     `INSERT INTO email_templates (template_key, role_group, category, subject, html, enabled, design_config, version, updated_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9)
@@ -4725,6 +4931,7 @@ export async function pgEnqueueEmail(input: {
   nextAttemptAt?: string;
   sentAt?: string | null;
 }): Promise<void> {
+  if (!hasDatabaseUrl()) return;
   await query(
     `INSERT INTO email_queue (
        id, template_key, recipient, subject, html, text_body, dedup_key, status,
@@ -4757,6 +4964,7 @@ export async function pgUpdateEmailQueue(input: {
   nextAttemptAt?: string;
   sentAt?: string | null;
 }): Promise<void> {
+  if (!hasDatabaseUrl()) return;
   await query(
     `UPDATE email_queue
      SET status = $2,
@@ -4788,6 +4996,7 @@ export async function pgGetDueEmailQueue(limit = 20): Promise<
     maxAttempts: number;
   }>
 > {
+  if (!hasDatabaseUrl()) return [];
   const res = await query(
     `SELECT id, template_key, recipient, subject, html, text_body, attempts, max_attempts
      FROM email_queue
@@ -4809,7 +5018,7 @@ export async function pgGetDueEmailQueue(limit = 20): Promise<
 }
 
 export async function pgHasRecentDedupEmail(dedupKey: string, withinMinutes = 30): Promise<boolean> {
-  if (!dedupKey) return false;
+  if (!dedupKey || !hasDatabaseUrl()) return false;
   const res = await query<{ cnt: string }>(
     `SELECT COUNT(*)::text AS cnt FROM email_queue
      WHERE dedup_key = $1 AND status IN ('pending', 'sent')
@@ -4827,7 +5036,7 @@ export async function pgGetEmailPreference(email: string): Promise<{
   updatedAt: string;
 } | null> {
   const clean = String(email || '').trim().toLowerCase();
-  if (!clean) return null;
+  if (!clean || !hasDatabaseUrl()) return null;
   const res = await query(`SELECT * FROM email_preferences WHERE email = $1 LIMIT 1`, [clean]);
   if (res.rows.length === 0) return null;
   const r = res.rows[0];
@@ -4854,6 +5063,15 @@ export async function pgUpsertEmailPreference(input: {
 }> {
   const clean = String(input.email || '').trim().toLowerCase();
   const now = new Date().toISOString();
+  if (!hasDatabaseUrl()) {
+    return {
+      email: clean,
+      userId: String(input.userId || ''),
+      promoOptOut: Boolean(input.promoOptOut),
+      weeklyDigestOptOut: Boolean(input.weeklyDigestOptOut),
+      updatedAt: now,
+    };
+  }
   const res = await query(
     `INSERT INTO email_preferences (email, user_id, promo_opt_out, weekly_digest_opt_out, updated_at)
      VALUES ($1, $2, $3, $4, $5)
@@ -6120,7 +6338,7 @@ export async function pgGetUserCredentialByEmail(email: string): Promise<{
   localPasswordOverride: boolean;
 } | null> {
   const cleanEmail = String(email || '').trim().toLowerCase();
-  if (!cleanEmail) return null;
+  if (!cleanEmail || !hasDatabaseUrl()) return null;
   const res = await query(
     `SELECT uid, email, full_name, username, role, status, account_status, password_hash, local_password_override
      FROM users
@@ -6149,6 +6367,7 @@ export async function pgUpdateUserPasswordCredentials(input: {
   passwordHash: string;
   localPasswordOverride?: boolean;
 }): Promise<void> {
+  if (!input?.uid || !hasDatabaseUrl()) return;
   await query(
     `UPDATE users
      SET password_hash = $2,
@@ -6196,6 +6415,7 @@ export async function pgVerifyPasswordResetToken(tokenHash: string): Promise<{
   expiresAt: string;
   usedAt: string | null;
 } | null> {
+  if (!tokenHash || !hasDatabaseUrl()) return null;
   const res = await query(
     `SELECT id, uid, email, expires_at, used_at
      FROM password_reset_tokens
@@ -6274,6 +6494,7 @@ export async function pgGetEmailBrandingConfig(): Promise<{
   applyGlobally: boolean;
   updatedAt: string;
 } | null> {
+  if (!hasDatabaseUrl()) return null;
   const res = await query(
     `SELECT id, logo_url, banner_url, primary_color, header_bg_color, footer_text, apply_globally, updated_at
      FROM email_branding_config
@@ -6312,6 +6533,18 @@ export async function pgUpsertEmailBrandingConfig(input: {
   updatedAt: string;
 }> {
   const nowIso = new Date().toISOString();
+  if (!hasDatabaseUrl()) {
+    return {
+      id: 'global',
+      logoUrl: String(input.logoUrl || ''),
+      bannerUrl: String(input.bannerUrl || ''),
+      primaryColor: String(input.primaryColor || '#2563eb'),
+      headerBgColor: String(input.headerBgColor || '#eff6ff'),
+      footerText: String(input.footerText || ''),
+      applyGlobally: input.applyGlobally !== false,
+      updatedAt: nowIso,
+    };
+  }
   const res = await query(
     `INSERT INTO email_branding_config (id, logo_url, banner_url, primary_color, header_bg_color, footer_text, apply_globally, updated_at)
      VALUES ('global', $1, $2, $3, $4, $5, $6, $7)
@@ -6353,6 +6586,7 @@ export async function pgUpsertEmailAsset(input: {
   dataBase64: string;
   assetType: string;
 }): Promise<void> {
+  if (!hasDatabaseUrl()) return;
   await query(
     `INSERT INTO email_assets (filename, mime_type, data_base64, asset_type, created_at)
      VALUES ($1, $2, $3, $4, NOW())
@@ -6369,6 +6603,7 @@ export async function pgGetEmailAsset(filename: string): Promise<{
   mimeType: string;
   buffer: Buffer;
 } | null> {
+  if (!hasDatabaseUrl()) return null;
   const res = await query(
     `SELECT filename, mime_type, data_base64 FROM email_assets WHERE filename = $1 LIMIT 1`,
     [String(filename)]
@@ -6386,6 +6621,7 @@ export async function pgGetEmailAsset(filename: string): Promise<{
 // WORKSTREAM 1: Direct Link Ad Slots Manager Persistence
 // =========================================================================
 export async function pgGetDirectLinkAdSlotsConfig(): Promise<Record<string, any> | null> {
+  if (!hasDatabaseUrl()) return null;
   const res = await query(
     `SELECT config_json, updated_at FROM direct_link_ad_slot_settings WHERE id = 'global' LIMIT 1`
   );
@@ -6400,6 +6636,7 @@ export async function pgGetDirectLinkAdSlotsConfig(): Promise<Record<string, any
 export async function pgUpsertDirectLinkAdSlotsConfig(config: Record<string, any>): Promise<Record<string, any>> {
   const nowIso = new Date().toISOString();
   const payload = { ...config, updatedAt: nowIso };
+  if (!hasDatabaseUrl()) return payload;
   await query(
     `INSERT INTO direct_link_ad_slot_settings (id, config_json, updated_at)
      VALUES ('global', $1::jsonb, $2)
@@ -6459,6 +6696,7 @@ export async function pgListLiveChatSessions(options?: {
   status?: string;
   limit?: number;
 }): Promise<any[]> {
+  if (!hasDatabaseUrl()) return [];
   const conditions: string[] = [];
   const params: any[] = [];
   if (options?.userId) {
@@ -6480,6 +6718,7 @@ export async function pgListLiveChatSessions(options?: {
 }
 
 export async function pgGetLiveChatSession(sessionId: string): Promise<any | null> {
+  if (!sessionId || !hasDatabaseUrl()) return null;
   const res = await query(`SELECT * FROM live_chat_sessions WHERE id = $1 LIMIT 1`, [String(sessionId)]);
   return res.rows.length > 0 ? mapLiveChatSessionRow(res.rows[0]) : null;
 }
@@ -6541,6 +6780,7 @@ export async function pgCreateLiveChatSession(input: {
 }
 
 export async function pgGetLiveChatMessages(sessionId: string): Promise<any[]> {
+  if (!sessionId || !hasDatabaseUrl()) return [];
   const res = await query(
     `SELECT * FROM live_chat_messages WHERE session_id = $1 ORDER BY created_at ASC`,
     [String(sessionId)]

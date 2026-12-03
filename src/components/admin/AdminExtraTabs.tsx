@@ -329,6 +329,21 @@ export function AdminExtraTabs({
   const [stagingInspection, setStagingInspection] = useState<any | null>(null);
   const [stagingCrudResult, setStagingCrudResult] = useState<any | null>(null);
   const [stagingError, setStagingError] = useState<string>('');
+  const [stagingAvailability, setStagingAvailability] = useState<{
+    loaded: boolean;
+    configured: boolean;
+    available: boolean;
+    reachable: boolean;
+    reason: string;
+    message: string;
+  }>({
+    loaded: false,
+    configured: false,
+    available: false,
+    reachable: false,
+    reason: 'not_configured',
+    message: '',
+  });
 
   const getAdminAuthHeaders = async (): Promise<Record<string, string>> => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -382,11 +397,27 @@ export function AdminExtraTabs({
     (async () => {
       try {
         const headers = await getAdminAuthHeaders();
-        const [integResp, tplResp] = await Promise.all([
+        const [integResp, tplResp, stagingStatusResp] = await Promise.all([
           fetch('/api/admin/integrations-config', { headers }),
           fetch('/api/admin/email-templates', { headers }),
+          fetch('/api/admin/staging/status', { headers }).catch(() => null),
         ]);
         if (cancelled) return;
+        if (stagingStatusResp && stagingStatusResp.ok) {
+          const stData = await stagingStatusResp.json().catch(() => null);
+          if (!cancelled && stData) {
+            setStagingAvailability({
+              loaded: true,
+              configured: Boolean(stData.configured),
+              available: Boolean(stData.available),
+              reachable: Boolean(stData.reachable),
+              reason: String(stData.reason || 'not_configured'),
+              message: String(stData.message || ''),
+            });
+          }
+        } else if (!cancelled) {
+          setStagingAvailability((prev) => ({ ...prev, loaded: true }));
+        }
         if (integResp.ok) {
           const data = await integResp.json();
           if (!cancelled) {
@@ -4327,7 +4358,8 @@ export function AdminExtraTabs({
         {/* 2b-3. Email Logs (Audit Riwayat Email Keluar) */}
         {renderEmailLogsSection()}
 
-        {/* 2b-4. Verifikasi Neon PostgreSQL Staging Terisolasi (DATABASE_URL_STAGING) */}
+        {/* 2b-4. Verifikasi Neon PostgreSQL Staging Terisolasi (hanya tampil bila konfigurasi staging masih ada/aktif) */}
+        {stagingAvailability.loaded && stagingAvailability.configured && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
             <div className="flex items-start gap-2.5">
@@ -4343,6 +4375,7 @@ export function AdminExtraTabs({
                 </p>
               </div>
             </div>
+            {stagingAvailability.available && (
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
@@ -4411,7 +4444,19 @@ export function AdminExtraTabs({
                 <span>{stagingVerifyingCrud ? 'Menguji CRUD...' : 'Jalankan Uji CRUD Staging'}</span>
               </button>
             </div>
+            )}
           </div>
+
+          {!stagingAvailability.available && (
+            <div className="p-3 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+              <p className="font-semibold">
+                {stagingAvailability.message || 'Konfigurasi staging tidak aktif atau branch staging sudah kedaluwarsa.'}
+              </p>
+              <p className="text-[11px]">
+                Tombol verifikasi staging dinonaktifkan agar tidak memicu kegagalan koneksi. Database Production (<span className="font-mono font-semibold">DATABASE_URL</span>) tetap berjalan normal. Anda dapat menghapus secret <span className="font-mono font-semibold">DATABASE_URL_STAGING</span> melalui menu Secrets Google AI Studio.
+              </p>
+            </div>
+          )}
 
           {stagingError && (
             <div className="p-3 rounded-lg border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-xs text-red-800 dark:text-red-200">
@@ -4673,6 +4718,7 @@ export function AdminExtraTabs({
             </div>
           )}
         </div>
+        )}
 
         {/* 2c. API Key Payment Gateway (Midtrans, Xendit & PayPal) */}
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">

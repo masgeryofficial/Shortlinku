@@ -20,6 +20,7 @@ import {
 import {
   evaluateStagingIsolation,
   inspectStagingDatabaseReadOnly,
+  probeStagingAvailability,
   runStagingCrudVerification,
 } from './server/stagingVerifier.ts';
 import {
@@ -28,6 +29,7 @@ import {
   hasDatabaseUrl,
   hydratePlatformStoreFromPostgres,
   importLegacyJsonToPostgresOnce,
+  isBackgroundJobsEnabled,
   mapAdUnitRow,
   mapAuditLogRow,
   mapCampaignRow,
@@ -88,6 +90,8 @@ import {
   txAdminProcessAccountAppeal,
   query as pgQuery,
   queryCanonicalPublicStats,
+  resolveActiveDatabaseConfig,
+  resolveRuntimeEnvironment,
   runPostgresMigrations,
   testPostgresConnection,
   EXPECTED_SHORTLINKU_TABLES,
@@ -1146,42 +1150,44 @@ async function getResolvedNotificationsForUser(
 ): Promise<Record<string, any>[]> {
   const merged = new Map<string, Record<string, any>>();
 
-  try {
-    const [notifRes, readRes] = await Promise.all([
-      pgQuery(
-        `SELECT * FROM notifications WHERE user_id = $1 OR user_id = 'all' ORDER BY created_at DESC LIMIT 250`,
-        [uid]
-      ),
-      pgQuery(`SELECT notification_id, role_context, read_at FROM notification_reads WHERE user_id = $1`, [uid]),
-    ]);
-    for (const row of notifRes.rows) {
-      const mapped = mapNotificationRow(row);
-      platformStore.notifications = platformStore.notifications || {};
-      platformStore.notifications[mapped.id] = { ...(platformStore.notifications[mapped.id] || {}), ...mapped };
-      if (isNotifVisibleToRole(mapped, roleContext)) {
-        merged.set(mapped.id, mapped);
+  if (hasDatabaseUrl()) {
+    try {
+      const [notifRes, readRes] = await Promise.all([
+        pgQuery(
+          `SELECT * FROM notifications WHERE user_id = $1 OR user_id = 'all' ORDER BY created_at DESC LIMIT 250`,
+          [uid]
+        ),
+        pgQuery(`SELECT notification_id, role_context, read_at FROM notification_reads WHERE user_id = $1`, [uid]),
+      ]);
+      for (const row of notifRes.rows) {
+        const mapped = mapNotificationRow(row);
+        platformStore.notifications = platformStore.notifications || {};
+        platformStore.notifications[mapped.id] = { ...(platformStore.notifications[mapped.id] || {}), ...mapped };
+        if (isNotifVisibleToRole(mapped, roleContext)) {
+          merged.set(mapped.id, mapped);
+        }
       }
-    }
-    for (const r of readRes.rows) {
-      const nid = String(r.notification_id);
-      const rc = String(r.role_context || 'both');
-      const ts = r.read_at ? new Date(r.read_at).toISOString() : new Date().toISOString();
-      if (rc === 'publisher' || rc === 'advertiser') {
-        platformStore.userNotificationReadRoles = platformStore.userNotificationReadRoles || {};
-        platformStore.userNotificationReadRoles[uid] = platformStore.userNotificationReadRoles[uid] || {};
-        platformStore.userNotificationReadRoles[uid][rc] = platformStore.userNotificationReadRoles[uid][rc] || {};
-        platformStore.userNotificationReadRoles[uid][rc]![nid] = ts;
-      } else {
-        platformStore.userNotificationReads = platformStore.userNotificationReads || {};
-        platformStore.userNotificationReads[uid] = platformStore.userNotificationReads[uid] || {};
-        platformStore.userNotificationReads[uid][nid] = true;
-        platformStore.userNotificationReadAt = platformStore.userNotificationReadAt || {};
-        platformStore.userNotificationReadAt[uid] = platformStore.userNotificationReadAt[uid] || {};
-        platformStore.userNotificationReadAt[uid][nid] = ts;
+      for (const r of readRes.rows) {
+        const nid = String(r.notification_id);
+        const rc = String(r.role_context || 'both');
+        const ts = r.read_at ? new Date(r.read_at).toISOString() : new Date().toISOString();
+        if (rc === 'publisher' || rc === 'advertiser') {
+          platformStore.userNotificationReadRoles = platformStore.userNotificationReadRoles || {};
+          platformStore.userNotificationReadRoles[uid] = platformStore.userNotificationReadRoles[uid] || {};
+          platformStore.userNotificationReadRoles[uid][rc] = platformStore.userNotificationReadRoles[uid][rc] || {};
+          platformStore.userNotificationReadRoles[uid][rc]![nid] = ts;
+        } else {
+          platformStore.userNotificationReads = platformStore.userNotificationReads || {};
+          platformStore.userNotificationReads[uid] = platformStore.userNotificationReads[uid] || {};
+          platformStore.userNotificationReads[uid][nid] = true;
+          platformStore.userNotificationReadAt = platformStore.userNotificationReadAt || {};
+          platformStore.userNotificationReadAt[uid] = platformStore.userNotificationReadAt[uid] || {};
+          platformStore.userNotificationReadAt[uid][nid] = ts;
+        }
       }
+    } catch (err: any) {
+      console.error('[pg] getResolvedNotificationsForUser fallback:', err?.message || err);
     }
-  } catch (err: any) {
-    console.error('[pg] getResolvedNotificationsForUser fallback:', err?.message || err);
   }
 
   for (const item of Object.values(platformStore.notifications || {}) as Record<string, any>[]) {
@@ -1601,26 +1607,47 @@ async function getCachedCountryCpmRates(): Promise<Record<string, any>[]> {
   if (cachedCountryRatesEntry && now < cachedCountryRatesEntry.expiresAt) {
     return cachedCountryRatesEntry.value;
   }
-  try {
-    const res = await pgQuery(`SELECT * FROM country_cpm_rates ORDER BY cpm_rate DESC`);
-    if (res.rows.length > 0) {
-      const list = res.rows.map((r) => ({
-        countryCode: String(r.country_code),
-        countryName: String(r.country_name),
-        cpmRate: Number(r.cpm_rate),
-        cpcRate: Number(r.cpc_rate),
-        mobileMultiplier: Number(r.mobile_multiplier),
-        desktopMultiplier: Number(r.desktop_multiplier),
-        updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
-      }));
-      for (const item of list) {
-        platformStore.cpmRates[item.countryCode] = item;
+  if (hasDatabaseUrl()) {
+    try {
+      const res = await pgQuery(`SELECT * FROM country_cpm_rates ORDER BY cpm_rate DESC`);
+      if (res.rows.length > 0) {
+        const list = res.rows.map((r) => ({
+          countryCode: String(r.country_code),
+          countryName: String(r.country_name),
+          cpmRate: Number(r.cpm_rate),
+          cpcRate: Number(r.cpc_rate),
+          mobileMultiplier: Number(r.mobile_multiplier),
+          desktopMultiplier: Number(r.desktop_multiplier),
+          updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
+        }));
+        for (const item of list) {
+          platformStore.cpmRates[item.countryCode] = item;
+        }
+        cachedCountryRatesEntry = { value: list, expiresAt: now + 60_000 };
+        return list;
       }
-      cachedCountryRatesEntry = { value: list, expiresAt: now + 60_000 };
-      return list;
+    } catch (err: any) {
+      console.error('[pg] getCachedCountryCpmRates error:', err?.message || err);
     }
-  } catch (err: any) {
-    console.error('[pg] getCachedCountryCpmRates error:', err?.message || err);
+  }
+  if (Object.keys(platformStore.cpmRates || {}).length === 0) {
+    const nowIso = new Date().toISOString();
+    const names: Record<string, string> = {
+      US: 'United States',
+      SG: 'Singapore',
+      GB: 'United Kingdom',
+      MY: 'Malaysia',
+      ID: 'Indonesia',
+      OTHER: 'Lainnya (Global)',
+    };
+    for (const [code, vals] of Object.entries(DEFAULT_RATES)) {
+      platformStore.cpmRates[code] = {
+        countryCode: code,
+        countryName: names[code] || code,
+        ...vals,
+        updatedAt: nowIso,
+      };
+    }
   }
   const memRates = Object.values(platformStore.cpmRates || {});
   cachedCountryRatesEntry = { value: memRates, expiresAt: now + 30_000 };
@@ -1650,14 +1677,53 @@ async function recordClickToFirestore(params: {
   cpmRate: number;
   earnedAmount: number;
 }) {
-  const txResult = await txRecordClickAndCredit({
-    linkId: params.linkId,
-    linkType: params.linkType,
-    ownerId: params.ownerId,
-    visitor: params.visitor,
-    cpmRate: params.cpmRate,
-    earnedAmount: params.earnedAmount,
-  });
+  let txResult: { clickRecord: Record<string, any>; updatedOwner?: Record<string, any> };
+  if (hasDatabaseUrl()) {
+    txResult = await txRecordClickAndCredit({
+      linkId: params.linkId,
+      linkType: params.linkType,
+      ownerId: params.ownerId,
+      visitor: params.visitor,
+      cpmRate: params.cpmRate,
+      earnedAmount: params.earnedAmount,
+    });
+  } else {
+    const now = new Date().toISOString();
+    const isRealOwner = Boolean(params.ownerId && params.ownerId !== 'guest');
+    const earned = params.visitor.isValid && isRealOwner ? Number(Number(params.earnedAmount || 0).toFixed(6)) : 0;
+    let updatedOwner: Record<string, any> | undefined;
+    if (params.visitor.isValid && isRealOwner && earned > 0 && platformStore.users[params.ownerId]) {
+      const u = platformStore.users[params.ownerId];
+      updatedOwner = {
+        ...u,
+        availableBalance: Number((Number(u.availableBalance || 0) + earned).toFixed(6)),
+        totalEarnings: Number((Number(u.totalEarnings || 0) + earned).toFixed(6)),
+        updatedAt: now,
+      };
+    }
+    txResult = {
+      clickRecord: {
+        id: `clk_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+        linkId: params.linkId,
+        linkType: params.linkType,
+        ownerId: params.ownerId,
+        ipHash: params.visitor.ipHash,
+        country: params.visitor.country,
+        device: params.visitor.device,
+        browser: params.visitor.browser,
+        os: params.visitor.os,
+        referrer: params.visitor.referrer,
+        isValid: params.visitor.isValid,
+        isBot: params.visitor.isBot,
+        fraudReason: params.visitor.fraudReason,
+        cpmRate: Number(params.cpmRate || 0),
+        earnedAmount: earned,
+        credited: Boolean(updatedOwner),
+        createdAt: now,
+      },
+      updatedOwner,
+    };
+  }
 
   const clickRecord = txResult.clickRecord;
   platformStore.clicks[clickRecord.id] = clickRecord;
@@ -1749,14 +1815,16 @@ async function getLivePlatformSettings(): Promise<Record<string, any>> {
     return cachedLiveSettingsEntry.value;
   }
   let pgSettings: Record<string, any> | null = null;
-  try {
-    const res = await pgQuery(`SELECT data FROM settings WHERE id = 'public' LIMIT 1`);
-    if (res.rows.length > 0 && res.rows[0].data) {
-      pgSettings = res.rows[0].data;
-      platformStore.settings = pgSettings;
+  if (hasDatabaseUrl()) {
+    try {
+      const res = await pgQuery(`SELECT data FROM settings WHERE id = 'public' LIMIT 1`);
+      if (res.rows.length > 0 && res.rows[0].data) {
+        pgSettings = res.rows[0].data;
+        platformStore.settings = pgSettings;
+      }
+    } catch (err: any) {
+      console.error('[pg] getLivePlatformSettings error:', err?.message || err);
     }
-  } catch (err: any) {
-    console.error('[pg] getLivePlatformSettings error:', err?.message || err);
   }
   const resolved = { ...getEffectiveSettings(), ...(pgSettings || platformStore.settings || {}) };
   cachedLiveSettingsEntry = { value: resolved, expiresAt: now + 30_000 };
@@ -1840,7 +1908,7 @@ async function resolvePublicAdvertiserDisclosure(advertiserId: string): Promise<
   }
 
   let memUser = platformStore.users?.[cleanId];
-  if (!memUser) {
+  if (!memUser && hasDatabaseUrl()) {
     try {
       const uRes = await pgQuery(`SELECT * FROM users WHERE uid = $1 LIMIT 1`, [cleanId]);
       if (uRes.rows.length > 0) {
@@ -1858,7 +1926,7 @@ async function resolvePublicAdvertiserDisclosure(advertiserId: string): Promise<
       memUser?.identityVerificationStatus === 'approved' ||
       cachedPub?.identityVerified
   );
-  if (!kycApproved) {
+  if (!kycApproved && hasDatabaseUrl()) {
     try {
       const kRes = await pgQuery(
         `SELECT 1 FROM identity_verifications WHERE user_id = $1 AND status = 'approved' LIMIT 1`,
@@ -1910,16 +1978,20 @@ async function getUserBlockedCampaignSet(req: Request): Promise<Set<string>> {
   if (idToken) {
     const tokenUser = await verifyFirebaseTokenDetails(idToken).catch(() => null);
     if (tokenUser?.uid) {
-      try {
-        const res = await pgQuery(`SELECT campaign_id FROM blocked_ads WHERE user_id = $1`, [tokenUser.uid]);
-        for (const r of res.rows) {
-          if (r.campaign_id) blocked.add(String(r.campaign_id));
-        }
-      } catch {
-        for (const item of Object.values(platformStore.blockedAds || {}) as any[]) {
-          if (item?.userId === tokenUser.uid && item?.campaignId) {
-            blocked.add(String(item.campaignId));
+      if (hasDatabaseUrl()) {
+        try {
+          const res = await pgQuery(`SELECT campaign_id FROM blocked_ads WHERE user_id = $1`, [tokenUser.uid]);
+          for (const r of res.rows) {
+            if (r.campaign_id) blocked.add(String(r.campaign_id));
           }
+          return blocked;
+        } catch {
+          // fallback below
+        }
+      }
+      for (const item of Object.values(platformStore.blockedAds || {}) as any[]) {
+        if (item?.userId === tokenUser.uid && item?.campaignId) {
+          blocked.add(String(item.campaignId));
         }
       }
     }
@@ -1997,15 +2069,19 @@ async function getActiveAdsList(
   sessionContext?: { gateSessionId: string; ipHash: string; tokenSecret: string }
 ): Promise<Record<string, any>[]> {
   const merged = new Map<string, Record<string, any>>();
-  try {
-    const res = await pgQuery(`SELECT * FROM ad_campaigns WHERE status = 'active'`);
-    for (const row of res.rows) {
-      const mapped = mapCampaignRow(row);
-      platformStore.campaigns[mapped.id] = mapped;
-      merged.set(mapped.id, mapped);
+  if (hasDatabaseUrl()) {
+    try {
+      const res = await pgQuery(`SELECT * FROM ad_campaigns WHERE status = 'active'`);
+      for (const row of res.rows) {
+        const mapped = mapCampaignRow(row);
+        platformStore.campaigns[mapped.id] = mapped;
+        merged.set(mapped.id, mapped);
+      }
+    } catch (err: any) {
+      console.error('[pg] getActiveAdsList fallback:', err?.message || err);
     }
-  } catch (err: any) {
-    console.error('[pg] getActiveAdsList fallback:', err?.message || err);
+  }
+  if (merged.size === 0) {
     for (const ad of Object.values(platformStore.campaigns || {})) {
       if (ad?.id && ad.status === 'active') merged.set(String(ad.id), ad);
     }
@@ -2135,17 +2211,19 @@ async function getActiveAdsList(
 }
 
 async function getPublishedArticlesList(includeDrafts = false): Promise<Record<string, any>[]> {
-  try {
-    const res = await pgQuery(
-      includeDrafts
-        ? `SELECT data FROM articles ORDER BY created_at DESC`
-        : `SELECT data FROM articles WHERE status = 'published' ORDER BY created_at DESC`
-    );
-    if (res.rows.length > 0) {
-      return res.rows.map((r) => r.data).filter(Boolean);
+  if (hasDatabaseUrl()) {
+    try {
+      const res = await pgQuery(
+        includeDrafts
+          ? `SELECT data FROM articles ORDER BY created_at DESC`
+          : `SELECT data FROM articles WHERE status = 'published' ORDER BY created_at DESC`
+      );
+      if (res.rows.length > 0) {
+        return res.rows.map((r) => r.data).filter(Boolean);
+      }
+    } catch {
+      // fallback
     }
-  } catch {
-    // fallback
   }
   return Object.values(platformStore.articles || {})
     .filter((a) => includeDrafts || a.status === 'published')
@@ -2153,17 +2231,19 @@ async function getPublishedArticlesList(includeDrafts = false): Promise<Record<s
 }
 
 async function getPublishedHelpArticlesList(includeDrafts = false): Promise<Record<string, any>[]> {
-  try {
-    const res = await pgQuery(
-      includeDrafts
-        ? `SELECT data FROM help_articles ORDER BY created_at ASC`
-        : `SELECT data FROM help_articles WHERE status = 'published' ORDER BY created_at ASC`
-    );
-    if (res.rows.length > 0) {
-      return res.rows.map((r) => r.data).filter(Boolean);
+  if (hasDatabaseUrl()) {
+    try {
+      const res = await pgQuery(
+        includeDrafts
+          ? `SELECT data FROM help_articles ORDER BY created_at ASC`
+          : `SELECT data FROM help_articles WHERE status = 'published' ORDER BY created_at ASC`
+      );
+      if (res.rows.length > 0) {
+        return res.rows.map((r) => r.data).filter(Boolean);
+      }
+    } catch {
+      // fallback
     }
-  } catch {
-    // fallback
   }
   return Object.values(platformStore.helpArticles || {})
     .filter((a) => includeDrafts || a.status === 'published')
@@ -2464,27 +2544,17 @@ function finalizePermanentAccountDeletion(uid: string, emailHint?: string, reaso
     createdAt: nowIso,
   };
 
-  void pgQuery(
-    `DELETE FROM identity_verifications WHERE user_id = $1`,
-    [uid]
-  ).catch(() => {});
-  void pgQuery(
-    `DELETE FROM short_links WHERE user_id = $1`,
-    [uid]
-  ).catch(() => {});
-  void pgQuery(
-    `DELETE FROM direct_links WHERE user_id = $1`,
-    [uid]
-  ).catch(() => {});
-  void pgQuery(
-    `DELETE FROM websites WHERE user_id = $1`,
-    [uid]
-  ).catch(() => {});
-  if (existing) {
-    void pgUpsertUser(existing).catch(() => {});
+  if (hasDatabaseUrl()) {
+    void pgQuery(`DELETE FROM identity_verifications WHERE user_id = $1`, [uid]).catch(() => {});
+    void pgQuery(`DELETE FROM short_links WHERE user_id = $1`, [uid]).catch(() => {});
+    void pgQuery(`DELETE FROM direct_links WHERE user_id = $1`, [uid]).catch(() => {});
+    void pgQuery(`DELETE FROM websites WHERE user_id = $1`, [uid]).catch(() => {});
+    if (existing) {
+      void pgUpsertUser(existing).catch(() => {});
+    }
+    void pgInsertAuditLog(platformStore.auditLogs[audId]).catch(() => {});
+    scheduleSaveStore();
   }
-  void pgInsertAuditLog(platformStore.auditLogs[audId]).catch(() => {});
-  scheduleSaveStore();
   return platformStore.deletedAccounts[uid];
 }
 
@@ -2649,84 +2719,152 @@ async function startServer() {
   let syncTemplatesFn: (() => Promise<void>) | null = null;
   let postHydrateInitFn: (() => void) | null = null;
 
+  const runtimeEnv = resolveRuntimeEnvironment();
+  const backgroundJobsEnabled = isBackgroundJobsEnabled();
+
   const pgInitPromise = (async () => {
-    if (hasDatabaseUrl()) {
+    const activeDb = resolveActiveDatabaseConfig();
+    if (activeDb.connectionString) {
       try {
         const health = await testPostgresConnection();
         await runPostgresMigrations();
-        const migrationReport = await importLegacyJsonToPostgresOnce(PLATFORM_STORE_FILE);
+        const allowLegacyImport =
+          runtimeEnv === 'production' &&
+          String(process.env.ALLOW_LEGACY_JSON_IMPORT || 'true').trim().toLowerCase() !== 'false';
+        const migrationReport = allowLegacyImport
+          ? await importLegacyJsonToPostgresOnce(PLATFORM_STORE_FILE)
+          : {
+              executedAt: new Date().toISOString(),
+              alreadyMigrated: true,
+              sourceFile: PLATFORM_STORE_FILE,
+              beforeJsonCounts: {},
+              afterPgCounts: await getPostgresTableCounts(),
+              skippedOrOrphanNotes: [`Legacy JSON import dilewati otomatis pada runtime ${runtimeEnv}.`],
+            };
         lastPgMigrationReport = { health, ...migrationReport };
         await hydratePlatformStoreFromPostgres(platformStore);
         for (const [slug, gl] of Object.entries(platformStore.guestLinks || {})) {
           if (gl?.slug) guestLinks.set(slug, gl as GuestLink);
         }
-        if (!platformStore.settings) {
-          const defaultSettings = {
-            id: 'public',
-            siteName: 'SHORTLINKU',
-            maintenanceMode: false,
-            publisherRevenueSharePct: 70,
-            minWithdrawalIdr: 50000,
-            usdToIdrRate: 16000,
-            directModeEnabled: true,
-            monetizedModeEnabled: true,
-            updatedAt: new Date().toISOString(),
-          };
-          platformStore.settings = defaultSettings;
-          await pgUpsertSettings(defaultSettings);
-        }
-        const existingRatesCount = Object.keys(platformStore.cpmRates || {}).length;
-        if (existingRatesCount === 0) {
-          const nowIso = new Date().toISOString();
-          const names: Record<string, string> = {
-            US: 'United States',
-            SG: 'Singapore',
-            GB: 'United Kingdom',
-            MY: 'Malaysia',
-            ID: 'Indonesia',
-            OTHER: 'Lainnya (Global)',
-          };
-          for (const [code, vals] of Object.entries(DEFAULT_RATES)) {
-            platformStore.cpmRates[code] = {
-              countryCode: code,
-              countryName: names[code] || code,
-              ...vals,
-              updatedAt: nowIso,
+        const seedInMemoryDefaults = () => {
+          let seeded = false;
+          if (!platformStore.settings) {
+            platformStore.settings = {
+              id: 'public',
+              siteName: 'SHORTLINKU',
+              maintenanceMode: false,
+              publisherRevenueSharePct: 70,
+              minWithdrawalIdr: 50000,
+              usdToIdrRate: 16000,
+              directModeEnabled: true,
+              monetizedModeEnabled: true,
+              updatedAt: new Date().toISOString(),
             };
+            seeded = true;
           }
+          if (Object.keys(platformStore.cpmRates || {}).length === 0) {
+            const nowIso = new Date().toISOString();
+            const names: Record<string, string> = {
+              US: 'United States',
+              SG: 'Singapore',
+              GB: 'United Kingdom',
+              MY: 'Malaysia',
+              ID: 'Indonesia',
+              OTHER: 'Lainnya (Global)',
+            };
+            for (const [code, vals] of Object.entries(DEFAULT_RATES)) {
+              platformStore.cpmRates[code] = {
+                countryCode: code,
+                countryName: names[code] || code,
+                ...vals,
+                updatedAt: nowIso,
+              };
+            }
+            seeded = true;
+          }
+          return seeded;
+        };
+        const hadNoSettingsBefore = !platformStore.settings;
+        const hadNoRatesBefore = Object.keys(platformStore.cpmRates || {}).length === 0;
+        seedInMemoryDefaults();
+        if (hadNoSettingsBefore && platformStore.settings) {
+          await pgUpsertSettings(platformStore.settings);
+        }
+        if (hadNoRatesBefore && Object.keys(platformStore.cpmRates || {}).length > 0) {
           await flushStoreMetadataToPostgres(platformStore);
         }
         syncKycVaultFiles();
-        try {
-          const savedObservedBase = await pgGetKv<string>('observed_app_base_url');
-          if (
-            typeof savedObservedBase === 'string' &&
-            /^https?:\/\//i.test(savedObservedBase) &&
-            !/localhost|127\.0\.0\.1|0\.0\.0\.0|shortlinku\.app/i.test(savedObservedBase)
-          ) {
-            lastObservedExternalBaseUrl = savedObservedBase.replace(/\/+$/, '');
+        if (runtimeEnv === 'production') {
+          try {
+            const savedObservedBase = await pgGetKv<string>('observed_app_base_url');
+            if (
+              typeof savedObservedBase === 'string' &&
+              /^https?:\/\//i.test(savedObservedBase) &&
+              !/localhost|127\.0\.0\.1|0\.0\.0\.0|shortlinku\.app|ais-dev-|ais-pre-/i.test(savedObservedBase)
+            ) {
+              lastObservedExternalBaseUrl = savedObservedBase.replace(/\/+$/, '');
+            }
+          } catch {
+            // ignore KV lookup error
           }
-        } catch {
-          // ignore KV lookup error
         }
-        console.log(`[pg] Connected to Neon PostgreSQL (${health.database}) SSL=${health.sslEnabled}`);
+        console.log(
+          `[pg] Connected to Neon PostgreSQL (${health.database}) env=${runtimeEnv} source=${activeDb.envVarUsed} SSL=${health.sslEnabled}`
+        );
       } catch (err: any) {
         console.error('[pg] PostgreSQL startup initialization error:', err?.message || err);
       }
     } else {
-      console.warn('[pg] DATABASE_URL not set; running without PostgreSQL.');
+      if (!platformStore.settings) {
+        platformStore.settings = {
+          id: 'public',
+          siteName: 'SHORTLINKU',
+          maintenanceMode: false,
+          publisherRevenueSharePct: 70,
+          minWithdrawalIdr: 50000,
+          usdToIdrRate: 16000,
+          directModeEnabled: true,
+          monetizedModeEnabled: true,
+          updatedAt: new Date().toISOString(),
+        };
+      }
+      if (Object.keys(platformStore.cpmRates || {}).length === 0) {
+        const nowIso = new Date().toISOString();
+        const names: Record<string, string> = {
+          US: 'United States',
+          SG: 'Singapore',
+          GB: 'United Kingdom',
+          MY: 'Malaysia',
+          ID: 'Indonesia',
+          OTHER: 'Lainnya (Global)',
+        };
+        for (const [code, vals] of Object.entries(DEFAULT_RATES)) {
+          platformStore.cpmRates[code] = {
+            countryCode: code,
+            countryName: names[code] || code,
+            ...vals,
+            updatedAt: nowIso,
+          };
+        }
+      }
+      console.warn(`[pg] ${activeDb.blockedReason || 'Database connection disabled for this runtime.'}`);
     }
     pgInitDone = true;
-    if (syncTemplatesFn) {
-      void syncTemplatesFn().catch((err) => {
+    const deferredSyncTemplates = syncTemplatesFn as (() => Promise<void>) | null;
+    if (deferredSyncTemplates) {
+      void deferredSyncTemplates().catch((err: any) => {
         console.error('[email-templates] Background sync error:', err?.message || err);
       });
     }
-    if (postHydrateInitFn) postHydrateInitFn();
+    const deferredPostHydrateInit = postHydrateInitFn as (() => void) | null;
+    if (deferredPostHydrateInit) deferredPostHydrateInit();
   })();
 
   const ENV_AUDIT_KEYS = [
     'DATABASE_URL',
+    'DATABASE_URL_DEVELOPMENT',
+    'DATABASE_URL_PREVIEW',
+    'DEV_DATABASE_URL',
     'DATABASE_URL_STAGING',
     'STAGING_DATABASE_URL',
     'GEMINI_API_KEY',
@@ -2836,51 +2974,72 @@ async function startServer() {
     };
   }
 
-  app.get('/healthz', async (_req: Request, res: Response) => {
+  async function buildHealthStatusPayload() {
+    const activeDb = resolveActiveDatabaseConfig();
+    const dbConfigured = Boolean(activeDb.connectionString);
     let select1 = false;
     let sslEnabled = false;
-    if (hasDatabaseUrl() && pgInitDone) {
+    if (dbConfigured && pgInitDone) {
       try {
         const probe = await pgQuery<{ ok: number }>('SELECT 1 AS ok');
         select1 = Number(probe.rows[0]?.ok) === 1;
-        const connStr = String(process.env.DATABASE_URL || '');
+        const connStr = activeDb.connectionString;
         sslEnabled = !(connStr.includes('localhost') || connStr.includes('127.0.0.1') || connStr.includes('sslmode=disable'));
       } catch {
         select1 = false;
       }
     }
-    const stagingIso = evaluateStagingIsolation();
-    res.status(200).json({
+    const dbHealthy = dbConfigured && pgInitDone && select1;
+
+    if (runtimeEnv === 'production') {
+      return {
+        ok: true,
+        status: dbHealthy ? 'healthy' : dbConfigured ? 'initializing' : 'degraded',
+        runtimeEnvironment: 'production',
+        dbReady: pgInitDone,
+        select1,
+        sslEnabled,
+        production: {
+          configured: dbConfigured,
+          healthy: dbHealthy,
+          dbReady: pgInitDone,
+          select1,
+          sslEnabled,
+        },
+      };
+    }
+
+    return {
       ok: true,
+      status: dbHealthy
+        ? 'healthy'
+        : runtimeEnv === 'ambiguous'
+        ? 'blocked_ambiguous_runtime'
+        : dbConfigured
+        ? 'initializing'
+        : 'isolated_waiting_for_development_db',
+      runtimeEnvironment: runtimeEnv,
       dbReady: pgInitDone,
       select1,
       sslEnabled,
-      stagingConfigured: stagingIso.stagingTarget.configured,
-      stagingIsolatedFromProd: stagingIso.isDistinctFromProduction,
-    });
+      development: {
+        configured: dbConfigured,
+        healthy: dbHealthy,
+        envVarUsed: activeDb.envVarUsed,
+        isolatedFromProduction: activeDb.isolatedFromProduction,
+        backgroundJobsEnabled,
+        blockedReason: activeDb.blockedReason,
+      },
+    };
+  }
+
+  app.get('/healthz', async (_req: Request, res: Response) => {
+    const payload = await buildHealthStatusPayload();
+    res.status(200).json(payload);
   });
   app.get('/api/healthz', async (_req: Request, res: Response) => {
-    let select1 = false;
-    let sslEnabled = false;
-    if (hasDatabaseUrl() && pgInitDone) {
-      try {
-        const probe = await pgQuery<{ ok: number }>('SELECT 1 AS ok');
-        select1 = Number(probe.rows[0]?.ok) === 1;
-        const connStr = String(process.env.DATABASE_URL || '');
-        sslEnabled = !(connStr.includes('localhost') || connStr.includes('127.0.0.1') || connStr.includes('sslmode=disable'));
-      } catch {
-        select1 = false;
-      }
-    }
-    const stagingIso = evaluateStagingIsolation();
-    res.status(200).json({
-      ok: true,
-      dbReady: pgInitDone,
-      select1,
-      sslEnabled,
-      stagingConfigured: stagingIso.stagingTarget.configured,
-      stagingIsolatedFromProd: stagingIso.isDistinctFromProduction,
-    });
+    const payload = await buildHealthStatusPayload();
+    res.status(200).json(payload);
   });
 
   // Track external host + Security headers + Wait for PostgreSQL hydration on DB-backed routes
@@ -2896,9 +3055,13 @@ async function startServer() {
         observedNow = `${fProto}://${fHost}`.replace(/\/+$/, '');
       }
     }
-    if (observedNow && observedNow !== lastObservedExternalBaseUrl) {
+    if (
+      observedNow &&
+      observedNow !== lastObservedExternalBaseUrl &&
+      !/ais-dev-|ais-pre-/i.test(observedNow)
+    ) {
       lastObservedExternalBaseUrl = observedNow;
-      if (hasDatabaseUrl() && pgInitDone) {
+      if (runtimeEnv === 'production' && hasDatabaseUrl() && pgInitDone) {
         void pgUpsertKv('observed_app_base_url', observedNow).catch(() => {});
       }
     }
@@ -7091,26 +7254,31 @@ async function startServer() {
   });
 
   app.post('/api/auth/password-reset-notification', passwordResetNotifyLimiter, async (req: Request, res: Response) => {
-    const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      return res.status(400).json({ error: 'Format email tidak valid.' });
+    try {
+      const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        return res.status(400).json({ error: 'Format email tidak valid.' });
+      }
+      const outcome = await issueAndSendPasswordReset(req, cleanEmail);
+      return res.json({
+        ok: true,
+        status: outcome.status,
+        detail: outcome.detail,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memproses notifikasi reset kata sandi.' });
     }
-    const outcome = await issueAndSendPasswordReset(req, cleanEmail);
-    return res.json({
-      ok: true,
-      status: outcome.status,
-      detail: outcome.detail,
-    });
   });
 
   app.get('/api/registration/activation-status', async (req: Request, res: Response) => {
-    const authHeader = String(req.headers['authorization'] || '');
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const tokenUser = await verifyFirebaseTokenDetails(idToken);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
-    const uid = tokenUser.uid;
+    try {
+      const authHeader = String(req.headers['authorization'] || '');
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const tokenUser = await verifyFirebaseTokenDetails(idToken);
+      if (!tokenUser) {
+        return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+      }
+      const uid = tokenUser.uid;
     const [liveSettings, pgUser, pgAct] = await Promise.all([
       getLivePlatformSettings(),
       pgGetUserByUid(uid).catch(() => null),
@@ -7175,15 +7343,19 @@ async function startServer() {
       lastDeliverySmtpMode: act?.lastDeliverySmtpMode || smtpPub.mode,
       lastDeliveryPreviewUrl: act?.lastDeliveryPreviewUrl,
     });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memeriksa status aktivasi akun.' });
+    }
   });
 
   app.post('/api/registration/notify-pending', async (req: Request, res: Response) => {
-    const authHeader = String(req.headers['authorization'] || '');
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const tokenUser = await verifyFirebaseTokenDetails(idToken);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
+    try {
+      const authHeader = String(req.headers['authorization'] || '');
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const tokenUser = await verifyFirebaseTokenDetails(idToken);
+      if (!tokenUser) {
+        return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+      }
 
     const uid = tokenUser.uid;
     const isSuperAdmin =
@@ -7314,11 +7486,15 @@ async function startServer() {
       userDelivery,
       adminDelivery,
     });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal mengirim notifikasi pendaftaran.' });
+    }
   });
 
   app.post('/api/admin/registration-decision', async (req: Request, res: Response) => {
-    const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      const actor = await resolveAdminActor(req);
+      if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
 
     const { uid, decision, reason, userSnapshot } = req.body || {};
     const targetUid = String(uid || '').trim();
@@ -7442,6 +7618,9 @@ async function startServer() {
       status: nextStatus,
       emailDelivery,
     });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memproses keputusan pendaftaran.' });
+    }
   });
 
   function appendAdvertiserActivityLog(
@@ -8304,120 +8483,211 @@ async function startServer() {
     });
   });
 
+  function upsertPreviewUserInMemory(
+    uid: string,
+    profilePatch: Record<string, any>,
+    opts: { email?: string; emailVerified?: boolean; defaultRole?: string } = {}
+  ): Record<string, any> {
+    const now = new Date().toISOString();
+    const existing = platformStore.users[uid];
+    if (!existing) {
+      const requestedRole = String(profilePatch.role || opts.defaultRole || 'publisher').toLowerCase();
+      const safeInitialRole = ['publisher', 'advertiser', 'both'].includes(requestedRole) ? requestedRole : 'publisher';
+      const initVerified = Boolean(opts.emailVerified ?? profilePatch.smtpEmailVerified ?? profilePatch.emailVerified);
+      const created: Record<string, any> = {
+        uid,
+        username: String(profilePatch.username || `user_${uid.slice(0, 6)}`),
+        email: String(opts.email || profilePatch.email || ''),
+        fullName: String(profilePatch.fullName || 'Pengguna Shortlinku'),
+        avatarUrl: String(profilePatch.avatarUrl || ''),
+        role: safeInitialRole,
+        status: String(profilePatch.status === 'pending' ? 'pending' : 'active'),
+        accountStatus: 'active',
+        deletionStatus: 'none',
+        referralCode: String(profilePatch.referralCode || uid.slice(0, 8).toUpperCase()),
+        ...(profilePatch.referredBy ? { referredBy: String(profilePatch.referredBy) } : {}),
+        availableBalance: 0,
+        pendingBalance: 0,
+        totalPaid: 0,
+        totalEarnings: 0,
+        advertiserBalance: 0,
+        promoCreditBalance: 0,
+        country: String(profilePatch.country || 'Indonesia'),
+        phone: String(profilePatch.phone || ''),
+        emailVerified: initVerified,
+        smtpEmailVerified: initVerified,
+        ...(initVerified ? { emailVerifiedAt: now } : {}),
+        identityVerified: false,
+        identityVerificationStatus: 'unverified',
+        sessionEpoch: 1,
+        createdAt: now,
+        updatedAt: now,
+      };
+      for (const k of [
+        'language', 'timezone', 'preferredDateFormat', 'preferredTimeFormat',
+        'preferredCurrency', 'taxId', 'taxCountry', 'autoPayoutEnabled',
+        'autoPayoutMethod', 'autoPayoutAccountName', 'autoPayoutAccountNumber',
+        'notificationPrefs', 'activeWorkspace', 'lowBalanceThreshold', 'lowBalanceAlertEnabled',
+        'emailNotifications', 'privacyPublicProfile', 'twoFactorEnabled',
+      ]) {
+        if (profilePatch[k] !== undefined) created[k] = profilePatch[k];
+      }
+      platformStore.users[uid] = created;
+      return created;
+    }
+
+    const allowedKeys = [
+      'username', 'fullName', 'avatarUrl', 'phone', 'country', 'language',
+      'timezone', 'preferredDateFormat', 'preferredTimeFormat', 'preferredCurrency',
+      'taxId', 'taxCountry', 'autoPayoutEnabled', 'autoPayoutMethod',
+      'autoPayoutAccountName', 'autoPayoutAccountNumber', 'notificationPrefs',
+      'activeWorkspace', 'lowBalanceThreshold', 'lowBalanceAlertEnabled',
+      'emailNotifications', 'privacyPublicProfile', 'twoFactorEnabled',
+    ];
+    const next: Record<string, any> = { ...existing, updatedAt: now };
+    for (const k of allowedKeys) {
+      if (profilePatch[k] !== undefined) next[k] = profilePatch[k];
+    }
+    if (opts.email) next.email = opts.email;
+    const isVerified = Boolean(
+      existing.emailVerified ||
+        existing.smtpEmailVerified ||
+        existing.emailVerifiedAt ||
+        opts.emailVerified
+    );
+    next.emailVerified = isVerified;
+    next.smtpEmailVerified = isVerified;
+    if (isVerified && !next.emailVerifiedAt) next.emailVerifiedAt = now;
+    platformStore.users[uid] = next;
+    return next;
+  }
+
   // 0b-fallback. Serve PostgreSQL user profile when requested
   app.post('/api/user/cached-profile', async (req: Request, res: Response) => {
-    const authHeader = String(req.headers['authorization'] || '');
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const tokenUser = await verifyFirebaseTokenDetails(idToken);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
-
-    const uid = tokenUser.uid;
-    const now = new Date().toISOString();
-    const isSuperAdmin =
-      tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() && Boolean(tokenUser.emailVerified);
-    let existing = await pgGetUserByUid(uid).catch(() => null);
-    if (!existing) {
-      existing = platformStore.users[uid] || null;
-    } else {
-      platformStore.users[uid] = { ...(platformStore.users[uid] || {}), ...existing };
-    }
-    const opts = (req.body && typeof req.body === 'object' ? req.body.opts : null) || {};
-
-    if (existing) {
-      const act = await pgGetEmailActivation(uid).catch(() => null);
-      const isVerified = Boolean(
-        isSuperAdmin ||
-          tokenUser.emailVerified ||
-          existing.smtpEmailVerified ||
-          existing.emailVerified ||
-          existing.emailVerifiedAt ||
-          act?.usedAt
-      );
-      const verifiedAt = isVerified
-        ? String(existing.emailVerifiedAt || act?.usedAt || now)
-        : undefined;
-      if (isVerified && (!existing.smtpEmailVerified || !existing.emailVerified)) {
-        existing = {
-          ...existing,
-          smtpEmailVerified: true,
-          emailVerified: true,
-          emailVerifiedAt: verifiedAt,
-          updatedAt: now,
-        };
-        platformStore.users[uid] = existing;
-        await pgUpsertUser(existing).catch(() => {});
+    try {
+      const authHeader = String(req.headers['authorization'] || '');
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const tokenUser = await verifyFirebaseTokenDetails(idToken);
+      if (!tokenUser) {
+        return res.status(401).json({ error: 'Token pengguna tidak valid.' });
       }
-      const profile = {
-        ...existing,
-        uid,
-        role: isSuperAdmin ? 'super_admin' : existing.role || opts.role || 'publisher',
-        smtpEmailVerified: isVerified,
-        emailVerified: isVerified,
-        ...(verifiedAt ? { emailVerifiedAt: verifiedAt } : {}),
-      };
-      const privateInfo = {
-        uid,
-        email: existing.email || tokenUser.email || `${uid.slice(0, 12)}@users.shortlinku`,
-        phone: existing.phone || String(opts.phone || ''),
-        country: existing.country || String(opts.country || 'Indonesia'),
-        language: existing.language || 'id',
-        timezone: existing.timezone || 'Asia/Jakarta',
-        twoFactorEnabled: Boolean(existing.twoFactorEnabled),
-        emailNotifications: existing.emailNotifications !== false,
-        privacyPublicProfile: Boolean(existing.privacyPublicProfile),
-        emailVerified: isVerified,
-        updatedAt: existing.updatedAt || now,
-      };
-      return res.json({ profile, privateInfo, source: 'postgresql' });
-    }
 
-    const liveSettings = await getLivePlatformSettings();
-    const initialStatus = !isSuperAdmin && liveSettings?.requireRegistrationApproval ? 'pending' : 'active';
-    const smtpEmailVerified = isSuperAdmin || Boolean(tokenUser.emailVerified) || !liveSettings?.requireEmailSmtpVerification;
-    const rawName = String(opts.fullName || tokenUser.email.split('@')[0] || 'Publisher').trim();
-    const cleanUsername = `${(String(opts.username || rawName).toLowerCase().replace(/[^a-z0-9_]/g, '') || 'user')}_${uid.slice(0, 4)}`.slice(0, 32);
-    const requestedRole = isSuperAdmin ? 'super_admin' : opts.role === 'advertiser' ? 'advertiser' : opts.role === 'both' ? 'both' : 'publisher';
+      const uid = tokenUser.uid;
+      const now = new Date().toISOString();
+      const isSuperAdmin =
+        tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() && Boolean(tokenUser.emailVerified);
+      let existing = hasDatabaseUrl() ? await pgGetUserByUid(uid).catch(() => null) : null;
+      if (!existing) {
+        existing = platformStore.users[uid] || null;
+      } else {
+        platformStore.users[uid] = { ...(platformStore.users[uid] || {}), ...existing };
+      }
+      const opts = (req.body && typeof req.body === 'object' ? req.body.opts : null) || {};
 
-    const savedProfile = await pgUpsertUserProfileSafe(
-      uid,
-      {
+      if (existing) {
+        const act = hasDatabaseUrl() ? await pgGetEmailActivation(uid).catch(() => null) : null;
+        const isVerified = Boolean(
+          isSuperAdmin ||
+            tokenUser.emailVerified ||
+            existing.smtpEmailVerified ||
+            existing.emailVerified ||
+            existing.emailVerifiedAt ||
+            act?.usedAt
+        );
+        const verifiedAt = isVerified
+          ? String(existing.emailVerifiedAt || act?.usedAt || now)
+          : undefined;
+        if (isVerified && (!existing.smtpEmailVerified || !existing.emailVerified)) {
+          existing = {
+            ...existing,
+            smtpEmailVerified: true,
+            emailVerified: true,
+            emailVerifiedAt: verifiedAt,
+            updatedAt: now,
+          };
+          platformStore.users[uid] = existing;
+          if (hasDatabaseUrl()) {
+            await pgUpsertUser(existing).catch(() => {});
+          }
+        }
+        const profile = {
+          ...existing,
+          uid,
+          role: isSuperAdmin ? 'super_admin' : existing.role || opts.role || 'publisher',
+          smtpEmailVerified: isVerified,
+          emailVerified: isVerified,
+          ...(verifiedAt ? { emailVerifiedAt: verifiedAt } : {}),
+        };
+        const privateInfo = {
+          uid,
+          email: existing.email || tokenUser.email || `${uid.slice(0, 12)}@users.shortlinku`,
+          phone: existing.phone || String(opts.phone || ''),
+          country: existing.country || String(opts.country || 'Indonesia'),
+          language: existing.language || 'id',
+          timezone: existing.timezone || 'Asia/Jakarta',
+          twoFactorEnabled: Boolean(existing.twoFactorEnabled),
+          emailNotifications: existing.emailNotifications !== false,
+          privacyPublicProfile: Boolean(existing.privacyPublicProfile),
+          emailVerified: isVerified,
+          updatedAt: existing.updatedAt || now,
+        };
+        return res.json({ profile, privateInfo, source: hasDatabaseUrl() ? 'postgresql' : 'preview_memory' });
+      }
+
+      const liveSettings = await getLivePlatformSettings();
+      const initialStatus = !isSuperAdmin && liveSettings?.requireRegistrationApproval ? 'pending' : 'active';
+      const smtpEmailVerified = isSuperAdmin || Boolean(tokenUser.emailVerified) || !liveSettings?.requireEmailSmtpVerification;
+      const rawName = String(opts.fullName || tokenUser.email.split('@')[0] || 'Publisher').trim();
+      const cleanUsername = `${(String(opts.username || rawName).toLowerCase().replace(/[^a-z0-9_]/g, '') || 'user')}_${uid.slice(0, 4)}`.slice(0, 32);
+      const requestedRole = isSuperAdmin ? 'super_admin' : opts.role === 'advertiser' ? 'advertiser' : opts.role === 'both' ? 'both' : 'publisher';
+
+      const patchPayload = {
         username: cleanUsername,
         fullName: rawName.slice(0, 100),
         role: requestedRole,
         status: initialStatus,
         country: String(opts.country || 'Indonesia'),
         phone: String(opts.phone || ''),
-      },
-      {
+      };
+      const safeOpts = {
         email: tokenUser.email || `${uid.slice(0, 12)}@users.shortlinku`,
         emailVerified: Boolean(tokenUser.emailVerified || smtpEmailVerified),
         defaultRole: requestedRole,
+      };
+      const savedProfile = hasDatabaseUrl()
+        ? await pgUpsertUserProfileSafe(uid, patchPayload, safeOpts)
+        : upsertPreviewUserInMemory(uid, patchPayload, safeOpts);
+      if (isSuperAdmin && savedProfile.role !== 'super_admin') {
+        savedProfile.role = 'super_admin';
+        savedProfile.status = 'active';
+        if (hasDatabaseUrl()) {
+          await pgUpsertUser(savedProfile).catch(() => {});
+        }
       }
-    );
-    if (isSuperAdmin && savedProfile.role !== 'super_admin') {
-      savedProfile.role = 'super_admin';
-      savedProfile.status = 'active';
-      await pgUpsertUser(savedProfile);
-    }
 
-    const privateInfo = {
-      uid,
-      email: savedProfile.email || tokenUser.email || `${uid.slice(0, 12)}@users.shortlinku`,
-      phone: savedProfile.phone || String(opts.phone || ''),
-      country: savedProfile.country || String(opts.country || 'Indonesia'),
-      language: savedProfile.language || 'id',
-      timezone: savedProfile.timezone || 'Asia/Jakarta',
-      twoFactorEnabled: Boolean(savedProfile.twoFactorEnabled),
-      emailNotifications: savedProfile.emailNotifications !== false,
-      privacyPublicProfile: Boolean(savedProfile.privacyPublicProfile),
-      emailVerified: Boolean(tokenUser.emailVerified || savedProfile.smtpEmailVerified || savedProfile.emailVerified),
-      updatedAt: savedProfile.updatedAt || now,
-    };
-    platformStore.users[uid] = { ...savedProfile, email: privateInfo.email, phone: privateInfo.phone, country: privateInfo.country };
-    scheduleSaveStore();
-    return res.json({ profile: savedProfile, privateInfo, source: 'postgresql_created' });
+      const privateInfo = {
+        uid,
+        email: savedProfile.email || tokenUser.email || `${uid.slice(0, 12)}@users.shortlinku`,
+        phone: savedProfile.phone || String(opts.phone || ''),
+        country: savedProfile.country || String(opts.country || 'Indonesia'),
+        language: savedProfile.language || 'id',
+        timezone: savedProfile.timezone || 'Asia/Jakarta',
+        twoFactorEnabled: Boolean(savedProfile.twoFactorEnabled),
+        emailNotifications: savedProfile.emailNotifications !== false,
+        privacyPublicProfile: Boolean(savedProfile.privacyPublicProfile),
+        emailVerified: Boolean(tokenUser.emailVerified || savedProfile.smtpEmailVerified || savedProfile.emailVerified),
+        updatedAt: savedProfile.updatedAt || now,
+      };
+      platformStore.users[uid] = { ...savedProfile, email: privateInfo.email, phone: privateInfo.phone, country: privateInfo.country };
+      scheduleSaveStore();
+      return res.json({
+        profile: savedProfile,
+        privateInfo,
+        source: hasDatabaseUrl() ? 'postgresql_created' : 'preview_memory_created',
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat profil cache pengguna.' });
+    }
   });
 
   // 0b-1. Authenticated User Data Export (Privacy & Account Management)
@@ -8427,14 +8697,17 @@ async function startServer() {
       return res.status(401).json({ error: 'Token pengguna tidak valid.' });
     }
     const uid = tokenUser.uid;
-    const [uRes, slRes, dlRes, wRes, wdRes, clkRes] = await Promise.all([
-      pgQuery('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]).catch(() => ({ rows: [] })),
-      pgQuery('SELECT * FROM short_links WHERE user_id = $1 ORDER BY created_at DESC', [uid]).catch(() => ({ rows: [] })),
-      pgQuery('SELECT * FROM direct_links WHERE user_id = $1 ORDER BY created_at DESC', [uid]).catch(() => ({ rows: [] })),
-      pgQuery('SELECT * FROM websites WHERE user_id = $1 ORDER BY created_at DESC', [uid]).catch(() => ({ rows: [] })),
-      pgQuery('SELECT * FROM withdrawals WHERE user_id = $1 ORDER BY created_at DESC', [uid]).catch(() => ({ rows: [] })),
-      pgQuery('SELECT * FROM link_clicks WHERE owner_id = $1 ORDER BY created_at DESC LIMIT 2000', [uid]).catch(() => ({ rows: [] })),
-    ]);
+    const dbReady = hasDatabaseUrl();
+    const [uRes, slRes, dlRes, wRes, wdRes, clkRes] = dbReady
+      ? await Promise.all([
+          pgQuery('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]).catch(() => ({ rows: [] })),
+          pgQuery('SELECT * FROM short_links WHERE user_id = $1 ORDER BY created_at DESC', [uid]).catch(() => ({ rows: [] })),
+          pgQuery('SELECT * FROM direct_links WHERE user_id = $1 ORDER BY created_at DESC', [uid]).catch(() => ({ rows: [] })),
+          pgQuery('SELECT * FROM websites WHERE user_id = $1 ORDER BY created_at DESC', [uid]).catch(() => ({ rows: [] })),
+          pgQuery('SELECT * FROM withdrawals WHERE user_id = $1 ORDER BY created_at DESC', [uid]).catch(() => ({ rows: [] })),
+          pgQuery('SELECT * FROM link_clicks WHERE owner_id = $1 ORDER BY created_at DESC LIMIT 2000', [uid]).catch(() => ({ rows: [] })),
+        ])
+      : Array.from({ length: 6 }, () => ({ rows: [] as any[] }));
 
     const rawUser = uRes.rows.length > 0 ? mapUserRow(uRes.rows[0]) : platformStore.users[uid] || {};
     const sanitizedProfile = {
@@ -8494,122 +8767,129 @@ async function startServer() {
 
   // 0b-2. Authenticated User Dual-Role Activation (Publisher -> Both / Advertiser Access)
   app.post('/api/user/activate-advertiser', async (req: Request, res: Response) => {
-    const authHeader = String(req.headers['authorization'] || '');
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const tokenUser = await verifyFirebaseTokenDetails(idToken);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
-    const uid = tokenUser.uid;
-    const now = new Date().toISOString();
-    let target = platformStore.users[uid];
-    if (!target) {
-      const pgRes = await pgQuery('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]).catch(() => ({ rows: [] }));
-      if (pgRes.rows.length > 0) {
-        target = mapUserRow(pgRes.rows[0]);
-        platformStore.users[uid] = target;
+    try {
+      const authHeader = String(req.headers['authorization'] || '');
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const tokenUser = await verifyFirebaseTokenDetails(idToken);
+      if (!tokenUser) {
+        return res.status(401).json({ error: 'Token pengguna tidak valid.' });
       }
-    }
-    if (!target) {
-      return res.status(404).json({ error: 'Profil pengguna tidak ditemukan.' });
-    }
-    if (
-      target.status === 'suspended' ||
-      target.status === 'banned' ||
-      getEffectiveLifecycleStatus(target) !== 'active'
-    ) {
-      return res.status(403).json({ error: 'Akun sedang dibatasi atau dinonaktifkan dan tidak dapat mengaktifkan akses Advertiser.' });
-    }
+      const uid = tokenUser.uid;
+      const now = new Date().toISOString();
+      let target = platformStore.users[uid];
+      if (!target && hasDatabaseUrl()) {
+        const pgRes = await pgQuery('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]).catch(() => ({ rows: [] }));
+        if (pgRes.rows.length > 0) {
+          target = mapUserRow(pgRes.rows[0]);
+          platformStore.users[uid] = target;
+        }
+      }
+      if (!target) {
+        return res.status(404).json({ error: 'Profil pengguna tidak ditemukan.' });
+      }
+      if (
+        target.status === 'suspended' ||
+        target.status === 'banned' ||
+        getEffectiveLifecycleStatus(target) !== 'active'
+      ) {
+        return res.status(403).json({ error: 'Akun sedang dibatasi atau dinonaktifkan dan tidak dapat mengaktifkan akses Advertiser.' });
+      }
 
-    const nextRole = target.role === 'admin' || target.role === 'super_admin' ? target.role : 'both';
-    const nextUser = {
-      ...target,
-      role: nextRole,
-      activeWorkspace: 'advertiser',
-      updatedAt: now,
-    };
-    platformStore.users[uid] = nextUser;
-    await pgUpsertUser(nextUser);
+      const nextRole = target.role === 'admin' || target.role === 'super_admin' ? target.role : 'both';
+      const nextUser = {
+        ...target,
+        role: nextRole,
+        activeWorkspace: 'advertiser',
+        updatedAt: now,
+      };
+      platformStore.users[uid] = nextUser;
+      await pgUpsertUser(nextUser);
 
-    const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
-    const audEntry = {
-      id: audId,
-      actorId: uid,
-      actorRole: 'user',
-      action: 'ACTIVATE_ADVERTISER_ROLE',
-      targetType: 'user',
-      targetId: uid,
-      details: `Role upgraded from ${target.role} to ${nextRole}`,
-      createdAt: now,
-    };
-    platformStore.auditLogs[audId] = audEntry;
-    await pgInsertAuditLog(audEntry);
-    scheduleSaveStore();
-    return res.json({ ok: true, role: nextRole, activeWorkspace: 'advertiser', user: nextUser });
+      const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const audEntry = {
+        id: audId,
+        actorId: uid,
+        actorRole: 'user',
+        action: 'ACTIVATE_ADVERTISER_ROLE',
+        targetType: 'user',
+        targetId: uid,
+        details: `Role upgraded from ${target.role} to ${nextRole}`,
+        createdAt: now,
+      };
+      platformStore.auditLogs[audId] = audEntry;
+      await pgInsertAuditLog(audEntry);
+      scheduleSaveStore();
+      return res.json({ ok: true, role: nextRole, activeWorkspace: 'advertiser', user: nextUser });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal mengaktifkan akses Advertiser.' });
+    }
   });
 
   // 0b. Authenticated User State Sync -> Neon PostgreSQL authoritative store (never lets client overwrite balances/roles)
   app.post('/api/sync/user-state', async (req: Request, res: Response) => {
-    const authHeader = String(req.headers['authorization'] || '');
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const tokenUser = await verifyFirebaseTokenDetails(idToken);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
-
-    const uid = tokenUser.uid;
-    await sweepExpiredAccountDeletions();
-    const existingSyncUser = await resolveAuthoritativeUserRecord(uid);
-    const existingLc = getEffectiveLifecycleStatus(existingSyncUser);
-    if (isAccountPermanentlyDeleted(uid, tokenUser.email) || existingLc === 'deleted') {
-      return res.status(403).json({
-        error: 'Akun ini telah dihapus secara permanen dan tidak dapat diaktifkan kembali maupun digunakan.',
-        deleted: true,
-        accountStatus: 'deleted',
-      });
-    }
-    if (existingLc === 'deactivated' || existingLc === 'deletion_pending') {
-      return res.status(403).json({
-        error:
-          existingLc === 'deactivated'
-            ? 'Akun Anda sedang dinonaktifkan sementara. Aktifkan kembali akun untuk mengakses dashboard.'
-            : 'Akun Anda sedang dalam jadwal penghapusan permanen.',
-        accountStatus: existingLc,
-      });
-    }
-    if (existingSyncUser?.status === 'suspended' || existingSyncUser?.status === 'banned') {
-      return res.status(403).json({
-        error: 'Akun sedang dalam status pembatasan.',
-        status: existingSyncUser.status,
-      });
-    }
-
-    const {
-      profile,
-      privateInfo,
-      shortLinks,
-      directLinks,
-      websites,
-      adsenseConfigs,
-      campaigns,
-      identityVerifications,
-    } = req.body || {};
-
-    if (profile && typeof profile === 'object' && (!profile.uid || profile.uid === uid)) {
-
-      const safeUser = await pgUpsertUserProfileSafe(uid, profile, {
-        email: privateInfo?.email || tokenUser.email || undefined,
-        emailVerified: tokenUser.emailVerified,
-      });
-      if (
-        tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() &&
-        tokenUser.emailVerified &&
-        safeUser.role !== 'super_admin'
-      ) {
-        safeUser.role = 'super_admin';
-        safeUser.status = 'active';
-        await pgUpsertUser(safeUser);
+    try {
+      const authHeader = String(req.headers['authorization'] || '');
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const tokenUser = await verifyFirebaseTokenDetails(idToken);
+      if (!tokenUser) {
+        return res.status(401).json({ error: 'Token pengguna tidak valid.' });
       }
+
+      const uid = tokenUser.uid;
+      await sweepExpiredAccountDeletions();
+      const existingSyncUser = await resolveAuthoritativeUserRecord(uid);
+      const existingLc = getEffectiveLifecycleStatus(existingSyncUser);
+      if (isAccountPermanentlyDeleted(uid, tokenUser.email) || existingLc === 'deleted') {
+        return res.status(403).json({
+          error: 'Akun ini telah dihapus secara permanen dan tidak dapat diaktifkan kembali maupun digunakan.',
+          deleted: true,
+          accountStatus: 'deleted',
+        });
+      }
+      if (existingLc === 'deactivated' || existingLc === 'deletion_pending') {
+        return res.status(403).json({
+          error:
+            existingLc === 'deactivated'
+              ? 'Akun Anda sedang dinonaktifkan sementara. Aktifkan kembali akun untuk mengakses dashboard.'
+              : 'Akun Anda sedang dalam jadwal penghapusan permanen.',
+          accountStatus: existingLc,
+        });
+      }
+      if (existingSyncUser?.status === 'suspended' || existingSyncUser?.status === 'banned') {
+        return res.status(403).json({
+          error: 'Akun sedang dalam status pembatasan.',
+          status: existingSyncUser.status,
+        });
+      }
+
+      const {
+        profile,
+        privateInfo,
+        shortLinks,
+        directLinks,
+        websites,
+        adsenseConfigs,
+        campaigns,
+        identityVerifications,
+      } = req.body || {};
+
+      if (profile && typeof profile === 'object' && (!profile.uid || profile.uid === uid)) {
+        const syncOpts = {
+          email: privateInfo?.email || tokenUser.email || undefined,
+          emailVerified: tokenUser.emailVerified,
+        };
+        const safeUser = hasDatabaseUrl()
+          ? await pgUpsertUserProfileSafe(uid, profile, syncOpts)
+          : upsertPreviewUserInMemory(uid, profile, syncOpts);
+        if (
+          tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() &&
+          tokenUser.emailVerified &&
+          safeUser.role !== 'super_admin'
+        ) {
+          safeUser.role = 'super_admin';
+          safeUser.status = 'active';
+          await pgUpsertUser(safeUser);
+        }
 
       const merged: Record<string, any> = {
         ...(platformStore.users[uid] || {}),
@@ -8688,39 +8968,41 @@ async function startServer() {
     if (Array.isArray(adsenseConfigs)) {
       const owned = adsenseConfigs.filter((x) => x?.userId === uid && x?.id);
       upsertStoreItems(platformStore.adsenseConfigs, owned);
-      await Promise.all(
-        owned.map((cfg) =>
-          pgQuery(
-            `INSERT INTO adsense_integrations (
-              id, user_id, website_id, website_url, publisher_id, client_id, ad_unit_name,
-              ad_slot_id, ad_placement, status, auto_ads, ad_code, ads_txt_content, extra_data, created_at, updated_at
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16)
-            ON CONFLICT (id) DO UPDATE SET
-              status = EXCLUDED.status,
-              ad_unit_name = EXCLUDED.ad_unit_name,
-              ad_code = EXCLUDED.ad_code,
-              updated_at = EXCLUDED.updated_at`,
-            [
-              String(cfg.id),
-              uid,
-              cfg.websiteId && platformStore.websites?.[String(cfg.websiteId)] ? String(cfg.websiteId) : null,
-              String(cfg.websiteUrl || ''),
-              String(cfg.publisherId || ''),
-              String(cfg.clientId || ''),
-              String(cfg.adUnitName || ''),
-              String(cfg.adSlotId || ''),
-              String(cfg.adPlacement || 'display'),
-              String(cfg.status || 'active'),
-              Boolean(cfg.autoAds),
-              String(cfg.adCode || ''),
-              String(cfg.adsTxtContent || ''),
-              JSON.stringify(cfg),
-              cfg.createdAt || new Date().toISOString(),
-              cfg.updatedAt || new Date().toISOString(),
-            ]
-          ).catch(() => {})
-        )
-      );
+      if (hasDatabaseUrl()) {
+        await Promise.all(
+          owned.map((cfg) =>
+            pgQuery(
+              `INSERT INTO adsense_integrations (
+                id, user_id, website_id, website_url, publisher_id, client_id, ad_unit_name,
+                ad_slot_id, ad_placement, status, auto_ads, ad_code, ads_txt_content, extra_data, created_at, updated_at
+              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16)
+              ON CONFLICT (id) DO UPDATE SET
+                status = EXCLUDED.status,
+                ad_unit_name = EXCLUDED.ad_unit_name,
+                ad_code = EXCLUDED.ad_code,
+                updated_at = EXCLUDED.updated_at`,
+              [
+                String(cfg.id),
+                uid,
+                cfg.websiteId && platformStore.websites?.[String(cfg.websiteId)] ? String(cfg.websiteId) : null,
+                String(cfg.websiteUrl || ''),
+                String(cfg.publisherId || ''),
+                String(cfg.clientId || ''),
+                String(cfg.adUnitName || ''),
+                String(cfg.adSlotId || ''),
+                String(cfg.adPlacement || 'display'),
+                String(cfg.status || 'active'),
+                Boolean(cfg.autoAds),
+                String(cfg.adCode || ''),
+                String(cfg.adsTxtContent || ''),
+                JSON.stringify(cfg),
+                cfg.createdAt || new Date().toISOString(),
+                cfg.updatedAt || new Date().toISOString(),
+              ]
+            ).catch(() => {})
+          )
+        );
+      }
     }
     if (Array.isArray(campaigns)) {
       const ownedCampaigns = campaigns.filter((x) => x?.advertiserId === uid && x?.id);
@@ -8736,22 +9018,34 @@ async function startServer() {
 
     saveStoreNow();
     return res.json({ ok: true, uid, user: platformStore.users[uid] || null });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menyinkronkan state pengguna.' });
+    }
   });
 
   // 0b-rest. Dedicated PostgreSQL-First REST APIs for Frontend Services
   app.get('/api/user/profile', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    const uid = tokenUser.uid;
     try {
-      const [uRes, pgAct] = await Promise.all([
-        pgQuery('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]),
-        pgGetEmailActivation(uid).catch(() => null),
-      ]);
-      if (uRes.rows.length === 0) {
+      const tokenUser = await resolveVerifiedUserToken(req);
+      if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+      const uid = tokenUser.uid;
+      let profile: Record<string, any> | null = null;
+      let pgAct: Record<string, any> | null = null;
+      if (hasDatabaseUrl()) {
+        const [uRes, actRes] = await Promise.all([
+          pgQuery('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]),
+          pgGetEmailActivation(uid).catch(() => null),
+        ]);
+        pgAct = actRes;
+        if (uRes.rows.length > 0) {
+          profile = mapUserRow(uRes.rows[0]);
+        }
+      } else {
+        profile = platformStore.users[uid] ? { ...platformStore.users[uid] } : null;
+      }
+      if (!profile) {
         return res.status(404).json({ error: 'Profil pengguna tidak ditemukan.' });
       }
-      const profile = mapUserRow(uRes.rows[0]);
       const isVerified = Boolean(
         tokenUser.emailVerified ||
           profile.smtpEmailVerified ||
@@ -8786,78 +9080,83 @@ async function startServer() {
   });
 
   app.post('/api/user/ensure', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    const uid = tokenUser.uid;
-    sweepExpiredAccountDeletions();
+    try {
+      const tokenUser = await resolveVerifiedUserToken(req);
+      if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+      const uid = tokenUser.uid;
+      void sweepExpiredAccountDeletions().catch(() => {});
 
-    const [delAccountsKv, delEmailsKv] = await Promise.all([
-      pgGetKv<Record<string, any>>('deleted_accounts').catch(() => null),
-      pgGetKv<Record<string, any>>('deleted_email_hashes').catch(() => null),
-    ]);
-    if (delAccountsKv) platformStore.deletedAccounts = { ...(platformStore.deletedAccounts || {}), ...delAccountsKv };
-    if (delEmailsKv) platformStore.deletedEmailHashes = { ...(platformStore.deletedEmailHashes || {}), ...delEmailsKv };
-
-    if (isAccountPermanentlyDeleted(uid, tokenUser.email)) {
-      return res.status(403).json({
-        error: 'Akun ini telah dihapus secara permanen dan tidak dapat didaftarkan atau diaktifkan kembali.',
-        deleted: true,
-      });
-    }
-
-    const opts = (req.body && typeof req.body === 'object' ? req.body.opts : req.body) || {};
-    const now = new Date().toISOString();
-    const isSuperAdmin =
-      tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() && Boolean(tokenUser.emailVerified);
-
-    const [existingRes, pgAct] = await Promise.all([
-      pgQuery('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]),
-      pgGetEmailActivation(uid).catch(() => null),
-    ]);
-    let isNew = existingRes.rows.length === 0;
-    let profile: Record<string, any>;
-
-    if (!isNew) {
-      const cur = mapUserRow(existingRes.rows[0]);
-      const shouldBeVerified = Boolean(
-        isSuperAdmin ||
-          tokenUser.emailVerified ||
-          cur.smtpEmailVerified ||
-          cur.emailVerified ||
-          cur.emailVerifiedAt ||
-          pgAct?.usedAt
-      );
-      if (isSuperAdmin && (cur.role !== 'super_admin' || cur.status !== 'active')) {
-        cur.role = 'super_admin';
-        cur.status = 'active';
-        cur.smtpEmailVerified = true;
-        cur.emailVerified = true;
-        cur.emailVerifiedAt = cur.emailVerifiedAt || now;
-        cur.updatedAt = now;
-        await pgUpsertUser(cur);
-      } else if (shouldBeVerified && (!cur.emailVerified || !cur.smtpEmailVerified || !cur.emailVerifiedAt)) {
-        cur.emailVerified = true;
-        cur.smtpEmailVerified = true;
-        cur.emailVerifiedAt = String(cur.emailVerifiedAt || pgAct?.usedAt || now);
-        cur.updatedAt = now;
-        await pgUpsertUser(cur);
+      if (hasDatabaseUrl()) {
+        const [delAccountsKv, delEmailsKv] = await Promise.all([
+          pgGetKv<Record<string, any>>('deleted_accounts').catch(() => null),
+          pgGetKv<Record<string, any>>('deleted_email_hashes').catch(() => null),
+        ]);
+        if (delAccountsKv) platformStore.deletedAccounts = { ...(platformStore.deletedAccounts || {}), ...delAccountsKv };
+        if (delEmailsKv) platformStore.deletedEmailHashes = { ...(platformStore.deletedEmailHashes || {}), ...delEmailsKv };
       }
-      profile = cur;
-    } else {
-      const liveSettings = await getLivePlatformSettings();
-      const initialStatus = !isSuperAdmin && liveSettings?.requireRegistrationApproval ? 'pending' : 'active';
-      const smtpEmailVerified =
-        isSuperAdmin ||
-        Boolean(tokenUser.emailVerified) ||
-        Boolean(pgAct?.usedAt) ||
-        !liveSettings?.requireEmailSmtpVerification;
-      const rawName = String(opts.fullName || tokenUser.email.split('@')[0] || 'Publisher').trim();
-      const cleanUsername = `${(String(opts.username || rawName).toLowerCase().replace(/[^a-z0-9_]/g, '') || 'user')}_${uid.slice(0, 4)}`.slice(0, 32);
-      const requestedRole = isSuperAdmin ? 'super_admin' : opts.role === 'advertiser' ? 'advertiser' : opts.role === 'both' ? 'both' : 'publisher';
 
-      profile = await pgUpsertUserProfileSafe(
-        uid,
-        {
+      if (isAccountPermanentlyDeleted(uid, tokenUser.email)) {
+        return res.status(403).json({
+          error: 'Akun ini telah dihapus secara permanen dan tidak dapat didaftarkan atau diaktifkan kembali.',
+          deleted: true,
+        });
+      }
+
+      const opts = (req.body && typeof req.body === 'object' ? req.body.opts : req.body) || {};
+      const now = new Date().toISOString();
+      const isSuperAdmin =
+        tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() && Boolean(tokenUser.emailVerified);
+
+      const dbReady = hasDatabaseUrl();
+      const [existingRes, pgAct] = dbReady
+        ? await Promise.all([
+            pgQuery('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]),
+            pgGetEmailActivation(uid).catch(() => null),
+          ])
+        : [{ rows: [] as any[] }, null];
+      const existingMem = !dbReady ? platformStore.users[uid] || null : null;
+      let isNew = dbReady ? existingRes.rows.length === 0 : !existingMem;
+      let profile: Record<string, any>;
+
+      if (!isNew) {
+        const cur = dbReady ? mapUserRow(existingRes.rows[0]) : { ...existingMem };
+        const shouldBeVerified = Boolean(
+          isSuperAdmin ||
+            tokenUser.emailVerified ||
+            cur.smtpEmailVerified ||
+            cur.emailVerified ||
+            cur.emailVerifiedAt ||
+            pgAct?.usedAt
+        );
+        if (isSuperAdmin && (cur.role !== 'super_admin' || cur.status !== 'active')) {
+          cur.role = 'super_admin';
+          cur.status = 'active';
+          cur.smtpEmailVerified = true;
+          cur.emailVerified = true;
+          cur.emailVerifiedAt = cur.emailVerifiedAt || now;
+          cur.updatedAt = now;
+          await pgUpsertUser(cur);
+        } else if (shouldBeVerified && (!cur.emailVerified || !cur.smtpEmailVerified || !cur.emailVerifiedAt)) {
+          cur.emailVerified = true;
+          cur.smtpEmailVerified = true;
+          cur.emailVerifiedAt = String(cur.emailVerifiedAt || pgAct?.usedAt || now);
+          cur.updatedAt = now;
+          await pgUpsertUser(cur);
+        }
+        profile = cur;
+      } else {
+        const liveSettings = await getLivePlatformSettings();
+        const initialStatus = !isSuperAdmin && liveSettings?.requireRegistrationApproval ? 'pending' : 'active';
+        const smtpEmailVerified =
+          isSuperAdmin ||
+          Boolean(tokenUser.emailVerified) ||
+          Boolean(pgAct?.usedAt) ||
+          !liveSettings?.requireEmailSmtpVerification;
+        const rawName = String(opts.fullName || tokenUser.email.split('@')[0] || 'Publisher').trim();
+        const cleanUsername = `${(String(opts.username || rawName).toLowerCase().replace(/[^a-z0-9_]/g, '') || 'user')}_${uid.slice(0, 4)}`.slice(0, 32);
+        const requestedRole = isSuperAdmin ? 'super_admin' : opts.role === 'advertiser' ? 'advertiser' : opts.role === 'both' ? 'both' : 'publisher';
+
+        const ensurePatch = {
           username: cleanUsername,
           fullName: rawName.slice(0, 100),
           role: requestedRole,
@@ -8865,57 +9164,65 @@ async function startServer() {
           country: String(opts.country || 'Indonesia'),
           phone: String(opts.phone || ''),
           referredBy: opts.referredBy ? String(opts.referredBy) : undefined,
-        },
-        {
+        };
+        const ensureOpts = {
           email: tokenUser.email || `${uid.slice(0, 12)}@users.shortlinku`,
           emailVerified: Boolean(tokenUser.emailVerified || smtpEmailVerified),
           defaultRole: requestedRole,
+        };
+        profile = dbReady
+          ? await pgUpsertUserProfileSafe(uid, ensurePatch, ensureOpts)
+          : upsertPreviewUserInMemory(uid, ensurePatch, ensureOpts);
+        if (isSuperAdmin && (profile.role !== 'super_admin' || profile.status !== 'active')) {
+          profile.role = 'super_admin';
+          profile.status = 'active';
+          await pgUpsertUser(profile);
         }
-      );
-      if (isSuperAdmin && (profile.role !== 'super_admin' || profile.status !== 'active')) {
-        profile.role = 'super_admin';
-        profile.status = 'active';
-        await pgUpsertUser(profile);
       }
+
+      const finalVerified = Boolean(
+        isSuperAdmin ||
+          tokenUser.emailVerified ||
+          profile.smtpEmailVerified ||
+          profile.emailVerified ||
+          profile.emailVerifiedAt ||
+          pgAct?.usedAt
+      );
+      profile.smtpEmailVerified = finalVerified;
+      profile.emailVerified = finalVerified;
+
+      platformStore.users[uid] = { ...(platformStore.users[uid] || {}), ...profile };
+      const privateInfo = {
+        uid,
+        email: profile.email || tokenUser.email || '',
+        phone: profile.phone || '',
+        country: profile.country || 'Indonesia',
+        language: profile.language || 'id',
+        timezone: profile.timezone || 'Asia/Jakarta',
+        twoFactorEnabled: Boolean(profile.twoFactorEnabled),
+        emailNotifications: profile.emailNotifications !== false,
+        privacyPublicProfile: Boolean(profile.privacyPublicProfile),
+        emailVerified: finalVerified,
+        updatedAt: profile.updatedAt || now,
+      };
+      return res.json({ profile, privateInfo, isNew, ...(dbReady ? {} : { previewIsolated: true }) });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menyinkronkan akun pengguna.' });
     }
-
-    const finalVerified = Boolean(
-      isSuperAdmin ||
-        tokenUser.emailVerified ||
-        profile.smtpEmailVerified ||
-        profile.emailVerified ||
-        profile.emailVerifiedAt ||
-        pgAct?.usedAt
-    );
-    profile.smtpEmailVerified = finalVerified;
-    profile.emailVerified = finalVerified;
-
-    platformStore.users[uid] = { ...(platformStore.users[uid] || {}), ...profile };
-    const privateInfo = {
-      uid,
-      email: profile.email || tokenUser.email || '',
-      phone: profile.phone || '',
-      country: profile.country || 'Indonesia',
-      language: profile.language || 'id',
-      timezone: profile.timezone || 'Asia/Jakarta',
-      twoFactorEnabled: Boolean(profile.twoFactorEnabled),
-      emailNotifications: profile.emailNotifications !== false,
-      privacyPublicProfile: Boolean(profile.privacyPublicProfile),
-      emailVerified: finalVerified,
-      updatedAt: profile.updatedAt || now,
-    };
-    return res.json({ profile, privateInfo, isNew });
   });
 
   app.put('/api/user/profile', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    const uid = tokenUser.uid;
     try {
-      const updated = await pgUpsertUserProfileSafe(uid, req.body || {}, {
+      const tokenUser = await resolveVerifiedUserToken(req);
+      if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+      const uid = tokenUser.uid;
+      const updateOpts = {
         email: tokenUser.email,
         emailVerified: tokenUser.emailVerified,
-      });
+      };
+      const updated = hasDatabaseUrl()
+        ? await pgUpsertUserProfileSafe(uid, req.body || {}, updateOpts)
+        : upsertPreviewUserInMemory(uid, req.body || {}, updateOpts);
       platformStore.users[uid] = { ...(platformStore.users[uid] || {}), ...updated };
       scheduleSaveStore();
       return res.json({ ok: true, profile: updated });
@@ -8951,10 +9258,33 @@ async function startServer() {
   }
 
   app.get('/api/publisher/overview', async (req: Request, res: Response) => {
-    const tokenUser = await resolveOperationalUser(req, res);
-    if (!tokenUser) return;
-    const uid = tokenUser.uid;
     try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      if (!hasDatabaseUrl()) {
+        const [cpmRates, settings] = await Promise.all([
+          getCachedCountryCpmRates(),
+          getLivePlatformSettings(),
+        ]);
+        return res.json({
+          user: platformStore.users[uid] || null,
+          shortLinks: Object.values(platformStore.shortLinks || {}).filter((x: any) => x?.userId === uid),
+          directLinks: Object.values(platformStore.directLinks || {}).filter((x: any) => x?.userId === uid),
+          websites: Object.values(platformStore.websites || {}).filter((x: any) => x?.userId === uid),
+          adsenseConfigs: Object.values(platformStore.adsenseConfigs || {}).filter((x: any) => x?.userId === uid),
+          withdrawals: Object.values(platformStore.withdrawals || {}).filter((x: any) => x?.userId === uid),
+          clicks: Object.values(platformStore.clicks || {}).filter((x: any) => x?.ownerId === uid).slice(0, 1000),
+          apiKeys: [],
+          identityVerifications: Object.values(platformStore.identityVerifications || {})
+            .filter((x: any) => x?.userId === uid)
+            .map(enrichKycRecordWithRetention),
+          cpmRates,
+          settings,
+          previewIsolated: true,
+        });
+      }
+
       const [uRes, slRes, dlRes, wRes, adsRes, wdRes, clkRes, akRes, kycRes, cpmRates, settings] = await Promise.all([
         pgQuery('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]),
         pgQuery('SELECT * FROM short_links WHERE user_id = $1 ORDER BY created_at DESC', [uid]),
@@ -9034,6 +9364,15 @@ async function startServer() {
     const tokenUser = await resolveOperationalUser(req, res);
     if (!tokenUser) return;
     const uid = tokenUser.uid;
+    if (!hasDatabaseUrl()) {
+      return res.json({
+        ok: true,
+        creditedCount: 0,
+        creditedUsd: 0,
+        user: platformStore.users[uid] || null,
+        previewIsolated: true,
+      });
+    }
     try {
       const result = await txReconcileUncreditedClicks(uid);
       if (result.user) {
@@ -9067,387 +9406,483 @@ async function startServer() {
   });
 
   app.post('/api/publisher/short-links', async (req: Request, res: Response) => {
-    const tokenUser = await resolveOperationalUser(req, res);
-    if (!tokenUser) return;
-    const uid = tokenUser.uid;
-    const body = req.body || {};
-    const rawUrl = String(body.originalUrl || '').trim();
-    if (!rawUrl) return res.status(400).json({ error: 'URL tujuan wajib diisi.' });
-    const normalizedUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
-    const settings = await getLivePlatformSettings();
-    const safety = isUrlSafe(normalizedUrl, settings?.blockedDomains || '');
-    if (!safety.safe) return res.status(400).json({ error: safety.reason || 'URL tujuan tidak diizinkan.' });
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const body = req.body || {};
+      const rawUrl = String(body.originalUrl || '').trim();
+      if (!rawUrl) return res.status(400).json({ error: 'URL tujuan wajib diisi.' });
+      const normalizedUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+      const settings = await getLivePlatformSettings();
+      const safety = isUrlSafe(normalizedUrl, settings?.blockedDomains || '');
+      if (!safety.safe) return res.status(400).json({ error: safety.reason || 'URL tujuan tidak diizinkan.' });
 
-    const cleanSlug = body.slug
-      ? String(body.slug).trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)
-      : generateSlug(6);
-    if (!cleanSlug || RESERVED_PREFIXES.has(cleanSlug.toLowerCase())) {
-      return res.status(400).json({ error: 'Slug tidak valid atau merupakan rute cadangan sistem.' });
-    }
+      const cleanSlug = body.slug
+        ? String(body.slug).trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)
+        : generateSlug(6);
+      if (!cleanSlug || RESERVED_PREFIXES.has(cleanSlug.toLowerCase())) {
+        return res.status(400).json({ error: 'Slug tidak valid atau merupakan rute cadangan sistem.' });
+      }
 
-    const [dupSl, dupGl] = await Promise.all([
-      pgQuery('SELECT id FROM short_links WHERE slug = $1 LIMIT 1', [cleanSlug]),
-      pgQuery('SELECT slug FROM guest_links WHERE slug = $1 LIMIT 1', [cleanSlug]),
-    ]);
-    if (dupSl.rows.length > 0 || dupGl.rows.length > 0) {
-      return res.status(409).json({ error: `Slug "${cleanSlug}" sudah digunakan. Silakan pilih alias lain.` });
-    }
+      const dbReady = hasDatabaseUrl();
+      const [dupSl, dupGl] = dbReady
+        ? await Promise.all([
+            pgQuery('SELECT id FROM short_links WHERE slug = $1 LIMIT 1', [cleanSlug]),
+            pgQuery('SELECT slug FROM guest_links WHERE slug = $1 LIMIT 1', [cleanSlug]),
+          ])
+        : [{ rows: [] as any[] }, { rows: [] as any[] }];
+      const dupMemSl = Object.values(platformStore.shortLinks || {}).some((s: any) => s?.slug === cleanSlug);
+      if (dupSl.rows.length > 0 || dupGl.rows.length > 0 || dupMemSl || guestLinks.has(cleanSlug)) {
+        return res.status(409).json({ error: `Slug "${cleanSlug}" sudah digunakan. Silakan pilih alias lain.` });
+      }
 
-    const now = new Date().toISOString();
-    const rawPassword = String(body.password || '').trim();
-    const hasPassword = Boolean(rawPassword || body.hasPassword);
-    const passwordHash = rawPassword ? bcrypt.hashSync(rawPassword, 10) : body.passwordHash ? String(body.passwordHash) : undefined;
-    const linkId = `lnk_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
-    const record: Record<string, any> = {
-      id: linkId,
-      userId: uid,
-      slug: cleanSlug,
-      originalUrl: normalizedUrl,
-      title: String(body.title || '').trim().slice(0, 160),
-      redirectMode: body.redirectMode === 'direct' ? 'direct' : body.redirectMode === 'smart' ? 'smart' : 'monetized',
-      status: 'active',
-      securityStatus: 'safe',
-      hasPassword,
-      ...(passwordHash ? { passwordHash } : {}),
-      totalClicks: 0,
-      validClicks: 0,
-      uniqueVisitors: 0,
-      earnings: 0,
-      ...(body.expiresAt ? { expiresAt: String(body.expiresAt) } : {}),
-      ...(body.countryRules ? { countryRules: typeof body.countryRules === 'string' ? body.countryRules : JSON.stringify(body.countryRules) } : {}),
-      ...(body.deviceRules ? { deviceRules: typeof body.deviceRules === 'string' ? body.deviceRules : JSON.stringify(body.deviceRules) } : {}),
-      createdAt: now,
-      updatedAt: now,
-    };
-    await pgUpsertShortLink(record);
-    platformStore.shortLinks[linkId] = record;
-    scheduleSaveStore();
-    const baseUrl = resolveAppBaseUrl(req);
-    void sendUserTemplatedEmail(
-      uid,
-      'pub_shortlink_created',
-      {
-        shortUrl: `${baseUrl}/${cleanSlug}`,
+      const now = new Date().toISOString();
+      const rawPassword = String(body.password || '').trim();
+      const hasPassword = Boolean(rawPassword || body.hasPassword);
+      const passwordHash = rawPassword ? bcrypt.hashSync(rawPassword, 10) : body.passwordHash ? String(body.passwordHash) : undefined;
+      const linkId = `lnk_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const record: Record<string, any> = {
+        id: linkId,
+        userId: uid,
+        slug: cleanSlug,
         originalUrl: normalizedUrl,
-        redirectMode: String(record.redirectMode || 'monetized').toUpperCase(),
-        createdAt: new Date(now).toLocaleString('id-ID'),
-      },
-      { req, toEmail: tokenUser.email, dedupKey: `pub_link_${linkId}`, dedupTtlMinutes: 60 }
-    ).catch(() => {});
-    return res.json({ ok: true, link: record });
+        title: String(body.title || '').trim().slice(0, 160),
+        redirectMode: body.redirectMode === 'direct' ? 'direct' : body.redirectMode === 'smart' ? 'smart' : 'monetized',
+        status: 'active',
+        securityStatus: 'safe',
+        hasPassword,
+        ...(passwordHash ? { passwordHash } : {}),
+        totalClicks: 0,
+        validClicks: 0,
+        uniqueVisitors: 0,
+        earnings: 0,
+        ...(body.expiresAt ? { expiresAt: String(body.expiresAt) } : {}),
+        ...(body.countryRules ? { countryRules: typeof body.countryRules === 'string' ? body.countryRules : JSON.stringify(body.countryRules) } : {}),
+        ...(body.deviceRules ? { deviceRules: typeof body.deviceRules === 'string' ? body.deviceRules : JSON.stringify(body.deviceRules) } : {}),
+        createdAt: now,
+        updatedAt: now,
+      };
+      await pgUpsertShortLink(record);
+      platformStore.shortLinks[linkId] = record;
+      scheduleSaveStore();
+      const baseUrl = resolveAppBaseUrl(req);
+      void sendUserTemplatedEmail(
+        uid,
+        'pub_shortlink_created',
+        {
+          shortUrl: `${baseUrl}/${cleanSlug}`,
+          originalUrl: normalizedUrl,
+          redirectMode: String(record.redirectMode || 'monetized').toUpperCase(),
+          createdAt: new Date(now).toLocaleString('id-ID'),
+        },
+        { req, toEmail: tokenUser.email, dedupKey: `pub_link_${linkId}`, dedupTtlMinutes: 60 }
+      ).catch(() => {});
+      return res.json({ ok: true, link: record });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal membuat shortlink.' });
+    }
   });
 
   app.put('/api/publisher/short-links/:id', async (req: Request, res: Response) => {
-    const tokenUser = await resolveOperationalUser(req, res);
-    if (!tokenUser) return;
-    const uid = tokenUser.uid;
-    const id = String(req.params.id || '').trim();
-    const existingRes = await pgQuery('SELECT * FROM short_links WHERE id = $1 LIMIT 1', [id]);
-    if (existingRes.rows.length === 0) return res.status(404).json({ error: 'Shortlink tidak ditemukan.' });
-    const existing = mapShortLinkRow(existingRes.rows[0]);
-    if (existing.userId !== uid) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const id = String(req.params.id || '').trim();
+      let existing: Record<string, any> | null = platformStore.shortLinks[id] || null;
+      if (hasDatabaseUrl()) {
+        const existingRes = await pgQuery('SELECT * FROM short_links WHERE id = $1 LIMIT 1', [id]);
+        if (existingRes.rows.length > 0) existing = mapShortLinkRow(existingRes.rows[0]);
+      }
+      if (!existing) return res.status(404).json({ error: 'Shortlink tidak ditemukan.' });
+      if (existing.userId !== uid) return res.status(403).json({ error: 'Akses ditolak.' });
 
-    const body = req.body || {};
-    const now = new Date().toISOString();
-    let nextUrl = existing.originalUrl;
-    if (body.originalUrl) {
-      nextUrl = /^https?:\/\//i.test(String(body.originalUrl).trim()) ? String(body.originalUrl).trim() : `https://${String(body.originalUrl).trim()}`;
-      const settings = await getLivePlatformSettings();
-      const safety = isUrlSafe(nextUrl, settings?.blockedDomains || '');
-      if (!safety.safe) return res.status(400).json({ error: safety.reason || 'URL tujuan tidak diizinkan.' });
+      const body = req.body || {};
+      const now = new Date().toISOString();
+      let nextUrl = existing.originalUrl;
+      if (body.originalUrl) {
+        nextUrl = /^https?:\/\//i.test(String(body.originalUrl).trim()) ? String(body.originalUrl).trim() : `https://${String(body.originalUrl).trim()}`;
+        const settings = await getLivePlatformSettings();
+        const safety = isUrlSafe(nextUrl, settings?.blockedDomains || '');
+        if (!safety.safe) return res.status(400).json({ error: safety.reason || 'URL tujuan tidak diizinkan.' });
+      }
+      const rawPw = body.password !== undefined ? String(body.password || '').trim() : null;
+      const updated: Record<string, any> = {
+        ...existing,
+        originalUrl: nextUrl,
+        title: body.title !== undefined ? String(body.title).trim().slice(0, 160) : existing.title,
+        redirectMode: body.redirectMode !== undefined ? body.redirectMode : existing.redirectMode,
+        status: body.status === 'paused' || body.status === 'active' ? body.status : existing.status,
+        expiresAt: body.expiresAt !== undefined ? body.expiresAt || undefined : existing.expiresAt,
+        countryRules: body.countryRules !== undefined ? (typeof body.countryRules === 'string' ? body.countryRules : JSON.stringify(body.countryRules)) : existing.countryRules,
+        deviceRules: body.deviceRules !== undefined ? (typeof body.deviceRules === 'string' ? body.deviceRules : JSON.stringify(body.deviceRules)) : existing.deviceRules,
+        ...(rawPw !== null
+          ? {
+              hasPassword: Boolean(rawPw),
+              passwordHash: rawPw ? bcrypt.hashSync(rawPw, 10) : undefined,
+            }
+          : {}),
+        updatedAt: now,
+      };
+      await pgUpsertShortLink(updated);
+      platformStore.shortLinks[id] = updated;
+      scheduleSaveStore();
+      return res.json({ ok: true, link: updated });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memperbarui shortlink.' });
     }
-    const rawPw = body.password !== undefined ? String(body.password || '').trim() : null;
-    const updated: Record<string, any> = {
-      ...existing,
-      originalUrl: nextUrl,
-      title: body.title !== undefined ? String(body.title).trim().slice(0, 160) : existing.title,
-      redirectMode: body.redirectMode !== undefined ? body.redirectMode : existing.redirectMode,
-      status: body.status === 'paused' || body.status === 'active' ? body.status : existing.status,
-      expiresAt: body.expiresAt !== undefined ? body.expiresAt || undefined : existing.expiresAt,
-      countryRules: body.countryRules !== undefined ? (typeof body.countryRules === 'string' ? body.countryRules : JSON.stringify(body.countryRules)) : existing.countryRules,
-      deviceRules: body.deviceRules !== undefined ? (typeof body.deviceRules === 'string' ? body.deviceRules : JSON.stringify(body.deviceRules)) : existing.deviceRules,
-      ...(rawPw !== null
-        ? {
-            hasPassword: Boolean(rawPw),
-            passwordHash: rawPw ? bcrypt.hashSync(rawPw, 10) : undefined,
-          }
-        : {}),
-      updatedAt: now,
-    };
-    await pgUpsertShortLink(updated);
-    platformStore.shortLinks[id] = updated;
-    scheduleSaveStore();
-    return res.json({ ok: true, link: updated });
   });
 
   app.delete('/api/publisher/short-links/:id', async (req: Request, res: Response) => {
-    const tokenUser = await resolveOperationalUser(req, res);
-    if (!tokenUser) return;
-    const uid = tokenUser.uid;
-    const id = String(req.params.id || '').trim();
-    const delRes = await pgQuery('DELETE FROM short_links WHERE id = $1 AND user_id = $2 RETURNING id', [id, uid]);
-    if (delRes.rows.length === 0) return res.status(404).json({ error: 'Shortlink tidak ditemukan atau bukan milik Anda.' });
-    delete platformStore.shortLinks[id];
-    scheduleSaveStore();
-    return res.json({ ok: true, id });
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const id = String(req.params.id || '').trim();
+      if (hasDatabaseUrl()) {
+        const delRes = await pgQuery('DELETE FROM short_links WHERE id = $1 AND user_id = $2 RETURNING id', [id, uid]);
+        if (delRes.rows.length === 0) return res.status(404).json({ error: 'Shortlink tidak ditemukan atau bukan milik Anda.' });
+      } else {
+        const cur = platformStore.shortLinks[id];
+        if (!cur || cur.userId !== uid) return res.status(404).json({ error: 'Shortlink tidak ditemukan atau bukan milik Anda.' });
+      }
+      delete platformStore.shortLinks[id];
+      scheduleSaveStore();
+      return res.json({ ok: true, id });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menghapus shortlink.' });
+    }
   });
 
   app.post('/api/publisher/direct-links', async (req: Request, res: Response) => {
-    const tokenUser = await resolveOperationalUser(req, res);
-    if (!tokenUser) return;
-    const uid = tokenUser.uid;
-    const body = req.body || {};
-    const rawUrl = String(body.destinationUrl || '').trim();
-    if (!rawUrl) return res.status(400).json({ error: 'URL tujuan wajib diisi.' });
-    const normalizedUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
-    const settings = await getLivePlatformSettings();
-    const safety = isUrlSafe(normalizedUrl, settings?.blockedDomains || '');
-    if (!safety.safe) return res.status(400).json({ error: safety.reason || 'URL tujuan tidak diizinkan.' });
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const body = req.body || {};
+      const rawUrl = String(body.destinationUrl || '').trim();
+      if (!rawUrl) return res.status(400).json({ error: 'URL tujuan wajib diisi.' });
+      const normalizedUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+      const settings = await getLivePlatformSettings();
+      const safety = isUrlSafe(normalizedUrl, settings?.blockedDomains || '');
+      if (!safety.safe) return res.status(400).json({ error: safety.reason || 'URL tujuan tidak diizinkan.' });
 
-    const code = body.code
-      ? String(body.code).trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)
-      : `dl_${generateSlug(7)}`;
-    const dup = await pgQuery('SELECT id FROM direct_links WHERE code = $1 LIMIT 1', [code]);
-    if (dup.rows.length > 0) return res.status(409).json({ error: `Kode direct link "${code}" sudah digunakan.` });
+      const code = body.code
+        ? String(body.code).trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)
+        : `dl_${generateSlug(7)}`;
+      const dupMem = Object.values(platformStore.directLinks || {}).some((d: any) => d?.code === code);
+      const dup = hasDatabaseUrl()
+        ? await pgQuery('SELECT id FROM direct_links WHERE code = $1 LIMIT 1', [code])
+        : { rows: [] as any[] };
+      if (dup.rows.length > 0 || dupMem) return res.status(409).json({ error: `Kode direct link "${code}" sudah digunakan.` });
 
-    const now = new Date().toISOString();
-    const id = `dl_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
-    const record: Record<string, any> = {
-      id,
-      userId: uid,
-      code,
-      ...(body.websiteId ? { websiteId: String(body.websiteId) } : {}),
-      websiteName: String(body.websiteName || '').trim().slice(0, 120),
-      destinationUrl: normalizedUrl,
-      mode: body.mode === 'direct' ? 'direct' : 'monetized',
-      status: 'active',
-      totalClicks: 0,
-      validClicks: 0,
-      earnings: 0,
-      ...(body.expiresAt ? { expiresAt: String(body.expiresAt) } : {}),
-      createdAt: now,
-      updatedAt: now,
-    };
-    await pgUpsertDirectLink(record);
-    platformStore.directLinks[id] = record;
-    scheduleSaveStore();
-    return res.json({ ok: true, directLink: record });
+      const now = new Date().toISOString();
+      const id = `dl_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const record: Record<string, any> = {
+        id,
+        userId: uid,
+        code,
+        ...(body.websiteId ? { websiteId: String(body.websiteId) } : {}),
+        websiteName: String(body.websiteName || '').trim().slice(0, 120),
+        destinationUrl: normalizedUrl,
+        mode: body.mode === 'direct' ? 'direct' : 'monetized',
+        status: 'active',
+        totalClicks: 0,
+        validClicks: 0,
+        earnings: 0,
+        ...(body.expiresAt ? { expiresAt: String(body.expiresAt) } : {}),
+        createdAt: now,
+        updatedAt: now,
+      };
+      await pgUpsertDirectLink(record);
+      platformStore.directLinks[id] = record;
+      scheduleSaveStore();
+      return res.json({ ok: true, directLink: record });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal membuat direct link.' });
+    }
   });
 
   app.put('/api/publisher/direct-links/:id', async (req: Request, res: Response) => {
-    const tokenUser = await resolveOperationalUser(req, res);
-    if (!tokenUser) return;
-    const uid = tokenUser.uid;
-    const id = String(req.params.id || '').trim();
-    const existingRes = await pgQuery('SELECT * FROM direct_links WHERE id = $1 LIMIT 1', [id]);
-    if (existingRes.rows.length === 0) return res.status(404).json({ error: 'Direct link tidak ditemukan.' });
-    const existing = mapDirectLinkRow(existingRes.rows[0]);
-    if (existing.userId !== uid) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const id = String(req.params.id || '').trim();
+      let existing: Record<string, any> | null = platformStore.directLinks[id] || null;
+      if (hasDatabaseUrl()) {
+        const existingRes = await pgQuery('SELECT * FROM direct_links WHERE id = $1 LIMIT 1', [id]);
+        if (existingRes.rows.length > 0) existing = mapDirectLinkRow(existingRes.rows[0]);
+      }
+      if (!existing) return res.status(404).json({ error: 'Direct link tidak ditemukan.' });
+      if (existing.userId !== uid) return res.status(403).json({ error: 'Akses ditolak.' });
 
-    const body = req.body || {};
-    const now = new Date().toISOString();
-    const updated: Record<string, any> = {
-      ...existing,
-      websiteName: body.websiteName !== undefined ? String(body.websiteName).trim() : existing.websiteName,
-      destinationUrl: body.destinationUrl !== undefined ? String(body.destinationUrl).trim() : existing.destinationUrl,
-      mode: body.mode !== undefined ? body.mode : existing.mode,
-      status: body.status !== undefined ? body.status : existing.status,
-      expiresAt: body.expiresAt !== undefined ? body.expiresAt || undefined : existing.expiresAt,
-      updatedAt: now,
-    };
-    await pgUpsertDirectLink(updated);
-    platformStore.directLinks[id] = updated;
-    scheduleSaveStore();
-    return res.json({ ok: true, directLink: updated });
+      const body = req.body || {};
+      const now = new Date().toISOString();
+      const updated: Record<string, any> = {
+        ...existing,
+        websiteName: body.websiteName !== undefined ? String(body.websiteName).trim() : existing.websiteName,
+        destinationUrl: body.destinationUrl !== undefined ? String(body.destinationUrl).trim() : existing.destinationUrl,
+        mode: body.mode !== undefined ? body.mode : existing.mode,
+        status: body.status !== undefined ? body.status : existing.status,
+        expiresAt: body.expiresAt !== undefined ? body.expiresAt || undefined : existing.expiresAt,
+        updatedAt: now,
+      };
+      await pgUpsertDirectLink(updated);
+      platformStore.directLinks[id] = updated;
+      scheduleSaveStore();
+      return res.json({ ok: true, directLink: updated });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memperbarui direct link.' });
+    }
   });
 
   app.delete('/api/publisher/direct-links/:id', async (req: Request, res: Response) => {
-    const tokenUser = await resolveOperationalUser(req, res);
-    if (!tokenUser) return;
-    const uid = tokenUser.uid;
-    const id = String(req.params.id || '').trim();
-    const delRes = await pgQuery('DELETE FROM direct_links WHERE id = $1 AND user_id = $2 RETURNING id', [id, uid]);
-    if (delRes.rows.length === 0) return res.status(404).json({ error: 'Direct link tidak ditemukan atau bukan milik Anda.' });
-    delete platformStore.directLinks[id];
-    scheduleSaveStore();
-    return res.json({ ok: true, id });
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const id = String(req.params.id || '').trim();
+      if (hasDatabaseUrl()) {
+        const delRes = await pgQuery('DELETE FROM direct_links WHERE id = $1 AND user_id = $2 RETURNING id', [id, uid]);
+        if (delRes.rows.length === 0) return res.status(404).json({ error: 'Direct link tidak ditemukan atau bukan milik Anda.' });
+      } else {
+        const cur = platformStore.directLinks[id];
+        if (!cur || cur.userId !== uid) return res.status(404).json({ error: 'Direct link tidak ditemukan atau bukan milik Anda.' });
+      }
+      delete platformStore.directLinks[id];
+      scheduleSaveStore();
+      return res.json({ ok: true, id });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menghapus direct link.' });
+    }
   });
 
   app.post('/api/publisher/websites', async (req: Request, res: Response) => {
-    const tokenUser = await resolveOperationalUser(req, res);
-    if (!tokenUser) return;
-    const uid = tokenUser.uid;
-    const body = req.body || {};
-    const rawUrl = String(body.url || body.domain || '').trim();
-    if (!rawUrl) return res.status(400).json({ error: 'URL/Domain website wajib diisi.' });
-    const normalizedUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
-    let domain = String(body.domain || '').trim();
     try {
-      if (!domain) domain = new URL(normalizedUrl).hostname;
-    } catch {
-      return res.status(400).json({ error: 'Format URL website tidak valid.' });
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const body = req.body || {};
+      const rawUrl = String(body.url || body.domain || '').trim();
+      if (!rawUrl) return res.status(400).json({ error: 'URL/Domain website wajib diisi.' });
+      const normalizedUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+      let domain = String(body.domain || '').trim();
+      try {
+        if (!domain) domain = new URL(normalizedUrl).hostname;
+      } catch {
+        return res.status(400).json({ error: 'Format URL website tidak valid.' });
+      }
+      const now = new Date().toISOString();
+      const id = `web_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const record: Record<string, any> = {
+        id,
+        userId: uid,
+        name: String(body.name || domain).trim().slice(0, 120),
+        domain: domain.toLowerCase().slice(0, 200),
+        url: normalizedUrl,
+        category: String(body.category || 'Blog / Media').trim().slice(0, 80),
+        verificationMethod: String(body.verificationMethod || 'meta'),
+        verificationToken: String(body.verificationToken || `sl-verify-${crypto.randomBytes(8).toString('hex')}`),
+        verificationStatus: 'pending',
+        rejectionReason: '',
+        trackingEnabled: body.trackingEnabled !== false,
+        webhookUrl: String(body.webhookUrl || ''),
+        createdAt: now,
+        updatedAt: now,
+      };
+      await pgUpsertWebsite(record);
+      platformStore.websites[id] = record;
+      scheduleSaveStore();
+      return res.json({ ok: true, website: record });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menambahkan website.' });
     }
-    const now = new Date().toISOString();
-    const id = `web_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
-    const record: Record<string, any> = {
-      id,
-      userId: uid,
-      name: String(body.name || domain).trim().slice(0, 120),
-      domain: domain.toLowerCase().slice(0, 200),
-      url: normalizedUrl,
-      category: String(body.category || 'Blog / Media').trim().slice(0, 80),
-      verificationMethod: String(body.verificationMethod || 'meta'),
-      verificationToken: String(body.verificationToken || `sl-verify-${crypto.randomBytes(8).toString('hex')}`),
-      verificationStatus: 'pending',
-      rejectionReason: '',
-      trackingEnabled: body.trackingEnabled !== false,
-      webhookUrl: String(body.webhookUrl || ''),
-      createdAt: now,
-      updatedAt: now,
-    };
-    await pgUpsertWebsite(record);
-    platformStore.websites[id] = record;
-    scheduleSaveStore();
-    return res.json({ ok: true, website: record });
   });
 
   app.put('/api/publisher/websites/:id', async (req: Request, res: Response) => {
-    const tokenUser = await resolveOperationalUser(req, res);
-    if (!tokenUser) return;
-    const uid = tokenUser.uid;
-    const id = String(req.params.id || '').trim();
-    const existingRes = await pgQuery('SELECT * FROM websites WHERE id = $1 LIMIT 1', [id]);
-    if (existingRes.rows.length === 0) return res.status(404).json({ error: 'Website tidak ditemukan.' });
-    const existing = mapWebsiteRow(existingRes.rows[0]);
-    if (existing.userId !== uid) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const id = String(req.params.id || '').trim();
+      let existing: Record<string, any> | null = platformStore.websites[id] || null;
+      if (hasDatabaseUrl()) {
+        const existingRes = await pgQuery('SELECT * FROM websites WHERE id = $1 LIMIT 1', [id]);
+        if (existingRes.rows.length > 0) existing = mapWebsiteRow(existingRes.rows[0]);
+      }
+      if (!existing) return res.status(404).json({ error: 'Website tidak ditemukan.' });
+      if (existing.userId !== uid) return res.status(403).json({ error: 'Akses ditolak.' });
 
-    const body = req.body || {};
-    const now = new Date().toISOString();
-    const updated: Record<string, any> = {
-      ...existing,
-      ...(body.name !== undefined ? { name: String(body.name).trim() } : {}),
-      ...(body.category !== undefined ? { category: String(body.category).trim() } : {}),
-      ...(body.verificationMethod !== undefined ? { verificationMethod: String(body.verificationMethod) } : {}),
-      ...(body.verificationStatus === 'verified' && existing.verificationStatus === 'pending' ? { verificationStatus: 'verified' } : {}),
-      ...(body.trackingEnabled !== undefined ? { trackingEnabled: Boolean(body.trackingEnabled) } : {}),
-      ...(body.webhookUrl !== undefined ? { webhookUrl: String(body.webhookUrl).trim() } : {}),
-      updatedAt: now,
-    };
-    await pgUpsertWebsite(updated);
-    platformStore.websites[id] = updated;
-    scheduleSaveStore();
-    return res.json({ ok: true, website: updated });
+      const body = req.body || {};
+      const now = new Date().toISOString();
+      const updated: Record<string, any> = {
+        ...existing,
+        ...(body.name !== undefined ? { name: String(body.name).trim() } : {}),
+        ...(body.category !== undefined ? { category: String(body.category).trim() } : {}),
+        ...(body.verificationMethod !== undefined ? { verificationMethod: String(body.verificationMethod) } : {}),
+        ...(body.verificationStatus === 'verified' && existing.verificationStatus === 'pending' ? { verificationStatus: 'verified' } : {}),
+        ...(body.trackingEnabled !== undefined ? { trackingEnabled: Boolean(body.trackingEnabled) } : {}),
+        ...(body.webhookUrl !== undefined ? { webhookUrl: String(body.webhookUrl).trim() } : {}),
+        updatedAt: now,
+      };
+      await pgUpsertWebsite(updated);
+      platformStore.websites[id] = updated;
+      scheduleSaveStore();
+      return res.json({ ok: true, website: updated });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memperbarui website.' });
+    }
   });
 
   app.delete('/api/publisher/websites/:id', async (req: Request, res: Response) => {
-    const tokenUser = await resolveOperationalUser(req, res);
-    if (!tokenUser) return;
-    const uid = tokenUser.uid;
-    const id = String(req.params.id || '').trim();
-    const delRes = await pgQuery('DELETE FROM websites WHERE id = $1 AND user_id = $2 RETURNING id', [id, uid]);
-    if (delRes.rows.length === 0) return res.status(404).json({ error: 'Website tidak ditemukan atau bukan milik Anda.' });
-    delete platformStore.websites[id];
-    scheduleSaveStore();
-    return res.json({ ok: true, id });
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const id = String(req.params.id || '').trim();
+      if (hasDatabaseUrl()) {
+        const delRes = await pgQuery('DELETE FROM websites WHERE id = $1 AND user_id = $2 RETURNING id', [id, uid]);
+        if (delRes.rows.length === 0) return res.status(404).json({ error: 'Website tidak ditemukan atau bukan milik Anda.' });
+      } else {
+        const cur = platformStore.websites[id];
+        if (!cur || cur.userId !== uid) return res.status(404).json({ error: 'Website tidak ditemukan atau bukan milik Anda.' });
+      }
+      delete platformStore.websites[id];
+      scheduleSaveStore();
+      return res.json({ ok: true, id });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menghapus website.' });
+    }
   });
 
   app.post('/api/publisher/adsense', async (req: Request, res: Response) => {
-    const tokenUser = await resolveOperationalUser(req, res);
-    if (!tokenUser) return;
-    const uid = tokenUser.uid;
-    const body = req.body || {};
-    const now = new Date().toISOString();
-    const id = String(body.id || `ads_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`);
-    const websiteId = body.websiteId ? String(body.websiteId) : null;
-    const validWebsite = websiteId
-      ? (await pgQuery('SELECT id FROM websites WHERE id = $1 AND user_id = $2', [websiteId, uid])).rows.length > 0
-      : false;
-    const record: Record<string, any> = {
-      id,
-      userId: uid,
-      websiteId: validWebsite ? websiteId : '',
-      websiteUrl: String(body.websiteUrl || '').trim(),
-      publisherId: String(body.publisherId || '').trim(),
-      clientId: String(body.clientId || '').trim(),
-      adUnitName: String(body.adUnitName || 'AdSense Slot').trim().slice(0, 120),
-      adSlotId: String(body.adSlotId || '').trim(),
-      adPlacement: String(body.adPlacement || 'display'),
-      status: body.status === 'paused' ? 'paused' : 'active',
-      autoAds: Boolean(body.autoAds),
-      adCode: String(body.adCode || ''),
-      adsTxtContent: String(body.adsTxtContent || ''),
-      createdAt: now,
-      updatedAt: now,
-    };
-    await pgQuery(
-      `INSERT INTO adsense_integrations (
-        id, user_id, website_id, website_url, publisher_id, client_id, ad_unit_name,
-        ad_slot_id, ad_placement, status, auto_ads, ad_code, ads_txt_content, extra_data, created_at, updated_at
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16)
-      ON CONFLICT (id) DO UPDATE SET
-        website_url = EXCLUDED.website_url,
-        publisher_id = EXCLUDED.publisher_id,
-        client_id = EXCLUDED.client_id,
-        ad_unit_name = EXCLUDED.ad_unit_name,
-        ad_slot_id = EXCLUDED.ad_slot_id,
-        ad_placement = EXCLUDED.ad_placement,
-        status = EXCLUDED.status,
-        auto_ads = EXCLUDED.auto_ads,
-        ad_code = EXCLUDED.ad_code,
-        ads_txt_content = EXCLUDED.ads_txt_content,
-        updated_at = EXCLUDED.updated_at`,
-      [
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const body = req.body || {};
+      const now = new Date().toISOString();
+      const id = String(body.id || `ads_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`);
+      const websiteId = body.websiteId ? String(body.websiteId) : null;
+      const validWebsite = websiteId
+        ? hasDatabaseUrl()
+          ? (await pgQuery('SELECT id FROM websites WHERE id = $1 AND user_id = $2', [websiteId, uid])).rows.length > 0
+          : platformStore.websites?.[websiteId]?.userId === uid
+        : false;
+      const record: Record<string, any> = {
         id,
-        uid,
-        validWebsite ? websiteId : null,
-        record.websiteUrl,
-        record.publisherId,
-        record.clientId,
-        record.adUnitName,
-        record.adSlotId,
-        record.adPlacement,
-        record.status,
-        record.autoAds,
-        record.adCode,
-        record.adsTxtContent,
-        JSON.stringify(record),
-        now,
-        now,
-      ]
-    );
-    platformStore.adsenseConfigs[id] = record;
-    scheduleSaveStore();
-    return res.json({ ok: true, config: record });
+        userId: uid,
+        websiteId: validWebsite ? websiteId : '',
+        websiteUrl: String(body.websiteUrl || '').trim(),
+        publisherId: String(body.publisherId || '').trim(),
+        clientId: String(body.clientId || '').trim(),
+        adUnitName: String(body.adUnitName || 'AdSense Slot').trim().slice(0, 120),
+        adSlotId: String(body.adSlotId || '').trim(),
+        adPlacement: String(body.adPlacement || 'display'),
+        status: body.status === 'paused' ? 'paused' : 'active',
+        autoAds: Boolean(body.autoAds),
+        adCode: String(body.adCode || ''),
+        adsTxtContent: String(body.adsTxtContent || ''),
+        createdAt: now,
+        updatedAt: now,
+      };
+      if (hasDatabaseUrl()) {
+        await pgQuery(
+          `INSERT INTO adsense_integrations (
+            id, user_id, website_id, website_url, publisher_id, client_id, ad_unit_name,
+            ad_slot_id, ad_placement, status, auto_ads, ad_code, ads_txt_content, extra_data, created_at, updated_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16)
+          ON CONFLICT (id) DO UPDATE SET
+            website_url = EXCLUDED.website_url,
+            publisher_id = EXCLUDED.publisher_id,
+            client_id = EXCLUDED.client_id,
+            ad_unit_name = EXCLUDED.ad_unit_name,
+            ad_slot_id = EXCLUDED.ad_slot_id,
+            ad_placement = EXCLUDED.ad_placement,
+            status = EXCLUDED.status,
+            auto_ads = EXCLUDED.auto_ads,
+            ad_code = EXCLUDED.ad_code,
+            ads_txt_content = EXCLUDED.ads_txt_content,
+            updated_at = EXCLUDED.updated_at`,
+          [
+            id,
+            uid,
+            validWebsite ? websiteId : null,
+            record.websiteUrl,
+            record.publisherId,
+            record.clientId,
+            record.adUnitName,
+            record.adSlotId,
+            record.adPlacement,
+            record.status,
+            record.autoAds,
+            record.adCode,
+            record.adsTxtContent,
+            JSON.stringify(record),
+            now,
+            now,
+          ]
+        );
+      }
+      platformStore.adsenseConfigs[id] = record;
+      scheduleSaveStore();
+      return res.json({ ok: true, config: record });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menyimpan konfigurasi AdSense.' });
+    }
   });
 
   app.patch('/api/publisher/adsense/:id/toggle', async (req: Request, res: Response) => {
-    const tokenUser = await resolveOperationalUser(req, res);
-    if (!tokenUser) return;
-    const uid = tokenUser.uid;
-    const id = String(req.params.id || '').trim();
-    const curRes = await pgQuery('SELECT * FROM adsense_integrations WHERE id = $1 AND user_id = $2', [id, uid]);
-    if (curRes.rows.length === 0) return res.status(404).json({ error: 'Konfigurasi AdSense tidak ditemukan.' });
-    const nextStatus = curRes.rows[0].status === 'active' ? 'paused' : 'active';
-    const now = new Date().toISOString();
-    await pgQuery('UPDATE adsense_integrations SET status = $2, updated_at = $3 WHERE id = $1', [id, nextStatus, now]);
-    if (platformStore.adsenseConfigs[id]) {
-      platformStore.adsenseConfigs[id].status = nextStatus;
-      platformStore.adsenseConfigs[id].updatedAt = now;
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const id = String(req.params.id || '').trim();
+      let curRow: Record<string, any> | null = platformStore.adsenseConfigs[id] || null;
+      if (hasDatabaseUrl()) {
+        const curRes = await pgQuery('SELECT * FROM adsense_integrations WHERE id = $1 AND user_id = $2', [id, uid]);
+        curRow = curRes.rows[0] || null;
+      } else if (curRow && curRow.userId !== uid) {
+        curRow = null;
+      }
+      if (!curRow) return res.status(404).json({ error: 'Konfigurasi AdSense tidak ditemukan.' });
+      const nextStatus = curRow.status === 'active' ? 'paused' : 'active';
+      const now = new Date().toISOString();
+      if (hasDatabaseUrl()) {
+        await pgQuery('UPDATE adsense_integrations SET status = $2, updated_at = $3 WHERE id = $1', [id, nextStatus, now]);
+      }
+      if (platformStore.adsenseConfigs[id]) {
+        platformStore.adsenseConfigs[id].status = nextStatus;
+        platformStore.adsenseConfigs[id].updatedAt = now;
+      }
+      scheduleSaveStore();
+      return res.json({ ok: true, id, status: nextStatus });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal mengubah status AdSense.' });
     }
-    scheduleSaveStore();
-    return res.json({ ok: true, id, status: nextStatus });
   });
 
   app.delete('/api/publisher/adsense/:id', async (req: Request, res: Response) => {
-    const tokenUser = await resolveOperationalUser(req, res);
-    if (!tokenUser) return;
-    const uid = tokenUser.uid;
-    const id = String(req.params.id || '').trim();
-    const delRes = await pgQuery('DELETE FROM adsense_integrations WHERE id = $1 AND user_id = $2 RETURNING id', [id, uid]);
-    if (delRes.rows.length === 0) return res.status(404).json({ error: 'Konfigurasi AdSense tidak ditemukan.' });
-    delete platformStore.adsenseConfigs[id];
-    scheduleSaveStore();
-    return res.json({ ok: true, id });
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const id = String(req.params.id || '').trim();
+      if (hasDatabaseUrl()) {
+        const delRes = await pgQuery('DELETE FROM adsense_integrations WHERE id = $1 AND user_id = $2 RETURNING id', [id, uid]);
+        if (delRes.rows.length === 0) return res.status(404).json({ error: 'Konfigurasi AdSense tidak ditemukan.' });
+      } else {
+        const cur = platformStore.adsenseConfigs[id];
+        if (!cur || cur.userId !== uid) return res.status(404).json({ error: 'Konfigurasi AdSense tidak ditemukan.' });
+      }
+      delete platformStore.adsenseConfigs[id];
+      scheduleSaveStore();
+      return res.json({ ok: true, id });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menghapus konfigurasi AdSense.' });
+    }
   });
 
   app.post('/api/publisher/withdrawals', async (req: Request, res: Response) => {
@@ -9541,103 +9976,128 @@ async function startServer() {
   }
 
   app.get('/api/publisher/api-keys', async (req: Request, res: Response) => {
-    const tokenUser = await resolveOperationalUser(req, res);
-    if (!tokenUser) return;
-    const uid = tokenUser.uid;
-    const rows = (await pgQuery(
-      'SELECT id, user_id, name, key_prefix, rate_limit_per_min, status, requests_count, created_at FROM api_keys WHERE user_id = $1 ORDER BY created_at DESC',
-      [uid]
-    )).rows;
-    return res.json({
-      items: rows.map((r: any) => ({
-        id: String(r.id),
-        userId: String(r.user_id),
-        name: String(r.name || ''),
-        keyPrefix: String(r.key_prefix || ''),
-        rateLimitPerMin: Number(r.rate_limit_per_min || 120),
-        status: String(r.status || 'active'),
-        requestsCount: Number(r.requests_count || 0),
-        createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
-      })),
-    });
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      if (!hasDatabaseUrl()) {
+        return res.json({ items: [], previewIsolated: true });
+      }
+      const rows = (await pgQuery(
+        'SELECT id, user_id, name, key_prefix, rate_limit_per_min, status, requests_count, created_at FROM api_keys WHERE user_id = $1 ORDER BY created_at DESC',
+        [uid]
+      )).rows;
+      return res.json({
+        items: rows.map((r: any) => ({
+          id: String(r.id),
+          userId: String(r.user_id),
+          name: String(r.name || ''),
+          keyPrefix: String(r.key_prefix || ''),
+          rateLimitPerMin: Number(r.rate_limit_per_min || 120),
+          status: String(r.status || 'active'),
+          requestsCount: Number(r.requests_count || 0),
+          createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+        })),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat API Key.' });
+    }
   });
 
   app.post('/api/publisher/api-keys', async (req: Request, res: Response) => {
-    const tokenUser = await resolveOperationalUser(req, res);
-    if (!tokenUser) return;
-    const uid = tokenUser.uid;
-    const name = String(req.body?.name || 'API Key').trim().slice(0, 80);
-    // Keep exact keyId pattern key_<ts>_<hex> required by v1Auth parser!
-    const keyId = `key_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
-    const tokenPart = crypto.randomBytes(12).toString('hex');
-    const rawKey = `sk_live_${keyId}_${tokenPart}`;
-    const rawSecret = `sec_${crypto.randomBytes(20).toString('hex')}`;
-    const keyHash = bcrypt.hashSync(rawKey, 10);
-    const secretHash = bcrypt.hashSync(rawSecret, 10);
-    const keyPrefix = `${rawKey.slice(0, 20)}...`;
-    const now = new Date().toISOString();
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      if (!hasDatabaseUrl()) {
+        return res.status(503).json({ error: 'DATABASE_URL_DEVELOPMENT belum dikonfigurasi untuk AI Studio Preview.' });
+      }
+      const uid = tokenUser.uid;
+      const name = String(req.body?.name || 'API Key').trim().slice(0, 80);
+      // Keep exact keyId pattern key_<ts>_<hex> required by v1Auth parser!
+      const keyId = `key_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const tokenPart = crypto.randomBytes(12).toString('hex');
+      const rawKey = `sk_live_${keyId}_${tokenPart}`;
+      const rawSecret = `sec_${crypto.randomBytes(20).toString('hex')}`;
+      const keyHash = bcrypt.hashSync(rawKey, 10);
+      const secretHash = bcrypt.hashSync(rawSecret, 10);
+      const keyPrefix = `${rawKey.slice(0, 20)}...`;
+      const now = new Date().toISOString();
 
-    await pgQuery(
-      `INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, secret_hash, rate_limit_per_min, status, requests_count, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,'active',0,$8)`,
-      [keyId, uid, name, keyPrefix, keyHash, secretHash, 120, now]
-    );
+      await pgQuery(
+        `INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, secret_hash, rate_limit_per_min, status, requests_count, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,'active',0,$8)`,
+        [keyId, uid, name, keyPrefix, keyHash, secretHash, 120, now]
+      );
 
-    return res.json({
-      ok: true,
-      apiKey: {
-        id: keyId,
-        userId: uid,
-        name,
-        keyPrefix,
-        rateLimitPerMin: 120,
-        status: 'active',
-        requestsCount: 0,
-        createdAt: now,
-      },
-      rawKey,
-      rawSecret,
-    });
+      return res.json({
+        ok: true,
+        apiKey: {
+          id: keyId,
+          userId: uid,
+          name,
+          keyPrefix,
+          rateLimitPerMin: 120,
+          status: 'active',
+          requestsCount: 0,
+          createdAt: now,
+        },
+        rawKey,
+        rawSecret,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal membuat API Key.' });
+    }
   });
 
   app.delete('/api/publisher/api-keys/:id', async (req: Request, res: Response) => {
-    const tokenUser = await resolveOperationalUser(req, res);
-    if (!tokenUser) return;
-    const uid = tokenUser.uid;
-    const id = String(req.params.id || '').trim();
-    const delRes = await pgQuery('DELETE FROM api_keys WHERE id = $1 AND user_id = $2 RETURNING id', [id, uid]);
-    if (delRes.rows.length === 0) return res.status(404).json({ error: 'API Key tidak ditemukan.' });
-    return res.json({ ok: true, id });
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      if (!hasDatabaseUrl()) {
+        return res.status(503).json({ error: 'DATABASE_URL_DEVELOPMENT belum dikonfigurasi untuk AI Studio Preview.' });
+      }
+      const uid = tokenUser.uid;
+      const id = String(req.params.id || '').trim();
+      const delRes = await pgQuery('DELETE FROM api_keys WHERE id = $1 AND user_id = $2 RETURNING id', [id, uid]);
+      if (delRes.rows.length === 0) return res.status(404).json({ error: 'API Key tidak ditemukan.' });
+      return res.json({ ok: true, id });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menghapus API Key.' });
+    }
   });
 
   app.post('/api/advertiser/campaigns', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    const uid = tokenUser.uid;
-    const body = req.body || {};
-    const rawDest = String(body.destinationUrl || '').trim();
-    if (!rawDest) return res.status(400).json({ error: 'URL tujuan iklan wajib diisi.' });
-    const normalizedDest = /^https?:\/\//i.test(rawDest) ? rawDest : `https://${rawDest}`;
-    const settings = await getLivePlatformSettings();
-    const safety = isUrlSafe(normalizedDest, settings?.blockedDomains || '');
-    if (!safety.safe) return res.status(400).json({ error: safety.reason || 'URL tujuan kampanye tidak aman.' });
+    try {
+      const tokenUser = await resolveVerifiedUserToken(req);
+      if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+      const uid = tokenUser.uid;
+      const body = req.body || {};
+      const rawDest = String(body.destinationUrl || '').trim();
+      if (!rawDest) return res.status(400).json({ error: 'URL tujuan iklan wajib diisi.' });
+      const normalizedDest = /^https?:\/\//i.test(rawDest) ? rawDest : `https://${rawDest}`;
+      const settings = await getLivePlatformSettings();
+      const safety = isUrlSafe(normalizedDest, settings?.blockedDomains || '');
+      if (!safety.safe) return res.status(400).json({ error: safety.reason || 'URL tujuan kampanye tidak aman.' });
 
-    const now = new Date().toISOString();
-    const id = String(body.id || `cmp_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`);
-    const uRes = await pgQuery('SELECT role, status FROM users WHERE uid = $1 LIMIT 1', [uid]);
-    const userRow = uRes.rows[0];
-    if (userRow && (userRow.status === 'suspended' || userRow.status === 'banned')) {
-      return res.status(403).json({ error: 'Akun Anda sedang dibatasi dan tidak dapat membuat kampanye iklan.' });
-    }
-    const isAdminCreator =
-      userRow?.role === 'super_admin' ||
-      userRow?.role === 'admin' ||
-      tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase();
-    const initialStatus = isAdminCreator && body.status === 'active'
-      ? 'active'
-      : settings?.requireCampaignApproval === false
-      ? 'active'
-      : 'pending_review';
+      const now = new Date().toISOString();
+      const id = String(body.id || `cmp_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`);
+      let userRow: Record<string, any> | undefined = platformStore.users[uid];
+      if (hasDatabaseUrl()) {
+        const uRes = await pgQuery('SELECT role, status FROM users WHERE uid = $1 LIMIT 1', [uid]);
+        if (uRes.rows[0]) userRow = uRes.rows[0];
+      }
+      if (userRow && (userRow.status === 'suspended' || userRow.status === 'banned')) {
+        return res.status(403).json({ error: 'Akun Anda sedang dibatasi dan tidak dapat membuat kampanye iklan.' });
+      }
+      const isAdminCreator =
+        userRow?.role === 'super_admin' ||
+        userRow?.role === 'admin' ||
+        tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase();
+      const initialStatus = isAdminCreator && body.status === 'active'
+        ? 'active'
+        : settings?.requireCampaignApproval === false
+        ? 'active'
+        : 'pending_review';
 
     const campaign: Record<string, any> = {
       ...body,
@@ -9732,17 +10192,24 @@ async function startServer() {
       ).catch(() => {});
     }
     return res.json({ ok: true, campaign });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal membuat kampanye iklan.' });
+    }
   });
 
   app.put('/api/advertiser/campaigns/:id', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    const uid = tokenUser.uid;
-    const id = String(req.params.id || '').trim();
-    const existingRes = await pgQuery('SELECT * FROM ad_campaigns WHERE id = $1 LIMIT 1', [id]);
-    if (existingRes.rows.length === 0) return res.status(404).json({ error: 'Kampanye tidak ditemukan.' });
-    const existing = mapCampaignRow(existingRes.rows[0]);
-    if (existing.advertiserId !== uid) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      const tokenUser = await resolveVerifiedUserToken(req);
+      if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+      const uid = tokenUser.uid;
+      const id = String(req.params.id || '').trim();
+      let existing: Record<string, any> | null = platformStore.campaigns[id] || null;
+      if (hasDatabaseUrl()) {
+        const existingRes = await pgQuery('SELECT * FROM ad_campaigns WHERE id = $1 LIMIT 1', [id]);
+        if (existingRes.rows.length > 0) existing = mapCampaignRow(existingRes.rows[0]);
+      }
+      if (!existing) return res.status(404).json({ error: 'Kampanye tidak ditemukan.' });
+      if (existing.advertiserId !== uid) return res.status(403).json({ error: 'Akses ditolak.' });
 
     const body = req.body || {};
     const now = new Date().toISOString();
@@ -9833,41 +10300,60 @@ async function startServer() {
       }
     }
     return res.json({ ok: true, campaign: updated });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memperbarui kampanye.' });
+    }
   });
 
   app.delete('/api/advertiser/campaigns/:id', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    const uid = tokenUser.uid;
-    const id = String(req.params.id || '').trim();
-    const existingCmp = platformStore.campaigns[id];
-    const delRes = await pgQuery('DELETE FROM ad_campaigns WHERE id = $1 AND advertiser_id = $2 RETURNING id', [id, uid]);
-    if (delRes.rows.length === 0) return res.status(404).json({ error: 'Kampanye tidak ditemukan atau bukan milik Anda.' });
-    delete platformStore.campaigns[id];
-    cachedFsCampaignsEntry = null;
-    saveStoreNow();
-    void sendUserTemplatedEmail(
-      uid,
-      'adv_campaign_stopped',
-      {
-        campaignId: id,
-        campaignName: String(existingCmp?.name || id),
-        stopReason: 'Kampanye dihentikan & dihapus oleh Advertiser.',
-        stoppedAt: new Date().toLocaleString('id-ID'),
-      },
-      { req, toEmail: tokenUser.email }
-    ).catch(() => {});
-    return res.json({ ok: true, id });
+    try {
+      const tokenUser = await resolveVerifiedUserToken(req);
+      if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+      const uid = tokenUser.uid;
+      const id = String(req.params.id || '').trim();
+      const existingCmp = platformStore.campaigns[id];
+      if (hasDatabaseUrl()) {
+        const delRes = await pgQuery('DELETE FROM ad_campaigns WHERE id = $1 AND advertiser_id = $2 RETURNING id', [id, uid]);
+        if (delRes.rows.length === 0) return res.status(404).json({ error: 'Kampanye tidak ditemukan atau bukan milik Anda.' });
+      } else if (!existingCmp || existingCmp.advertiserId !== uid) {
+        return res.status(404).json({ error: 'Kampanye tidak ditemukan atau bukan milik Anda.' });
+      }
+      delete platformStore.campaigns[id];
+      cachedFsCampaignsEntry = null;
+      saveStoreNow();
+      void sendUserTemplatedEmail(
+        uid,
+        'adv_campaign_stopped',
+        {
+          campaignId: id,
+          campaignName: String(existingCmp?.name || id),
+          stopReason: 'Kampanye dihentikan & dihapus oleh Advertiser.',
+          stoppedAt: new Date().toLocaleString('id-ID'),
+        },
+        { req, toEmail: tokenUser.email }
+      ).catch(() => {});
+      return res.json({ ok: true, id });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menghapus kampanye.' });
+    }
   });
 
   app.get('/api/advertiser/topups', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    const uid = tokenUser.uid;
-    const rows = (await pgQuery('SELECT * FROM advertiser_topups WHERE user_id = $1 ORDER BY created_at DESC', [uid])).rows;
-    const items = rows.map(mapTopupRow);
-    upsertStoreItems(platformStore.topups, items);
-    return res.json({ items });
+    try {
+      const tokenUser = await resolveVerifiedUserToken(req);
+      if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+      const uid = tokenUser.uid;
+      if (!hasDatabaseUrl()) {
+        const items = Object.values(platformStore.topups || {}).filter((t: any) => t?.userId === uid);
+        return res.json({ items, previewIsolated: true });
+      }
+      const rows = (await pgQuery('SELECT * FROM advertiser_topups WHERE user_id = $1 ORDER BY created_at DESC', [uid])).rows;
+      const items = rows.map(mapTopupRow);
+      upsertStoreItems(platformStore.topups, items);
+      return res.json({ items });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat riwayat top up.' });
+    }
   });
 
   app.post('/api/advertiser/topups', async (req: Request, res: Response) => {
@@ -9968,158 +10454,193 @@ async function startServer() {
   });
 
   app.put('/api/admin/cpm-rates', async (req: Request, res: Response) => {
-    const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
-    const rates: any[] = Array.isArray(req.body?.rates) ? req.body.rates : [];
-    const now = new Date().toISOString();
-    for (const r of rates) {
-      const code = String(r?.countryCode || '').trim().toUpperCase();
-      if (!code) continue;
-      const item = {
-        countryCode: code,
-        countryName: String(r?.countryName || code).trim(),
-        cpmRate: Math.max(0.01, Number(r?.cpmRate || 0.5)),
-        cpcRate: Math.max(0.001, Number(r?.cpcRate || 0.01)),
-        mobileMultiplier: Math.max(0.1, Number(r?.mobileMultiplier || 1)),
-        desktopMultiplier: Math.max(0.1, Number(r?.desktopMultiplier || 1.05)),
-        updatedAt: now,
-      };
-      platformStore.cpmRates[code] = item;
-      await pgQuery(
-        `INSERT INTO country_cpm_rates (
-           country_code, country_name, cpm_rate, cpc_rate, mobile_multiplier, desktop_multiplier, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT (country_code) DO UPDATE SET
-           country_name = EXCLUDED.country_name,
-           cpm_rate = EXCLUDED.cpm_rate,
-           cpc_rate = EXCLUDED.cpc_rate,
-           mobile_multiplier = EXCLUDED.mobile_multiplier,
-           desktop_multiplier = EXCLUDED.desktop_multiplier,
-           updated_at = EXCLUDED.updated_at`,
-        [code, item.countryName, item.cpmRate, item.cpcRate, item.mobileMultiplier, item.desktopMultiplier, now]
-      );
+    try {
+      const actor = await resolveAdminActor(req);
+      if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+      const rates: any[] = Array.isArray(req.body?.rates) ? req.body.rates : [];
+      const now = new Date().toISOString();
+      const dbReady = hasDatabaseUrl();
+      for (const r of rates) {
+        const code = String(r?.countryCode || '').trim().toUpperCase();
+        if (!code) continue;
+        const item = {
+          countryCode: code,
+          countryName: String(r?.countryName || code).trim(),
+          cpmRate: Math.max(0.01, Number(r?.cpmRate || 0.5)),
+          cpcRate: Math.max(0.001, Number(r?.cpcRate || 0.01)),
+          mobileMultiplier: Math.max(0.1, Number(r?.mobileMultiplier || 1)),
+          desktopMultiplier: Math.max(0.1, Number(r?.desktopMultiplier || 1.05)),
+          updatedAt: now,
+        };
+        platformStore.cpmRates[code] = item;
+        if (dbReady) {
+          await pgQuery(
+            `INSERT INTO country_cpm_rates (
+               country_code, country_name, cpm_rate, cpc_rate, mobile_multiplier, desktop_multiplier, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (country_code) DO UPDATE SET
+               country_name = EXCLUDED.country_name,
+               cpm_rate = EXCLUDED.cpm_rate,
+               cpc_rate = EXCLUDED.cpc_rate,
+               mobile_multiplier = EXCLUDED.mobile_multiplier,
+               desktop_multiplier = EXCLUDED.desktop_multiplier,
+               updated_at = EXCLUDED.updated_at`,
+            [code, item.countryName, item.cpmRate, item.cpcRate, item.mobileMultiplier, item.desktopMultiplier, now]
+          );
+        }
+      }
+      cachedCountryRatesEntry = null;
+      await pgInsertAuditLog({
+        id: `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+        actorId: actor.uid || actor.username,
+        actorRole: actor.actorRole,
+        action: 'UPDATE_CPM_RATES',
+        targetType: 'country_cpm_rates',
+        targetId: 'batch',
+        details: `Updated ${rates.length} country CPM rates`,
+        createdAt: now,
+      });
+      saveStoreNow();
+      return res.json({ ok: true, cpmRates: Object.values(platformStore.cpmRates) });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memperbarui tarif CPM.' });
     }
-    cachedCountryRatesEntry = null;
-    await pgInsertAuditLog({
-      id: `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
-      actorId: actor.uid || actor.username,
-      actorRole: actor.actorRole,
-      action: 'UPDATE_CPM_RATES',
-      targetType: 'country_cpm_rates',
-      targetId: 'batch',
-      details: `Updated ${rates.length} country CPM rates`,
-      createdAt: now,
-    });
-    saveStoreNow();
-    return res.json({ ok: true, cpmRates: Object.values(platformStore.cpmRates) });
   });
 
   app.post('/api/admin/articles', async (req: Request, res: Response) => {
-    const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
-    const art = req.body?.article || req.body;
-    if (!art?.id || !art?.title) return res.status(400).json({ error: 'Data artikel tidak lengkap.' });
-    const now = new Date().toISOString();
-    const record = { ...art, updatedAt: art.updatedAt || now, createdAt: art.createdAt || now };
-    platformStore.articles = platformStore.articles || {};
-    platformStore.articles[record.id] = record;
-    await pgQuery(
-      `INSERT INTO articles (id, slug, title, category, status, data, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)
-       ON CONFLICT (id) DO UPDATE SET
-         slug = EXCLUDED.slug, title = EXCLUDED.title, category = EXCLUDED.category,
-         status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
-      [
-        String(record.id),
-        String(record.slug || ''),
-        String(record.title || ''),
-        String(record.category || 'Berita'),
-        String(record.status || 'published'),
-        JSON.stringify(record),
-        record.createdAt,
-        record.updatedAt,
-      ]
-    );
-    cachedFsArticlesEntry = null;
-    saveStoreNow();
-    return res.json({ ok: true, article: record });
+    try {
+      const actor = await resolveAdminActor(req);
+      if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+      const art = req.body?.article || req.body;
+      if (!art?.id || !art?.title) return res.status(400).json({ error: 'Data artikel tidak lengkap.' });
+      const now = new Date().toISOString();
+      const record = { ...art, updatedAt: art.updatedAt || now, createdAt: art.createdAt || now };
+      platformStore.articles = platformStore.articles || {};
+      platformStore.articles[record.id] = record;
+      if (hasDatabaseUrl()) {
+        await pgQuery(
+          `INSERT INTO articles (id, slug, title, category, status, data, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)
+           ON CONFLICT (id) DO UPDATE SET
+             slug = EXCLUDED.slug, title = EXCLUDED.title, category = EXCLUDED.category,
+             status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+          [
+            String(record.id),
+            String(record.slug || ''),
+            String(record.title || ''),
+            String(record.category || 'Berita'),
+            String(record.status || 'published'),
+            JSON.stringify(record),
+            record.createdAt,
+            record.updatedAt,
+          ]
+        );
+      }
+      cachedFsArticlesEntry = null;
+      saveStoreNow();
+      return res.json({ ok: true, article: record });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menyimpan artikel.' });
+    }
   });
 
   app.delete('/api/admin/articles/:id', async (req: Request, res: Response) => {
-    const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
-    const id = String(req.params.id || '').trim();
-    delete platformStore.articles?.[id];
-    await pgQuery('DELETE FROM articles WHERE id = $1', [id]).catch(() => {});
-    cachedFsArticlesEntry = null;
-    saveStoreNow();
-    return res.json({ ok: true, id });
+    try {
+      const actor = await resolveAdminActor(req);
+      if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+      const id = String(req.params.id || '').trim();
+      delete platformStore.articles?.[id];
+      if (hasDatabaseUrl()) {
+        await pgQuery('DELETE FROM articles WHERE id = $1', [id]).catch(() => {});
+      }
+      cachedFsArticlesEntry = null;
+      saveStoreNow();
+      return res.json({ ok: true, id });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menghapus artikel.' });
+    }
   });
 
   app.post('/api/admin/help-articles', async (req: Request, res: Response) => {
-    const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
-    const art = req.body?.article || req.body;
-    if (!art?.id || !art?.title) return res.status(400).json({ error: 'Data artikel bantuan tidak lengkap.' });
-    const now = new Date().toISOString();
-    const record = { ...art, updatedAt: art.updatedAt || now, createdAt: art.createdAt || now };
-    platformStore.helpArticles = platformStore.helpArticles || {};
-    platformStore.helpArticles[record.id] = record;
-    await pgQuery(
-      `INSERT INTO help_articles (id, slug, title, category, status, data, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)
-       ON CONFLICT (id) DO UPDATE SET
-         slug = EXCLUDED.slug, title = EXCLUDED.title, category = EXCLUDED.category,
-         status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
-      [
-        String(record.id),
-        String(record.slug || ''),
-        String(record.title || ''),
-        String(record.category || 'Tutorial'),
-        String(record.status || 'published'),
-        JSON.stringify(record),
-        record.createdAt,
-        record.updatedAt,
-      ]
-    );
-    cachedFsHelpArticlesEntry = null;
-    saveStoreNow();
-    return res.json({ ok: true, article: record });
+    try {
+      const actor = await resolveAdminActor(req);
+      if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+      const art = req.body?.article || req.body;
+      if (!art?.id || !art?.title) return res.status(400).json({ error: 'Data artikel bantuan tidak lengkap.' });
+      const now = new Date().toISOString();
+      const record = { ...art, updatedAt: art.updatedAt || now, createdAt: art.createdAt || now };
+      platformStore.helpArticles = platformStore.helpArticles || {};
+      platformStore.helpArticles[record.id] = record;
+      if (hasDatabaseUrl()) {
+        await pgQuery(
+          `INSERT INTO help_articles (id, slug, title, category, status, data, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)
+           ON CONFLICT (id) DO UPDATE SET
+             slug = EXCLUDED.slug, title = EXCLUDED.title, category = EXCLUDED.category,
+             status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+          [
+            String(record.id),
+            String(record.slug || ''),
+            String(record.title || ''),
+            String(record.category || 'Tutorial'),
+            String(record.status || 'published'),
+            JSON.stringify(record),
+            record.createdAt,
+            record.updatedAt,
+          ]
+        );
+      }
+      cachedFsHelpArticlesEntry = null;
+      saveStoreNow();
+      return res.json({ ok: true, article: record });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menyimpan artikel bantuan.' });
+    }
   });
 
   app.delete('/api/admin/help-articles/:id', async (req: Request, res: Response) => {
-    const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
-    const id = String(req.params.id || '').trim();
-    delete platformStore.helpArticles?.[id];
-    await pgQuery('DELETE FROM help_articles WHERE id = $1', [id]).catch(() => {});
-    cachedFsHelpArticlesEntry = null;
-    saveStoreNow();
-    return res.json({ ok: true, id });
+    try {
+      const actor = await resolveAdminActor(req);
+      if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+      const id = String(req.params.id || '').trim();
+      delete platformStore.helpArticles?.[id];
+      if (hasDatabaseUrl()) {
+        await pgQuery('DELETE FROM help_articles WHERE id = $1', [id]).catch(() => {});
+      }
+      cachedFsHelpArticlesEntry = null;
+      saveStoreNow();
+      return res.json({ ok: true, id });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menghapus artikel bantuan.' });
+    }
   });
 
   app.post('/api/audit-logs', async (req: Request, res: Response) => {
-    const adminActor = await resolveAdminActor(req);
-    const tokenUser = adminActor ? null : await resolveVerifiedUserToken(req);
-    if (!adminActor && !tokenUser) {
-      return res.status(401).json({ error: 'Autentikasi diperlukan.' });
+    try {
+      const adminActor = await resolveAdminActor(req);
+      const tokenUser = adminActor ? null : await resolveVerifiedUserToken(req);
+      if (!adminActor && !tokenUser) {
+        return res.status(401).json({ error: 'Autentikasi diperlukan.' });
+      }
+      const body = req.body || {};
+      const now = new Date().toISOString();
+      const entry = {
+        id: `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+        actorId: adminActor ? adminActor.uid || adminActor.username : tokenUser!.uid,
+        actorRole: adminActor ? adminActor.actorRole : String(body.actorRole || 'user'),
+        action: String(body.action || 'EVENT').trim().slice(0, 80),
+        targetType: String(body.targetType || 'system').trim().slice(0, 64),
+        targetId: String(body.targetId || '').trim().slice(0, 128),
+        details: String(body.details || '').trim().slice(0, 500),
+        createdAt: now,
+      };
+      platformStore.auditLogs[entry.id] = entry;
+      await pgInsertAuditLog(entry);
+      scheduleSaveStore();
+      return res.json({ ok: true, entry });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal mencatat audit log.' });
     }
-    const body = req.body || {};
-    const now = new Date().toISOString();
-    const entry = {
-      id: `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
-      actorId: adminActor ? adminActor.uid || adminActor.username : tokenUser!.uid,
-      actorRole: adminActor ? adminActor.actorRole : String(body.actorRole || 'user'),
-      action: String(body.action || 'EVENT').trim().slice(0, 80),
-      targetType: String(body.targetType || 'system').trim().slice(0, 64),
-      targetId: String(body.targetId || '').trim().slice(0, 128),
-      details: String(body.details || '').trim().slice(0, 500),
-      createdAt: now,
-    };
-    platformStore.auditLogs[entry.id] = entry;
-    await pgInsertAuditLog(entry);
-    scheduleSaveStore();
-    return res.json({ ok: true, entry });
   });
 
   app.get('/api/admin/migration-status', async (req: Request, res: Response) => {
@@ -10132,10 +10653,16 @@ async function startServer() {
       const health = hasDatabaseUrl()
         ? await testPostgresConnection()
         : { connected: false, database: 'none', now: new Date().toISOString(), sslEnabled: false };
+      const activeDb = resolveActiveDatabaseConfig();
       return res.json({
         ok: true,
         primaryDatabase: 'neon_postgresql',
         databaseConfigured: hasDatabaseUrl(),
+        runtimeEnvironment: runtimeEnv,
+        activeDbEnvVarUsed: activeDb.envVarUsed,
+        isolatedFromProduction: activeDb.isolatedFromProduction,
+        backgroundJobsEnabled,
+        dbBlockedReason: activeDb.blockedReason,
         health,
         tableCounts: audit.postgres.tableCounts,
         migrationReport: lastPgMigrationReport || null,
@@ -10149,6 +10676,25 @@ async function startServer() {
       });
     } catch (err: any) {
       return res.status(500).json({ ok: false, error: err?.message || 'Gagal memeriksa status PostgreSQL.' });
+    }
+  });
+
+  app.get('/api/admin/staging/status', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      const status = await probeStagingAvailability(3500);
+      return res.json({ ok: true, ...status });
+    } catch {
+      return res.json({
+        ok: true,
+        configured: false,
+        isolatedFromProduction: false,
+        reachable: false,
+        available: false,
+        reason: 'not_configured',
+        message: 'Konfigurasi staging tidak tersedia.',
+      });
     }
   });
 
@@ -10304,33 +10850,38 @@ async function startServer() {
 
   // 0b0a. Persistent Per-User Notifications & Cross-Device Read State (handles both UID & global 'all' broadcasts, role-isolated)
   app.get('/api/notifications', async (req: Request, res: Response) => {
-    const authHeader = String(req.headers['authorization'] || '');
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const tokenUser = await verifyFirebaseTokenDetails(idToken);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
-    const roleContext = normalizeNotifRoleContext(req.query?.roleContext);
-    const items = await getResolvedNotificationsForUser(tokenUser.uid, idToken, roleContext);
-    const unreadCount = items.filter((item) => !item.isRead).length;
-    const readIds: string[] = [];
-    const readAtMap: Record<string, string> = {};
-    for (const item of items) {
-      if (item.isRead && item.id) {
-        readIds.push(String(item.id));
-        if (item.readAt) readAtMap[String(item.id)] = String(item.readAt);
+    try {
+      const authHeader = String(req.headers['authorization'] || '');
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const tokenUser = await verifyFirebaseTokenDetails(idToken);
+      if (!tokenUser) {
+        return res.status(401).json({ error: 'Token pengguna tidak valid.' });
       }
+      const roleContext = normalizeNotifRoleContext(req.query?.roleContext);
+      const items = await getResolvedNotificationsForUser(tokenUser.uid, idToken, roleContext);
+      const unreadCount = items.filter((item) => !item.isRead).length;
+      const readIds: string[] = [];
+      const readAtMap: Record<string, string> = {};
+      for (const item of items) {
+        if (item.isRead && item.id) {
+          readIds.push(String(item.id));
+          if (item.readAt) readAtMap[String(item.id)] = String(item.readAt);
+        }
+      }
+      return res.json({ ok: true, items, unreadCount, readIds, readAtMap });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat notifikasi.' });
     }
-    return res.json({ ok: true, items, unreadCount, readIds, readAtMap });
   });
 
   app.post('/api/notifications', express.json({ limit: '64kb' }), async (req: Request, res: Response) => {
-    const authHeader = String(req.headers['authorization'] || '');
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const tokenUser = await verifyFirebaseTokenDetails(idToken);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
+    try {
+      const authHeader = String(req.headers['authorization'] || '');
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const tokenUser = await verifyFirebaseTokenDetails(idToken);
+      if (!tokenUser) {
+        return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+      }
 
     const uid = tokenUser.uid;
     const body = req.body || {};
@@ -10371,15 +10922,19 @@ async function startServer() {
     saveStoreNow();
     notifFsFetchCache.delete(uid);
     return res.json({ ok: true, item: created });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal membuat notifikasi.' });
+    }
   });
 
   app.post('/api/notifications/read', express.json({ limit: '128kb' }), async (req: Request, res: Response) => {
-    const authHeader = String(req.headers['authorization'] || '');
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const tokenUser = await verifyFirebaseTokenDetails(idToken);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
+    try {
+      const authHeader = String(req.headers['authorization'] || '');
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const tokenUser = await verifyFirebaseTokenDetails(idToken);
+      if (!tokenUser) {
+        return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+      }
     const uid = tokenUser.uid;
     const roleContext = normalizeNotifRoleContext(req.body?.roleContext);
     const rawIds: string[] = Array.isArray(req.body?.ids)
@@ -10428,15 +10983,19 @@ async function startServer() {
       });
     }
     return res.json({ ok: true, markedCount: markedIds.length, markedIds, readAt: now });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menandai notifikasi telah dibaca.' });
+    }
   });
 
   app.post('/api/notifications/read-all', express.json({ limit: '128kb' }), async (req: Request, res: Response) => {
-    const authHeader = String(req.headers['authorization'] || '');
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const tokenUser = await verifyFirebaseTokenDetails(idToken);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
+    try {
+      const authHeader = String(req.headers['authorization'] || '');
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const tokenUser = await verifyFirebaseTokenDetails(idToken);
+      if (!tokenUser) {
+        return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+      }
     const uid = tokenUser.uid;
     const roleContext = normalizeNotifRoleContext(req.body?.roleContext);
     const clientIds: string[] = Array.isArray(req.body?.ids)
@@ -10485,6 +11044,9 @@ async function startServer() {
       ...(roleContext ? { roleContext } : {}),
     });
     return res.json({ ok: true, markedCount: markedIds.length, markedIds, readAt: now });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menandai seluruh notifikasi telah dibaca.' });
+    }
   });
 
   // 0b1. Identity Verification (KYC) — KTP OCR, Face Verification, Encrypted Private Image Access, System & Admin Review
@@ -11637,10 +12199,11 @@ Tugas evaluasi:
   });
 
   app.post('/api/moderation/check-status', async (req: Request, res: Response) => {
-    const authHeader = String(req.headers['authorization'] || '');
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const tokenUser = await verifyFirebaseTokenDetails(idToken);
-    if (!tokenUser) return res.status(401).json({ error: 'Token tidak valid.' });
+    try {
+      const authHeader = String(req.headers['authorization'] || '');
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const tokenUser = await verifyFirebaseTokenDetails(idToken);
+      if (!tokenUser) return res.status(401).json({ error: 'Token tidak valid.' });
 
     await sweepExpiredAccountDeletions();
     const uid = tokenUser.uid;
@@ -11789,6 +12352,9 @@ Tugas evaluasi:
       activeSanction,
       appeals,
     });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memeriksa status moderasi akun.' });
+    }
   });
 
   // 0b3. Account Appeals Portal & Admin Appeals Management (Limited Access Without Dashboard)
@@ -12660,8 +13226,9 @@ Tugas evaluasi:
 
   // 0d. Server-side Admin mutations when logged in with Admin credentials or Super Admin token
   app.post('/api/admin/action', async (req: Request, res: Response) => {
-    const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid.' });
+    try {
+      const actor = await resolveAdminActor(req);
+      if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid.' });
 
     const { action, payload } = req.body || {};
     const now = new Date().toISOString();
@@ -12996,7 +13563,9 @@ Tugas evaluasi:
         });
       }
       delete platformStore.users[payload.uid];
-      await pgQuery(`DELETE FROM users WHERE uid = $1`, [String(payload.uid)]);
+      if (hasDatabaseUrl()) {
+        await pgQuery(`DELETE FROM users WHERE uid = $1`, [String(payload.uid)]);
+      }
       logAudit('user', payload.uid, 'deleted_by_admin');
     } else if (action === 'toggle_short_link' && payload?.id) {
       if (!platformStore.shortLinks[payload.id]) {
@@ -13011,7 +13580,9 @@ Tugas evaluasi:
       logAudit('short_link', payload.id, cur.status);
     } else if (action === 'delete_short_link' && payload?.id) {
       delete platformStore.shortLinks[payload.id];
-      await pgQuery(`DELETE FROM short_links WHERE id = $1`, [String(payload.id)]);
+      if (hasDatabaseUrl()) {
+        await pgQuery(`DELETE FROM short_links WHERE id = $1`, [String(payload.id)]);
+      }
       logAudit('short_link', payload.id, 'deleted');
     } else if (action === 'toggle_direct_link' && payload?.id) {
       if (!platformStore.directLinks[payload.id]) {
@@ -13026,7 +13597,9 @@ Tugas evaluasi:
       logAudit('direct_link', payload.id, cur.status);
     } else if (action === 'delete_direct_link' && payload?.id) {
       delete platformStore.directLinks[payload.id];
-      await pgQuery(`DELETE FROM direct_links WHERE id = $1`, [String(payload.id)]);
+      if (hasDatabaseUrl()) {
+        await pgQuery(`DELETE FROM direct_links WHERE id = $1`, [String(payload.id)]);
+      }
       logAudit('direct_link', payload.id, 'deleted');
     } else if (action === 'website_status' && payload?.id) {
       const siteId = String(payload.id);
@@ -13083,7 +13656,9 @@ Tugas evaluasi:
     } else if (action === 'delete_website' && payload?.id) {
       const siteId = String(payload.id).trim();
       delete platformStore.websites?.[siteId];
-      await pgQuery(`DELETE FROM websites WHERE id = $1`, [siteId]);
+      if (hasDatabaseUrl()) {
+        await pgQuery(`DELETE FROM websites WHERE id = $1`, [siteId]);
+      }
       logAudit('website', siteId, 'deleted');
     } else if (action === 'campaign_status' && payload?.id) {
       if (!platformStore.campaigns[payload.id]) {
@@ -13207,7 +13782,9 @@ Tugas evaluasi:
         });
       }
       delete platformStore.campaigns[payload.id];
-      await pgQuery(`DELETE FROM ad_campaigns WHERE id = $1`, [String(payload.id)]);
+      if (hasDatabaseUrl()) {
+        await pgQuery(`DELETE FROM ad_campaigns WHERE id = $1`, [String(payload.id)]);
+      }
       logAudit('ad_campaign', payload.id, 'deleted');
     } else if ((action === 'kyc_approve' || action === 'kyc_reject') && payload?.id) {
       platformStore.identityVerifications = platformStore.identityVerifications || {};
@@ -13331,69 +13908,84 @@ Tugas evaluasi:
       platformStore.articles = platformStore.articles || {};
       const artDoc = { ...payload, updatedAt: payload.updatedAt || now };
       platformStore.articles[payload.id] = artDoc;
-      await pgQuery(
-        `INSERT INTO articles (id, slug, title, category, status, data, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)
-         ON CONFLICT (id) DO UPDATE SET
-           slug = EXCLUDED.slug, title = EXCLUDED.title, category = EXCLUDED.category,
-           status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
-        [String(artDoc.id), String(artDoc.slug || ''), String(artDoc.title || ''), String(artDoc.category || 'Berita'), String(artDoc.status || 'published'), JSON.stringify(artDoc), artDoc.createdAt || now, artDoc.updatedAt]
-      );
-      logAudit('article', payload.id, `${payload.category || 'Berita'}: ${String(payload.title || '').slice(0, 80)}`);
-    } else if (action === 'delete_article' && payload?.id) {
-      platformStore.articles = platformStore.articles || {};
-      delete platformStore.articles[payload.id];
-      await pgQuery(`DELETE FROM articles WHERE id = $1`, [String(payload.id)]);
-      logAudit('article', payload.id, 'deleted');
-    } else if (action === 'seed_articles' && Array.isArray(payload?.articles)) {
-      platformStore.articles = platformStore.articles || {};
-      upsertStoreItems(platformStore.articles, payload.articles);
-      for (const artDoc of payload.articles) {
-        if (!artDoc?.id) continue;
+      if (hasDatabaseUrl()) {
         await pgQuery(
           `INSERT INTO articles (id, slug, title, category, status, data, created_at, updated_at)
            VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)
            ON CONFLICT (id) DO UPDATE SET
              slug = EXCLUDED.slug, title = EXCLUDED.title, category = EXCLUDED.category,
              status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
-          [String(artDoc.id), String(artDoc.slug || ''), String(artDoc.title || ''), String(artDoc.category || 'Berita'), String(artDoc.status || 'published'), JSON.stringify(artDoc), artDoc.createdAt || now, artDoc.updatedAt || now]
-        ).catch(() => {});
+          [String(artDoc.id), String(artDoc.slug || ''), String(artDoc.title || ''), String(artDoc.category || 'Berita'), String(artDoc.status || 'published'), JSON.stringify(artDoc), artDoc.createdAt || now, artDoc.updatedAt]
+        );
+      }
+      logAudit('article', payload.id, `${payload.category || 'Berita'}: ${String(payload.title || '').slice(0, 80)}`);
+    } else if (action === 'delete_article' && payload?.id) {
+      platformStore.articles = platformStore.articles || {};
+      delete platformStore.articles[payload.id];
+      if (hasDatabaseUrl()) {
+        await pgQuery(`DELETE FROM articles WHERE id = $1`, [String(payload.id)]);
+      }
+      logAudit('article', payload.id, 'deleted');
+    } else if (action === 'seed_articles' && Array.isArray(payload?.articles)) {
+      platformStore.articles = platformStore.articles || {};
+      upsertStoreItems(platformStore.articles, payload.articles);
+      if (hasDatabaseUrl()) {
+        for (const artDoc of payload.articles) {
+          if (!artDoc?.id) continue;
+          await pgQuery(
+            `INSERT INTO articles (id, slug, title, category, status, data, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)
+             ON CONFLICT (id) DO UPDATE SET
+               slug = EXCLUDED.slug, title = EXCLUDED.title, category = EXCLUDED.category,
+               status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+            [String(artDoc.id), String(artDoc.slug || ''), String(artDoc.title || ''), String(artDoc.category || 'Berita'), String(artDoc.status || 'published'), JSON.stringify(artDoc), artDoc.createdAt || now, artDoc.updatedAt || now]
+          ).catch(() => {});
+        }
       }
       logAudit('article', 'batch_seed', `count=${payload.articles.length}`);
     } else if (action === 'upsert_help_article' && payload?.article?.id) {
       const art = { ...payload.article, updatedAt: payload.article.updatedAt || now };
       platformStore.helpArticles = platformStore.helpArticles || {};
       platformStore.helpArticles[art.id] = art;
-      await pgQuery(
-        `INSERT INTO help_articles (id, slug, title, category, status, data, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)
-         ON CONFLICT (id) DO UPDATE SET
-           slug = EXCLUDED.slug, title = EXCLUDED.title, category = EXCLUDED.category,
-           status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
-        [String(art.id), String(art.slug || ''), String(art.title || ''), String(art.category || 'Tutorial'), String(art.status || 'published'), JSON.stringify(art), art.createdAt || now, art.updatedAt]
-      );
-      logAudit('help_article', art.id, `${art.category || 'Tutorial'}: ${String(art.title || '').slice(0, 80)}`);
-    } else if (action === 'delete_help_article' && payload?.id) {
-      platformStore.helpArticles = platformStore.helpArticles || {};
-      delete platformStore.helpArticles[payload.id];
-      await pgQuery(`DELETE FROM help_articles WHERE id = $1`, [String(payload.id)]);
-      logAudit('help_article', payload.id, 'deleted');
-    } else if (action === 'seed_help_articles' && Array.isArray(payload?.articles)) {
-      platformStore.helpArticles = platformStore.helpArticles || {};
-      upsertStoreItems(platformStore.helpArticles, payload.articles);
-      for (const art of payload.articles) {
-        if (!art?.id) continue;
+      if (hasDatabaseUrl()) {
         await pgQuery(
           `INSERT INTO help_articles (id, slug, title, category, status, data, created_at, updated_at)
            VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)
            ON CONFLICT (id) DO UPDATE SET
              slug = EXCLUDED.slug, title = EXCLUDED.title, category = EXCLUDED.category,
              status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
-          [String(art.id), String(art.slug || ''), String(art.title || ''), String(art.category || 'Tutorial'), String(art.status || 'published'), JSON.stringify(art), art.createdAt || now, art.updatedAt || now]
-        ).catch(() => {});
+          [String(art.id), String(art.slug || ''), String(art.title || ''), String(art.category || 'Tutorial'), String(art.status || 'published'), JSON.stringify(art), art.createdAt || now, art.updatedAt]
+        );
+      }
+      logAudit('help_article', art.id, `${art.category || 'Tutorial'}: ${String(art.title || '').slice(0, 80)}`);
+    } else if (action === 'delete_help_article' && payload?.id) {
+      platformStore.helpArticles = platformStore.helpArticles || {};
+      delete platformStore.helpArticles[payload.id];
+      if (hasDatabaseUrl()) {
+        await pgQuery(`DELETE FROM help_articles WHERE id = $1`, [String(payload.id)]);
+      }
+      logAudit('help_article', payload.id, 'deleted');
+    } else if (action === 'seed_help_articles' && Array.isArray(payload?.articles)) {
+      platformStore.helpArticles = platformStore.helpArticles || {};
+      upsertStoreItems(platformStore.helpArticles, payload.articles);
+      if (hasDatabaseUrl()) {
+        for (const art of payload.articles) {
+          if (!art?.id) continue;
+          await pgQuery(
+            `INSERT INTO help_articles (id, slug, title, category, status, data, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)
+             ON CONFLICT (id) DO UPDATE SET
+               slug = EXCLUDED.slug, title = EXCLUDED.title, category = EXCLUDED.category,
+               status = EXCLUDED.status, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+            [String(art.id), String(art.slug || ''), String(art.title || ''), String(art.category || 'Tutorial'), String(art.status || 'published'), JSON.stringify(art), art.createdAt || now, art.updatedAt || now]
+          ).catch(() => {});
+        }
       }
       logAudit('help_article', 'batch_seed', `count=${payload.articles.length}`);
     } else if (action === 'withdrawal_status' && payload?.id) {
+      if (!hasDatabaseUrl()) {
+        return res.status(503).json({ error: 'DATABASE_URL_DEVELOPMENT belum dikonfigurasi untuk transaksi penarikan dana.' });
+      }
       const nextStatus = String(payload.status || 'pending') as 'pending' | 'approved' | 'paid' | 'rejected' | 'refunded';
       const allowedStatuses = ['pending', 'approved', 'paid', 'rejected', 'refunded'];
       if (!allowedStatuses.includes(nextStatus)) {
@@ -13497,6 +14089,9 @@ Tugas evaluasi:
         }
       }
     } else if (action === 'topup_status' && payload?.id) {
+      if (!hasDatabaseUrl()) {
+        return res.status(503).json({ error: 'DATABASE_URL_DEVELOPMENT belum dikonfigurasi untuk transaksi top-up.' });
+      }
       const nextStatus = String(payload.status || 'pending') as 'pending' | 'awaiting_verification' | 'paid' | 'rejected';
       if (!['pending', 'awaiting_verification', 'paid', 'rejected'].includes(nextStatus)) {
         return res.status(400).json({ error: 'Status top-up tidak valid.' });
@@ -13587,6 +14182,9 @@ Tugas evaluasi:
 
     saveStoreNow();
     return res.json({ ok: true });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memproses aksi Admin.' });
+    }
   });
 
   // 0e. Dedicated Admin User Management Endpoints (Detail Traffic, Profile Edit, Badge, Sanction)
@@ -14493,11 +15091,14 @@ Tugas evaluasi:
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
     try {
+      const dbReady = hasDatabaseUrl();
       const [settings, rates, stats, glCountRes] = await Promise.all([
         getLivePlatformSettings(),
         getCachedCountryCpmRates(),
-        queryCanonicalPublicStats(),
-        pgQuery(`SELECT COUNT(*)::int AS cnt FROM guest_links`).catch(() => ({ rows: [{ cnt: guestLinks.size }] })),
+        dbReady ? queryCanonicalPublicStats() : Promise.resolve(computeCanonicalPublicStats()),
+        dbReady
+          ? pgQuery(`SELECT COUNT(*)::int AS cnt FROM guest_links`).catch(() => ({ rows: [{ cnt: guestLinks.size }] }))
+          : Promise.resolve({ rows: [{ cnt: guestLinks.size }] }),
       ]);
 
       res.json({
@@ -14510,7 +15111,7 @@ Tugas evaluasi:
       const stats = computeCanonicalPublicStats();
       res.json({
         settings: platformStore.settings || null,
-        cpmRates: [],
+        cpmRates: Object.values(platformStore.cpmRates || {}),
         guestLinksCount: guestLinks.size,
         stats,
       });
@@ -14660,10 +15261,13 @@ Tugas evaluasi:
         return res.status(400).json({ error: 'Alias tidak valid atau dicadangkan oleh sistem.' });
       }
 
-      const [existingSl, existingGl] = await Promise.all([
-        pgQuery(`SELECT 1 FROM short_links WHERE slug = $1 LIMIT 1`, [slug]).catch(() => ({ rows: [] })),
-        pgQuery(`SELECT 1 FROM guest_links WHERE slug = $1 LIMIT 1`, [slug]).catch(() => ({ rows: [] })),
-      ]);
+      const dbReady = hasDatabaseUrl();
+      const [existingSl, existingGl] = dbReady
+        ? await Promise.all([
+            pgQuery(`SELECT 1 FROM short_links WHERE slug = $1 LIMIT 1`, [slug]).catch(() => ({ rows: [] })),
+            pgQuery(`SELECT 1 FROM guest_links WHERE slug = $1 LIMIT 1`, [slug]).catch(() => ({ rows: [] })),
+          ])
+        : [{ rows: [] }, { rows: [] }];
       if (existingSl.rows.length > 0 || existingGl.rows.length > 0 || guestLinks.has(slug)) {
         return res.status(409).json({ error: `Alias "${slug}" sudah digunakan. Pilih alias lain.` });
       }
@@ -14679,11 +15283,13 @@ Tugas evaluasi:
       };
       guestLinks.set(slug, guestEntry);
       platformStore.guestLinks[slug] = guestEntry;
-      await pgQuery(
-        `INSERT INTO guest_links (slug, original_url, redirect_mode, clicks, created_at)
-         VALUES ($1,$2,$3,0,$4) ON CONFLICT (slug) DO NOTHING`,
-        [slug, normalized, redirectMode, nowIso]
-      );
+      if (dbReady) {
+        await pgQuery(
+          `INSERT INTO guest_links (slug, original_url, redirect_mode, clicks, created_at)
+           VALUES ($1,$2,$3,0,$4) ON CONFLICT (slug) DO NOTHING`,
+          [slug, normalized, redirectMode, nowIso]
+        );
+      }
       scheduleSaveStore();
 
       res.json({
@@ -15701,6 +16307,9 @@ Tugas evaluasi:
   // 8. Developer REST API v1 (x-api-key + x-api-secret)
   const v1Auth = async (req: Request, res: Response, next: NextFunction) => {
     try {
+      if (!hasDatabaseUrl()) {
+        return res.status(503).json({ error: 'DATABASE_URL_DEVELOPMENT belum dikonfigurasi untuk AI Studio Preview.' });
+      }
       const rawKey = String(req.headers['x-api-key'] || '');
       const rawSecret = String(req.headers['x-api-secret'] || '');
       const parts = rawKey.split('_'); // sk_live_<keyId>_<token> -> keyId may contain underscores: key_ts_rand
@@ -15735,67 +16344,77 @@ Tugas evaluasi:
   };
 
   app.post('/api/v1/shorten', v1Auth, async (req: Request, res: Response) => {
-    const keyDoc = (req as any).apiKeyDoc;
-    const { url, alias, mode } = req.body || {};
-    if (!url) return res.status(400).json({ error: 'Field "url" wajib diisi.' });
-    const normalized = /^https?:\/\//i.test(url) ? url : `https://${url}`;
-    const safety = isUrlSafe(normalized);
-    if (!safety.safe) return res.status(400).json({ error: safety.reason });
+    try {
+      const keyDoc = (req as any).apiKeyDoc;
+      const { url, alias, mode } = req.body || {};
+      if (!url) return res.status(400).json({ error: 'Field "url" wajib diisi.' });
+      const normalized = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+      const safety = isUrlSafe(normalized);
+      if (!safety.safe) return res.status(400).json({ error: safety.reason });
 
-    const slug = alias ? String(alias).replace(/[^a-zA-Z0-9_-]/g, '') : generateSlug(6);
-    if (!slug || RESERVED_PREFIXES.has(slug.toLowerCase())) {
-      return res.status(400).json({ error: 'Alias tidak valid.' });
+      const slug = alias ? String(alias).replace(/[^a-zA-Z0-9_-]/g, '') : generateSlug(6);
+      if (!slug || RESERVED_PREFIXES.has(slug.toLowerCase())) {
+        return res.status(400).json({ error: 'Alias tidak valid.' });
+      }
+      const [existingSl, existingGl] = await Promise.all([
+        pgQuery(`SELECT 1 FROM short_links WHERE slug = $1 LIMIT 1`, [slug]).catch(() => ({ rows: [] })),
+        pgQuery(`SELECT 1 FROM guest_links WHERE slug = $1 LIMIT 1`, [slug]).catch(() => ({ rows: [] })),
+      ]);
+      if (existingSl.rows.length > 0 || existingGl.rows.length > 0 || guestLinks.has(slug)) {
+        return res.status(409).json({ error: `Alias "${slug}" sudah digunakan.` });
+      }
+      const id = `lnk_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const redirectMode: 'direct' | 'monetized' = mode === 'monetized' ? 'monetized' : 'direct';
+      const createdAt = new Date().toISOString();
+      const guestEntry: GuestLink = {
+        slug,
+        originalUrl: normalized,
+        redirectMode,
+        clicks: 0,
+        createdAt,
+      };
+      guestLinks.set(slug, guestEntry);
+      platformStore.guestLinks[slug] = guestEntry;
+      if (hasDatabaseUrl()) {
+        await pgQuery(
+          `INSERT INTO guest_links (slug, original_url, redirect_mode, clicks, created_at)
+           VALUES ($1,$2,$3,0,$4) ON CONFLICT (slug) DO NOTHING`,
+          [slug, normalized, redirectMode, createdAt]
+        );
+      }
+      res.json({
+        id,
+        slug,
+        shortUrl: `${req.protocol}://${req.get('host')}/${slug}`,
+        originalUrl: normalized,
+        ownerId: keyDoc.userId,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Gagal membuat shortlink.' });
     }
-    const [existingSl, existingGl] = await Promise.all([
-      pgQuery(`SELECT 1 FROM short_links WHERE slug = $1 LIMIT 1`, [slug]).catch(() => ({ rows: [] })),
-      pgQuery(`SELECT 1 FROM guest_links WHERE slug = $1 LIMIT 1`, [slug]).catch(() => ({ rows: [] })),
-    ]);
-    if (existingSl.rows.length > 0 || existingGl.rows.length > 0) {
-      return res.status(409).json({ error: `Alias "${slug}" sudah digunakan.` });
-    }
-    const id = `lnk_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
-    const redirectMode: 'direct' | 'monetized' = mode === 'monetized' ? 'monetized' : 'direct';
-    const createdAt = new Date().toISOString();
-    const guestEntry: GuestLink = {
-      slug,
-      originalUrl: normalized,
-      redirectMode,
-      clicks: 0,
-      createdAt,
-    };
-    guestLinks.set(slug, guestEntry);
-    platformStore.guestLinks[slug] = guestEntry;
-    await pgQuery(
-      `INSERT INTO guest_links (slug, original_url, redirect_mode, clicks, created_at)
-       VALUES ($1,$2,$3,0,$4) ON CONFLICT (slug) DO NOTHING`,
-      [slug, normalized, redirectMode, createdAt]
-    );
-    res.json({
-      id,
-      slug,
-      shortUrl: `${req.protocol}://${req.get('host')}/${slug}`,
-      originalUrl: normalized,
-      ownerId: keyDoc.userId,
-    });
   });
 
   app.get('/api/v1/links/:slug', v1Auth, async (req: Request, res: Response) => {
-    const slug = String(req.params.slug || '');
-    const [slRes, glRes] = await Promise.all([
-      pgQuery(`SELECT * FROM short_links WHERE slug = $1 LIMIT 1`, [slug]).catch(() => ({ rows: [] })),
-      pgQuery(`SELECT * FROM guest_links WHERE slug = $1 LIMIT 1`, [slug]).catch(() => ({ rows: [] })),
-    ]);
-    const pub = slRes.rows.length > 0 ? mapShortLinkRow(slRes.rows[0]) : null;
-    const guest = glRes.rows.length > 0
-      ? { originalUrl: glRes.rows[0].original_url, redirectMode: glRes.rows[0].redirect_mode }
-      : guestLinks.get(slug);
-    if (!pub && !guest) return res.status(404).json({ error: 'Link tidak ditemukan.' });
-    res.json({
-      slug,
-      originalUrl: pub?.originalUrl || guest?.originalUrl,
-      status: pub?.status || 'active',
-      redirectMode: pub?.redirectMode || guest?.redirectMode,
-    });
+    try {
+      const slug = String(req.params.slug || '');
+      const [slRes, glRes] = await Promise.all([
+        pgQuery(`SELECT * FROM short_links WHERE slug = $1 LIMIT 1`, [slug]).catch(() => ({ rows: [] })),
+        pgQuery(`SELECT * FROM guest_links WHERE slug = $1 LIMIT 1`, [slug]).catch(() => ({ rows: [] })),
+      ]);
+      const pub = slRes.rows.length > 0 ? mapShortLinkRow(slRes.rows[0]) : null;
+      const guest = glRes.rows.length > 0
+        ? { originalUrl: glRes.rows[0].original_url, redirectMode: glRes.rows[0].redirect_mode }
+        : guestLinks.get(slug);
+      if (!pub && !guest) return res.status(404).json({ error: 'Link tidak ditemukan.' });
+      res.json({
+        slug,
+        originalUrl: pub?.originalUrl || guest?.originalUrl,
+        status: pub?.status || 'active',
+        redirectMode: pub?.redirectMode || guest?.redirectMode,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Gagal memuat detail tautan.' });
+    }
   });
 
   app.get('/api/v1/stats', v1Auth, async (req: Request, res: Response) => {
@@ -15924,36 +16543,38 @@ Tugas evaluasi:
 
   app.get('/api/public/theme', async (_req: Request, res: Response) => {
     const state = ensureThemeState();
-    try {
-      const [metaConfig, themeRowsRes] = await Promise.all([
-        pgGetKv<any>('theme_meta').catch(() => null),
-        pgQuery(`SELECT id, data FROM website_themes`).catch(() => ({ rows: [] })),
-      ]);
-      const pgTime = String(metaConfig?.updatedAt || '');
-      const localTime = String(state.updatedAt || '');
-      if (metaConfig && pgTime >= localTime) {
-        const mergedMap: Record<string, ServerWebsiteTheme> = { ...state.themes };
-        for (const r of themeRowsRes.rows) {
-          const t = r.data;
-          if (t?.id && /^[a-zA-Z0-9_-]{1,128}$/.test(String(t.id))) {
-            mergedMap[String(t.id)] = {
-              ...(mergedMap[String(t.id)] || {}),
-              ...(t as any),
-            };
+    if (hasDatabaseUrl()) {
+      try {
+        const [metaConfig, themeRowsRes] = await Promise.all([
+          pgGetKv<any>('theme_meta').catch(() => null),
+          pgQuery(`SELECT id, data FROM website_themes`).catch(() => ({ rows: [] })),
+        ]);
+        const pgTime = String(metaConfig?.updatedAt || '');
+        const localTime = String(state.updatedAt || '');
+        if (metaConfig && pgTime >= localTime) {
+          const mergedMap: Record<string, ServerWebsiteTheme> = { ...state.themes };
+          for (const r of themeRowsRes.rows) {
+            const t = r.data;
+            if (t?.id && /^[a-zA-Z0-9_-]{1,128}$/.test(String(t.id))) {
+              mergedMap[String(t.id)] = {
+                ...(mergedMap[String(t.id)] || {}),
+                ...(t as any),
+              };
+            }
           }
+          platformStore.themeState = createDefaultThemeState({
+            ...state,
+            activeThemeId: resolveServerThemeId(metaConfig.activeThemeId || state.activeThemeId),
+            defaultThemeId: resolveServerThemeId(metaConfig.defaultThemeId || state.defaultThemeId),
+            customOverrides: sanitizePartialThemeOverrides(metaConfig.customOverrides),
+            themes: mergedMap,
+            updatedBy: metaConfig.updatedBy || state.updatedBy,
+            updatedAt: pgTime,
+          });
         }
-        platformStore.themeState = createDefaultThemeState({
-          ...state,
-          activeThemeId: resolveServerThemeId(metaConfig.activeThemeId || state.activeThemeId),
-          defaultThemeId: resolveServerThemeId(metaConfig.defaultThemeId || state.defaultThemeId),
-          customOverrides: sanitizePartialThemeOverrides(metaConfig.customOverrides),
-          themes: mergedMap,
-          updatedBy: metaConfig.updatedBy || state.updatedBy,
-          updatedAt: pgTime,
-        });
+      } catch {
+        // fallback seamlessly to persistent platformStore.themeState
       }
-    } catch {
-      // fallback seamlessly to persistent platformStore.themeState
     }
     return res.json(buildThemeResponsePayload(ensureThemeState(), false));
   });
@@ -16585,6 +17206,18 @@ Tugas evaluasi:
     }
   });
 
+  // Global Express error middleware so API errors return clean JSON instead of hanging
+  app.use((err: any, req: Request, res: Response, _next: NextFunction) => {
+    const status = Number(err?.status || err?.statusCode || 500);
+    if (res.headersSent) return;
+    if (req.path?.startsWith('/api/')) {
+      return res.status(status >= 400 && status < 600 ? status : 500).json({
+        error: err?.message || 'Terjadi kesalahan internal pada server.',
+      });
+    }
+    return res.status(status >= 400 && status < 600 ? status : 500).send(err?.message || 'Internal Server Error');
+  });
+
   // Vite / Static SPA Middleware
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -16602,6 +17235,10 @@ Tugas evaluasi:
   }
 
   postHydrateInitFn = () => {
+    if (!backgroundJobsEnabled || runtimeEnv !== 'production') {
+      console.log(`[jobs] Background sweepers disabled on runtime=${runtimeEnv}.`);
+      return;
+    }
     void sweepExpiredAccountDeletions().catch(() => {});
     void ensureAutoSmtpConfig(false).catch(() => {});
   };
@@ -16609,30 +17246,32 @@ Tugas evaluasi:
     postHydrateInitFn();
   }
 
-  const deletionSweepTimer = setInterval(() => {
-    if (!pgInitDone) return;
-    void sweepExpiredAccountDeletions().catch(() => {});
-  }, 60 * 1000);
-  deletionSweepTimer.unref?.();
+  if (backgroundJobsEnabled && runtimeEnv === 'production') {
+    const deletionSweepTimer = setInterval(() => {
+      if (!pgInitDone) return;
+      void sweepExpiredAccountDeletions().catch(() => {});
+    }, 60 * 1000);
+    deletionSweepTimer.unref?.();
 
-  const lowBalanceSweepTimer = setInterval(() => {
-    if (!pgInitDone) return;
-    void sweepAdvertiserLowBalanceAlerts().catch(() => {});
-    sweepCampaignBudgetAlerts();
-  }, 5 * 60 * 1000);
-  lowBalanceSweepTimer.unref?.();
+    const lowBalanceSweepTimer = setInterval(() => {
+      if (!pgInitDone) return;
+      void sweepAdvertiserLowBalanceAlerts().catch(() => {});
+      sweepCampaignBudgetAlerts();
+    }, 5 * 60 * 1000);
+    lowBalanceSweepTimer.unref?.();
 
-  const emailRetryQueueTimer = setInterval(() => {
-    if (!pgInitDone) return;
-    void emailService.processRetryQueue().catch(() => {});
-  }, 60 * 1000);
-  emailRetryQueueTimer.unref?.();
+    const emailRetryQueueTimer = setInterval(() => {
+      if (!pgInitDone) return;
+      void emailService.processRetryQueue().catch(() => {});
+    }, 60 * 1000);
+    emailRetryQueueTimer.unref?.();
 
-  const scheduledReportsTimer = setInterval(() => {
-    if (!pgInitDone) return;
-    void runScheduledEmailReports().catch(() => {});
-  }, 6 * 60 * 60 * 1000);
-  scheduledReportsTimer.unref?.();
+    const scheduledReportsTimer = setInterval(() => {
+      if (!pgInitDone) return;
+      void runScheduledEmailReports().catch(() => {});
+    }, 6 * 60 * 60 * 1000);
+    scheduledReportsTimer.unref?.();
+  }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Shortlinku server running on http://0.0.0.0:${PORT}`);
