@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -17,7 +17,11 @@ import {
   Webhook,
 } from 'lucide-react';
 import { PublisherAdUnit, Website } from '../../types';
-import { getPublicSdkOrigin } from '../../lib/debug_ad_sdk';
+import {
+  getCachedPublicRuntimeConfig,
+  getPublicSdkOrigin,
+  loadPublicRuntimeConfig,
+} from '../../lib/debug_ad_sdk';
 
 interface PublisherWebsiteIntegrationTabProps {
   websites: Website[];
@@ -50,8 +54,16 @@ export const PublisherWebsiteIntegrationTab: React.FC<PublisherWebsiteIntegratio
 }) => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [cmsGuide, setCmsGuide] = useState<CmsGuideKey>('html');
+  const [runtimeConfig, setRuntimeConfig] = useState(() => getCachedPublicRuntimeConfig());
 
-  const origin = getPublicSdkOrigin() || 'https://shortlinku.app';
+  useEffect(() => {
+    void loadPublicRuntimeConfig().then((cfg) => {
+      if (cfg) setRuntimeConfig(cfg);
+    });
+  }, []);
+
+  const configuredOrigin = getPublicSdkOrigin(runtimeConfig?.sdkBaseUrl);
+  const origin = configuredOrigin || 'https://SDK_BASE_URL_NOT_CONFIGURED';
 
   const activeSite =
     websites.find((w) => w.id === selectedSiteId) || websites[0] || null;
@@ -419,12 +431,26 @@ export const PublisherWebsiteIntegrationTab: React.FC<PublisherWebsiteIntegratio
 
       {/* SECTION B: SDK & MONETIZATION */}
       <div className="space-y-4">
-        <div className="flex items-center gap-2 pt-1">
-          <Code2 className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-          <h2 className="text-base font-bold text-slate-900 dark:text-white">
-            Bagian 2 — Instalasi Script SDK Iklan &amp; Link Wrapper
-          </h2>
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <div className="flex items-center gap-2">
+            <Code2 className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+            <h2 className="text-base font-bold text-slate-900 dark:text-white">
+              Bagian 2 — Instalasi Script SDK Iklan &amp; Link Wrapper
+            </h2>
+          </div>
+          <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+            SDK_BASE_URL: {configuredOrigin || 'NOT CONFIGURED'}
+          </span>
         </div>
+
+        {runtimeConfig && !runtimeConfig.sdkUsesPublicDomain && (
+          <div className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 p-3.5 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+            <p className="font-bold">Status SDK_BASE_URL: NOT CONFIGURED (Menunggu URL Production)</p>
+            <p className="leading-relaxed">
+              Konfigurasi URL Production belum tersedia dan fallback ke host Preview (<code>ais-pre</code> / <code>ais-dev</code>) sengaja dinonaktifkan. Isi Secret <code>SDK_BASE_URL</code> dengan domain publik Google Cloud Run atau custom domain agar Blogger dan situs eksternal dapat memuat SDK tanpa cookie atau login.
+            </p>
+          </div>
+        )}
 
         {/* 4. Ad Exchange SDK */}
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">

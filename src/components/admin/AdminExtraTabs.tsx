@@ -39,8 +39,9 @@ import {
   Power,
   Database,
 } from 'lucide-react';
-import { auth } from '../../lib/firebase';
+import { auth, uploadPublicEmailAssetToFirebaseStorage } from '../../lib/firebase';
 import { getAdminAuthHeaders, writeAuditLog } from '../../lib/dbService';
+import { AdminNeonAuditSection } from './AdminNeonAuditSection';
 import {
   DEFAULT_BANK_TRANSFER_ACCOUNTS,
   DEFAULT_OG_IMAGE_URL,
@@ -310,6 +311,14 @@ export function AdminExtraTabs({
   });
   const [savingBranding, setSavingBranding] = useState(false);
   const [uploadingGlobalAsset, setUploadingGlobalAsset] = useState<'logo' | 'banner' | null>(null);
+  const [syncingFirebaseAssets, setSyncingFirebaseAssets] = useState(false);
+  const [verifyingAssets, setVerifyingAssets] = useState(false);
+  const [assetVerifyResult, setAssetVerifyResult] = useState<{
+    ok: boolean;
+    logoProbe?: { url?: string; ok?: boolean; status?: number | null; contentType?: string; isPreviewCookieGate?: boolean; isFirebaseStorage?: boolean; error?: string | null };
+    bannerProbe?: { url?: string; ok?: boolean; status?: number | null; contentType?: string; isPreviewCookieGate?: boolean; isFirebaseStorage?: boolean; error?: string | null };
+    urlConfig?: { emailAssetBaseUrl?: string; publicAppUrl?: string; sdkBaseUrl?: string };
+  } | null>(null);
   const [templateTestEmail, setTemplateTestEmail] = useState('');
   const [templateTestResult, setTemplateTestResult] = useState<{
     ok: boolean;
@@ -323,27 +332,6 @@ export function AdminExtraTabs({
   const [emailLogsStatusFilter, setEmailLogsStatusFilter] = useState<'all' | 'success' | 'failed'>('all');
   const [emailLogsSearch, setEmailLogsSearch] = useState('');
   const [clearingEmailLogs, setClearingEmailLogs] = useState(false);
-
-  const [stagingInspecting, setStagingInspecting] = useState(false);
-  const [stagingVerifyingCrud, setStagingVerifyingCrud] = useState(false);
-  const [stagingInspection, setStagingInspection] = useState<any | null>(null);
-  const [stagingCrudResult, setStagingCrudResult] = useState<any | null>(null);
-  const [stagingError, setStagingError] = useState<string>('');
-  const [stagingAvailability, setStagingAvailability] = useState<{
-    loaded: boolean;
-    configured: boolean;
-    available: boolean;
-    reachable: boolean;
-    reason: string;
-    message: string;
-  }>({
-    loaded: false,
-    configured: false,
-    available: false,
-    reachable: false,
-    reason: 'not_configured',
-    message: '',
-  });
 
   const getAdminAuthHeaders = async (): Promise<Record<string, string>> => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -397,27 +385,11 @@ export function AdminExtraTabs({
     (async () => {
       try {
         const headers = await getAdminAuthHeaders();
-        const [integResp, tplResp, stagingStatusResp] = await Promise.all([
+        const [integResp, tplResp] = await Promise.all([
           fetch('/api/admin/integrations-config', { headers }),
           fetch('/api/admin/email-templates', { headers }),
-          fetch('/api/admin/staging/status', { headers }).catch(() => null),
         ]);
         if (cancelled) return;
-        if (stagingStatusResp && stagingStatusResp.ok) {
-          const stData = await stagingStatusResp.json().catch(() => null);
-          if (!cancelled && stData) {
-            setStagingAvailability({
-              loaded: true,
-              configured: Boolean(stData.configured),
-              available: Boolean(stData.available),
-              reachable: Boolean(stData.reachable),
-              reason: String(stData.reason || 'not_configured'),
-              message: String(stData.message || ''),
-            });
-          }
-        } else if (!cancelled) {
-          setStagingAvailability((prev) => ({ ...prev, loaded: true }));
-        }
         if (integResp.ok) {
           const data = await integResp.json();
           if (!cancelled) {
@@ -1711,8 +1683,25 @@ export function AdminExtraTabs({
     </div>
   );
 
+  const toPublicClientEmailOrigin = (rawUrl: string) => {
+    const clean = String(rawUrl || '').trim().replace(/\/+$/, '');
+    if (!clean) return 'https://shortlinku.app';
+    try {
+      const parsed = new URL(clean);
+      if (parsed.hostname.toLowerCase().startsWith('ais-dev-')) {
+        parsed.protocol = 'https:';
+        parsed.hostname = parsed.hostname.replace(/^ais-dev-/i, 'ais-pre-');
+        return parsed.toString().replace(/\/+$/, '');
+      }
+      return parsed.toString().replace(/\/+$/, '');
+    } catch {
+      return clean;
+    }
+  };
+
   const resolveEditorAssetUrl = (u: string | undefined, fallbackPath: string) => {
-    const cleanBase = (activePublicBaseUrl || (typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app')).replace(/\/+$/, '');
+    const rawOrigin = activePublicBaseUrl || (typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app');
+    const cleanBase = toPublicClientEmailOrigin(rawOrigin);
     const clean = String(u || '').trim();
     if (!clean) return `${cleanBase}${fallbackPath}`;
     if (/^\//.test(clean) && !clean.startsWith('//')) return `${cleanBase}${clean}`;
@@ -1721,10 +1710,19 @@ export function AdminExtraTabs({
       if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return `${cleanBase}${fallbackPath}`;
       const h = parsed.hostname.toLowerCase();
       if (
-        (h === 'localhost' || h === '127.0.0.1' || h === '0.0.0.0' || h === 'shortlinku.app' || h === 'www.shortlinku.app') &&
+        (h === 'localhost' ||
+          h === '127.0.0.1' ||
+          h === '0.0.0.0' ||
+          h === 'shortlinku.app' ||
+          h === 'www.shortlinku.app' ||
+          h.startsWith('ais-dev-')) &&
         parsed.pathname.startsWith('/email-assets/')
       ) {
         return `${cleanBase}${parsed.pathname}${parsed.search}`;
+      }
+      if (h.startsWith('ais-dev-')) {
+        parsed.protocol = 'https:';
+        parsed.hostname = parsed.hostname.replace(/^ais-dev-/i, 'ais-pre-');
       }
       return parsed.toString();
     } catch {
@@ -1738,7 +1736,9 @@ export function AdminExtraTabs({
     }
     const meta = EMAIL_TEMPLATE_META_MAP[type];
     const tpl = emailTemplates[type] || defaultEmailTemplates[type] || FALLBACK_EMAIL_TEMPLATES[type];
-    const origin = (activePublicBaseUrl || (typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app')).replace(/\/+$/, '');
+    const origin = toPublicClientEmailOrigin(
+      activePublicBaseUrl || (typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app')
+    );
     const baseVars = buildSampleTemplateVariables(
       origin,
       formSettings.siteName || 'SHORTLINKU',
@@ -1754,14 +1754,10 @@ export function AdminExtraTabs({
       : design.ctaUrl || `${origin}${meta.defaultCtaPath}`;
     const useGlobalBranding = emailBranding.applyGlobally !== false;
     const effectiveLogoCandidate = useGlobalBranding
-      ? (!design.logoUrl || isDefaultCatalogEmailAssetUrl(design.logoUrl))
-        ? emailBranding.logoUrl || design.logoUrl
-        : emailBranding.logoUrl || design.logoUrl
+      ? emailBranding.logoUrl || design.logoUrl
       : design.logoUrl || emailBranding.logoUrl;
     const effectiveBannerCandidate = useGlobalBranding
-      ? (!design.bannerUrl || isDefaultCatalogEmailAssetUrl(design.bannerUrl))
-        ? emailBranding.bannerUrl || design.bannerUrl
-        : emailBranding.bannerUrl || design.bannerUrl
+      ? emailBranding.bannerUrl || design.bannerUrl
       : design.bannerUrl || emailBranding.bannerUrl;
     const rawFooter = design.footerText || emailBranding.footerText || baseVars.footerText;
     const yearStr = String(new Date().getFullYear());
@@ -1857,6 +1853,16 @@ export function AdminExtraTabs({
     if (file.size > 2 * 1024 * 1024) {
       throw new Error('Ukuran gambar maksimal 2 MB.');
     }
+    if (auth.currentUser) {
+      try {
+        const fbRes = await uploadPublicEmailAssetToFirebaseStorage(assetType, file, file.type);
+        if (fbRes?.url) {
+          return fbRes.url;
+        }
+      } catch {
+        // Fallback to server upload endpoint if Firebase Storage rules or network fail
+      }
+    }
     const imageData = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
       reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
@@ -1876,6 +1882,88 @@ export function AdminExtraTabs({
     return String(data.assetUrl || data.url || '');
   };
 
+  const handleVerifyEmailAssetsAnonymous = async (logoOverride?: string, bannerOverride?: string) => {
+    setVerifyingAssets(true);
+    try {
+      const headers = await getAdminAuthHeaders();
+      const resp = await fetch('/api/admin/email-templates/verify-assets', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          logoUrl: logoOverride ?? emailBranding.logoUrl,
+          bannerUrl: bannerOverride ?? emailBranding.bannerUrl,
+        }),
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data) {
+        throw new Error(data?.error || 'Gagal memverifikasi akses publik aset email.');
+      }
+      setAssetVerifyResult(data);
+      if (data.ok) {
+        onNotify('success', 'Logo dan Banner email lolos uji akses anonim HTTPS (200 OK tanpa cookie) dan siap dimuat Gmail.');
+      } else {
+        onNotify('info', 'Sebagian atau seluruh aset masih mengarah ke origin Preview yang memerlukan cookie. Gunakan Firebase Storage Publik atau EMAIL_ASSET_BASE_URL Production.');
+      }
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal menguji akses anonim aset email.');
+    } finally {
+      setVerifyingAssets(false);
+    }
+  };
+
+  const handleSyncAssetsToFirebaseStorage = async () => {
+    if (!auth.currentUser) {
+      onNotify('error', 'Login menggunakan Google/Firebase Super Admin terlebih dahulu untuk menyinkronkan aset ke Firebase Storage publik.');
+      return;
+    }
+    setSyncingFirebaseAssets(true);
+    try {
+      const fetchBlobFromSameOrigin = async (pathOrUrl: string, fallbackPath: string): Promise<Blob> => {
+        const tryPath = pathOrUrl.startsWith('/') ? pathOrUrl : fallbackPath;
+        const resp = await fetch(tryPath, { cache: 'no-store' });
+        if (!resp.ok) throw new Error(`Gagal membaca aset lokal ${tryPath}`);
+        return await resp.blob();
+      };
+      const logoBlob = await fetchBlobFromSameOrigin(
+        `/email-assets/${EMAIL_WELCOME_LOGO_FILE}`,
+        `/email-assets/${EMAIL_WELCOME_LOGO_FILE}`
+      );
+      const bannerBlob = await fetchBlobFromSameOrigin(
+        '/email-assets/banner-welcome-publisher.png',
+        '/email-assets/banner-welcome-publisher.png'
+      );
+      const [logoUploaded, bannerUploaded] = await Promise.all([
+        uploadPublicEmailAssetToFirebaseStorage('logo', logoBlob, logoBlob.type || 'image/png', EMAIL_WELCOME_LOGO_FILE),
+        uploadPublicEmailAssetToFirebaseStorage('banner', bannerBlob, bannerBlob.type || 'image/png', 'banner-welcome-publisher.png'),
+      ]);
+      const nextBranding: EmailBrandingConfig = {
+        ...emailBranding,
+        logoUrl: logoUploaded.url,
+        bannerUrl: bannerUploaded.url,
+        applyGlobally: true,
+      };
+      setEmailBranding(nextBranding);
+      const headers = await getAdminAuthHeaders();
+      const saveResp = await fetch('/api/admin/email-branding', {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ ...nextBranding, applyToAllTemplates: true }),
+      });
+      const saveData = await saveResp.json().catch(() => null);
+      if (!saveResp.ok || !saveData?.ok) {
+        throw new Error(saveData?.error || 'Aset berhasil diunggah ke Firebase Storage, tetapi gagal disimpan ke Neon PostgreSQL.');
+      }
+      if (saveData?.emailBranding) setEmailBranding(saveData.emailBranding);
+      if (saveData?.emailTemplates) setEmailTemplates(saveData.emailTemplates);
+      setServerPreview(null);
+      await handleVerifyEmailAssetsAnonymous(logoUploaded.url, bannerUploaded.url);
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal menyinkronkan aset ke Firebase Storage publik.');
+    } finally {
+      setSyncingFirebaseAssets(false);
+    }
+  };
+
   const syncAssetValueInEditorState = (
     targetKey: EmailTemplateType,
     assetType: 'logo' | 'banner',
@@ -1884,8 +1972,7 @@ export function AdminExtraTabs({
     const syncGlobal = targetKey === 'welcome' || emailBranding.applyGlobally !== false;
     setEmailTemplates((prev) => {
       const nextMap = { ...prev } as AdminEmailTemplatesConfig;
-      const keysToUpdate =
-        targetKey === 'welcome' && emailBranding.applyGlobally !== false ? EMAIL_TEMPLATE_KEYS : [targetKey];
+      const keysToUpdate = syncGlobal ? EMAIL_TEMPLATE_KEYS : [targetKey];
       for (const k of keysToUpdate) {
         const curr = nextMap[k] || defaultEmailTemplates[k] || FALLBACK_EMAIL_TEMPLATES[k];
         const metaK = EMAIL_TEMPLATE_META_MAP[k];
@@ -1906,7 +1993,7 @@ export function AdminExtraTabs({
       }
       return nextMap;
     });
-    if (syncGlobal && targetKey === 'welcome') {
+    if (syncGlobal) {
       setEmailBranding((prev) => ({
         ...prev,
         ...(assetType === 'logo' ? { logoUrl: nextUrl } : { bannerUrl: nextUrl }),
@@ -2128,9 +2215,27 @@ export function AdminExtraTabs({
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
+                disabled={syncingFirebaseAssets}
+                onClick={() => void handleSyncAssetsToFirebaseStorage()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-300 dark:border-blue-800 bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 text-[11px] font-semibold hover:border-blue-500 whitespace-nowrap cursor-pointer disabled:opacity-50"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>{syncingFirebaseAssets ? 'Menyinkronkan...' : 'Sinkronkan ke Firebase Storage'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={verifyingAssets}
+                onClick={() => void handleVerifyEmailAssetsAnonymous()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-[11px] font-semibold hover:border-indigo-500 whitespace-nowrap cursor-pointer disabled:opacity-50"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>{verifyingAssets ? 'Menguji...' : 'Uji Akses Anonim'}</span>
+              </button>
+              <button
+                type="button"
                 disabled={savingBranding}
                 onClick={() => void handleSaveGlobalEmailBranding(false)}
-                className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-[11px] font-semibold hover:border-indigo-500 cursor-pointer disabled:opacity-50"
+                className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-[11px] font-semibold hover:border-indigo-500 whitespace-nowrap cursor-pointer disabled:opacity-50"
               >
                 Simpan Config Global
               </button>
@@ -2138,13 +2243,30 @@ export function AdminExtraTabs({
                 type="button"
                 disabled={savingBranding}
                 onClick={() => void handleSaveGlobalEmailBranding(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white text-[11px] font-semibold whitespace-nowrap cursor-pointer disabled:opacity-50"
               >
                 <Save className="w-3.5 h-3.5" />
-                <span>{savingBranding ? 'Menerapkan...' : `Terapkan Logo & Banner ke Semua ${EMAIL_TEMPLATE_KEYS.length} Template`}</span>
+                <span>{savingBranding ? 'Menerapkan...' : `Terapkan ke Semua ${EMAIL_TEMPLATE_KEYS.length} Template`}</span>
               </button>
             </div>
           </div>
+
+          {assetVerifyResult && (
+            <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white/90 dark:bg-slate-900/90 text-[11px] space-y-1">
+              <div className="font-semibold text-slate-900 dark:text-white">
+                Hasil Probe HTTP Anonim (Tanpa Cookie / Simulasi Gmail Image Proxy):{' '}
+                <span className={assetVerifyResult.ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-700 dark:text-red-400'}>
+                  {assetVerifyResult.ok ? 'PASS (Siap Gmail)' : 'FAIL / NOT CONFIGURED'}
+                </span>
+              </div>
+              <div className="font-mono text-slate-600 dark:text-slate-300 break-all">
+                Logo: status={assetVerifyResult.logoProbe?.status ?? 'NOT CONFIGURED'} · ct={assetVerifyResult.logoProbe?.contentType || '-'} · firebase={String(Boolean(assetVerifyResult.logoProbe?.isFirebaseStorage))} {assetVerifyResult.logoProbe?.error ? `· ${assetVerifyResult.logoProbe.error}` : ''}
+              </div>
+              <div className="font-mono text-slate-600 dark:text-slate-300 break-all">
+                Banner: status={assetVerifyResult.bannerProbe?.status ?? 'NOT CONFIGURED'} · ct={assetVerifyResult.bannerProbe?.contentType || '-'} · firebase={String(Boolean(assetVerifyResult.bannerProbe?.isFirebaseStorage))} {assetVerifyResult.bannerProbe?.error ? `· ${assetVerifyResult.bannerProbe.error}` : ''}
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div className="space-y-1.5">
@@ -4358,368 +4480,6 @@ export function AdminExtraTabs({
         {/* 2b-3. Email Logs (Audit Riwayat Email Keluar) */}
         {renderEmailLogsSection()}
 
-        {/* 2b-4. Verifikasi Neon PostgreSQL Staging Terisolasi (hanya tampil bila konfigurasi staging masih ada/aktif) */}
-        {stagingAvailability.loaded && stagingAvailability.configured && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
-            <div className="flex items-start gap-2.5">
-              <div className="p-2 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200">
-                <Database className="w-4 h-4" />
-              </div>
-              <div>
-                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                  Verifikasi CRUD Neon Staging Terisolasi (DATABASE_URL_STAGING)
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Menguji koneksi, struktur tabel, INSERT, SELECT, UPDATE, persistensi koneksi ulang, dan pembersihan DELETE khusus ke branch staging-audit tanpa menyentuh DATABASE_URL produksi.
-                </p>
-              </div>
-            </div>
-            {stagingAvailability.available && (
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <button
-                type="button"
-                disabled={stagingInspecting || stagingVerifyingCrud}
-                onClick={async () => {
-                  setStagingInspecting(true);
-                  setStagingError('');
-                  try {
-                    const headers = await getAdminAuthHeaders();
-                    const resp = await fetch('/api/admin/staging/inspect', { headers });
-                    const data = await resp.json().catch(() => null);
-                    if (!resp.ok || !data?.ok) {
-                      throw new Error(data?.error || 'Gagal memeriksa DATABASE_URL_STAGING.');
-                    }
-                    setStagingInspection(data.inspection);
-                    onNotify('success', 'Inspeksi read-only branch staging berhasil.');
-                  } catch (err: any) {
-                    const msg = err?.message || 'Gagal memeriksa branch staging.';
-                    setStagingError(msg);
-                    onNotify('error', msg);
-                  } finally {
-                    setStagingInspecting(false);
-                  }
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-60 text-slate-800 dark:text-slate-200 text-xs font-semibold rounded-lg cursor-pointer"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${stagingInspecting ? 'animate-spin' : ''}`} />
-                <span>{stagingInspecting ? 'Memeriksa...' : 'Periksa Koneksi & Struktur Staging'}</span>
-              </button>
-              <button
-                type="button"
-                disabled={stagingInspecting || stagingVerifyingCrud}
-                onClick={async () => {
-                  setStagingVerifyingCrud(true);
-                  setStagingError('');
-                  try {
-                    const headers = await getAdminAuthHeaders();
-                    const resp = await fetch('/api/admin/staging/verify-crud', {
-                      method: 'POST',
-                      headers,
-                      body: JSON.stringify({ approveNonDestructiveMigration: false }),
-                    });
-                    const data = await resp.json().catch(() => null);
-                    if (data?.result) {
-                      setStagingCrudResult(data.result);
-                    }
-                    if (!resp.ok && !data?.result?.abortedNeedsApproval) {
-                      throw new Error(data?.result?.error || data?.error || 'Pengujian CRUD staging gagal.');
-                    }
-                    if (data?.result?.abortedNeedsApproval) {
-                      onNotify('error', 'Struktur tabel staging belum lengkap. Tinjau rencana migrasi non-destruktif.');
-                    } else if (data?.result?.overallPassed) {
-                      onNotify('success', 'Seluruh pengujian CRUD staging-audit & pembersihan berhasil!');
-                    }
-                  } catch (err: any) {
-                    const msg = err?.message || 'Gagal menjalankan verifikasi CRUD staging.';
-                    setStagingError(msg);
-                    onNotify('error', msg);
-                  } finally {
-                    setStagingVerifyingCrud(false);
-                  }
-                }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-slate-900 dark:bg-blue-700 hover:bg-slate-800 dark:hover:bg-blue-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg cursor-pointer"
-              >
-                <ShieldCheck className="w-3.5 h-3.5" />
-                <span>{stagingVerifyingCrud ? 'Menguji CRUD...' : 'Jalankan Uji CRUD Staging'}</span>
-              </button>
-            </div>
-            )}
-          </div>
-
-          {!stagingAvailability.available && (
-            <div className="p-3 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 space-y-1">
-              <p className="font-semibold">
-                {stagingAvailability.message || 'Konfigurasi staging tidak aktif atau branch staging sudah kedaluwarsa.'}
-              </p>
-              <p className="text-[11px]">
-                Tombol verifikasi staging dinonaktifkan agar tidak memicu kegagalan koneksi. Database Production (<span className="font-mono font-semibold">DATABASE_URL</span>) tetap berjalan normal. Anda dapat menghapus secret <span className="font-mono font-semibold">DATABASE_URL_STAGING</span> melalui menu Secrets Google AI Studio.
-              </p>
-            </div>
-          )}
-
-          {stagingError && (
-            <div className="p-3 rounded-lg border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-xs text-red-800 dark:text-red-200">
-              {stagingError}
-            </div>
-          )}
-
-          {stagingInspection && (
-            <div className="space-y-3 text-xs">
-              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 space-y-2">
-                <p className="font-semibold text-slate-900 dark:text-white">
-                  {stagingInspection.isolationMessage}
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 font-mono text-[11px] text-slate-600 dark:text-slate-300">
-                  <div>
-                    Staging Host: <span className="font-bold">{stagingInspection.stagingTarget?.host || '-'}</span> / db:{' '}
-                    <span className="font-bold">{stagingInspection.connectedDatabase || stagingInspection.stagingTarget?.database || '-'}</span>
-                  </div>
-                  <div>
-                    Prod Host: <span className="font-bold">{stagingInspection.productionTarget?.host || '-'}</span> / db:{' '}
-                    <span className="font-bold">{stagingInspection.productionTarget?.database || '-'}</span>
-                  </div>
-                </div>
-                <p className="text-[11px] text-slate-600 dark:text-slate-300">
-                  SELECT 1: <span className="font-bold">{stagingInspection.select1Ok ? 'OK (1)' : 'GAGAL'}</span> |{' '}
-                  {stagingInspection.pgVersion || 'PostgreSQL'} | SSL:{' '}
-                  <span className="font-bold">{stagingInspection.stagingTarget?.sslMode || 'require'}</span> |{' '}
-                  schema_migrations:{' '}
-                  <span className="font-bold">
-                    {stagingInspection.schemaMigrationsTableExists
-                      ? `${stagingInspection.appliedSchemaMigrationsCount ?? 0} tercatat`
-                      : 'belum dibuat'}
-                  </span>
-                </p>
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1">
-                  <div className="p-2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
-                    <div className="text-[10px] text-slate-500 dark:text-slate-400">Tabel Tersedia</div>
-                    <div className="font-bold text-slate-900 dark:text-white">
-                      {stagingInspection.existingExpectedTables ?? 0}/{stagingInspection.totalExpectedTables ?? 50}
-                    </div>
-                  </div>
-                  <div className="p-2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
-                    <div className="text-[10px] text-slate-500 dark:text-slate-400">Kolom Hilang</div>
-                    <div className="font-bold text-slate-900 dark:text-white">
-                      {stagingInspection.missingColumnsTotal ?? 0}
-                    </div>
-                  </div>
-                  <div className="p-2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
-                    <div className="text-[10px] text-slate-500 dark:text-slate-400">Indeks Hilang</div>
-                    <div className="font-bold text-slate-900 dark:text-white">
-                      {stagingInspection.missingIndexesTotal ?? 0}
-                    </div>
-                  </div>
-                  <div className="p-2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
-                    <div className="text-[10px] text-slate-500 dark:text-slate-400">Smoke SELECT</div>
-                    <div className="font-bold text-slate-900 dark:text-white">
-                      {stagingInspection.selectSmokePassedCount ?? 0}/{stagingInspection.existingExpectedTables ?? 0}
-                    </div>
-                  </div>
-                  <div className="p-2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
-                    <div className="text-[10px] text-slate-500 dark:text-slate-400">Duplikat / Tak Terduga</div>
-                    <div className="font-bold text-slate-900 dark:text-white">
-                      {(stagingInspection.unexpectedOrDuplicateTables || []).length}
-                    </div>
-                  </div>
-                </div>
-                {(stagingInspection.unexpectedOrDuplicateTables || []).length > 0 && (
-                  <p className="text-[11px] font-mono text-amber-800 dark:text-amber-300">
-                    Tabel tak terduga di public: {stagingInspection.unexpectedOrDuplicateTables.join(', ')}
-                  </p>
-                )}
-                {(stagingInspection.selectSmokeFailedTables || []).length > 0 && (
-                  <p className="text-[11px] font-mono text-red-700 dark:text-red-300">
-                    Smoke SELECT gagal:{' '}
-                    {stagingInspection.selectSmokeFailedTables
-                      .map((f: any) => `${f.table} (${f.error})`)
-                      .join('; ')}
-                  </p>
-                )}
-              </div>
-
-              {Array.isArray(stagingInspection.modules) && stagingInspection.modules.length > 0 && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                  {stagingInspection.modules.map((m: any) => (
-                    <div
-                      key={m.module}
-                      className={`p-2.5 rounded-lg border text-[11px] ${
-                        m.ready
-                          ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/50 dark:bg-emerald-950/20'
-                          : 'border-amber-200 dark:border-amber-800 bg-amber-50/50 dark:bg-amber-950/20'
-                      }`}
-                    >
-                      <div className="font-semibold text-slate-900 dark:text-white truncate" title={m.module}>
-                        {m.module}
-                      </div>
-                      <div className="text-slate-600 dark:text-slate-300 mt-0.5 font-mono">
-                        Tabel {m.existingCount}/{m.totalTables} | Kolom -:{m.missingColumnsCount} | Idx -:{m.missingIndexesCount}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <div className="overflow-x-auto max-h-80 border border-slate-200 dark:border-slate-700 rounded-lg">
-                <table className="w-full text-left text-[11px]">
-                  <thead className="bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 sticky top-0">
-                    <tr>
-                      <th className="px-3 py-2">Tabel</th>
-                      <th className="px-3 py-2">Status</th>
-                      <th className="px-3 py-2">Kolom</th>
-                      <th className="px-3 py-2">PK / FK</th>
-                      <th className="px-3 py-2">Kolom Hilang</th>
-                      <th className="px-3 py-2">Indeks Hilang</th>
-                      <th className="px-3 py-2">SELECT</th>
-                      <th className="px-3 py-2">Baris</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200 dark:divide-slate-700">
-                    {(stagingInspection.tables || []).map((t: any) => (
-                      <tr key={t.table}>
-                        <td className="px-3 py-1.5 font-mono">{t.table}</td>
-                        <td className="px-3 py-1.5">{t.exists ? 'Tersedia' : 'Belum Ada'}</td>
-                        <td className="px-3 py-1.5">{t.columnCount}</td>
-                        <td className="px-3 py-1.5 font-mono">
-                          {t.hasPrimaryKey ? 'PK' : '-'} / {(t.foreignKeys || []).length} FK
-                        </td>
-                        <td className="px-3 py-1.5 font-mono">{(t.missingColumns || []).join(', ') || '-'}</td>
-                        <td className="px-3 py-1.5 font-mono">{(t.missingIndexes || []).join(', ') || '-'}</td>
-                        <td className="px-3 py-1.5">{t.exists ? (t.selectSmokeOk ? 'OK' : 'FAIL') : '-'}</td>
-                        <td className="px-3 py-1.5">{t.rowCount ?? '-'}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
-          {stagingCrudResult?.abortedNeedsApproval && (
-            <div className="p-4 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 space-y-3 text-xs">
-              <p className="font-bold text-amber-900 dark:text-amber-200">
-                Rencana Migrasi Non-Destruktif ({(stagingCrudResult.migrationPlan || []).length} Langkah — Menunggu Persetujuan Anda)
-              </p>
-              <div className="space-y-2 max-h-64 overflow-y-auto">
-                {(stagingCrudResult.migrationPlan || []).map((m: any, idx: number) => (
-                  <div key={m.id || idx} className="p-2 rounded bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800">
-                    <p className="font-semibold">
-                      [{m.statementType}] {m.table} — {m.reason}
-                    </p>
-                    <pre className="mt-1 text-[10px] font-mono whitespace-pre-wrap text-slate-700 dark:text-slate-300">{m.sql}</pre>
-                  </div>
-                ))}
-              </div>
-              <button
-                type="button"
-                disabled={stagingVerifyingCrud}
-                onClick={async () => {
-                  setStagingVerifyingCrud(true);
-                  setStagingError('');
-                  try {
-                    const headers = await getAdminAuthHeaders();
-                    const resp = await fetch('/api/admin/staging/verify-crud', {
-                      method: 'POST',
-                      headers,
-                      body: JSON.stringify({ approveNonDestructiveMigration: true }),
-                    });
-                    const data = await resp.json().catch(() => null);
-                    if (data?.result) {
-                      setStagingCrudResult(data.result);
-                      if (data.result.inspectionAfter) {
-                        setStagingInspection(data.result.inspectionAfter);
-                      }
-                    }
-                    if (!resp.ok || !data?.result?.overallPassed) {
-                      throw new Error(data?.result?.error || data?.error || 'Migrasi/CRUD staging gagal.');
-                    }
-                    onNotify('success', 'Migrasi non-destruktif & uji CRUD staging berhasil!');
-                  } catch (err: any) {
-                    const msg = err?.message || 'Gagal menjalankan migrasi & CRUD staging.';
-                    setStagingError(msg);
-                    onNotify('error', msg);
-                  } finally {
-                    setStagingVerifyingCrud(false);
-                  }
-                }}
-                className="px-3.5 py-2 bg-amber-700 hover:bg-amber-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
-              >
-                Setujui Migrasi Non-Destruktif &amp; Jalankan Uji CRUD
-              </button>
-            </div>
-          )}
-
-          {stagingCrudResult && !stagingCrudResult.abortedNeedsApproval && (
-            <div className="space-y-2 text-xs">
-              <div
-                className={`p-3 rounded-lg border ${
-                  stagingCrudResult.overallPassed
-                    ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200'
-                    : 'border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/30 text-red-900 dark:text-red-200'
-                }`}
-              >
-                <p className="font-bold">
-                  {stagingCrudResult.overallPassed
-                    ? 'SEMUA UJI CRUD STAGING & PEMBERSIHAN BERHASIL'
-                    : stagingCrudResult.error || 'Uji CRUD staging menemukan kegagalan'}
-                </p>
-                <p className="text-[11px] font-mono mt-1">
-                  Run ID: {stagingCrudResult.runId} | Target: {stagingCrudResult.stagingTarget?.host}/
-                  {stagingCrudResult.stagingTarget?.database} | Reconnect Persist:{' '}
-                  {String(stagingCrudResult.reconnectPersistenceOk)} | Sisa Dummy:{' '}
-                  {stagingCrudResult.remainingDummyRows}
-                </p>
-                {stagingCrudResult.migrationExecuted && (
-                  <p className="text-[11px] font-mono mt-1">
-                    Migrasi Non-Destruktif: berhasil={stagingCrudResult.appliedMigrations?.length ?? 0}, gagal=
-                    {stagingCrudResult.failedMigrations?.length ?? 0}, schemaReadyAfterMigration=
-                    {String(stagingCrudResult.schemaReadyAfterMigration)}
-                  </p>
-                )}
-              </div>
-              {Array.isArray(stagingCrudResult.failedMigrations) && stagingCrudResult.failedMigrations.length > 0 && (
-                <div className="p-2.5 rounded-lg border border-red-200 dark:border-red-800 bg-red-50/70 dark:bg-red-950/30 text-[11px] font-mono text-red-800 dark:text-red-200 space-y-1">
-                  <p className="font-bold">Migrasi Gagal:</p>
-                  {stagingCrudResult.failedMigrations.map((fm: any) => (
-                    <div key={fm.id}>
-                      [{fm.statementType}] {fm.table}: {fm.error}
-                    </div>
-                  ))}
-                </div>
-              )}
-              {Array.isArray(stagingCrudResult.steps) && stagingCrudResult.steps.length > 0 && (
-                <div className="overflow-x-auto border border-slate-200 dark:border-slate-700 rounded-lg">
-                  <table className="w-full text-left text-[11px]">
-                    <thead className="bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
-                      <tr>
-                        <th className="px-3 py-2">Tabel / Entitas</th>
-                        <th className="px-3 py-2">INSERT</th>
-                        <th className="px-3 py-2">SELECT</th>
-                        <th className="px-3 py-2">UPDATE</th>
-                        <th className="px-3 py-2">RECONNECT</th>
-                        <th className="px-3 py-2">DELETE</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200 dark:divide-slate-700">
-                      {stagingCrudResult.steps.map((s: any) => (
-                        <tr key={s.entity}>
-                          <td className="px-3 py-1.5 font-mono">{s.entity}</td>
-                          <td className="px-3 py-1.5">{s.insertOk ? 'PASS' : 'FAIL'}</td>
-                          <td className="px-3 py-1.5">{s.selectOk ? 'PASS' : 'FAIL'}</td>
-                          <td className="px-3 py-1.5">{s.updateOk ? 'PASS' : 'FAIL'}</td>
-                          <td className="px-3 py-1.5">{s.reconnectSelectOk ? 'PASS' : 'FAIL'}</td>
-                          <td className="px-3 py-1.5">{s.deleteOk ? 'PASS' : 'FAIL'}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-        )}
-
         {/* 2c. API Key Payment Gateway (Midtrans, Xendit & PayPal) */}
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
@@ -5767,8 +5527,10 @@ export function AdminExtraTabs({
     <div className="space-y-6">
       <div>
         <h2 className="text-xl font-bold text-slate-900 dark:text-white">System Settings, Integrations &amp; Audit Logs</h2>
-        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">Mode pemeliharaan, aturan suspend/banned otomatis, kesiapan gateway eksternal, backup database, dan catatan audit keamanan.</p>
+        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">Audit 50 tabel Neon PostgreSQL, mode pemeliharaan, aturan suspend/banned otomatis, kesiapan gateway eksternal, backup database, dan catatan audit keamanan.</p>
       </div>
+
+      <AdminNeonAuditSection getAdminAuthHeaders={getAdminAuthHeaders} onNotify={onNotify} />
 
       {renderAutoModerationCard(true)}
 

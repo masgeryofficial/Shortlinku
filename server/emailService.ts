@@ -30,6 +30,13 @@ import {
   pgHasRecentDedupEmail,
   pgUpdateEmailQueue,
 } from './db.ts';
+import {
+  isLoopbackHostname,
+  isPreviewProxyHostname,
+  resolveEmailAssetBaseUrl,
+  resolvePublicAppBaseUrl,
+  rewriteAisDevToPre,
+} from './publicUrlConfig.ts';
 
 export {
   DEFAULT_EMAIL_TEMPLATES,
@@ -136,14 +143,32 @@ export function sanitizeSafeUrl(rawUrl: string, fallbackBase = 'https://shortlin
   return cleanBase;
 }
 
+export function toPublicEmailBaseUrl(rawUrl: string): string {
+  const clean = String(rawUrl || '').trim().replace(/\/+$/, '');
+  const resolvedPublic = resolvePublicAppBaseUrl({ reqUrl: clean || undefined });
+  if (!clean) return resolvedPublic;
+  try {
+    const parsed = new URL(clean);
+    if (isLoopbackHostname(parsed.hostname) || isPreviewProxyHostname(parsed.hostname)) {
+      const nonPreviewPublic = resolvePublicAppBaseUrl();
+      if (nonPreviewPublic && !isPreviewProxyHostname(new URL(nonPreviewPublic).hostname)) {
+        return nonPreviewPublic;
+      }
+      return rewriteAisDevToPre(parsed.toString());
+    }
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return resolvedPublic;
+  }
+}
+
 function isPlaceholderOrLoopbackHost(hostname: string): boolean {
   const h = String(hostname || '').toLowerCase();
   return (
-    h === 'localhost' ||
-    h === '127.0.0.1' ||
-    h === '0.0.0.0' ||
+    isLoopbackHostname(h) ||
     h === 'shortlinku.app' ||
-    h === 'www.shortlinku.app'
+    h === 'www.shortlinku.app' ||
+    isPreviewProxyHostname(h)
   );
 }
 
@@ -152,7 +177,7 @@ export function normalizeEmailAssetUrl(
   activeBaseUrl: string,
   fallbackUrl?: string
 ): string {
-  const cleanBase = String(activeBaseUrl || 'https://shortlinku.app').replace(/\/+$/, '');
+  const cleanBase = resolveEmailAssetBaseUrl({ reqUrl: activeBaseUrl || undefined });
   const trimmed = String(rawUrl || '').trim();
   if (!trimmed) {
     return fallbackUrl ? normalizeEmailAssetUrl(fallbackUrl, cleanBase) : cleanBase;
@@ -168,8 +193,19 @@ export function normalizeEmailAssetUrl(
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
       return fallbackUrl ? normalizeEmailAssetUrl(fallbackUrl, cleanBase) : cleanBase;
     }
+    // Preserve verified public CDN / Firebase Storage URLs untouched
+    if (
+      parsed.hostname.toLowerCase() === 'firebasestorage.googleapis.com' ||
+      parsed.hostname.toLowerCase().endsWith('.storage.googleapis.com') ||
+      parsed.hostname.toLowerCase() === 'storage.googleapis.com'
+    ) {
+      return parsed.toString();
+    }
     if (isPlaceholderOrLoopbackHost(parsed.hostname) && parsed.pathname.startsWith('/email-assets/')) {
       return `${cleanBase}${parsed.pathname}${parsed.search}`;
+    }
+    if (parsed.hostname.toLowerCase().startsWith('ais-dev-')) {
+      return rewriteAisDevToPre(parsed.toString());
     }
     return parsed.toString();
   } catch {
@@ -436,6 +472,8 @@ export function createSystemEmailService(deps: {
 
   function getEffectiveBaseUrl(overrideBaseUrl?: string): string {
     const candidates = [
+      process.env.PUBLIC_APP_URL,
+      process.env.SITE_URL,
       overrideBaseUrl,
       deps.getBaseUrl?.(),
       process.env.APP_URL,
@@ -445,10 +483,30 @@ export function createSystemEmailService(deps: {
       const raw = String(c || '').trim();
       if (!raw || raw === 'MY_APP_URL' || raw === 'null' || raw === 'undefined') continue;
       if (/^https?:\/\//i.test(raw)) {
-        return raw.replace(/\/+$/, '');
+        try {
+          const host = new URL(raw).hostname;
+          if (!isLoopbackHostname(host) && !isPreviewProxyHostname(host)) {
+            return raw.replace(/\/+$/, '');
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+    for (const c of candidates) {
+      const raw = String(c || '').trim();
+      if (!raw || raw === 'MY_APP_URL' || raw === 'null' || raw === 'undefined') continue;
+      if (/^https?:\/\//i.test(raw)) {
+        return toPublicEmailBaseUrl(raw);
       }
     }
     return 'https://shortlinku.app';
+  }
+
+  function getEffectiveEmailAssetBaseUrl(overrideBaseUrl?: string): string {
+    return resolveEmailAssetBaseUrl({
+      reqUrl: overrideBaseUrl || deps.getBaseUrl?.(),
+    });
   }
 
   function resolveTemplate(type: EmailTemplateType, draftTemplate?: Partial<EmailTemplateConfig>): EmailTemplateConfig {
@@ -849,9 +907,10 @@ export function createSystemEmailService(deps: {
     }
 
     const activeBaseUrl = getEffectiveBaseUrl();
+    const activeAssetBaseUrl = getEffectiveEmailAssetBaseUrl();
     const activeBranding = deps.getEmailBranding?.();
     const brandedHtml = wrapBrandedEmailHtml(params.html, deps.getSiteName() || 'SHORTLINKU', {
-      baseUrl: activeBaseUrl,
+      baseUrl: activeAssetBaseUrl,
       logoUrl: activeBranding?.logoUrl,
       bannerUrl: activeBranding?.bannerUrl,
       primaryColor: activeBranding?.primaryColor,
@@ -1070,7 +1129,8 @@ export function createSystemEmailService(deps: {
     const meta = EMAIL_TEMPLATE_META_MAP[type];
     const tpl = resolveTemplate(type, params.draftTemplate);
     const baseUrl = getEffectiveBaseUrl(params.baseUrl);
-    const defaultDesign = getTemplateDefaultDesign(type, baseUrl);
+    const assetBaseUrl = getEffectiveEmailAssetBaseUrl(params.baseUrl);
+    const defaultDesign = getTemplateDefaultDesign(type, assetBaseUrl);
     const globalBranding = deps.getEmailBranding?.();
     const design = tpl.designConfig || {};
     const draftDesign = params.draftTemplate?.designConfig;
@@ -1080,12 +1140,22 @@ export function createSystemEmailService(deps: {
     const cleanTo = String(params.to || contactEmail).trim();
     const yearStr = String(new Date().getFullYear());
 
+    const storedDesign = deps.getEmailTemplates?.()?.[type]?.designConfig;
+    const draftChangedLogo =
+      Boolean(draftDesign?.logoUrl) &&
+      normalizeEmailAssetUrl(draftDesign?.logoUrl, assetBaseUrl) !== normalizeEmailAssetUrl(storedDesign?.logoUrl, assetBaseUrl);
+    const draftChangedBanner =
+      Boolean(draftDesign?.bannerUrl) &&
+      normalizeEmailAssetUrl(draftDesign?.bannerUrl, assetBaseUrl) !== normalizeEmailAssetUrl(storedDesign?.bannerUrl, assetBaseUrl);
+
     const draftLogoOverride =
-      draftDesign?.logoUrl && (!useGlobalBranding || !isDefaultCatalogEmailAssetUrl(draftDesign.logoUrl))
+      draftDesign?.logoUrl &&
+      (!useGlobalBranding || (draftChangedLogo && !isDefaultCatalogEmailAssetUrl(draftDesign.logoUrl)))
         ? draftDesign.logoUrl
         : undefined;
     const draftBannerOverride =
-      draftDesign?.bannerUrl && (!useGlobalBranding || !isDefaultCatalogEmailAssetUrl(draftDesign.bannerUrl))
+      draftDesign?.bannerUrl &&
+      (!useGlobalBranding || (draftChangedBanner && !isDefaultCatalogEmailAssetUrl(draftDesign.bannerUrl)))
         ? draftDesign.bannerUrl
         : undefined;
 
@@ -1109,13 +1179,13 @@ export function createSystemEmailService(deps: {
 
     const resolvedLogoUrl = normalizeEmailAssetUrl(
       rawLogoCandidate,
-      baseUrl,
-      defaultDesign.logoUrl
+      assetBaseUrl,
+      globalBranding?.logoUrl || defaultDesign.logoUrl
     );
     const resolvedBannerUrl = normalizeEmailAssetUrl(
       rawBannerCandidate,
-      baseUrl,
-      defaultDesign.bannerUrl
+      assetBaseUrl,
+      globalBranding?.bannerUrl || defaultDesign.bannerUrl
     );
     let resolvedCtaUrl = normalizeEmailLinkUrl(
       String(params.vars?.ctaUrl || design.ctaUrl || defaultDesign.ctaUrl),

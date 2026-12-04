@@ -58,62 +58,151 @@ declare global {
   }
 }
 
-export function getPublicSdkOrigin(): string {
-  if (typeof window === 'undefined') return '';
-  const origin = window.location.origin;
-  if (/^https?:\/\/ais-dev-/i.test(origin)) {
-    return origin.replace(/^(https?:\/\/)ais-dev-/i, '$1ais-pre-');
+export interface ProductionUrlVarStatus {
+  envName: 'PUBLIC_APP_URL' | 'SITE_URL' | 'EMAIL_ASSET_BASE_URL' | 'SDK_BASE_URL';
+  status: 'CONFIGURED' | 'NOT CONFIGURED';
+  value: string | null;
+  hostType: string;
+  reason: string | null;
+}
+
+export interface PublicRuntimeConfig {
+  productionStatus: 'CONFIGURED' | 'PARTIAL' | 'NOT CONFIGURED';
+  productionConfigured: boolean;
+  publicAppUrl: string | null;
+  siteUrl: string | null;
+  emailAssetBaseUrl: string | null;
+  sdkBaseUrl: string | null;
+  variables?: {
+    PUBLIC_APP_URL: ProductionUrlVarStatus;
+    SITE_URL: ProductionUrlVarStatus;
+    EMAIL_ASSET_BASE_URL: ProductionUrlVarStatus;
+    SDK_BASE_URL: ProductionUrlVarStatus;
+  };
+  firebaseStorage?: {
+    configured: boolean;
+    bucket: string;
+    publicEmailAssetsPrefix: string;
+  };
+  isPreviewOrigin: boolean;
+  sdkUsesPublicDomain: boolean;
+  emailAssetsUsePublicDomain: boolean;
+}
+
+let cachedPublicRuntimeConfig: PublicRuntimeConfig | null = null;
+
+export async function loadPublicRuntimeConfig(forceRefresh = false) {
+  if (cachedPublicRuntimeConfig && !forceRefresh) {
+    return cachedPublicRuntimeConfig;
   }
-  return origin;
+  try {
+    const resp = await fetch('/api/public/runtime-config', { cache: 'no-store' });
+    const data = await resp.json().catch(() => null);
+    if (resp.ok && data && typeof data.productionStatus === 'string') {
+      cachedPublicRuntimeConfig = {
+        productionStatus: data.productionStatus,
+        productionConfigured: Boolean(data.productionConfigured),
+        publicAppUrl: data.publicAppUrl ? String(data.publicAppUrl) : null,
+        siteUrl: data.siteUrl ? String(data.siteUrl) : null,
+        emailAssetBaseUrl: data.emailAssetBaseUrl ? String(data.emailAssetBaseUrl) : null,
+        sdkBaseUrl: data.sdkBaseUrl ? String(data.sdkBaseUrl) : null,
+        variables: data.variables || undefined,
+        firebaseStorage: data.firebaseStorage || undefined,
+        isPreviewOrigin: Boolean(data.isPreviewOrigin),
+        sdkUsesPublicDomain: Boolean(data.sdkUsesPublicDomain),
+        emailAssetsUsePublicDomain: Boolean(data.emailAssetsUsePublicDomain),
+      };
+    }
+  } catch {
+    // ignore network errors
+  }
+  return cachedPublicRuntimeConfig;
+}
+
+export function getCachedPublicRuntimeConfig() {
+  return cachedPublicRuntimeConfig;
+}
+
+export function getPublicSdkOrigin(explicitSdkBaseUrl?: string | null): string {
+  const override = String(explicitSdkBaseUrl ?? cachedPublicRuntimeConfig?.sdkBaseUrl ?? '')
+    .trim()
+    .replace(/\/+$/, '');
+  if (!override || !/^https:\/\//i.test(override)) return '';
+  try {
+    const host = new URL(override).hostname.toLowerCase();
+    if (
+      host.startsWith('ais-dev-') ||
+      host.startsWith('ais-pre-') ||
+      host === 'localhost' ||
+      host === '127.0.0.1'
+    ) {
+      return '';
+    }
+    return override;
+  } catch {
+    return '';
+  }
 }
 
 export function buildUniversalAdEmbedSnippet(
   unit: { id: string; name: string; format: string; size: string; embedToken?: string },
-  mode: 'html' | 'blogger' | 'php' = 'html'
+  mode: 'html' | 'blogger' | 'php' = 'html',
+  options?: { testMode?: boolean; sdkBaseUrl?: string | null }
 ): string {
-  const origin = getPublicSdkOrigin();
+  const configuredOrigin = getPublicSdkOrigin(options?.sdkBaseUrl);
+  const origin = configuredOrigin || 'https://SDK_BASE_URL_NOT_CONFIGURED';
+  const unconfiguredNotice = configuredOrigin
+    ? ''
+    : `<!-- STATUS: SDK_BASE_URL NOT CONFIGURED (isi Secret SDK_BASE_URL dengan URL Cloud Run / custom domain saat hosting tersedia) -->\n`;
   const fmtAttr = unit.format === 'responsive_banner' ? 'auto' : unit.format;
+  const isTest = Boolean(options?.testMode);
   const tokenAttr = unit.embedToken ? `\n  data-token="${unit.embedToken}"` : '';
-  const containerDiv = `<div class="shortlinku-ad" data-unit="${unit.id}" data-format="${unit.format}" data-size="${unit.size}"${unit.embedToken ? ` data-token="${unit.embedToken}"` : ''}></div>`;
+  const testAttr = isTest ? `\n  data-test="1"` : '';
+  const divTestAttr = isTest ? ` data-test="1"` : '';
+  const containerDiv = `<div class="shortlinku-ad" data-unit="${unit.id}" data-format="${unit.format}" data-size="${unit.size}"${unit.embedToken ? ` data-token="${unit.embedToken}"` : ''}${divTestAttr} style="display:block;width:100%;min-height:1px;"><!-- shortlinku-ad --></div>`;
 
   if (mode === 'blogger') {
-    return `<!-- Shortlinku Ad Code: ${unit.name} (${unit.size}) -->
+    return `${unconfiguredNotice}<!-- Shortlinku Ad Code${isTest ? ' [MODE UJI]' : ''}: ${unit.name} (${unit.size}) -->
 ${containerDiv}
 <script async="async" crossorigin="anonymous"
-  src="${origin}/ads.js"
+  src="${origin}/ads.js?unit=${encodeURIComponent(unit.id)}${isTest ? '&amp;test=1' : ''}"
   data-ad-unit="${unit.id}"
   data-ad-format="${fmtAttr}"
-  data-size="${unit.size}"${tokenAttr}>
+  data-size="${unit.size}"${tokenAttr}${testAttr}>
 </script>`;
   }
 
   if (mode === 'php') {
     return `<?php
-// Shortlinku Ad Code Integration: ${unit.name} (${unit.format} - ${unit.size})
-?>
+// Shortlinku Ad Code Integration${isTest ? ' [TEST MODE]' : ''}: ${unit.name} (${unit.format} - ${unit.size})
+${configuredOrigin ? '' : '// STATUS: SDK_BASE_URL NOT CONFIGURED — isi env SDK_BASE_URL sebelum deploy eksternal\n'}?>
 ${containerDiv}
 <script async="async" crossorigin="anonymous"
-  src="${origin}/ads.js"
+  src="${origin}/ads.js?unit=${encodeURIComponent(unit.id)}${isTest ? '&test=1' : ''}"
   data-ad-unit="${unit.id}"
   data-ad-format="${fmtAttr}"
-  data-size="${unit.size}"${tokenAttr}>
+  data-size="${unit.size}"${tokenAttr}${testAttr}>
 </script>`;
   }
 
-  return `${containerDiv}
+  return `${unconfiguredNotice}${containerDiv}
 <script async="async" crossorigin="anonymous"
-  src="${origin}/ads.js"
+  src="${origin}/ads.js?unit=${encodeURIComponent(unit.id)}${isTest ? '&test=1' : ''}"
   data-ad-unit="${unit.id}"
   data-ad-format="${fmtAttr}"
-  data-size="${unit.size}"${tokenAttr}>
+  data-size="${unit.size}"${tokenAttr}${testAttr}>
 </script>`;
 }
 
-export function buildTestPlacementSnippet(unitId: string, size = '300x250', origin?: string): string {
-  const host = origin || getPublicSdkOrigin();
-  return `<!-- Shortlinku Temporary Diagnostic Ad Placement (${unitId}) -->
-<div class="shortlinku-ad" data-unit="${unitId}" data-size="${size}" data-debug="1" data-test="1"></div>
-<script async="async" crossorigin="anonymous" src="${host}/sdk/adnetwork.js?debug=1"></script>
+export function buildTestPlacementSnippet(unitId: string, size = '300x250', origin?: string | null): string {
+  const configuredOrigin = getPublicSdkOrigin(origin);
+  const host = configuredOrigin || 'https://SDK_BASE_URL_NOT_CONFIGURED';
+  const unconfiguredNotice = configuredOrigin
+    ? ''
+    : `<!-- STATUS: SDK_BASE_URL NOT CONFIGURED -->\n`;
+  return `${unconfiguredNotice}<!-- Shortlinku Temporary Diagnostic Ad Placement (${unitId}) -->
+<div class="shortlinku-ad" data-unit="${unitId}" data-size="${size}" data-debug="1" data-test="1" style="display:block;width:100%;min-height:1px;"><!-- shortlinku-test --></div>
+<script async="async" crossorigin="anonymous" src="${host}/sdk/adnetwork.js?debug=1&amp;unit=${encodeURIComponent(unitId)}"></script>
 <script>
   window.__shortlinkuSdkHooks = {
     onStep: function(e) { console.log('[Shortlinku Test]', e.phase, e.detail); },

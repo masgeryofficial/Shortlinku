@@ -11,8 +11,7 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "audit:users": "tsx scripts/audit-user-registration-sync.ts",
-    "db:migrate": "tsx scripts/migrate-postgres.ts",
-    "db:verify-staging": "tsx scripts/verify-neon-staging.ts"
+    "db:migrate": "tsx scripts/migrate-postgres.ts"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",

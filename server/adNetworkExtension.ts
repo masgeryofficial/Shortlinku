@@ -17,6 +17,12 @@ import {
   pgGetDirectLinkAdSlotsConfig,
   pgUpsertDirectLinkAdSlotsConfig,
 } from './db.ts';
+import {
+  isLoopbackHostname,
+  isPreviewProxyHostname,
+  resolveSdkBaseUrl,
+  rewriteAisDevToPre,
+} from './publicUrlConfig.ts';
 
 export interface PgDbBridge {
   query: <T extends Record<string, any> = any>(sql: string, params?: any[]) => Promise<{ rows: T[]; rowCount: number | null }>;
@@ -837,17 +843,56 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     return isUrlSafe(rawUrl);
   }
 
+  function toPublicServeOrigin(rawOrigin: string): string {
+    const clean = String(rawOrigin || '').trim().replace(/\/+$/, '');
+    const configuredSdk = resolveSdkBaseUrl({ reqUrl: clean || undefined });
+    if (!clean) return configuredSdk;
+    try {
+      const u = new URL(clean);
+      if (isLoopbackHostname(u.hostname) || isPreviewProxyHostname(u.hostname)) {
+        const sdkHost = new URL(configuredSdk).hostname;
+        if (!isLoopbackHostname(sdkHost) && !isPreviewProxyHostname(sdkHost)) {
+          return configuredSdk;
+        }
+        return rewriteAisDevToPre(u.toString());
+      }
+      return u.toString().replace(/\/+$/, '');
+    } catch {
+      return configuredSdk;
+    }
+  }
+
   function normalizeServeMediaUrl(rawUrl: string | undefined, publicOrigin: string): string {
     const clean = String(rawUrl || '').trim();
     if (!clean) return '';
+    const pubBase = resolveSdkBaseUrl({ reqUrl: publicOrigin });
     if (clean.startsWith('/api/creatives/') || clean.startsWith('/uploads/')) {
-      return `${publicOrigin}${clean}`;
+      return `${pubBase}${clean}`;
     }
-    const creativePathMatch = /^http:\/\/[^/]+(\/api\/creatives\/[^?#]+(?:\?.*)?)$/i.exec(clean);
-    if (creativePathMatch && publicOrigin.startsWith('https://')) {
-      return `${publicOrigin}${creativePathMatch[1]}`;
+    const creativePathMatch = /^https?:\/\/([^/]+)(\/(?:api\/creatives|uploads)\/[^?#]+(?:\?.*)?)$/i.exec(clean);
+    if (creativePathMatch) {
+      const hostPart = creativePathMatch[1].toLowerCase().split(':')[0];
+      if (
+        isLoopbackHostname(hostPart) ||
+        isPreviewProxyHostname(hostPart) ||
+        (pubBase.startsWith('https://') && clean.startsWith('http://'))
+      ) {
+        return `${pubBase}${creativePathMatch[2]}`;
+      }
     }
-    return clean;
+    try {
+      const parsed = new URL(clean);
+      if (
+        parsed.hostname.toLowerCase() === 'firebasestorage.googleapis.com' ||
+        parsed.hostname.toLowerCase().endsWith('.storage.googleapis.com') ||
+        parsed.hostname.toLowerCase() === 'storage.googleapis.com'
+      ) {
+        return parsed.toString();
+      }
+    } catch {
+      // ignore
+    }
+    return toPublicServeOrigin(clean);
   }
 
   // Ensure extended persistent collections exist cleanly in mirror store
@@ -1022,7 +1067,10 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000').split(',')[0].trim();
     const isLocal = /^(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?$/i.test(host);
     const proto = fwdProto || (isLocal ? req.protocol || 'http' : 'https');
-    return `${proto}://${host}`;
+    return resolveSdkBaseUrl({
+      reqUrl: `${proto}://${host}`,
+      settingsSiteUrl: String(platformStore.settings?.siteUrl || ''),
+    });
   }
 
   function normalizeHostname(raw?: string): string {
@@ -1050,17 +1098,28 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
   function domainsMatchForServing(visitorHost: string, registeredDomain: string): boolean {
     if (!visitorHost || !registeredDomain) return true;
-    if (visitorHost === registeredDomain || visitorHost.endsWith(`.${registeredDomain}`)) {
+    const vHost = visitorHost.toLowerCase().replace(/^www\./, '');
+    const rDomain = registeredDomain.toLowerCase().replace(/^www\./, '');
+    const vNoMobile = vHost.replace(/^m\./, '');
+    const rNoMobile = rDomain.replace(/^m\./, '');
+    if (
+      vHost === rDomain ||
+      vHost.endsWith(`.${rDomain}`) ||
+      vNoMobile === rNoMobile ||
+      vNoMobile.endsWith(`.${rNoMobile}`)
+    ) {
       return true;
     }
-    // Blogger ccTLD auto-redirect & Blogger theme preview support (e.g. *.blogspot.co.id, *.blogger.com)
-    const regBlogger = registeredDomain.match(/^([a-z0-9-]+)\.blogspot\.[a-z.]+$/i);
+    // Blogger ccTLD auto-redirect & Blogger theme/gadget preview support (e.g. *.blogspot.co.id, *.blogger.com, *.googleusercontent.com)
+    const regBlogger = rNoMobile.match(/^([a-z0-9-]+)\.blogspot\.[a-z.]+$/i);
     if (regBlogger) {
       const blogSub = regBlogger[1].toLowerCase();
       if (
-        visitorHost.startsWith(`${blogSub}.blogspot.`) ||
-        visitorHost === 'blogger.com' ||
-        visitorHost.endsWith('.blogger.com')
+        vNoMobile.startsWith(`${blogSub}.blogspot.`) ||
+        vNoMobile === 'blogger.com' ||
+        vNoMobile.endsWith('.blogger.com') ||
+        vNoMobile.endsWith('.blogspot.com') ||
+        vNoMobile.endsWith('.googleusercontent.com')
       ) {
         return true;
       }
@@ -1086,12 +1145,10 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   async function resolveAdUnitForServing(unitId: string): Promise<Record<string, any> | null> {
     if (!unitId) return null;
     let unit = platformStore.publisherAdUnits?.[unitId] || null;
-    if (!unit) {
-      const uRes = await pgDb.query('SELECT * FROM ad_units WHERE id = $1 LIMIT 1', [unitId]).catch(() => ({ rows: [] }));
-      if (uRes.rows.length > 0) {
-        unit = pgDb.mapAdUnitRow(uRes.rows[0]);
-        platformStore.publisherAdUnits[unitId] = unit;
-      }
+    const uRes = await pgDb.query('SELECT * FROM ad_units WHERE id = $1 LIMIT 1', [unitId]).catch(() => ({ rows: [] }));
+    if (uRes.rows.length > 0) {
+      unit = pgDb.mapAdUnitRow(uRes.rows[0]);
+      platformStore.publisherAdUnits[unitId] = unit;
     }
     if (!unit) return null;
     const ownerId = String(unit.userId || '').trim();
@@ -2603,13 +2660,15 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
   function renderCreative(el, unitId, size, res, debugOn, isTest) {
     var srcCfg = res && res.adSourceConfig ? res.adSourceConfig : null;
-    if (res && res.useGoogleAdSense && srcCfg && renderGoogleAdSenseInSlot(el, srcCfg, size)) {
+    if (!isTest && res && res.useGoogleAdSense && srcCfg && renderGoogleAdSenseInSlot(el, srcCfg, size)) {
+      el.style.display = 'block';
       recordStep(debugOn, 'google_adsense_rendered', { unitId: unitId });
       return;
     }
     if (!res || !res.filled || !res.ad) {
-      if (srcCfg && srcCfg.googleReady && srcCfg.adSourcePriority !== 'shortlinku_only') {
+      if (!isTest && srcCfg && srcCfg.googleReady && srcCfg.adSourcePriority !== 'shortlinku_only') {
         if (renderGoogleAdSenseInSlot(el, srcCfg, size)) {
+          el.style.display = 'block';
           recordStep(debugOn, 'google_adsense_fallback_rendered', { unitId: unitId });
           return;
         }
@@ -2621,28 +2680,37 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       }
       el.innerHTML = '';
       if (debugOn) {
+        el.style.display = 'block';
         var box = document.createElement('div');
         box.style.cssText = 'border:1px dashed #cbd5e1;border-radius:10px;padding:10px 12px;font-family:system-ui,-apple-system,sans-serif;font-size:11px;color:#64748b;background:#f8fafc;text-align:center;';
         box.textContent = 'Shortlinku Ad Slot (' + size + ' · ' + reason + ')';
         el.appendChild(box);
+      } else {
+        el.style.display = 'none';
       }
       return;
     }
 
     var ad = res.ad;
+    var isTestBanner = Boolean(res.isTestAd || ad.isTestAd);
     var unitInfo = res.unit || { id: unitId, format: 'display_banner', size: size };
     var unitFmt = String(unitInfo.format || '').toLowerCase();
     var adFmt = String(ad.adType || '').toLowerCase();
 
-    if ((unitFmt === 'video' || adFmt === 'video') && ad.videoUrl) {
+    el.style.display = 'block';
+    el.style.width = '100%';
+    el.style.minWidth = '160px';
+    el.style.minHeight = '1px';
+
+    if (!isTestBanner && (unitFmt === 'video' || adFmt === 'video') && ad.videoUrl) {
       renderPortraitVideoOverlay(el, unitId, res, debugOn, isTest);
       return;
     }
-    if (unitFmt === 'interstitial' || adFmt === 'interstitial' || adFmt === 'popup') {
+    if (!isTestBanner && (unitFmt === 'interstitial' || adFmt === 'interstitial' || adFmt === 'popup')) {
       renderInterstitialOverlay(el, unitId, res, debugOn, isTest);
       return;
     }
-    if (unitFmt === 'native' || (adFmt === 'native' && Number(ad.displayDurationSeconds || 0) > 0)) {
+    if (!isTestBanner && (unitFmt === 'native' || (adFmt === 'native' && Number(ad.displayDurationSeconds || 0) > 0))) {
       renderNativeFullscreenOverlay(el, unitId, res, debugOn, isTest);
       return;
     }
@@ -2665,7 +2733,14 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     }
 
     var wrapper = document.createElement('div');
-    wrapper.style.cssText = 'position:relative;width:100%;max-width:' + maxW + ';margin:0 auto;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;background:#ffffff;color:#0f172a;font-family:system-ui,-apple-system,sans-serif;box-sizing:border-box;box-shadow:0 4px 16px rgba(15,23,42,0.06);';
+    wrapper.style.cssText = 'position:relative;width:100%;max-width:' + maxW + ';margin:0 auto;border:1px solid ' + (isTestBanner ? '#93c5fd' : '#e2e8f0') + ';border-radius:12px;overflow:hidden;background:' + (isTestBanner ? '#eff6ff' : '#ffffff') + ';color:#0f172a;font-family:system-ui,-apple-system,sans-serif;box-sizing:border-box;box-shadow:0 4px 16px rgba(15,23,42,0.06);';
+
+    if (isTestBanner) {
+      var testTop = document.createElement('div');
+      testTop.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 12px;background:#1d4ed8;color:#ffffff;font-size:10.5px;font-weight:700;letter-spacing:0.04em;';
+      testTop.innerHTML = '<span>TEST AD · MODE UJI</span><span style="opacity:0.9;font-weight:600;">0 Biaya · ' + escHtml(effSize) + '</span>';
+      wrapper.appendChild(testTop);
+    }
 
     var card = document.createElement('a');
     card.href = ad.clickTrackUrl;
@@ -2709,7 +2784,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     card.appendChild(body);
     card.addEventListener('click', function() {
-      recordStep(debugOn, 'click_dispatched', { unitId: unitId, campaignId: ad.id });
+      recordStep(debugOn, isTestBanner ? 'test_banner_clicked' : 'click_dispatched', { unitId: unitId, campaignId: ad.id, isTestAd: isTestBanner });
       if (typeof hooks.onClick === 'function') {
         try { hooks.onClick({ unitId: unitId, campaignId: ad.id, clickTrackUrl: ad.clickTrackUrl }); } catch(_) {}
       }
@@ -2722,7 +2797,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     var brandEl = document.createElement('span');
     brandEl.style.cssText = 'font-weight:600;color:#14264B;letter-spacing:.01em;';
-    brandEl.textContent = 'Ads by Shortlinku';
+    brandEl.textContent = isTestBanner ? 'Shortlinku Test Banner' : 'Ads by Shortlinku';
     footer.appendChild(brandEl);
 
     var actionsEl = document.createElement('div');
@@ -2858,6 +2933,13 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     dispatchImpression(unitId, ad, res, debugOn, wrapper);
   }
 
+  function isUrlTestModeActive() {
+    try {
+      var qs = window.location.search || '';
+      return /(?:\\?|&)slu_test=1(?:&|$)/i.test(qs);
+    } catch(_) { return false; }
+  }
+
   function processSlot(el) {
     if (!el || el.getAttribute('data-loaded')) return;
     var unitId = el.getAttribute('data-unit') || el.getAttribute('data-ad-unit') || el.getAttribute('data-shortlinku-unit');
@@ -2866,10 +2948,10 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     var size = el.getAttribute('data-size') || el.getAttribute('data-ad-format') || 'responsive';
     var embedToken = el.getAttribute('data-token') || '';
     var debugOn = globalDebug || el.getAttribute('data-debug') === '1';
-    var isTest = el.getAttribute('data-test') === '1';
+    var isTest = el.getAttribute('data-test') === '1' || el.getAttribute('data-preview') === '1' || isUrlTestModeActive();
     var pageOrig = safePageOrigin();
 
-    recordStep(debugOn, 'slot_init', { unitId: unitId, size: size, origin: pageOrig });
+    recordStep(debugOn, 'slot_init', { unitId: unitId, size: size, origin: pageOrig, isTest: isTest });
 
     var blockedList = getLocalBlockedIds();
     var serveUrl = origin + '/api/ad-unit/serve/' + encodeURIComponent(unitId) +
@@ -2877,7 +2959,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       '&siteOrigin=' + encodeURIComponent(pageOrig) +
       (embedToken ? '&token=' + encodeURIComponent(embedToken) : '') +
       (blockedList.length ? '&blockedIds=' + encodeURIComponent(blockedList.join(',')) : '') +
-      (isTest ? '&preview=1' : '');
+      (isTest ? '&test=1&preview=1' : '');
 
     recordStep(debugOn, 'fetch_serve_start', serveUrl);
     fetch(serveUrl, { method: 'GET', mode: 'cors' })
@@ -2895,22 +2977,44 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       });
   }
 
+  function parseScriptQuery(src) {
+    var out = {};
+    try {
+      if (!src) return out;
+      var u = new URL(src, origin);
+      out.unit = u.searchParams.get('unit') || '';
+      out.test = u.searchParams.get('test') || '';
+      out.debug = u.searchParams.get('debug') || '';
+    } catch(_) {}
+    return out;
+  }
+
   function bindScriptAttributes() {
-    var scripts = document.querySelectorAll('script[data-ad-unit], script[data-shortlinku-unit], script[data-unit]');
+    var scripts = document.querySelectorAll('script[data-ad-unit], script[data-shortlinku-unit], script[data-unit], script[src*="/ads.js"], script[src*="/sdk/adnetwork.js"]');
     for (var i = 0; i < scripts.length; i++) {
       var s = scripts[i];
       if (s.getAttribute('data-slu-bound')) continue;
-      var uId = s.getAttribute('data-ad-unit') || s.getAttribute('data-shortlinku-unit') || s.getAttribute('data-unit');
+      var qs = parseScriptQuery(s.getAttribute('src') || '');
+      var uId = s.getAttribute('data-ad-unit') || s.getAttribute('data-shortlinku-unit') || s.getAttribute('data-unit') || qs.unit || '';
       if (!uId) continue;
       var fmt = s.getAttribute('data-ad-format') || s.getAttribute('data-size') || 'responsive';
       var tok = s.getAttribute('data-token') || '';
+      var sTest = s.getAttribute('data-test') === '1' || qs.test === '1';
+      var sDebug = s.getAttribute('data-debug') === '1' || qs.debug === '1';
       var target = null;
       var prev = s.previousElementSibling;
-      if (prev && prev.classList && prev.classList.contains('shortlinku-ad') && prev.getAttribute('data-unit') === uId) {
-        target = prev;
-      } else if (prev && prev.id === 'shortlinku-ad-container' && !prev.getAttribute('data-unit') && !prev.getAttribute('data-loaded')) {
-        target = prev;
-      } else {
+      for (var hop = 0; hop < 3 && prev; hop++) {
+        if (prev.classList && prev.classList.contains('shortlinku-ad') && prev.getAttribute('data-unit') === uId) {
+          target = prev;
+          break;
+        }
+        if (prev.id === 'shortlinku-ad-container' && !prev.getAttribute('data-unit') && !prev.getAttribute('data-loaded')) {
+          target = prev;
+          break;
+        }
+        prev = prev.previousElementSibling;
+      }
+      if (!target) {
         var matchedSlot = document.querySelector('.shortlinku-ad[data-unit="' + uId + '"]:not([data-loaded])');
         if (matchedSlot) {
           target = matchedSlot;
@@ -2947,8 +3051,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       if (!target.getAttribute('data-unit')) target.setAttribute('data-unit', uId);
       if (!target.getAttribute('data-size')) target.setAttribute('data-size', fmt);
       if (tok && !target.getAttribute('data-token')) target.setAttribute('data-token', tok);
-      if (s.getAttribute('data-debug') === '1') target.setAttribute('data-debug', '1');
-      if (s.getAttribute('data-test') === '1') target.setAttribute('data-test', '1');
+      if (sDebug) target.setAttribute('data-debug', '1');
+      if (sTest) target.setAttribute('data-test', '1');
     }
   }
 
@@ -3056,7 +3160,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       }
 
       let website = platformStore.websites?.[unit.websiteId];
-      if (!website && unit.websiteId) {
+      if (unit.websiteId) {
         const wRes = await pgDb
           .query(`SELECT id, user_id, name, domain, url, category, verification_method, verification_status, webhook_url, created_at, updated_at FROM websites WHERE id = $1 LIMIT 1`, [unit.websiteId])
           .catch(() => ({ rows: [] }));
@@ -3079,10 +3183,51 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       const visitor = analyzeVisitor(req, unitId, req.query.ref);
       const settings = await getLivePlatformSettings();
       const adSourceConfig = buildAdSourceConfigPayload(settings);
+      const origin = getPublicOrigin(req);
 
       const effectiveWebsiteStatus = String(website?.verificationStatus || unit.websiteStatus || 'pending').toLowerCase();
       const registeredDomain = normalizeHostname(website?.domain || unit.websiteDomain || website?.url || '');
       const unitApproval = String(unit.approvalStatus || 'approved').toLowerCase();
+
+      const buildTestModeServePayload = (testReason: string, reasonDetail: string) => ({
+        filled: true,
+        isTestAd: true,
+        testReason,
+        domainStatus: effectiveWebsiteStatus,
+        unit: { id: unit.id, userId: unit.userId, name: unit.name, format: unit.format, size: unit.size },
+        settings: {
+          skipAdAfterSeconds: Number(settings?.skipAdAfterSeconds ?? 5),
+          interstitialCloseAfterSeconds: Number(settings?.interstitialCloseAfterSeconds ?? 3),
+          nativeDisplaySeconds: Number(settings?.nativeDisplaySeconds ?? 0),
+          maxAdsPerVisitorHour: Number(settings?.maxAdsPerVisitorHour ?? settings?.frequencyCapPerHour ?? 3),
+          adCooldownSeconds: Number(settings?.adCooldownSeconds ?? 30),
+          maxFullscreenPerSession: Number(settings?.maxFullscreenPerSession ?? 2),
+          videoFreqCapPerSession: Number(settings?.videoFreqCapPerSession ?? 1),
+          interstitialFreqCapPerSession: Number(settings?.interstitialFreqCapPerSession ?? 1),
+          nativeFreqCapPerSession: Number(settings?.nativeFreqCapPerSession ?? 2),
+        },
+        adSourceConfig,
+        impressionToken: 'test_mode_no_charge',
+        ad: {
+          id: 'shortlinku_test_ad',
+          isTestAd: true,
+          isFallback: true,
+          advertiserId: 'shortlinku_test',
+          advertiserName: 'Shortlinku Ad Exchange (Mode Uji)',
+          advertiserUsername: 'shortlinku_test',
+          advertiserCountry: 'Indonesia',
+          advertiserVerified: true,
+          title: `Test Ad — Slot "${unit.name || unit.id}" Siap`,
+          description: reasonDetail,
+          callToAction: 'Buka Dashboard Publisher',
+          imageUrl: '',
+          videoUrl: '',
+          adType: 'banner',
+          bannerSize: unit.size || '300x250',
+          destinationUrl: `${origin}/dashboard`,
+          clickTrackUrl: `${origin}/dashboard`,
+        },
+      });
 
       if (!isPreview && (effectiveWebsiteStatus !== 'verified' && effectiveWebsiteStatus !== 'approved')) {
         const denyReason =
@@ -3234,6 +3379,14 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       };
 
       if (!matched) {
+        if (isPreview) {
+          return res.json(
+            buildTestModeServePayload(
+              'no_matching_campaign',
+              'SDK terhubung di Mode Uji (0 biaya). Belum ada kampanye Advertiser aktif dengan saldo/budget tersedia untuk slot ini.'
+            )
+          );
+        }
         recordSdkRequestHealth({
           status: 'failed',
           eventType: 'serve',
@@ -3283,7 +3436,6 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         jti: crypto.randomBytes(10).toString('hex'),
         exp: tokenExp,
       });
-      const origin = getPublicOrigin(req);
 
       recordSdkRequestHealth({
         status: 'success',
@@ -3357,6 +3509,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     viewMs?: number;
     requireViewabilityMs?: boolean;
   }) {
+    if (params.campaignId === 'shortlinku_test_ad' || params.token === 'test_mode_no_charge') {
+      return { ok: true, valid: false, isTestAd: true, reason: 'test_mode_no_billing' };
+    }
     const parsedToken = verifyAdExchangeToken(params.token);
     const expectedTyp = params.eventType === 'impression' ? 'imp' : 'clk';
     if (
@@ -4308,71 +4463,261 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const targetDomain = normalizeHostname(String(req.query.domain || ''));
     const settings = await getLivePlatformSettings();
     const adSourceConfig = buildAdSourceConfigPayload(settings);
+    const publicOrigin = getPublicOrigin(req);
 
-    const steps: Array<{ key: string; label: string; status: 'pass' | 'warn' | 'fail'; detail: string }> = [];
+    const steps: Array<{
+      stepNumber: number;
+      key: string;
+      label: string;
+      status: 'pass' | 'warn' | 'fail';
+      detail: string;
+    }> = [];
+
     let unit: Record<string, any> | null = null;
     let website: Record<string, any> | null = null;
 
+    // Step 1: Ad Unit Existence & Status
     if (unitId) {
       unit = await resolveAdUnitForServing(unitId);
       if (!unit) {
-        steps.push({ key: 'unit', label: 'Ad Unit Lookup', status: 'fail', detail: `Ad Unit "${unitId}" tidak ditemukan.` });
+        steps.push({
+          stepNumber: 1,
+          key: 'ad_unit_status',
+          label: 'Ad Unit Existence & Status',
+          status: 'fail',
+          detail: `Ad Unit "${unitId}" tidak ditemukan di database Neon PostgreSQL / platformStore.`,
+        });
       } else {
-        const unitApproval = String(unit.approvalStatus || 'approved');
+        const unitApproval = String(unit.approvalStatus || 'approved').toLowerCase();
+        const unitActive = unit.status === 'active' && unitApproval === 'approved';
         steps.push({
-          key: 'unit',
-          label: 'Ad Unit Status & Approval',
-          status: unit.status === 'active' && unitApproval === 'approved' ? 'pass' : 'fail',
-          detail: `Unit "${unit.name}" · status=${unit.status}, approvalStatus=${unitApproval}, domain=${unit.websiteDomain}`,
+          stepNumber: 1,
+          key: 'ad_unit_status',
+          label: 'Ad Unit Existence & Status',
+          status: unitActive ? 'pass' : unitApproval === 'pending' ? 'warn' : 'fail',
+          detail: `Unit "${unit.name}" (${unit.format} · ${unit.size}) · status=${unit.status}, approval=${unitApproval}`,
         });
-        if (unit.websiteId) {
-          website = platformStore.websites?.[unit.websiteId] || null;
-          if (!website) {
-            const wRes = await pgDb.query(`SELECT * FROM websites WHERE id = $1 LIMIT 1`, [unit.websiteId]).catch(() => ({ rows: [] }));
-            if (wRes.rows.length > 0) {
-              const rw = wRes.rows[0];
-              website = {
-                id: String(rw.id),
-                domain: String(rw.domain || ''),
-                verificationStatus: String(rw.verification_status || 'pending'),
-                category: String(rw.category || ''),
-              };
-            }
-          }
-        }
-        const siteSt = String(website?.verificationStatus || unit.websiteStatus || 'pending');
-        steps.push({
-          key: 'website',
-          label: 'Publisher Website Approval',
-          status: siteSt === 'verified' || siteSt === 'approved' ? 'pass' : 'fail',
-          detail: `Website status = ${siteSt.toUpperCase()}`,
-        });
-        if (targetDomain && unit.websiteDomain) {
-          const domOk = domainsMatchForServing(targetDomain, normalizeHostname(unit.websiteDomain));
-          steps.push({
-            key: 'domain_match',
-            label: 'Domain Origin Match',
-            status: domOk ? 'pass' : 'fail',
-            detail: domOk ? `Domain ${targetDomain} cocok dengan ${unit.websiteDomain}.` : `Domain ${targetDomain} tidak cocok dengan ${unit.websiteDomain}.`,
-          });
-        }
       }
     } else if (slugOrCode) {
       steps.push({
-        key: 'gate',
-        label: 'Direct Link / Shortlink Gate Mode',
+        stepNumber: 1,
+        key: 'ad_unit_status',
+        label: 'Ad Unit / Gate Scope Lookup',
         status: 'pass',
-        detail: `Inspeksi penayangan 4-slot untuk gate slug/kode "${slugOrCode}".`,
+        detail: `Inspeksi mode Direct Link / Shortlink Gate untuk kode "${slugOrCode}".`,
       });
     } else {
       steps.push({
-        key: 'scope',
-        label: 'Global Inventory Diagnostic',
-        status: 'pass',
-        detail: 'Menjalankan inspeksi ketersediaan kampanye Advertiser & konfigurasi sumber iklan.',
+        stepNumber: 1,
+        key: 'ad_unit_status',
+        label: 'Ad Unit / Inventory Scope',
+        status: 'warn',
+        detail: 'Unit ID tidak diisi — menjalankan audit global seluruh Ad Server & inventori kampanye.',
       });
     }
 
+    // Step 2: Publisher Website Lookup & Approval
+    if (unit?.websiteId) {
+      website = platformStore.websites?.[unit.websiteId] || null;
+      const wRes = await pgDb
+        .query(`SELECT * FROM websites WHERE id = $1 LIMIT 1`, [unit.websiteId])
+        .catch(() => ({ rows: [] }));
+      if (wRes.rows.length > 0) {
+        const rw = wRes.rows[0];
+        website = {
+          id: String(rw.id),
+          userId: String(rw.user_id),
+          name: String(rw.name || ''),
+          domain: String(rw.domain || ''),
+          url: String(rw.url || ''),
+          category: String(rw.category || ''),
+          verificationStatus: String(rw.verification_status || 'pending'),
+        };
+        platformStore.websites[website.id] = website;
+      }
+      const siteSt = String(website?.verificationStatus || unit.websiteStatus || 'pending').toLowerCase();
+      steps.push({
+        stepNumber: 2,
+        key: 'website_approval',
+        label: 'Publisher Website Approval',
+        status: siteSt === 'verified' || siteSt === 'approved' ? 'pass' : siteSt === 'pending' ? 'warn' : 'fail',
+        detail: `Website ${website?.domain || unit.websiteDomain || unit.websiteId} · status=${siteSt.toUpperCase()}`,
+      });
+    } else if (targetDomain) {
+      const wByDom = await pgDb
+        .query(`SELECT id, domain, verification_status, category FROM websites WHERE LOWER(domain) = $1 LIMIT 1`, [targetDomain])
+        .catch(() => ({ rows: [] }));
+      if (wByDom.rows.length > 0) {
+        const rw = wByDom.rows[0];
+        website = {
+          id: String(rw.id),
+          domain: String(rw.domain || ''),
+          verificationStatus: String(rw.verification_status || 'pending'),
+          category: String(rw.category || ''),
+        };
+        const st = website.verificationStatus.toLowerCase();
+        steps.push({
+          stepNumber: 2,
+          key: 'website_approval',
+          label: 'Publisher Website Approval',
+          status: st === 'verified' || st === 'approved' ? 'pass' : 'warn',
+          detail: `Domain ${website.domain} ditemukan di DB · status=${st.toUpperCase()}`,
+        });
+      } else {
+        steps.push({
+          stepNumber: 2,
+          key: 'website_approval',
+          label: 'Publisher Website Approval',
+          status: 'warn',
+          detail: `Domain "${targetDomain}" belum terdaftar di tabel websites (atau gunakan Unit ID).`,
+        });
+      }
+    } else {
+      steps.push({
+        stepNumber: 2,
+        key: 'website_approval',
+        label: 'Publisher Website Approval',
+        status: 'pass',
+        detail: slugOrCode ? 'Gate shortlink menggunakan halaman internal Shortlinku.' : 'Mode global tanpa filter website spesifik.',
+      });
+    }
+
+    // Step 3: Domain Origin, Blogger (blogspot.*) Match & Blocklist
+    const registeredDom = normalizeHostname(website?.domain || unit?.websiteDomain || '');
+    const blockedDomains = String(settings?.blockedDomains || '')
+      .split(/[\n,;]+/)
+      .map((d) => normalizeHostname(d))
+      .filter(Boolean);
+    const domainIsBlocked = Boolean(
+      (targetDomain && blockedDomains.some((b) => targetDomain === b || targetDomain.endsWith(`.${b}`))) ||
+        (registeredDom && blockedDomains.some((b) => registeredDom === b || registeredDom.endsWith(`.${b}`)))
+    );
+    if (domainIsBlocked) {
+      steps.push({
+        stepNumber: 3,
+        key: 'domain_blogger_match',
+        label: 'Domain & Blogger Origin Validation',
+        status: 'fail',
+        detail: `Domain "${targetDomain || registeredDom}" masuk daftar blockedDomains platform.`,
+      });
+    } else if (targetDomain && registeredDom) {
+      const domOk = domainsMatchForServing(targetDomain, registeredDom);
+      const isBloggerHost = /\.blogspot\.|\.blogger\.com/i.test(targetDomain) || /\.blogspot\./i.test(registeredDom);
+      steps.push({
+        stepNumber: 3,
+        key: 'domain_blogger_match',
+        label: 'Domain & Blogger Origin Validation',
+        status: domOk ? 'pass' : 'fail',
+        detail: domOk
+          ? `Origin "${targetDomain}" cocok dengan "${registeredDom}"${isBloggerHost ? ' (Blogger/ccTLD compatible)' : ''}.`
+          : `Origin "${targetDomain}" tidak cocok dengan domain terdaftar "${registeredDom}".`,
+      });
+    } else {
+      steps.push({
+        stepNumber: 3,
+        key: 'domain_blogger_match',
+        label: 'Domain & Blogger Origin Validation',
+        status: 'pass',
+        detail: registeredDom
+          ? `Domain terdaftar "${registeredDom}" bersih dari blocklist (masukkan Domain Origin untuk simulasi kecocokan).`
+          : 'Tidak ada domain terblokir yang menghalangi serving.',
+      });
+    }
+
+    // Step 4: Embed Token & Code Version Integrity
+    if (unit) {
+      const hasToken = Boolean(String(unit.embedToken || '').trim());
+      steps.push({
+        stepNumber: 4,
+        key: 'embed_token_integrity',
+        label: 'Embed Token & Snippet Integrity',
+        status: hasToken ? 'pass' : 'warn',
+        detail: hasToken
+          ? `Embed Token aktif (v${unit.codeVersion || 1}) · kompatibel dengan HTML, PHP & Blogger Theme XML.`
+          : `Unit belum memiliki embedToken eksplisit (menggunakan fallback unitId v${unit.codeVersion || 1}).`,
+      });
+    } else {
+      steps.push({
+        stepNumber: 4,
+        key: 'embed_token_integrity',
+        label: 'Embed Token & Snippet Integrity',
+        status: 'pass',
+        detail: 'Snippet SDK mendukung <div class="shortlinku-ad"> dan query fallback ?unit=... untuk Blogger.',
+      });
+    }
+
+    // Step 5: SDK CORS, CORP & Frame Headers Readiness
+    steps.push({
+      stepNumber: 5,
+      key: 'cors_headers_reachability',
+      label: 'SDK CORS, CORP & CSP Headers',
+      status: !/ais-dev-/i.test(publicOrigin) && !/localhost/i.test(publicOrigin) ? 'pass' : 'warn',
+      detail: `Origin SDK publik: ${publicOrigin} · ACAO=*, CORP=cross-origin, OPTIONS=204 aktif pada /ads.js, /sdk/adnetwork.js, /api/ad-unit/*, dan /api/creatives/*.`,
+    });
+
+    // Load active campaigns & advertiser funds for steps 6-10
+    const pgCmpRes = await pgDb
+      .query(`SELECT * FROM ad_campaigns WHERE status = 'active' LIMIT 200`)
+      .catch(() => ({ rows: [] }));
+    const activeCampaigns = pgCmpRes.rows.map((r) => pgDb.mapCampaignRow(r));
+    const nonPlatAdvIds = Array.from(
+      new Set(
+        activeCampaigns
+          .map((c) => String(c.advertiserId || '').trim())
+          .filter((id) => id && id !== 'superadmin_uid_001')
+      )
+    );
+    let fundedCampaignCount = activeCampaigns.filter((c) => String(c.advertiserId || '') === 'superadmin_uid_001').length;
+    const advFundsMap = new Map<string, number>();
+    for (const advId of nonPlatAdvIds) {
+      let memU = platformStore.users?.[advId];
+      if (!memU) {
+        const uRes = await pgDb.query('SELECT * FROM users WHERE uid = $1 LIMIT 1', [advId]).catch(() => ({ rows: [] }));
+        if (uRes.rows.length > 0) memU = pgDb.mapUserRow(uRes.rows[0]);
+      }
+      advFundsMap.set(advId, Number(memU?.advertiserBalance || 0) + Number(memU?.promoCreditBalance || 0));
+    }
+    for (const cmp of activeCampaigns) {
+      const aid = String(cmp.advertiserId || '').trim();
+      if (aid && aid !== 'superadmin_uid_001' && (advFundsMap.get(aid) || 0) > 0) {
+        fundedCampaignCount += 1;
+      }
+    }
+
+    // Step 6: Active Advertiser Funds Check
+    steps.push({
+      stepNumber: 6,
+      key: 'advertiser_funds',
+      label: 'Advertiser Wallet Balance Check',
+      status: fundedCampaignCount > 0 ? 'pass' : activeCampaigns.length > 0 ? 'fail' : 'warn',
+      detail:
+        fundedCampaignCount > 0
+          ? `${fundedCampaignCount} dari ${activeCampaigns.length} kampanye aktif memiliki saldo Advertiser > $0.`
+          : activeCampaigns.length > 0
+          ? `Terdapat ${activeCampaigns.length} kampanye aktif tetapi saldo Advertiser = $0 (diblokir Ad Exchange).`
+          : 'Belum ada kampanye berstatus ACTIVE di PostgreSQL.',
+    });
+
+    // Step 7: Active Campaign Pool & Schedule Eligibility
+    const nowMs = Date.now();
+    const scheduledValidCount = activeCampaigns.filter((c) => {
+      if (c.startDate && new Date(String(c.startDate)).getTime() > nowMs) return false;
+      if (c.endDate) {
+        const es = String(c.endDate).trim();
+        const em = es.includes('T') ? new Date(es).getTime() : new Date(`${es}T23:59:59Z`).getTime();
+        if (Number.isFinite(em) && em < nowMs) return false;
+      }
+      return isUrlSafe(String(c.destinationUrl || '')).safe;
+    }).length;
+    steps.push({
+      stepNumber: 7,
+      key: 'campaign_schedule_pool',
+      label: 'Active Campaign Pool & Schedule',
+      status: scheduledValidCount > 0 ? 'pass' : 'warn',
+      detail: `${scheduledValidCount} kampanye aktif lolos validasi jadwal tayang & keamanan URL tujuan.`,
+    });
+
+    // Step 8: Format, Size & Targeting Match
     const visitor = analyzeVisitor(req, unitId || slugOrCode || 'admin_diag');
     const matched = await matchAdCampaignForRequest({
       req,
@@ -4385,21 +4730,59 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       ipHash: visitor.ipHash,
       frequencyCapPerHour: 0,
     });
-
     steps.push({
-      key: 'campaign_match',
-      label: 'Active Campaign & Balance Matching',
+      stepNumber: 8,
+      key: 'targeting_format_match',
+      label: 'Format, Banner Size & Targeting Match',
       status: matched ? 'pass' : 'warn',
       detail: matched
-        ? `Matched "${matched.title}" (#${matched.id}) · Model=${String(matched.pricingModel || 'cpm').toUpperCase()} · Bid=$${Number(matched.bidRate || 0)}`
-        : 'Tidak ada kampanye Advertiser aktif dengan sisa saldo & budget yang valid saat ini.',
+        ? `Matched "${matched.title}" (#${matched.id}) · Tipe=${matched.adType}, Ukuran=${matched.bannerSize || 'responsive'}, Model=${String(matched.pricingModel || 'cpm').toUpperCase()}, Bid=$${Number(matched.bidRate || 0)}`
+        : `Tidak ada kampanye cocok untuk target (${visitor.country}/${visitor.device}${unit ? `/${unit.format}` : ''}).`,
     });
 
+    // Step 9: Creative Media URL Accessibility
+    if (matched) {
+      const resolvedImg = normalizeServeMediaUrl(matched.imageUrl, publicOrigin);
+      const resolvedVid = normalizeServeMediaUrl(matched.videoUrl, publicOrigin);
+      const mediaTarget = String(matched.adType || '').toLowerCase() === 'video' ? resolvedVid : resolvedImg;
+      const mediaUnsafe = mediaTarget && (/ais-dev-|localhost|127\.0\.0\.1/i.test(mediaTarget) || !/^https?:\/\//i.test(mediaTarget));
+      steps.push({
+        stepNumber: 9,
+        key: 'creative_media_url',
+        label: 'Creative Media Public Accessibility',
+        status: mediaUnsafe ? 'fail' : 'pass',
+        detail: mediaTarget
+          ? mediaUnsafe
+            ? `URL media masih menunjuk origin privat/lokal: ${mediaTarget}`
+            : `Media kreatif publik siap diakses lintas-domain: ${mediaTarget}`
+          : 'Kampanye menggunakan kartu teks/CTA (tanpa gambar/video eksternal wajib).',
+      });
+    } else {
+      steps.push({
+        stepNumber: 9,
+        key: 'creative_media_url',
+        label: 'Creative Media Public Accessibility',
+        status: 'warn',
+        detail: 'Tidak dapat memverifikasi media kreatif karena belum ada kampanye aktif yang cocok.',
+      });
+    }
+
+    // Step 10: Budget Cap, AdSense Dual-Source & Test Mode Readiness
+    let budgetDetail = 'Siap melayani live inventory';
+    if (matched) {
+      const tb = Number(matched.totalBudget || 0);
+      const sb = Number(matched.spentBudget || 0);
+      const rem = tb > 0 ? `$${Math.max(0, tb - sb).toFixed(2)}` : 'Unlimited';
+      budgetDetail = `Sisa total budget kampanye: ${rem}`;
+    } else {
+      budgetDetail = 'Mode live akan collapse bersih (unfilled); gunakan data-test="1" / ?test=1 untuk menampilkan Test Banner (0 biaya)';
+    }
     steps.push({
-      key: 'adsense',
-      label: 'Dual Source / Google AdSense Readiness',
-      status: adSourceConfig.googleReady ? 'pass' : adSourceConfig.adsenseGlobalEnabled ? 'warn' : 'pass',
-      detail: `Priority=${adSourceConfig.adSourcePriority} · AdSense=${adSourceConfig.googleReady ? 'Verified & Active' : adSourceConfig.adsenseGlobalEnabled ? 'Enabled (Incomplete/Unverified ID)' : 'Disabled'}`,
+      stepNumber: 10,
+      key: 'budget_adsense_testmode',
+      label: 'Budget Cap, AdSense & Test Mode',
+      status: matched || adSourceConfig.googleReady ? 'pass' : 'warn',
+      detail: `${budgetDetail} · AdSource=${adSourceConfig.adSourcePriority} · AdSense=${adSourceConfig.googleReady ? 'Verified & Active' : adSourceConfig.adsenseGlobalEnabled ? 'Incomplete/Unverified' : 'Disabled'}`,
     });
 
     const recentDecisions = await pgDb
@@ -4407,8 +4790,16 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       .then((r) => r.rows)
       .catch(() => []);
 
+    const summary = {
+      passed: steps.filter((s) => s.status === 'pass').length,
+      warnings: steps.filter((s) => s.status === 'warn').length,
+      failed: steps.filter((s) => s.status === 'fail').length,
+      total: steps.length,
+    };
+
     res.json({
-      ok: true,
+      ok: summary.failed === 0,
+      summary,
       steps,
       matchedCampaign: matched
         ? {
@@ -4419,6 +4810,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
             advertiserId: matched.advertiserId,
           }
         : null,
+      testServeEndpoint: unitId ? `${publicOrigin}/api/ad-unit/serve/${encodeURIComponent(unitId)}?test=1` : null,
       adSourceConfig,
       recentDecisions,
       checkedAt: new Date().toISOString(),

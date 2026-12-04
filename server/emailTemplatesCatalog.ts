@@ -36,7 +36,7 @@ export function buildGlobalEmailHeaderHtml(roleTag = 'Official Notification'): s
       <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;border-collapse:collapse;">
         <tr>
           <td style="vertical-align:middle;">
-            <img src="{{logoUrl}}" alt="{{siteName}}" style="display:block;max-height:42px;width:auto;max-width:180px;height:auto;border:0;outline:none;text-decoration:none;" />
+            <img src="{{logoUrl}}" alt="{{siteName}}" border="0" style="display:block;max-height:42px;width:auto;max-width:180px;height:auto;border:0;outline:none;text-decoration:none;" />
           </td>
           <td style="vertical-align:middle;text-align:right;">
             <span style="display:inline-block;padding:5px 11px;border-radius:6px;background-color:#eff6ff;border:1px solid #bfdbfe;color:#1d4ed8;font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;">${roleTag}</span>
@@ -51,7 +51,7 @@ export function buildGlobalEmailHeroBannerHtml(altText = '{{siteName}}'): string
   return `  <!-- Banner Hero Resmi Shortlinku (GlobalEmailHeroBanner) -->
   <tr>
     <td data-global-hero-banner="1" style="background-color:#0f172a;padding:0;margin:0;line-height:0;">
-      <img src="{{bannerUrl}}" alt="${altText}" width="600" style="display:block;width:100%;max-width:600px;height:auto;border:0;outline:none;text-decoration:none;" />
+      <img src="{{bannerUrl}}" alt="${altText}" width="600" border="0" style="display:block;width:100%;max-width:600px;height:auto;border:0;outline:none;text-decoration:none;" />
     </td>
   </tr>`;
 }
@@ -1555,6 +1555,15 @@ export function upgradeEmailTemplateImgHtml(html: string): string {
   out = out.replace(
     'style="display:block;width:100%;max-width:600px;height:auto;max-height:210px;object-fit:cover;border:0;"',
     'style="display:block;width:100%;max-width:600px;height:auto;border:0;outline:none;text-decoration:none;"'
+  );
+  // Ensure global brand header and hero banner sections always bind dynamically to {{logoUrl}} and {{bannerUrl}}
+  out = out.replace(
+    /(<td[^>]*data-(?:global-brand-header|welcome-brand-header)="1"[^>]*>[\s\S]*?<img\b[^>]*\bsrc=")[^"]*(")/i,
+    '$1{{logoUrl}}$2'
+  );
+  out = out.replace(
+    /(<td[^>]*data-global-hero-banner="1"[^>]*>[\s\S]*?<img\b[^>]*\bsrc=")[^"]*(")/i,
+    '$1{{bannerUrl}}$2'
   );
   return out;
 }

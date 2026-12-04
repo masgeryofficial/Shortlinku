@@ -32,6 +32,8 @@ import {
   buildTestPlacementSnippet,
   buildUniversalAdEmbedSnippet,
   downloadSdkErrorLogsJson,
+  getCachedPublicRuntimeConfig,
+  loadPublicRuntimeConfig,
   runAdSdkDiagnostics,
 } from '../../lib/debug_ad_sdk';
 import { PublisherAdFormat, PublisherAdSize, PublisherAdUnit, Website } from '../../types';
@@ -120,10 +122,18 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [embedPlatform, setEmbedPlatform] = useState<'html' | 'blogger' | 'php'>('html');
+  const [embedTestMode, setEmbedTestMode] = useState(false);
   const [regeneratingId, setRegeneratingId] = useState<string | null>(null);
   const [previewSimMode, setPreviewSimMode] = useState<'desktop' | 'mobile'>('desktop');
   const [previewMuted, setPreviewMuted] = useState(true);
   const [previewPlaying, setPreviewPlaying] = useState(true);
+  const [runtimeConfig, setRuntimeConfig] = useState(() => getCachedPublicRuntimeConfig());
+
+  useEffect(() => {
+    void loadPublicRuntimeConfig().then((cfg) => {
+      if (cfg) setRuntimeConfig(cfg);
+    });
+  }, []);
 
   useEffect(() => {
     if (!websiteId && selectableSites.length > 0) {
@@ -431,11 +441,19 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
     }
   };
 
-  const buildAdSnippet = (unit: PublisherAdUnit, mode: 'html' | 'blogger' | 'php' = 'html') => {
-    return buildUniversalAdEmbedSnippet(unit, mode);
+  const buildAdSnippet = (
+    unit: PublisherAdUnit,
+    mode: 'html' | 'blogger' | 'php' = 'html',
+    testMode = false
+  ) => {
+    return buildUniversalAdEmbedSnippet(unit, mode, {
+      testMode,
+      sdkBaseUrl: runtimeConfig?.sdkBaseUrl,
+    });
   };
 
   const openCodeModal = (unit: PublisherAdUnit) => {
+    setEmbedTestMode(false);
     setCodeModalUnit(unit);
   };
 
@@ -994,32 +1012,53 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
               </button>
             </div>
 
-            <div className="flex flex-wrap gap-2">
-              {(
-                [
-                  { id: 'html', label: 'HTML / WordPress' },
-                  { id: 'blogger', label: 'Blogger (Gadget & Tema XML)' },
-                  { id: 'php', label: 'Website PHP' },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setEmbedPlatform(tab.id)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer border transition-colors ${
-                    embedPlatform === tab.id
-                      ? 'bg-blue-600 text-white border-blue-600'
-                      : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap gap-2">
+                {(
+                  [
+                    { id: 'html', label: 'HTML / WordPress' },
+                    { id: 'blogger', label: 'Blogger (Gadget & Tema XML)' },
+                    { id: 'php', label: 'Website PHP' },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setEmbedPlatform(tab.id)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer border transition-colors ${
+                      embedPlatform === tab.id
+                        ? 'bg-blue-600 text-white border-blue-600'
+                        : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={embedTestMode}
+                  onChange={(e) => setEmbedTestMode(e.target.checked)}
+                  className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                />
+                <span>Mode Uji (Tampilkan Banner Test, 0 Biaya)</span>
+              </label>
             </div>
 
             <pre className="bg-slate-950 text-slate-100 p-4 rounded-xl text-[11px] font-mono overflow-x-auto leading-relaxed whitespace-pre-wrap break-all">
-              {buildAdSnippet(codeModalUnit, embedPlatform)}
+              {buildAdSnippet(codeModalUnit, embedPlatform, embedTestMode)}
             </pre>
+
+            {runtimeConfig && !runtimeConfig.sdkUsesPublicDomain && (
+              <div className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 p-3 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+                <p className="font-bold">Status SDK_BASE_URL: NOT CONFIGURED</p>
+                <p>
+                  URL Production untuk <code>SDK_BASE_URL</code> belum dikonfigurasi dan fallback Preview (<code>ais-pre</code> / <code>ais-dev</code>) sengaja dinonaktifkan karena terhalang gerbang cookie AI Studio. Setelah hosting Google Cloud Run (<code>*.run.app</code>) atau custom domain tersedia dan Secret <code>SDK_BASE_URL</code> diisi, snippet Blogger di atas akan otomatis terisi dengan URL publik tanpa cookie/login.
+                </p>
+              </div>
+            )}
 
             <div className="rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 p-3.5 text-xs text-blue-900 dark:text-blue-200 space-y-1.5">
               {embedPlatform === 'blogger' ? (
@@ -1027,7 +1066,7 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
                   <p className="font-bold">Cara Pasang di Postingan, Gadget &amp; Tema Blogger:</p>
                   <p>1. <strong>Dalam Postingan Artikel:</strong> Buka Postingan → klik ikon <strong>Pensil</strong> di kiri atas → ganti ke <strong>Tampilan HTML</strong> → tempel kode di posisi yang diinginkan → <strong>Publikasikan</strong>.</p>
                   <p>2. <strong>Sidebar / Tema XML:</strong> Tempel di <strong>Tata Letak → Tambahkan Gadget → HTML/JavaScript</strong> atau di <strong>Tema → Edit HTML</strong> (kode sudah XML-safe tanpa karakter terlarang).</p>
-                  <p>3. Pastikan domain blog Anda (<code>{codeModalUnit.websiteDomain}</code>) terdaftar di <strong>My Websites</strong>. Iklan Advertiser aktif dan statistik <strong>Live Status (60s)</strong> akan langsung berjalan lintas-domain seperti Google AdSense.</p>
+                  <p>3. Pastikan domain blog Anda (<code>{codeModalUnit.websiteDomain}</code>) terdaftar di <strong>My Websites</strong>. Untuk memverifikasi tata letak sebelum kampanye aktif penuh, aktifkan sementara <strong>Mode Uji</strong> lalu nonaktifkan kembali untuk traffic live.</p>
                 </>
               ) : embedPlatform === 'php' ? (
                 <>
@@ -1038,7 +1077,7 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
               ) : (
                 <>
                   <p className="font-bold">Penayangan Lintas Domain Standalone (Blogger / PHP / WordPress / HTML):</p>
-                  <p>Kode embed memuat materi iklan Advertiser aktif langsung secara lintas-domain tanpa terblokir proxy otorisasi, serta mencatat tayangan &amp; klik nyata ke status <strong>Live Status (60s)</strong> secara real-time.</p>
+                  <p>Kode embed memuat materi iklan Advertiser aktif langsung secara lintas-domain tanpa terblokir proxy otorisasi, serta mencatat tayangan &amp; klik nyata ke status <strong>Live Status (60s)</strong> secara real-time. Banner uji hanya muncul jika <strong>Mode Uji</strong> diaktifkan.</p>
                 </>
               )}
             </div>
@@ -1057,7 +1096,7 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => void copySnippet(buildAdSnippet(codeModalUnit, embedPlatform), codeModalUnit.id)}
+                  onClick={() => void copySnippet(buildAdSnippet(codeModalUnit, embedPlatform, embedTestMode), codeModalUnit.id)}
                   className="inline-flex items-center gap-1.5 px-4 py-2 bg-gradient-to-r from-blue-600 to-blue-500 text-white text-xs font-semibold rounded-xl cursor-pointer whitespace-nowrap shrink-0"
                 >
                   {copiedId === codeModalUnit.id ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
@@ -1292,7 +1331,7 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
                   type="button"
                   onClick={() =>
                     void copySnippet(
-                      buildTestPlacementSnippet(previewUnit.id, previewUnit.size),
+                      buildTestPlacementSnippet(previewUnit.id, previewUnit.size, runtimeConfig?.sdkBaseUrl),
                       `test_${previewUnit.id}`
                     )
                   }
@@ -1303,7 +1342,7 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
                 </button>
               </div>
               <pre className="bg-slate-950 text-slate-100 p-3 rounded-xl text-[11px] font-mono overflow-x-auto leading-relaxed">
-                {buildTestPlacementSnippet(previewUnit.id, previewUnit.size)}
+                {buildTestPlacementSnippet(previewUnit.id, previewUnit.size, runtimeConfig?.sdkBaseUrl)}
               </pre>
             </div>
 

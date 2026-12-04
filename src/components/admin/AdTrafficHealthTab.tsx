@@ -109,8 +109,16 @@ interface AdServerOverviewPayload {
 
 interface SlotDiagnosticResult {
   ok: boolean;
-  steps: Array<{ key: string; label: string; status: 'pass' | 'warn' | 'fail'; detail: string }>;
+  summary?: { passed: number; warnings: number; failed: number; total: number };
+  steps: Array<{
+    stepNumber?: number;
+    key: string;
+    label: string;
+    status: 'pass' | 'warn' | 'fail';
+    detail: string;
+  }>;
   matchedCampaign: { id: string; title: string; adType: string; pricingModel: string } | null;
+  testServeEndpoint?: string | null;
   adSourceConfig?: { adsenseGlobalEnabled: boolean; adSourcePriority: string; googleReady: boolean };
   checkedAt?: string;
 }
@@ -171,7 +179,7 @@ export function AdTrafficHealthTab({ adminToken, firebaseIdToken, onNotify }: Ad
       if (diagSlug.trim()) params.set('slugOrCode', diagSlug.trim());
       const resp = await fetch(`/api/admin/ad-slot-diagnostic?${params.toString()}`, { headers });
       const data = await resp.json().catch(() => null);
-      if (!resp.ok || !data?.ok) {
+      if (!resp.ok || !Array.isArray(data?.steps)) {
         onNotify('error', data?.error || 'Gagal menjalankan diagnostik slot iklan.');
         return;
       }
@@ -455,27 +463,52 @@ export function AdTrafficHealthTab({ adminToken, firebaseIdToken, onNotify }: Ad
           </form>
 
           {diagResult && (
-            <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-              {diagResult.steps.map((st) => (
-                <div
-                  key={st.key}
-                  className={`p-2.5 rounded-xl border text-xs flex items-start justify-between gap-3 ${
-                    st.status === 'pass'
-                      ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
-                      : st.status === 'warn'
-                      ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
-                      : 'bg-red-50/70 dark:bg-red-950/30 border-red-200 dark:border-red-800 text-red-900 dark:text-red-200'
-                  }`}
-                >
-                  <div>
-                    <p className="font-bold">{st.label}</p>
-                    <p className="opacity-90 mt-0.5">{st.detail}</p>
-                  </div>
-                  <span className="font-mono font-bold uppercase text-[10px] shrink-0">
-                    {st.status}
+            <div className="space-y-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+              {diagResult.summary && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                  <span className="font-bold text-slate-700 dark:text-slate-200">
+                    Pipeline Diagnostik {diagResult.summary.total} Langkah
                   </span>
+                  <div className="flex items-center gap-3">
+                    <span className="text-emerald-600 dark:text-emerald-400 font-bold">
+                      PASS: {diagResult.summary.passed}
+                    </span>
+                    <span className="text-amber-600 dark:text-amber-400 font-bold">
+                      WARN: {diagResult.summary.warnings}
+                    </span>
+                    <span className="text-red-600 dark:text-red-400 font-bold">
+                      FAIL: {diagResult.summary.failed}
+                    </span>
+                  </div>
                 </div>
-              ))}
+              )}
+              <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
+                {diagResult.steps.map((st, idx) => (
+                  <div
+                    key={st.key}
+                    className={`p-2.5 rounded-xl border text-xs flex items-start justify-between gap-3 ${
+                      st.status === 'pass'
+                        ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+                        : st.status === 'warn'
+                        ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+                        : 'bg-red-50/70 dark:bg-red-950/30 border-red-200 dark:border-red-800 text-red-900 dark:text-red-200'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <span className="font-mono font-bold text-[11px] opacity-80 shrink-0 mt-0.5">
+                        {String(st.stepNumber ?? idx + 1).padStart(2, '0')}
+                      </span>
+                      <div className="min-w-0">
+                        <p className="font-bold">{st.label}</p>
+                        <p className="opacity-90 mt-0.5 break-words">{st.detail}</p>
+                      </div>
+                    </div>
+                    <span className="font-mono font-bold uppercase text-[10px] shrink-0">
+                      {st.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
         </div>
