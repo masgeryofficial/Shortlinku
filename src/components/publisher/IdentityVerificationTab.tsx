@@ -99,22 +99,53 @@ export function IdentityVerificationTab({
 
   const [submitting, setSubmitting] = useState(false);
   const [lastSubmitResult, setLastSubmitResult] = useState<IdentityVerification | null>(null);
-  const [cameraPermState, setCameraPermState] = useState<'granted' | 'denied' | 'prompt' | 'unknown'>('unknown');
-  const [requestingCamPerm, setRequestingCamPerm] = useState(false);
 
-  const checkCameraPermission = useCallback(async () => {
+  const dismissStorageKey = `shortlinku_kyc_unverified_notice_dismissed_${profile.uid}`;
+  const [unverifiedNoticeDismissed, setUnverifiedNoticeDismissed] = useState<boolean>(() => {
     try {
-      if (navigator.permissions?.query) {
-        const res = await navigator.permissions.query({ name: 'camera' as PermissionName });
-        setCameraPermState(res.state);
-        res.onchange = () => setCameraPermState(res.state);
-        return res.state;
+      return typeof window !== 'undefined' && window.localStorage.getItem(dismissStorageKey) === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      setUnverifiedNoticeDismissed(
+        typeof window !== 'undefined' && window.localStorage.getItem(dismissStorageKey) === '1'
+      );
+    } catch {
+      setUnverifiedNoticeDismissed(false);
+    }
+  }, [dismissStorageKey]);
+
+  const handleDismissUnverifiedNotice = () => {
+    setUnverifiedNoticeDismissed(true);
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(dismissStorageKey, '1');
       }
     } catch {
-      // Safari / browsers without permissions.query('camera')
+      // ignore storage quota errors
     }
-    return 'unknown';
-  }, []);
+  };
+
+  const formatCameraAccessError = (err: any, cameraLabel: string): string => {
+    const errName = String(err?.name || '');
+    if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+      return `Izin kamera untuk ${cameraLabel} ditolak oleh browser. Buka pengaturan izin situs pada browser Anda (ikon gembok/izin di sebelah alamat URL), pilih Izinkan (Allow) untuk Kamera, lalu tekan tombol aktifkan kamera kembali.`;
+    }
+    if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+      return `Kamera untuk ${cameraLabel} tidak ditemukan pada perangkat ini. Pastikan kamera tersedia dan terhubung dengan baik.`;
+    }
+    if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+      return `Kamera untuk ${cameraLabel} sedang digunakan oleh aplikasi lain. Tutup aplikasi lain yang menggunakan kamera lalu coba kembali.`;
+    }
+    if (errName === 'OverconstrainedError') {
+      return `Konfigurasi kamera ${cameraLabel} tidak didukung perangkat. Coba putar kamera atau tutup aplikasi kamera lain.`;
+    }
+    return `Kamera untuk ${cameraLabel} tidak dapat dibuka saat ini. Periksa izin kamera browser Anda lalu coba lagi.`;
+  };
 
   const stopKtpCamera = useCallback(() => {
     if (ktpStreamRef.current) {
@@ -140,36 +171,6 @@ export function IdentityVerificationTab({
     setFaceScanScore(0);
   }, []);
 
-  const requestPhoneCameraPermission = async () => {
-    setRequestingCamPerm(true);
-    setKtpCameraError(null);
-    setFaceCameraError(null);
-    try {
-      if (!navigator.mediaDevices?.getUserMedia) {
-        setCameraPermState('denied');
-        onNotify(
-          'info',
-          'Browser atau perangkat ini tidak mendukung kamera live. Gunakan browser modern (Chrome/Safari) dengan akses kamera aktif untuk scan KTP dan wajah langsung.'
-        );
-        return;
-      }
-      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-      stream.getTracks().forEach((t) => t.stop());
-      setCameraPermState('granted');
-      onNotify('success', 'Izin kamera ponsel diberikan. Anda sekarang dapat mengaktifkan Kamera KTP & Scan Wajah.');
-    } catch (err: any) {
-      setCameraPermState('denied');
-      const msg =
-        err?.name === 'NotAllowedError'
-          ? 'Akses kamera ditolak. Buka pengaturan izin browser ponsel Anda dan izinkan Kamera untuk situs ini.'
-          : 'Kamera sedang digunakan aplikasi lain atau tidak tersedia.';
-      setKtpCameraError(msg);
-      onNotify('error', msg);
-    } finally {
-      setRequestingCamPerm(false);
-    }
-  };
-
   const loadHistory = useCallback(async () => {
     setLoadingHistory(true);
     setHistoryError(null);
@@ -185,8 +186,7 @@ export function IdentityVerificationTab({
 
   useEffect(() => {
     void loadHistory();
-    void checkCameraPermission();
-  }, [loadHistory, checkCameraPermission]);
+  }, [loadHistory]);
 
   useEffect(() => {
     return () => {
@@ -291,9 +291,12 @@ export function IdentityVerificationTab({
 
   const startKtpCamera = async (facing: 'environment' | 'user' = ktpFacing) => {
     setKtpCameraError(null);
+    stopFaceCamera();
     stopKtpCamera();
     if (!navigator.mediaDevices?.getUserMedia) {
-      setKtpCameraError('Browser tidak mendukung akses kamera langsung. Gunakan browser modern (Chrome/Safari) dengan izin kamera aktif.');
+      setKtpCameraError(
+        'Browser tidak mendukung akses kamera langsung. Gunakan browser modern (Chrome/Safari) melalui koneksi HTTPS.'
+      );
       return;
     }
     try {
@@ -303,11 +306,13 @@ export function IdentityVerificationTab({
           video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } },
           audio: false,
         });
-      } catch {
+      } catch (primaryErr: any) {
+        if (primaryErr?.name === 'NotAllowedError' || primaryErr?.name === 'PermissionDeniedError') {
+          throw primaryErr;
+        }
         stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
       }
       ktpStreamRef.current = stream;
-      setCameraPermState('granted');
       setKtpCameraOn(true);
       requestAnimationFrame(() => {
         if (ktpVideoRef.current) {
@@ -316,12 +321,7 @@ export function IdentityVerificationTab({
         }
       });
     } catch (err: any) {
-      if (err?.name === 'NotAllowedError') setCameraPermState('denied');
-      setKtpCameraError(
-        err?.name === 'NotAllowedError'
-          ? 'Izin kamera ditolak oleh browser. Aktifkan izin kamera di pengaturan browser Anda untuk mengambil foto KTP langsung.'
-          : 'Kamera KTP tidak ditemukan atau sedang dipakai aplikasi lain. Tutup aplikasi kamera lain lalu coba lagi.'
-      );
+      setKtpCameraError(formatCameraAccessError(err, 'Kamera 1 (Foto e-KTP)'));
     }
   };
 
@@ -381,9 +381,12 @@ export function IdentityVerificationTab({
 
   const startFaceCamera = async () => {
     setFaceCameraError(null);
+    stopKtpCamera();
     stopFaceCamera();
     if (!navigator.mediaDevices?.getUserMedia) {
-      setFaceCameraError('Browser tidak mendukung akses kamera depan. Gunakan browser modern (Chrome/Safari) dengan izin kamera aktif.');
+      setFaceCameraError(
+        'Browser tidak mendukung akses kamera depan. Gunakan browser modern (Chrome/Safari) melalui koneksi HTTPS.'
+      );
       return;
     }
     try {
@@ -393,11 +396,13 @@ export function IdentityVerificationTab({
           video: { facingMode: { ideal: 'user' }, width: { ideal: 720 }, height: { ideal: 720 } },
           audio: false,
         });
-      } catch {
+      } catch (primaryErr: any) {
+        if (primaryErr?.name === 'NotAllowedError' || primaryErr?.name === 'PermissionDeniedError') {
+          throw primaryErr;
+        }
         stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
       }
       faceStreamRef.current = stream;
-      setCameraPermState('granted');
       setFaceCameraOn(true);
       requestAnimationFrame(() => {
         if (faceVideoRef.current) {
@@ -406,12 +411,7 @@ export function IdentityVerificationTab({
         }
       });
     } catch (err: any) {
-      if (err?.name === 'NotAllowedError') setCameraPermState('denied');
-      setFaceCameraError(
-        err?.name === 'NotAllowedError'
-          ? 'Izin kamera wajah ditolak browser. Aktifkan izin kamera di pengaturan browser Anda untuk melakukan scan wajah langsung.'
-          : 'Kamera depan tidak ditemukan atau sedang digunakan aplikasi lain. Pastikan kamera tersedia lalu coba lagi.'
-      );
+      setFaceCameraError(formatCameraAccessError(err, 'Kamera 2 (Scan Wajah)'));
     }
   };
 
@@ -641,76 +641,32 @@ export function IdentityVerificationTab({
             <p>Silakan ambil ulang foto KTP dan lakukan scan wajah di bawah ini dengan jelas.</p>
           </div>
         </div>
-      ) : (
-        <div className="bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-xl p-4 flex items-start gap-3 text-xs text-blue-950 dark:text-blue-200">
+      ) : !unverifiedNoticeDismissed ? (
+        <div className="relative bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-xl p-4 pr-11 flex items-start gap-3 text-xs text-blue-950 dark:text-blue-200">
           <ShieldAlert className="w-5 h-5 text-blue-700 dark:text-blue-400 shrink-0 mt-0.5" />
-          <div>
-            <p className="font-bold">Identitas Belum Terverifikasi</p>
-            <p className="mt-0.5">
+          <div className="min-w-0">
+            <p className="font-bold text-blue-950 dark:text-blue-100">Identitas Belum Terverifikasi</p>
+            <p className="mt-0.5 leading-relaxed text-blue-900 dark:text-blue-200">
               Ambil foto e-KTP menggunakan Kamera 1 di bawah agar sistem mendeteksi NIK, Nama Lengkap, Tanggal Lahir, dan Alamat Lengkap secara otomatis, lalu lanjutkan dengan Scan Wajah di Kamera 2.
             </p>
           </div>
+          <button
+            type="button"
+            onClick={handleDismissUnverifiedNotice}
+            aria-label="Tutup pemberitahuan"
+            title="Tutup pemberitahuan"
+            className="absolute top-3 right-3 p-1.5 rounded-lg text-blue-700/80 hover:text-blue-950 hover:bg-blue-100/80 active:scale-95 dark:text-blue-300/80 dark:hover:text-white dark:hover:bg-blue-900/60 transition-colors cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
-      )}
-
-      {/* Phone / Browser Camera Permission Banner (Hanya di Halaman Verifikasi Identitas) */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="flex items-start gap-3">
-          <div className="w-10 h-10 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 flex items-center justify-center shrink-0">
-            <Camera className="w-5 h-5 text-blue-700 dark:text-blue-400" />
-          </div>
-          <div className="space-y-1">
-            <div className="flex items-center gap-2 flex-wrap">
-              <p className="text-sm font-bold text-slate-900 dark:text-white">
-                Izin Kamera Ponsel untuk Verifikasi Identitas
-              </p>
-              <span
-                className={`text-[11px] font-mono font-semibold ${
-                  cameraPermState === 'granted'
-                    ? 'text-emerald-700 dark:text-emerald-400'
-                    : cameraPermState === 'denied'
-                    ? 'text-red-700 dark:text-red-400'
-                    : 'text-amber-700 dark:text-amber-400'
-                }`}
-              >
-                {cameraPermState === 'granted'
-                  ? '· Kamera Diizinkan'
-                  : cameraPermState === 'denied'
-                  ? '· Kamera Diblokir Browser'
-                  : '· Memerlukan Izin Kamera'}
-              </span>
-            </div>
-            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              Demi kenyamanan pengunjung, izin kamera hanya diminta di halaman <strong>Verifikasi Identitas</strong> ini. Aktifkan dan izinkan kamera ponsel Anda untuk memfoto KTP dan melakukan scan wajah.
-            </p>
-          </div>
-        </div>
-        <button
-          type="button"
-          disabled={requestingCamPerm}
-          onClick={() => void requestPhoneCameraPermission()}
-          className={`inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:opacity-60 ${
-            cameraPermState === 'granted'
-              ? 'bg-emerald-700 hover:bg-emerald-800 text-white'
-              : 'bg-blue-700 hover:bg-blue-800 text-white'
-          }`}
-        >
-          <Camera className="w-4 h-4" />
-          <span>
-            {requestingCamPerm
-              ? 'Meminta Izin...'
-              : cameraPermState === 'granted'
-              ? 'Kamera Ponsel Aktif (Uji Ulang)'
-              : 'Izinkan & Aktifkan Kamera Ponsel'}
-          </span>
-        </button>
-      </div>
+      ) : null}
 
       {/* Verification Form: KTP Camera -> Extracted Fields -> Face Scan Camera -> Submit */}
-      <form onSubmit={handleSubmitVerification} className="space-y-6">
+      <form onSubmit={handleSubmitVerification} className="space-y-7">
         {/* SECTION 1: KTP CAMERA + DETEKSI DATA */}
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
             <div className="flex items-center gap-2.5">
               <div className="w-9 h-9 rounded-lg bg-blue-700 text-white flex items-center justify-center shrink-0">
                 <IdCard className="w-4 h-4" />
@@ -729,9 +685,9 @@ export function IdentityVerificationTab({
                 <button
                   type="button"
                   onClick={() => void startKtpCamera(ktpFacing)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer transition-colors"
                 >
-                  <Camera className="w-3.5 h-3.5" />
+                  <Camera className="w-4 h-4" />
                   <span>{ktpImage ? 'Foto Ulang KTP' : 'Aktifkan Kamera KTP'}</span>
                 </button>
               ) : (
@@ -743,15 +699,15 @@ export function IdentityVerificationTab({
                       setKtpFacing(next);
                       void startKtpCamera(next);
                     }}
-                    className="inline-flex items-center gap-1 px-3 py-2 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-lg cursor-pointer"
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 py-2 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold rounded-lg cursor-pointer transition-colors"
                   >
-                    <SwitchCamera className="w-3.5 h-3.5" />
+                    <SwitchCamera className="w-4 h-4" />
                     <span>Putar Kamera</span>
                   </button>
                   <button
                     type="button"
                     onClick={stopKtpCamera}
-                    className="px-3 py-2 border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-xs font-semibold rounded-lg cursor-pointer"
+                    className="min-h-[40px] px-3.5 py-2 border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold rounded-lg cursor-pointer transition-colors"
                   >
                     Tutup
                   </button>
@@ -761,7 +717,7 @@ export function IdentityVerificationTab({
           </div>
 
           {ktpCameraError && (
-            <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
+            <div className="p-3.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 text-xs text-red-900 dark:text-red-200 leading-relaxed">
               {ktpCameraError}
             </div>
           )}
@@ -784,14 +740,14 @@ export function IdentityVerificationTab({
                   </span>
                 </div>
               </div>
-              <div className="p-3 bg-slate-900 flex items-center justify-between gap-3">
+              <div className="p-3.5 bg-slate-900 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <span className="text-[11px] text-slate-300">
                   Kamera aktif ({ktpFacing === 'environment' ? 'Kamera Belakang' : 'Kamera Depan'})
                 </span>
                 <button
                   type="button"
                   onClick={() => void handleCaptureKtp()}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg cursor-pointer"
+                  className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg cursor-pointer transition-colors"
                 >
                   <Camera className="w-4 h-4" />
                   <span>Ambil Foto &amp; Deteksi KTP</span>
@@ -917,16 +873,16 @@ export function IdentityVerificationTab({
                 <button
                   type="button"
                   onClick={() => void startFaceCamera()}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer transition-colors"
                 >
-                  <ScanFace className="w-3.5 h-3.5" />
+                  <ScanFace className="w-4 h-4" />
                   <span>{selfieImage ? 'Scan Ulang Wajah' : 'Aktifkan Kamera Wajah'}</span>
                 </button>
               ) : (
                 <button
                   type="button"
                   onClick={stopFaceCamera}
-                  className="px-3 py-2 border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-xs font-semibold rounded-lg cursor-pointer"
+                  className="min-h-[40px] px-3.5 py-2 border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold rounded-lg cursor-pointer transition-colors"
                 >
                   Tutup Kamera
                 </button>
@@ -937,7 +893,7 @@ export function IdentityVerificationTab({
           <canvas ref={faceScanCanvasRef} className="hidden" />
 
           {faceCameraError && (
-            <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
+            <div className="p-3.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 text-xs text-red-900 dark:text-red-200 leading-relaxed">
               {faceCameraError}
             </div>
           )}
@@ -1214,7 +1170,7 @@ export function IdentityVerificationTab({
       {/* Lightbox Preview Modal */}
       {previewModal && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4"
           onClick={() => setPreviewModal(null)}
         >
           <div

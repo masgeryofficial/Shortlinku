@@ -217,7 +217,7 @@ const PUBLISHER_SIDEBAR_NAV: SidebarNavGroup[] = [
   { key: 'notifications', id: 'notifications', label: 'Notification', icon: Bell },
   {
     key: 'setting_akun_group',
-    label: 'Setting Akun',
+    label: 'Pengaturan',
     icon: Settings,
     matchTabs: ['settings', 'identity_verification'],
     children: [
