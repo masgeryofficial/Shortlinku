@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import {
-  ArrowLeft,
+  Home,
   Mail,
   Lock,
   User,
@@ -17,12 +17,14 @@ import {
   EyeOff,
   Loader2,
   KeyRound,
+  Sun,
+  Moon,
 } from 'lucide-react';
 import { confirmPasswordReset, verifyPasswordResetCode } from 'firebase/auth';
 import { auth } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useCurrency } from '../context/CurrencyContext';
-import { BrandMark } from './BrandMark';
+import { useTheme } from '../context/ThemeContext';
 import { ALL_COUNTRIES } from '../lib/countries';
 import { formatAuthErrorMessage } from '../lib/authErrors';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -50,9 +52,11 @@ export function AuthPages({
 }: AuthPagesProps) {
   const { signInWithGoogle, loginWithEmail, registerWithEmail, sendResetEmail, detectedGeo, platformSettings } = useAuth();
   const { currency, setCurrency, hasExplicitPreference } = useCurrency();
+  const { theme, toggleTheme } = useTheme();
   const [mode, setMode] = useState<'login' | 'register' | 'forgot' | 'reset' | 'reset-success'>(initialMode);
   const [localResetConfirmed, setLocalResetConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [authAction, setAuthAction] = useState<'google' | 'submit' | null>(null);
   const submitLockRef = React.useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
@@ -177,6 +181,7 @@ export function AuthPages({
     if (submitLockRef.current || busy) return;
     submitLockRef.current = true;
     setBusy(true);
+    setAuthAction('google');
     setError(null);
     setNeedsEmailProviderHint(false);
     try {
@@ -186,6 +191,7 @@ export function AuthPages({
       setError(formatAuthErrorMessage(err, 'google'));
     } finally {
       submitLockRef.current = false;
+      setAuthAction(null);
       setBusy(false);
     }
   };
@@ -204,6 +210,7 @@ export function AuthPages({
     }
     submitLockRef.current = true;
     setBusy(true);
+    setAuthAction('submit');
     setError(null);
     setNeedsEmailProviderHint(false);
     try {
@@ -216,6 +223,7 @@ export function AuthPages({
       setError(formatAuthErrorMessage(err, 'login'));
     } finally {
       submitLockRef.current = false;
+      setAuthAction(null);
       setBusy(false);
     }
   };
@@ -262,6 +270,7 @@ export function AuthPages({
 
     submitLockRef.current = true;
     setBusy(true);
+    setAuthAction('submit');
     try {
       const res = await registerWithEmail({
         fullName: cleanFullName,
@@ -286,6 +295,7 @@ export function AuthPages({
       setError(formatAuthErrorMessage(err, 'register'));
     } finally {
       submitLockRef.current = false;
+      setAuthAction(null);
       setBusy(false);
     }
   };
@@ -300,6 +310,7 @@ export function AuthPages({
     }
     submitLockRef.current = true;
     setBusy(true);
+    setAuthAction('submit');
     setError(null);
     setInfo(null);
     try {
@@ -309,6 +320,7 @@ export function AuthPages({
       setError(formatAuthErrorMessage(err, 'reset'));
     } finally {
       submitLockRef.current = false;
+      setAuthAction(null);
       setBusy(false);
     }
   };
@@ -319,10 +331,10 @@ export function AuthPages({
     if (/[A-Z]/.test(pw) && /[a-z]/.test(pw)) score += 1;
     if (/[0-9]/.test(pw)) score += 1;
     if (/[^A-Za-z0-9]/.test(pw)) score += 1;
-    if (!pw) return { score: 0, label: 'Belum diisi', color: 'bg-slate-200 dark:bg-slate-700', textColor: 'text-slate-500' };
+    if (!pw) return { score: 0, label: 'Belum diisi', color: 'bg-slate-200 dark:bg-slate-700', textColor: 'text-slate-500 dark:text-slate-300' };
     if (score <= 1) return { score: 1, label: 'Lemah', color: 'bg-red-500', textColor: 'text-red-600 dark:text-red-400' };
     if (score === 2) return { score: 2, label: 'Sedang', color: 'bg-amber-500', textColor: 'text-amber-600 dark:text-amber-400' };
-    if (score === 3) return { score: 3, label: 'Kuat', color: 'bg-blue-600', textColor: 'text-blue-600 dark:text-blue-400' };
+    if (score === 3) return { score: 3, label: 'Kuat', color: 'bg-[#2563EB]', textColor: 'text-[#1D4ED8] dark:text-[#60A5FA]' };
     return { score: 4, label: 'Sangat Kuat', color: 'bg-emerald-600', textColor: 'text-emerald-600 dark:text-emerald-400' };
   };
 
@@ -386,27 +398,77 @@ export function AuthPages({
     }
   };
 
+  const isLoginFormValid =
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) && password.length > 0;
+
+  const isRegisterFormValid =
+    fullName.trim().length >= 2 &&
+    username.trim().length >= 3 &&
+    /^[a-zA-Z0-9_.-]+$/.test(username.trim()) &&
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) &&
+    phone.replace(/\D/g, '').length >= 8 &&
+    password.length >= 6 &&
+    password === confirmPassword &&
+    termsAgreed;
+
+  const isForgotFormValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+
+  const isResetFormValid =
+    newResetPassword.length >= 8 &&
+    /[A-Za-z]/.test(newResetPassword) &&
+    /[0-9]/.test(newResetPassword) &&
+    newResetPassword === confirmResetPassword;
+
+  const authInputClass =
+    'w-full min-h-[44px] py-2.5 border border-[#CBD5E1] dark:border-[#475569] bg-white dark:bg-[#1E293B] text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-400 rounded-xl text-sm transition-colors focus:outline-none focus:ring-2 focus:ring-[#2563EB] dark:focus:ring-[#3B82F6] focus:border-[#2563EB] dark:focus:border-[#3B82F6]';
+
+  const authPrimaryButtonClass =
+    'w-full min-h-[46px] py-2.5 px-4 inline-flex items-center justify-center gap-2 border border-transparent bg-[#2563EB] hover:bg-[#1D4ED8] active:bg-[#1E40AF] active:scale-[0.99] text-white text-sm font-semibold tracking-[0.01em] rounded-xl shadow-xs transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6] focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#0F172A] disabled:bg-slate-200 disabled:text-slate-500 disabled:border-[#CBD5E1] disabled:hover:bg-slate-200 dark:disabled:bg-[#1E293B] dark:disabled:text-slate-400 dark:disabled:border-[#334155] dark:disabled:hover:bg-[#1E293B] disabled:shadow-none disabled:active:scale-100 disabled:cursor-not-allowed';
+
   return (
-    <div className="sl-app-shell min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col">
-      <header className="sl-navbar bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-6 py-4">
+    <div
+      data-sl-preserve-bg="true"
+      className="min-h-screen bg-slate-50 dark:bg-[#060B17] text-slate-900 dark:text-slate-100 flex flex-col overflow-x-clip transition-colors duration-200"
+    >
+      <header
+        data-sl-preserve-bg="true"
+        className="w-full bg-white/95 dark:bg-[#0B1221]/95 backdrop-blur-md border-b border-[#E5E7EB] dark:border-[#1E293B] px-4 sm:px-6 py-3"
+      >
         <div className="max-w-5xl mx-auto flex items-center justify-between">
-          <BrandMark onClick={() => onNavigate('landing')} />
           <button
             type="button"
+            data-sl-preserve-bg="true"
             onClick={() => onNavigate('landing')}
-            className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+            aria-label="Beranda"
+            title="Beranda"
+            className="w-11 h-11 inline-flex items-center justify-center rounded-xl border border-[#E5E7EB] dark:border-[#334155] bg-white dark:bg-[#1E293B]/80 text-slate-800 dark:text-white hover:bg-slate-100 dark:hover:bg-[#273549] active:bg-slate-200 dark:active:bg-[#334155] active:scale-95 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]"
           >
-            <ArrowLeft className="w-4 h-4" />
-            <span>Kembali ke Beranda</span>
+            <Home className="w-5 h-5" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            data-sl-preserve-bg="true"
+            onClick={toggleTheme}
+            aria-label={theme === 'dark' ? 'Ganti ke Light Mode' : 'Ganti ke Dark Mode'}
+            title={theme === 'dark' ? 'Light Mode' : 'Dark Mode'}
+            className="w-11 h-11 inline-flex items-center justify-center rounded-xl border border-[#E5E7EB] dark:border-[#334155] bg-white dark:bg-[#1E293B]/80 text-slate-800 dark:text-amber-400 hover:bg-slate-100 dark:hover:bg-[#273549] active:bg-slate-200 dark:active:bg-[#334155] active:scale-95 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]"
+          >
+            {theme === 'dark' ? (
+              <Sun className="w-5 h-5 text-amber-400" aria-hidden="true" />
+            ) : (
+              <Moon className="w-5 h-5 text-slate-800" aria-hidden="true" />
+            )}
           </button>
         </div>
       </header>
 
-      <main className="flex-1 flex items-center justify-center px-4 py-8 sm:py-10">
+      <main className="flex-1 flex items-center justify-center px-4 py-6 sm:py-10">
         {mode === 'reset-success' && isResetSuccessAuthorized ? (
           <div
             data-testid="password-reset-success-card"
-            className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 sm:p-8 text-center space-y-6 shadow-xs"
+            data-sl-preserve-bg="true"
+            className="w-full max-w-md bg-white dark:bg-[#0F172A] border border-[#E5E7EB] dark:border-[#334155] rounded-2xl p-6 sm:p-8 text-center space-y-6 shadow-sm dark:shadow-[0_18px_42px_-12px_rgba(0,0,0,0.65)]"
           >
             <div className="mx-auto w-16 h-16 rounded-full bg-emerald-100 dark:bg-emerald-950/70 border border-emerald-200 dark:border-emerald-800 flex items-center justify-center">
               <Check className="w-8 h-8 text-emerald-600 dark:text-emerald-400" strokeWidth={2.75} aria-hidden="true" />
@@ -421,7 +483,7 @@ export function AuthPages({
               </p>
             </div>
 
-            <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 p-3.5 text-left flex items-start gap-2.5">
+            <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/40 p-3.5 text-left flex items-start gap-2.5">
               <ShieldCheck className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
               <div className="text-xs text-amber-950 dark:text-amber-200 leading-relaxed space-y-1">
                 <p>
@@ -442,16 +504,20 @@ export function AuthPages({
 
             <button
               type="button"
+              data-sl-preserve-bg="true"
               onClick={() => switchMode('login')}
-              className="w-full py-3 px-4 bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+              className={authPrimaryButtonClass}
             >
               Masuk ke Akun Saya
             </button>
           </div>
         ) : (
-        <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 sm:p-8 space-y-6">
-          <div>
-            <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
+        <div
+          data-sl-preserve-bg="true"
+          className="w-full max-w-md bg-white dark:bg-[#0F172A] border border-[#E5E7EB] dark:border-[#334155] rounded-2xl p-5 sm:p-8 space-y-6 shadow-sm dark:shadow-[0_18px_42px_-12px_rgba(0,0,0,0.65)]"
+        >
+          <div className="space-y-1.5">
+            <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
               {mode === 'login'
                 ? 'Masuk ke Shortlinku'
                 : mode === 'register'
@@ -460,7 +526,7 @@ export function AuthPages({
                 ? 'Buat Kata Sandi Baru'
                 : 'Reset Kata Sandi'}
             </h1>
-            <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
+            <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
               {mode === 'login'
                 ? 'Kelola short link, direct link, penghasilan CPM, dan kampanye iklan.'
                 : mode === 'register'
@@ -474,9 +540,9 @@ export function AuthPages({
           </div>
 
           {error && (
-            <div className="p-3.5 rounded-lg border border-red-200 bg-red-50 text-xs text-red-800 space-y-1.5">
+            <div className="p-3.5 rounded-xl border border-red-200 dark:border-red-800/80 bg-red-50 dark:bg-red-950/50 text-xs text-red-800 dark:text-red-200 space-y-1.5">
               <div className="flex items-start gap-2">
-                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
                 <span>{error}</span>
               </div>
               {needsEmailProviderHint && (
@@ -484,7 +550,7 @@ export function AuthPages({
                   href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/providers`}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-block font-semibold underline text-red-900"
+                  className="inline-block font-semibold underline text-red-900 dark:text-red-300"
                 >
                   Aktifkan Email/Password di Firebase Console
                 </a>
@@ -493,8 +559,8 @@ export function AuthPages({
           )}
 
           {info && (
-            <div className="p-3.5 rounded-lg border border-emerald-200 bg-emerald-50 text-xs text-emerald-900 flex items-start gap-2">
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            <div className="p-3.5 rounded-xl border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50 dark:bg-emerald-950/50 text-xs text-emerald-900 dark:text-emerald-200 flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
               <span>{info}</span>
             </div>
           )}
@@ -503,23 +569,30 @@ export function AuthPages({
             <>
               <button
                 type="button"
+                data-sl-preserve-bg="true"
                 disabled={busy}
                 onClick={handleGoogle}
-                className="w-full flex items-center justify-center gap-2.5 px-4 py-2.5 border border-slate-300 rounded-lg text-sm font-semibold text-slate-800 bg-white hover:bg-slate-50 transition-colors cursor-pointer disabled:opacity-60"
+                className="w-full min-h-[46px] flex items-center justify-center gap-3 px-4 py-2.5 rounded-xl border border-[#CBD5E1] dark:border-[#475569] bg-white dark:bg-[#1E293B] hover:bg-slate-50 dark:hover:bg-[#273549] active:bg-slate-100 dark:active:bg-[#334155] active:scale-[0.99] text-sm font-semibold text-slate-800 dark:text-white shadow-xs transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6] focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#0F172A] disabled:opacity-65 disabled:cursor-not-allowed disabled:active:scale-100"
               >
-                <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-                  <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z" />
-                  <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z" />
-                  <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z" />
-                  <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z" />
-                </svg>
-                <span>Lanjutkan dengan Google</span>
+                {authAction === 'google' && busy ? (
+                  <Loader2 className="w-[18px] h-[18px] animate-spin shrink-0 text-slate-600 dark:text-white" aria-hidden="true" />
+                ) : (
+                  <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" className="shrink-0">
+                    <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z" />
+                    <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z" />
+                    <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z" />
+                    <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z" />
+                  </svg>
+                )}
+                <span>{authAction === 'google' && busy ? 'Menghubungkan ke Google...' : 'Lanjutkan dengan Google'}</span>
               </button>
 
-              <div className="relative flex items-center py-1">
-                <div className="flex-grow border-t border-slate-200" />
-                <span className="shrink-0 mx-3 text-xs text-slate-400">atau gunakan email</span>
-                <div className="flex-grow border-t border-slate-200" />
+              <div className="relative flex items-center py-0.5">
+                <div className="flex-grow border-t border-[#E5E7EB] dark:border-[#334155]" />
+                <span className="shrink-0 mx-3 text-xs font-medium text-slate-500 dark:text-slate-300">
+                  atau gunakan email
+                </span>
+                <div className="flex-grow border-t border-[#E5E7EB] dark:border-[#334155]" />
               </div>
             </>
           )}
@@ -527,123 +600,170 @@ export function AuthPages({
           {mode === 'login' && (
             <form onSubmit={handleEmailLogin} className="space-y-4">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1.5">Email</label>
+                <label htmlFor="login-email" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
+                  Email
+                </label>
                 <div className="relative">
-                  <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
+                  <Mail className="w-4 h-4 text-slate-400 dark:text-slate-300 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
                   <input
+                    id="login-email"
+                    data-sl-preserve-bg="true"
                     type="email"
+                    autoComplete="email"
                     required
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="nama@domain.com"
-                    className="w-full pl-9 pr-3 py-2.5 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    className={`${authInputClass} pl-10 pr-3.5`}
                   />
                 </div>
               </div>
               <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="block text-xs font-medium text-slate-700">Kata Sandi</label>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label htmlFor="login-password" className="block text-xs font-semibold text-slate-700 dark:text-slate-200">
+                    Kata Sandi
+                  </label>
                   <button
                     type="button"
                     onClick={() => switchMode('forgot')}
-                    className="text-xs font-medium text-blue-700 hover:underline cursor-pointer"
+                    className="text-xs font-semibold text-[#1D4ED8] dark:text-[#60A5FA] hover:text-[#1E40AF] dark:hover:text-[#93C5FD] hover:underline cursor-pointer whitespace-nowrap"
                   >
                     Lupa kata sandi?
                   </button>
                 </div>
                 <div className="relative">
-                  <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
+                  <Lock className="w-4 h-4 text-slate-400 dark:text-slate-300 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
                   <input
-                    type="password"
+                    id="login-password"
+                    data-sl-preserve-bg="true"
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete="current-password"
                     required
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="••••••••"
-                    className="w-full pl-9 pr-3 py-2.5 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    placeholder="Masukkan kata sandi"
+                    className={`${authInputClass} pl-10 pr-10`}
                   />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((v) => !v)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-500 dark:text-slate-300 hover:text-slate-800 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-700/60 cursor-pointer"
+                    aria-label={showPassword ? 'Sembunyikan kata sandi' : 'Lihat kata sandi'}
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
                 </div>
               </div>
               <button
                 type="submit"
-                disabled={busy}
-                className="w-full py-2.5 px-4 bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+                data-sl-preserve-bg="true"
+                disabled={busy || !isLoginFormValid}
+                className={authPrimaryButtonClass}
               >
-                {busy ? 'Memproses...' : 'Masuk ke Akun'}
+                {authAction === 'submit' && busy && <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />}
+                <span>{authAction === 'submit' && busy ? 'Memproses...' : 'Masuk ke Akun'}</span>
               </button>
             </form>
           )}
 
           {mode === 'register' && (
-            <form onSubmit={handleRegister} className="space-y-3.5">
+            <form onSubmit={handleRegister} className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Nama Lengkap</label>
+                  <label htmlFor="register-fullname" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
+                    Nama Lengkap
+                  </label>
                   <div className="relative">
-                    <User className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3" />
+                    <User className="w-4 h-4 text-slate-400 dark:text-slate-300 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
                     <input
+                      id="register-fullname"
+                      data-sl-preserve-bg="true"
                       type="text"
+                      autoComplete="name"
                       required
                       value={fullName}
                       onChange={(e) => setFullName(e.target.value)}
                       placeholder="Budi Santoso"
-                      className="w-full pl-8 pr-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      className={`${authInputClass} pl-9 pr-3`}
                     />
                   </div>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Username</label>
+                  <label htmlFor="register-username" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
+                    Username
+                  </label>
                   <input
+                    id="register-username"
+                    data-sl-preserve-bg="true"
                     type="text"
+                    autoComplete="username"
                     required
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
                     placeholder="budisantoso"
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    className={`${authInputClass} px-3.5`}
                   />
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Email</label>
-                <input
-                  type="email"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="nama@email.com"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
-                />
+                <label htmlFor="register-email" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
+                  Email
+                </label>
+                <div className="relative">
+                  <Mail className="w-4 h-4 text-slate-400 dark:text-slate-300 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                  <input
+                    id="register-email"
+                    data-sl-preserve-bg="true"
+                    type="email"
+                    autoComplete="email"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="nama@email.com"
+                    className={`${authInputClass} pl-10 pr-3.5`}
+                  />
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">No. Telepon</label>
+                  <label htmlFor="register-phone" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
+                    Nomor Telepon
+                  </label>
                   <div className="relative">
-                    <Phone className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+                    <Phone className="w-4 h-4 text-slate-400 dark:text-slate-300 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
                     <input
+                      id="register-phone"
+                      data-sl-preserve-bg="true"
                       type="tel"
+                      autoComplete="tel"
                       required
                       value={phone}
                       onChange={(e) => setPhone(e.target.value)}
                       placeholder="+62812..."
-                      className="w-full pl-8 pr-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      className={`${authInputClass} pl-9 pr-3`}
                     />
                   </div>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Negara</label>
+                  <label htmlFor="register-country" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
+                    Negara
+                  </label>
                   <div className="relative">
-                    <Globe className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5 pointer-events-none" />
+                    <Globe className="w-4 h-4 text-slate-400 dark:text-slate-300 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
                     <select
+                      id="register-country"
+                      data-sl-preserve-bg="true"
                       value={country}
                       onChange={(e) => {
                         setCountryTouched(true);
                         setCountry(e.target.value);
                       }}
-                      className="notranslate w-full pl-8 pr-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      className={`notranslate ${authInputClass} pl-9 pr-3`}
                     >
                       {ALL_COUNTRIES.map((countryName) => (
-                        <option key={countryName} value={countryName}>
+                        <option key={countryName} value={countryName} className="bg-white dark:bg-slate-800 text-slate-900 dark:text-white">
                           {countryName}
                         </option>
                       ))}
@@ -653,21 +773,22 @@ export function AuthPages({
               </div>
 
               {detectedGeo && (
-                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-xs">
-                  <span className="text-slate-700 dark:text-slate-300">
-                    Lokasi terdeteksi: <strong className="text-slate-900 dark:text-white">{detectedGeo.countryName}</strong> — Saran mata uang dashboard:{' '}
-                    <strong className="text-blue-700 dark:text-blue-300">{detectedGeo.suggestedCurrency}</strong>
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800/80 text-xs">
+                  <span className="text-slate-700 dark:text-slate-200">
+                    Lokasi terdeteksi: <strong className="text-slate-900 dark:text-white">{detectedGeo.countryName}</strong> — Saran mata uang:{' '}
+                    <strong className="text-blue-700 dark:text-[#60A5FA]">{detectedGeo.suggestedCurrency}</strong>
                   </span>
                   {currency !== detectedGeo.suggestedCurrency ? (
                     <button
                       type="button"
+                      data-sl-preserve-bg="true"
                       onClick={() => setCurrency(detectedGeo.suggestedCurrency)}
-                      className="px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-700 text-white font-semibold cursor-pointer whitespace-nowrap"
+                      className="px-2.5 py-1 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-semibold cursor-pointer whitespace-nowrap"
                     >
                       Gunakan {detectedGeo.suggestedCurrency}
                     </button>
                   ) : (
-                    <span className="text-emerald-700 dark:text-emerald-300 font-semibold whitespace-nowrap">
+                    <span className="text-emerald-700 dark:text-emerald-400 font-semibold whitespace-nowrap">
                       {hasExplicitPreference ? 'Aktif' : 'Otomatis Aktif'}
                     </span>
                   )}
@@ -675,43 +796,49 @@ export function AuthPages({
               )}
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Tipe Akun</label>
-                <div className="grid grid-cols-3 gap-1.5 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">Tipe Akun</label>
+                <div
+                  data-sl-preserve-bg="true"
+                  className="grid grid-cols-3 gap-1.5 p-1 bg-slate-100 dark:bg-[#1E293B] border border-[#E5E7EB] dark:border-[#334155] rounded-xl"
+                >
                   <button
                     type="button"
+                    data-sl-preserve-bg="true"
                     onClick={() => setRole('publisher')}
-                    className={`py-1.5 px-2 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                    className={`min-h-[36px] py-1.5 px-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
                       role === 'publisher'
-                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                        : 'text-slate-600 dark:text-slate-400'
+                        ? 'bg-white dark:bg-[#0F172A] text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                     }`}
                   >
                     Publisher
                   </button>
                   <button
                     type="button"
+                    data-sl-preserve-bg="true"
                     onClick={() => setRole('advertiser')}
-                    className={`py-1.5 px-2 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                    className={`min-h-[36px] py-1.5 px-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
                       role === 'advertiser'
-                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                        : 'text-slate-600 dark:text-slate-400'
+                        ? 'bg-white dark:bg-[#0F172A] text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                     }`}
                   >
                     Advertiser
                   </button>
                   <button
                     type="button"
+                    data-sl-preserve-bg="true"
                     onClick={() => setRole('both')}
-                    className={`py-1.5 px-2 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                    className={`min-h-[36px] py-1.5 px-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
                       role === 'both'
-                        ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-400 shadow-sm'
-                        : 'text-slate-600 dark:text-slate-400'
+                        ? 'bg-white dark:bg-[#0F172A] text-[#1D4ED8] dark:text-[#60A5FA] shadow-xs'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                     }`}
                   >
                     Keduanya
                   </button>
                 </div>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                <p className="text-[11px] text-slate-500 dark:text-slate-300 mt-1.5">
                   {role === 'publisher' && 'Monetisasi website, ad unit, dan short link.'}
                   {role === 'advertiser' && 'Pasang kampanye iklan di jaringan publisher.'}
                   {role === 'both' && 'Akses penuh Publisher & Advertiser dalam satu akun terintegrasi.'}
@@ -720,37 +847,77 @@ export function AuthPages({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Kata Sandi</label>
-                  <input
-                    type="password"
-                    required
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Min. 6 karakter"
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  />
+                  <label htmlFor="register-password" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
+                    Kata Sandi
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="register-password"
+                      data-sl-preserve-bg="true"
+                      type={showPassword ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      required
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Min. 6 karakter"
+                      className={`${authInputClass} pl-3.5 pr-9`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-500 dark:text-slate-300 hover:text-slate-800 dark:hover:text-white cursor-pointer"
+                      aria-label={showPassword ? 'Sembunyikan kata sandi' : 'Lihat kata sandi'}
+                    >
+                      {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Konfirmasi Sandi</label>
-                  <input
-                    type="password"
-                    required
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder="Ulangi sandi"
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  />
+                  <label htmlFor="register-confirm-password" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
+                    Konfirmasi Sandi
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="register-confirm-password"
+                      data-sl-preserve-bg="true"
+                      type={showConfirmPassword ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      required
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Ulangi sandi"
+                      className={`${authInputClass} pl-3.5 pr-9`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowConfirmPassword((v) => !v)}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-500 dark:text-slate-300 hover:text-slate-800 dark:hover:text-white cursor-pointer"
+                      aria-label={showConfirmPassword ? 'Sembunyikan konfirmasi sandi' : 'Lihat konfirmasi sandi'}
+                    >
+                      {showConfirmPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
                 </div>
               </div>
 
+              {confirmPassword.length > 0 && password !== confirmPassword && (
+                <p className="text-[11px] font-medium text-red-600 dark:text-red-400">
+                  Konfirmasi kata sandi tidak cocok dengan kata sandi di atas.
+                </p>
+              )}
+
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Kode Referral (Opsional)</label>
+                <label htmlFor="register-referral" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
+                  Kode Referral (Opsional)
+                </label>
                 <input
+                  id="register-referral"
+                  data-sl-preserve-bg="true"
                   type="text"
                   value={refInput}
                   onChange={(e) => setRefInput(e.target.value)}
                   placeholder="Contoh: ABCD1234"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  className={`${authInputClass} px-3.5 font-mono`}
                 />
               </div>
 
@@ -760,7 +927,7 @@ export function AuthPages({
                   type="checkbox"
                   checked={termsAgreed}
                   onChange={(e) => setTermsAgreed(e.target.checked)}
-                  className="mt-0.5 rounded border-slate-300 dark:border-slate-600 cursor-pointer shrink-0"
+                  className="mt-0.5 w-4 h-4 rounded border-slate-300 dark:border-slate-600 accent-blue-600 cursor-pointer shrink-0"
                 />
                 <div className="leading-relaxed">
                   <label htmlFor="register-terms-agree" className="cursor-pointer">
@@ -769,7 +936,7 @@ export function AuthPages({
                   <button
                     type="button"
                     onClick={() => setPolicyModal('terms')}
-                    className="font-semibold text-blue-700 dark:text-blue-400 underline underline-offset-2 hover:text-blue-800 dark:hover:text-blue-300 cursor-pointer"
+                    className="font-semibold text-[#1D4ED8] dark:text-[#60A5FA] underline underline-offset-2 hover:text-[#1E40AF] dark:hover:text-[#93C5FD] cursor-pointer"
                   >
                     Syarat &amp; Ketentuan
                   </button>
@@ -777,7 +944,7 @@ export function AuthPages({
                   <button
                     type="button"
                     onClick={() => setPolicyModal('privacy')}
-                    className="font-semibold text-blue-700 dark:text-blue-400 underline underline-offset-2 hover:text-blue-800 dark:hover:text-blue-300 cursor-pointer"
+                    className="font-semibold text-[#1D4ED8] dark:text-[#60A5FA] underline underline-offset-2 hover:text-[#1E40AF] dark:hover:text-[#93C5FD] cursor-pointer"
                   >
                     Kebijakan Privasi
                   </button>
@@ -785,7 +952,7 @@ export function AuthPages({
                   <button
                     type="button"
                     onClick={() => setPolicyModal('antifraud')}
-                    className="font-semibold text-blue-700 dark:text-blue-400 underline underline-offset-2 hover:text-blue-800 dark:hover:text-blue-300 cursor-pointer"
+                    className="font-semibold text-[#1D4ED8] dark:text-[#60A5FA] underline underline-offset-2 hover:text-[#1E40AF] dark:hover:text-[#93C5FD] cursor-pointer"
                   >
                     aturan anti-fraud
                   </button>
@@ -796,8 +963,8 @@ export function AuthPages({
               </div>
 
               {platformSettings.requireEmailSmtpVerification && (
-                <div className="p-3 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 text-[11px] text-blue-900 dark:text-blue-200 flex items-start gap-2">
-                  <Mail className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400 shrink-0 mt-0.5" />
+                <div className="p-3 rounded-xl border border-blue-200 dark:border-blue-800/80 bg-blue-50/70 dark:bg-blue-950/40 text-[11px] text-blue-900 dark:text-blue-200 flex items-start gap-2">
+                  <Mail className="w-3.5 h-3.5 text-blue-700 dark:text-[#60A5FA] shrink-0 mt-0.5" />
                   <span>
                     Setelah mendaftar, tautan aktivasi akun akan dikirim ke email Anda melalui server SMTP platform dan wajib diklik sebelum mengakses dashboard.
                   </span>
@@ -806,10 +973,12 @@ export function AuthPages({
 
               <button
                 type="submit"
-                disabled={busy}
-                className="w-full py-2.5 px-4 bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+                data-sl-preserve-bg="true"
+                disabled={busy || !isRegisterFormValid}
+                className={authPrimaryButtonClass}
               >
-                {busy ? 'Mendaftarkan...' : 'Daftar Akun Shortlinku'}
+                {authAction === 'submit' && busy && <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />}
+                <span>{authAction === 'submit' && busy ? 'Mendaftarkan...' : 'Daftar Akun Shortlinku'}</span>
               </button>
             </form>
           )}
@@ -817,22 +986,32 @@ export function AuthPages({
           {mode === 'forgot' && (
             <form onSubmit={handleForgot} className="space-y-4">
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">Email Terdaftar</label>
-                <input
-                  type="email"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="nama@email.com"
-                  className="w-full px-3.5 py-2.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
-                />
+                <label htmlFor="forgot-email" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
+                  Email Terdaftar
+                </label>
+                <div className="relative">
+                  <Mail className="w-4 h-4 text-slate-400 dark:text-slate-300 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                  <input
+                    id="forgot-email"
+                    data-sl-preserve-bg="true"
+                    type="email"
+                    autoComplete="email"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="nama@email.com"
+                    className={`${authInputClass} pl-10 pr-3.5`}
+                  />
+                </div>
               </div>
               <button
                 type="submit"
-                disabled={busy}
-                className="w-full py-2.5 px-4 bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+                data-sl-preserve-bg="true"
+                disabled={busy || !isForgotFormValid}
+                className={authPrimaryButtonClass}
               >
-                {busy ? 'Mengirim Tautan...' : 'Atur Ulang Kata Sandi'}
+                {authAction === 'submit' && busy && <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />}
+                <span>{authAction === 'submit' && busy ? 'Mengirim Tautan...' : 'Atur Ulang Kata Sandi'}</span>
               </button>
             </form>
           )}
@@ -841,7 +1020,7 @@ export function AuthPages({
             <div className="space-y-4">
               {resetVerifyState === 'verifying' ? (
                 <div className="py-6 flex flex-col items-center justify-center gap-2 text-center">
-                  <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
+                  <Loader2 className="w-6 h-6 animate-spin text-[#1D4ED8] dark:text-[#60A5FA]" />
                   <p className="text-xs text-slate-600 dark:text-slate-300">
                     Memverifikasi tautan reset kata sandi Anda...
                   </p>
@@ -857,8 +1036,9 @@ export function AuthPages({
                   </div>
                   <button
                     type="button"
+                    data-sl-preserve-bg="true"
                     onClick={() => switchMode('forgot')}
-                    className="w-full py-2.5 px-4 bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+                    className={authPrimaryButtonClass}
                   >
                     Kirim Ulang Tautan Reset
                   </button>
@@ -866,24 +1046,26 @@ export function AuthPages({
               ) : (
                 <form onSubmit={handleConfirmResetPassword} className="space-y-4">
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                    <label htmlFor="reset-password" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
                       Kata Sandi Baru
                     </label>
                     <div className="relative">
-                      <KeyRound className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
+                      <KeyRound className="w-4 h-4 text-slate-400 dark:text-slate-300 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
                       <input
+                        id="reset-password"
+                        data-sl-preserve-bg="true"
                         type={showPassword ? 'text' : 'password'}
                         required
                         minLength={8}
                         value={newResetPassword}
                         onChange={(e) => setNewResetPassword(e.target.value)}
                         placeholder="Minimal 8 karakter (huruf & angka)"
-                        className="w-full pl-9 pr-10 py-2.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        className={`${authInputClass} pl-10 pr-10`}
                       />
                       <button
                         type="button"
                         onClick={() => setShowPassword((v) => !v)}
-                        className="absolute right-2.5 top-2.5 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-500 dark:text-slate-300 hover:text-slate-800 dark:hover:text-white cursor-pointer"
                         aria-label={showPassword ? 'Sembunyikan kata sandi' : 'Lihat kata sandi'}
                       >
                         {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -906,7 +1088,7 @@ export function AuthPages({
                               {st.label}
                             </span>
                           </div>
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          <p className="text-[11px] text-slate-500 dark:text-slate-300">
                             Gunakan minimal 8 karakter dengan kombinasi huruf besar/kecil, angka, dan simbol.
                           </p>
                         </div>
@@ -915,24 +1097,26 @@ export function AuthPages({
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                    <label htmlFor="reset-confirm-password" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
                       Konfirmasi Kata Sandi Baru
                     </label>
                     <div className="relative">
-                      <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
+                      <Lock className="w-4 h-4 text-slate-400 dark:text-slate-300 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
                       <input
+                        id="reset-confirm-password"
+                        data-sl-preserve-bg="true"
                         type={showConfirmPassword ? 'text' : 'password'}
                         required
                         minLength={8}
                         value={confirmResetPassword}
                         onChange={(e) => setConfirmResetPassword(e.target.value)}
                         placeholder="Ulangi kata sandi baru"
-                        className="w-full pl-9 pr-10 py-2.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        className={`${authInputClass} pl-10 pr-10`}
                       />
                       <button
                         type="button"
                         onClick={() => setShowConfirmPassword((v) => !v)}
-                        className="absolute right-2.5 top-2.5 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-500 dark:text-slate-300 hover:text-slate-800 dark:hover:text-white cursor-pointer"
                         aria-label={showConfirmPassword ? 'Sembunyikan konfirmasi sandi' : 'Lihat konfirmasi sandi'}
                       >
                         {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -942,17 +1126,19 @@ export function AuthPages({
 
                   <button
                     type="submit"
-                    disabled={busy}
-                    className="w-full py-2.5 px-4 bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+                    data-sl-preserve-bg="true"
+                    disabled={busy || !isResetFormValid}
+                    className={authPrimaryButtonClass}
                   >
-                    {busy ? 'Menyimpan Kata Sandi...' : 'Simpan Kata Sandi Baru'}
+                    {busy && <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />}
+                    <span>{busy ? 'Menyimpan Kata Sandi...' : 'Simpan Kata Sandi Baru'}</span>
                   </button>
                 </form>
               )}
             </div>
           )}
 
-          <div className="pt-4 border-t border-slate-100 dark:border-slate-800 text-center text-xs text-slate-600 dark:text-slate-400">
+          <div className="pt-4 border-t border-[#E5E7EB] dark:border-[#334155] text-center text-xs sm:text-[13px] text-slate-600 dark:text-slate-300">
             <div>
               {mode === 'login' ? (
                 <>
@@ -960,7 +1146,7 @@ export function AuthPages({
                   <button
                     type="button"
                     onClick={() => switchMode('register')}
-                    className="font-semibold text-blue-700 dark:text-blue-400 hover:underline cursor-pointer"
+                    className="font-semibold text-[#1D4ED8] dark:text-[#60A5FA] hover:text-[#1E40AF] dark:hover:text-[#93C5FD] hover:underline cursor-pointer"
                   >
                     Daftar Sekarang
                   </button>
@@ -971,7 +1157,7 @@ export function AuthPages({
                   <button
                     type="button"
                     onClick={() => switchMode('login')}
-                    className="font-semibold text-blue-700 dark:text-blue-400 hover:underline cursor-pointer"
+                    className="font-semibold text-[#1D4ED8] dark:text-[#60A5FA] hover:text-[#1E40AF] dark:hover:text-[#93C5FD] hover:underline cursor-pointer"
                   >
                     Masuk di sini
                   </button>
@@ -989,39 +1175,43 @@ export function AuthPages({
           onClick={() => setPolicyModal(null)}
         >
           <div
-            className="w-full max-w-2xl max-h-[86vh] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+            data-sl-preserve-bg="true"
+            className="w-full max-w-2xl max-h-[86vh] bg-white dark:bg-[#0F172A] border border-[#E5E7EB] dark:border-[#334155] rounded-2xl shadow-2xl flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
             role="dialog"
             aria-modal="true"
             aria-labelledby="policy-modal-title"
           >
-            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+            <div className="px-5 py-4 border-b border-[#E5E7EB] dark:border-[#334155] flex items-center justify-between gap-3">
               <div>
                 <h2 id="policy-modal-title" className="text-base font-bold text-slate-900 dark:text-white">
                   Kebijakan &amp; Peraturan Platform Shortlinku
                 </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
                   Baca rincian peraturan sebelum membuat dan menggunakan akun Shortlinku.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setPolicyModal(null)}
-                className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                className="p-2 rounded-lg text-slate-500 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-[#1E293B] cursor-pointer"
                 aria-label="Tutup"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="px-5 pt-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap gap-2 bg-slate-50/70 dark:bg-slate-950/40">
+            <div
+              data-sl-preserve-bg="true"
+              className="px-5 pt-3 border-b border-[#E5E7EB] dark:border-[#334155] flex flex-wrap gap-2 bg-slate-50 dark:bg-[#0B1221]"
+            >
               <button
                 type="button"
                 onClick={() => setPolicyModal('terms')}
                 className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border-b-2 transition-colors cursor-pointer ${
                   policyModal === 'terms'
-                    ? 'border-blue-700 text-blue-700 dark:text-blue-400'
-                    : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    ? 'border-[#1D4ED8] dark:border-[#60A5FA] text-[#1D4ED8] dark:text-[#60A5FA]'
+                    : 'border-transparent text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
                 <FileText className="w-3.5 h-3.5" />
@@ -1032,8 +1222,8 @@ export function AuthPages({
                 onClick={() => setPolicyModal('privacy')}
                 className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border-b-2 transition-colors cursor-pointer ${
                   policyModal === 'privacy'
-                    ? 'border-blue-700 text-blue-700 dark:text-blue-400'
-                    : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    ? 'border-[#1D4ED8] dark:border-[#60A5FA] text-[#1D4ED8] dark:text-[#60A5FA]'
+                    : 'border-transparent text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
                 <LockKeyhole className="w-3.5 h-3.5" />
@@ -1044,8 +1234,8 @@ export function AuthPages({
                 onClick={() => setPolicyModal('antifraud')}
                 className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border-b-2 transition-colors cursor-pointer ${
                   policyModal === 'antifraud'
-                    ? 'border-blue-700 text-blue-700 dark:text-blue-400'
-                    : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    ? 'border-[#1D4ED8] dark:border-[#60A5FA] text-[#1D4ED8] dark:text-[#60A5FA]'
+                    : 'border-transparent text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
                 <ShieldCheck className="w-3.5 h-3.5" />
@@ -1124,21 +1314,25 @@ export function AuthPages({
               )}
             </div>
 
-            <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex items-center justify-end gap-2.5">
+            <div
+              data-sl-preserve-bg="true"
+              className="px-5 py-3.5 border-t border-[#E5E7EB] dark:border-[#334155] bg-slate-50 dark:bg-[#0B1221] flex items-center justify-end gap-2.5"
+            >
               <button
                 type="button"
                 onClick={() => setPolicyModal(null)}
-                className="px-4 py-2 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg text-xs font-semibold cursor-pointer"
+                className="px-4 py-2 border border-[#CBD5E1] dark:border-[#475569] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1E293B] rounded-lg text-xs font-semibold cursor-pointer"
               >
                 Tutup
               </button>
               <button
                 type="button"
+                data-sl-preserve-bg="true"
                 onClick={() => {
                   setTermsAgreed(true);
                   setPolicyModal(null);
                 }}
-                className="px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white rounded-lg text-xs font-semibold cursor-pointer"
+                className="px-4 py-2 bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-lg text-xs font-semibold cursor-pointer"
               >
                 Saya Mengerti &amp; Setuju
               </button>

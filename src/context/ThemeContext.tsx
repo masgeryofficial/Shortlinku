@@ -119,9 +119,34 @@ function applyResolvedTokensToRoot(
   }
 }
 
+const THEME_MODE_STORAGE_KEY = 'shortlinku_theme';
+
+function readSavedThemeMode(): ThemeMode | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const saved = window.localStorage.getItem(THEME_MODE_STORAGE_KEY);
+    return saved === 'dark' || saved === 'light' ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSavedThemeMode(mode: ThemeMode | null) {
+  try {
+    if (typeof window === 'undefined') return;
+    if (mode === 'dark' || mode === 'light') {
+      window.localStorage.setItem(THEME_MODE_STORAGE_KEY, mode);
+    } else {
+      window.localStorage.removeItem(THEME_MODE_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage access errors in restricted browsers
+  }
+}
+
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [themeState, setThemeState] = useState<GlobalWebsiteThemeState>(() => buildInitialState());
-  const [localColorModeOverride, setLocalColorModeOverride] = useState<ThemeMode | null>(null);
+  const [localColorModeOverride, setLocalColorModeOverride] = useState<ThemeMode | null>(() => readSavedThemeMode());
   const [themeLoading, setThemeLoading] = useState<boolean>(true);
   const lastGlobalSignatureRef = useRef<string>('');
 
@@ -148,10 +173,12 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 
   const commitServerState = useCallback((nextState: GlobalWebsiteThemeState, clearLocalMode = false) => {
     const sig = `${nextState.activeThemeId}:${nextState.updatedAt}:${JSON.stringify(nextState.customOverrides || {})}`;
-    const changed = sig !== lastGlobalSignatureRef.current;
+    const hadPreviousSignature = lastGlobalSignatureRef.current !== '';
+    const changed = hadPreviousSignature && sig !== lastGlobalSignatureRef.current;
     lastGlobalSignatureRef.current = sig;
     if (clearLocalMode || changed) {
       setLocalColorModeOverride(null);
+      writeSavedThemeMode(null);
     }
     setThemeState(nextState);
   }, []);
@@ -180,12 +207,15 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 
   const setTheme = useCallback((mode: ThemeMode) => {
     setLocalColorModeOverride(mode);
+    writeSavedThemeMode(mode);
   }, []);
 
   const toggleTheme = useCallback(() => {
     setLocalColorModeOverride((prev) => {
       const current = prev || resolvedTokens.colorMode;
-      return current === 'dark' ? 'light' : 'dark';
+      const next: ThemeMode = current === 'dark' ? 'light' : 'dark';
+      writeSavedThemeMode(next);
+      return next;
     });
   }, [resolvedTokens.colorMode]);
 
