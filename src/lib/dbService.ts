@@ -477,7 +477,15 @@ function buildDeletedTombstoneProfile(
 
 export async function ensureUserDocuments(
   firebaseUser: User,
-  opts?: { fullName?: string; username?: string; phone?: string; country?: string; role?: 'publisher' | 'advertiser' | 'both'; referredBy?: string }
+  opts?: {
+    fullName?: string;
+    username?: string;
+    phone?: string;
+    country?: string;
+    role?: 'publisher' | 'advertiser' | 'both';
+    referredBy?: string;
+    authMode?: 'login' | 'register' | 'session_restore';
+  }
 ): Promise<{ profile: UserProfile; privateInfo: UserPrivate }> {
   const existingPromise = pendingUserEnsure.get(firebaseUser.uid);
   if (existingPromise) {
@@ -499,7 +507,10 @@ export async function ensureUserDocuments(
       return buildDeletedTombstoneProfile(firebaseUser, data?.deletedAt, data?.error);
     }
     if (!resp.ok || !data?.profile) {
-      throw new Error(data?.error || 'Gagal menyinkronkan profil pengguna dengan database.');
+      const err: any = new Error(data?.error || 'Gagal menyinkronkan profil pengguna dengan database.');
+      if (data?.code) err.code = String(data.code);
+      err.status = resp.status;
+      throw err;
     }
     return {
       profile: data.profile as UserProfile,
@@ -518,6 +529,59 @@ export async function ensureUserDocuments(
   } finally {
     pendingUserEnsure.delete(firebaseUser.uid);
   }
+}
+
+export async function checkUsernameAvailable(
+  username: string,
+  firebaseUser?: User | null
+): Promise<{ available: boolean; valid: boolean; message?: string }> {
+  const clean = String(username || '').trim();
+  const headers: Record<string, string> = {};
+  if (firebaseUser) {
+    const idToken = await firebaseUser.getIdToken().catch(() => '');
+    if (idToken) headers.Authorization = `Bearer ${idToken}`;
+  }
+  const resp = await fetch(`/api/user/username-available?username=${encodeURIComponent(clean)}`, {
+    headers,
+    cache: 'no-store',
+  });
+  const data = await resp.json().catch(() => ({}));
+  return {
+    available: Boolean(data?.available),
+    valid: Boolean(data?.valid),
+    message: data?.message ? String(data.message) : undefined,
+  };
+}
+
+export async function completeUserProfile(
+  firebaseUser: User,
+  input: {
+    fullName: string;
+    username: string;
+    phone: string;
+    country: string;
+    role: 'publisher' | 'advertiser' | 'both';
+    referredBy?: string;
+    termsAgreed: boolean;
+  }
+): Promise<UserProfile> {
+  const idToken = await firebaseUser.getIdToken();
+  const resp = await fetch('/api/user/complete-profile', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(input),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.profile) {
+    const err: any = new Error(data?.error || 'Gagal menyimpan kelengkapan profil akun.');
+    if (data?.code) err.code = String(data.code);
+    err.status = resp.status;
+    throw err;
+  }
+  return data.profile as UserProfile;
 }
 
 export interface UserSyncDiagnostics {

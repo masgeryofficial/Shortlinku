@@ -65,6 +65,8 @@ import {
   pgUpsertShortLink,
   pgUpsertUser,
   pgUpsertUserProfileSafe,
+  pgCheckUsernameAvailability,
+  pgCompleteUserProfile,
   pgUpsertWebsite,
   txDeactivateUserAccount,
   txReactivateDeactivatedAccount,
@@ -1246,7 +1248,9 @@ function signUserLocalToken(input: { uid: string; email: string; emailVerified?:
   return `slu_tok.${payload}.${sig}`;
 }
 
-function verifyUserLocalToken(token: string): { uid: string; email: string; emailVerified: boolean; authTime: number } | null {
+function verifyUserLocalToken(
+  token: string
+): { uid: string; email: string; emailVerified: boolean; authTime: number; signInProvider: string } | null {
   if (!token || !token.startsWith('slu_tok.')) return null;
   const rest = token.slice('slu_tok.'.length);
   const parts = rest.split('.');
@@ -1265,6 +1269,7 @@ function verifyUserLocalToken(token: string): { uid: string; email: string; emai
       email: String(data.email || ''),
       emailVerified: Boolean(data.emailVerified !== false),
       authTime: Number(data.authTime || Math.floor(Date.now() / 1000)),
+      signInProvider: 'password',
     };
   } catch {
     return null;
@@ -1273,7 +1278,7 @@ function verifyUserLocalToken(token: string): { uid: string; email: string; emai
 
 async function verifyFirebaseTokenDetails(
   idToken: string
-): Promise<{ uid: string; email: string; emailVerified: boolean; authTime: number } | null> {
+): Promise<{ uid: string; email: string; emailVerified: boolean; authTime: number; signInProvider: string } | null> {
   if (!idToken) return null;
   if (idToken.startsWith('slu_tok.')) {
     return verifyUserLocalToken(idToken);
@@ -1290,11 +1295,17 @@ async function verifyFirebaseTokenDetails(
     if (!u?.localId) return null;
     const payload = decodeJwtPayloadUnsafe(idToken);
     const authTimeSec = Number(payload?.auth_time || Math.floor(Number(u.lastLoginAt || 0) / 1000)) || 0;
+    const signInProvider = String(
+      payload?.firebase?.sign_in_provider ||
+        u?.providerUserInfo?.[0]?.providerId ||
+        'password'
+    ).toLowerCase();
     return {
       uid: String(u.localId),
       email: String(u.email || ''),
       emailVerified: Boolean(u.emailVerified),
       authTime: authTimeSec,
+      signInProvider,
     };
   } catch {
     return null;
@@ -1810,8 +1821,92 @@ function getEffectiveSettings(): Record<string, any> {
     autoBanEnabled: true,
     autoBanMode: 'temporary',
     autoBanViolationThreshold: 12,
+    authGoogleLoginEnabled: true,
+    authGoogleRegisterEnabled: true,
+    authEmailLoginEnabled: true,
+    authEmailRegisterEnabled: true,
     ...(platformStore.settings || {}),
   };
+}
+
+function evaluateAuthMethodAccess(params: {
+  settings: Record<string, any> | null | undefined;
+  signInProvider: string;
+  authMode?: string;
+  isNewUser: boolean;
+  isSuperAdmin?: boolean;
+  isFreshAuthAttempt?: boolean;
+}): { allowed: true } | { allowed: false; code: string; error: string } {
+  if (params.isSuperAdmin) return { allowed: true };
+  const s = params.settings || {};
+  const googleLoginOn = s.authGoogleLoginEnabled !== false;
+  const googleRegisterOn = s.authGoogleRegisterEnabled !== false;
+  const emailLoginOn = s.authEmailLoginEnabled !== false;
+  const emailRegisterOn = s.authEmailRegisterEnabled !== false;
+
+  const isGoogle = params.signInProvider === 'google.com' || params.signInProvider === 'google';
+  const mode = String(params.authMode || '').toLowerCase();
+
+  if (isGoogle) {
+    if (params.isNewUser) {
+      if (!googleRegisterOn) {
+        return {
+          allowed: false,
+          code: 'AUTH_GOOGLE_REGISTER_DISABLED',
+          error: 'Pendaftaran akun baru menggunakan Google sedang dinonaktifkan oleh administrator.',
+        };
+      }
+      return { allowed: true };
+    }
+    if (mode === 'register') {
+      if (!googleRegisterOn) {
+        return {
+          allowed: false,
+          code: 'AUTH_GOOGLE_REGISTER_DISABLED',
+          error: 'Pendaftaran akun menggunakan Google sedang dinonaktifkan oleh administrator.',
+        };
+      }
+      return { allowed: true };
+    }
+    if ((mode === 'login' || params.isFreshAuthAttempt) && !googleLoginOn) {
+      return {
+        allowed: false,
+        code: 'AUTH_GOOGLE_LOGIN_DISABLED',
+        error: 'Login menggunakan Google sedang dinonaktifkan oleh administrator.',
+      };
+    }
+    return { allowed: true };
+  }
+
+  // Email & Password authentication
+  if (params.isNewUser) {
+    if (!emailRegisterOn) {
+      return {
+        allowed: false,
+        code: 'AUTH_EMAIL_REGISTER_DISABLED',
+        error: 'Pendaftaran menggunakan email dan kata sandi sedang dinonaktifkan oleh administrator.',
+      };
+    }
+    return { allowed: true };
+  }
+  if (mode === 'register') {
+    if (!emailRegisterOn) {
+      return {
+        allowed: false,
+        code: 'AUTH_EMAIL_REGISTER_DISABLED',
+        error: 'Pendaftaran menggunakan email dan kata sandi sedang dinonaktifkan oleh administrator.',
+      };
+    }
+    return { allowed: true };
+  }
+  if ((mode === 'login' || params.isFreshAuthAttempt) && !emailLoginOn) {
+    return {
+      allowed: false,
+      code: 'AUTH_EMAIL_LOGIN_DISABLED',
+      error: 'Login menggunakan email dan kata sandi sedang dinonaktifkan oleh administrator.',
+    };
+  }
+  return { allowed: true };
 }
 
 async function getLivePlatformSettings(): Promise<Record<string, any>> {
@@ -3314,12 +3409,9 @@ async function startServer() {
   });
 
   app.post('/api/advertiser/upload-creative', async (req: Request, res: Response) => {
-    const authHeader = String(req.headers['authorization'] || '');
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const firebaseUid = idToken ? await verifyFirebaseIdToken(idToken) : null;
-    if (!firebaseUid) {
-      return res.status(401).json({ error: 'Silakan login untuk mengunggah materi iklan.' });
-    }
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
+    const firebaseUid = tokenUser.uid;
 
     const contentLength = Number(req.headers['content-length'] || 0);
     if (contentLength > MAX_CREATIVE_BYTES) {
@@ -4399,10 +4491,8 @@ async function startServer() {
   });
 
   app.post('/api/advertiser/topup-invoice-notify', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const body = req.body || {};
     const invoiceId = String(body.id || body.invoiceId || '').trim();
@@ -6612,6 +6702,13 @@ async function startServer() {
     const existing = pgUser || platformStore.users[uid] || null;
     const existingAct = pgAct || platformStore.emailActivations?.[uid] || null;
 
+    if ((!existing || req.body?.isRegistration) && liveSettings?.authEmailRegisterEnabled === false) {
+      return res.status(403).json({
+        code: 'AUTH_EMAIL_REGISTER_DISABLED',
+        error: 'Pendaftaran menggunakan email dan kata sandi sedang dinonaktifkan oleh administrator.',
+      });
+    }
+
     const alreadyVerified = Boolean(
       tokenUser.emailVerified ||
         existing?.smtpEmailVerified ||
@@ -7150,6 +7247,16 @@ async function startServer() {
       const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
       const tokenUser = await verifyFirebaseTokenDetails(idToken);
       if (!tokenUser) return res.status(401).json({ error: 'Token tidak valid.' });
+      const liveSettings = await getLivePlatformSettings();
+      const existingUser = await resolveAuthoritativeUserRecord(tokenUser.uid);
+      const isSuperAdmin =
+        tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() && Boolean(tokenUser.emailVerified);
+      if (!isSuperAdmin && (!existingUser || req.body?.isRegistration) && liveSettings?.authEmailRegisterEnabled === false) {
+        return res.status(403).json({
+          code: 'AUTH_EMAIL_REGISTER_DISABLED',
+          error: 'Pendaftaran menggunakan email dan kata sandi sedang dinonaktifkan oleh administrator.',
+        });
+      }
       const password = String(req.body?.password || '');
       if (password.length < 6) {
         return res.status(400).json({ error: 'Kata sandi minimal 6 karakter.' });
@@ -7186,6 +7293,13 @@ async function startServer() {
     try {
       const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
       const password = String(req.body?.password || '');
+      const liveSettings = await getLivePlatformSettings();
+      if (liveSettings?.authEmailLoginEnabled === false) {
+        return res.status(403).json({
+          code: 'AUTH_EMAIL_LOGIN_DISABLED',
+          error: 'Login menggunakan email dan kata sandi sedang dinonaktifkan oleh administrator.',
+        });
+      }
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || !password) {
         return res.status(400).json({ error: 'Email dan kata sandi wajib diisi.' });
       }
@@ -8044,19 +8158,15 @@ async function startServer() {
   }
 
   app.get('/api/advertiser/budget-alerts', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const items = evaluateCampaignBudgetAlertsForUser(tokenUser.uid);
     return res.json({ ok: true, items });
   });
 
   app.post('/api/advertiser/budget-alerts/:campaignId/acknowledge', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const campaignId = String(req.params.campaignId || '').trim();
     if (!campaignId) {
@@ -8301,19 +8411,15 @@ async function startServer() {
   });
 
   app.get('/api/advertiser/conversion-tracking', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const summary = await buildAdvertiserConversionSummary(tokenUser.uid);
     return res.json({ ok: true, ...summary });
   });
 
   app.put('/api/advertiser/conversion-tracking', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const pixel = getOrCreateAdvertiserPixel(tokenUser.uid);
     const nextEvent = String(req.body?.defaultEventName || '').trim().slice(0, 64);
     if (!nextEvent) {
@@ -8327,10 +8433,8 @@ async function startServer() {
   });
 
   app.post('/api/advertiser/conversion-tracking/test', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const pixel = getOrCreateAdvertiserPixel(tokenUser.uid);
     const { campaignId, eventName, conversionValueUsd } = req.body || {};
     const created = recordAdConversionEvent({
@@ -8347,10 +8451,8 @@ async function startServer() {
   });
 
   app.get('/api/advertiser/low-balance-alert', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     await ensureAutoSmtpConfig(false);
     const uid = tokenUser.uid;
     const cfg = getOrInitAdvertiserAlertConfig(
@@ -8367,10 +8469,8 @@ async function startServer() {
   });
 
   app.put('/api/advertiser/low-balance-alert', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const { enabled, thresholdUsd, recipientEmail, cooldownHours, currentBalanceUsd } = req.body || {};
 
@@ -8459,10 +8559,8 @@ async function startServer() {
   });
 
   app.post('/api/advertiser/low-balance-alert/check', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const rawBalance = req.body?.currentBalanceUsd;
     const currentBalanceUsd = Number.isFinite(Number(rawBalance))
@@ -8495,10 +8593,8 @@ async function startServer() {
   });
 
   app.post('/api/advertiser/low-balance-alert/acknowledge', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const now = new Date().toISOString();
     if (!platformStore.advertiserBalanceAlerts) {
@@ -8530,10 +8626,8 @@ async function startServer() {
   });
 
   app.post('/api/advertiser/low-balance-alert/test', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const cfg = getOrInitAdvertiserAlertConfig(
       uid,
@@ -9237,6 +9331,32 @@ async function startServer() {
         : [{ rows: [] as any[] }, null];
       const existingMem = !dbReady ? platformStore.users[uid] || null : null;
       let isNew = dbReady ? existingRes.rows.length === 0 : !existingMem;
+      const liveSettings = await getLivePlatformSettings();
+      const signInProvider = String(tokenUser.signInProvider || 'password').toLowerCase();
+      const isGoogleProvider = signInProvider === 'google.com' || signInProvider === 'google';
+      const hasActiveUserSession = Object.values(platformStore.userSessions || {}).some(
+        (s: any) => s?.uid === uid && !s?.revoked
+      );
+      const isFreshAuthAttempt =
+        opts?.authMode === 'login' ||
+        opts?.authMode === 'register' ||
+        ((Math.floor(Date.now() / 1000) - Number(tokenUser.authTime || 0)) <= 120 && !hasActiveUserSession);
+
+      const authGate = evaluateAuthMethodAccess({
+        settings: liveSettings,
+        signInProvider,
+        authMode: opts?.authMode ? String(opts.authMode) : undefined,
+        isNewUser: isNew,
+        isSuperAdmin,
+        isFreshAuthAttempt,
+      });
+      if (!authGate.allowed) {
+        return res.status(403).json({
+          code: authGate.code,
+          error: authGate.error,
+        });
+      }
+
       let profile: Record<string, any>;
 
       if (!isNew) {
@@ -9249,24 +9369,33 @@ async function startServer() {
             cur.emailVerifiedAt ||
             pgAct?.usedAt
         );
-        if (isSuperAdmin && (cur.role !== 'super_admin' || cur.status !== 'active')) {
+        let dirty = false;
+        if (isGoogleProvider && !cur.authProvider) {
+          cur.authProvider = 'google';
+          dirty = true;
+        }
+        if (isSuperAdmin && (cur.role !== 'super_admin' || cur.status !== 'active' || !cur.profileCompleted)) {
           cur.role = 'super_admin';
           cur.status = 'active';
           cur.smtpEmailVerified = true;
           cur.emailVerified = true;
           cur.emailVerifiedAt = cur.emailVerifiedAt || now;
+          cur.profileCompleted = true;
+          cur.profileCompletedAt = cur.profileCompletedAt || now;
           cur.updatedAt = now;
-          await pgUpsertUser(cur);
+          dirty = true;
         } else if (shouldBeVerified && (!cur.emailVerified || !cur.smtpEmailVerified || !cur.emailVerifiedAt)) {
           cur.emailVerified = true;
           cur.smtpEmailVerified = true;
           cur.emailVerifiedAt = String(cur.emailVerifiedAt || pgAct?.usedAt || now);
           cur.updatedAt = now;
+          dirty = true;
+        }
+        if (dirty) {
           await pgUpsertUser(cur);
         }
         profile = cur;
       } else {
-        const liveSettings = await getLivePlatformSettings();
         const initialStatus = !isSuperAdmin && liveSettings?.requireRegistrationApproval ? 'pending' : 'active';
         const smtpEmailVerified =
           isSuperAdmin ||
@@ -9276,15 +9405,24 @@ async function startServer() {
         const rawName = String(opts.fullName || tokenUser.email.split('@')[0] || 'Publisher').trim();
         const cleanUsername = `${(String(opts.username || rawName).toLowerCase().replace(/[^a-z0-9_]/g, '') || 'user')}_${uid.slice(0, 4)}`.slice(0, 32);
         const requestedRole = isSuperAdmin ? 'super_admin' : opts.role === 'advertiser' ? 'advertiser' : opts.role === 'both' ? 'both' : 'publisher';
+        const cleanPhone = String(opts.phone || '').trim();
+        const hasFullRegistrationFields =
+          !isGoogleProvider &&
+          String(opts.fullName || '').trim().length >= 2 &&
+          String(opts.username || '').trim().length >= 3 &&
+          cleanPhone.replace(/\D/g, '').length >= 8;
 
         const ensurePatch = {
-          username: cleanUsername,
+          username: isGoogleProvider ? '' : cleanUsername,
           fullName: rawName.slice(0, 100),
           role: requestedRole,
           status: initialStatus,
           country: String(opts.country || 'Indonesia'),
-          phone: String(opts.phone || ''),
+          phone: cleanPhone,
           referredBy: opts.referredBy ? String(opts.referredBy) : undefined,
+          authProvider: isGoogleProvider ? 'google' : 'password',
+          profileCompleted: Boolean(isSuperAdmin || hasFullRegistrationFields),
+          ...(isSuperAdmin || hasFullRegistrationFields ? { profileCompletedAt: now } : {}),
         };
         const ensureOpts = {
           email: tokenUser.email || `${uid.slice(0, 12)}@users.shortlinku`,
@@ -9297,6 +9435,8 @@ async function startServer() {
         if (isSuperAdmin && (profile.role !== 'super_admin' || profile.status !== 'active')) {
           profile.role = 'super_admin';
           profile.status = 'active';
+          profile.profileCompleted = true;
+          profile.profileCompletedAt = profile.profileCompletedAt || now;
           await pgUpsertUser(profile);
         }
       }
@@ -9329,6 +9469,141 @@ async function startServer() {
       return res.json({ profile, privateInfo, isNew, ...(dbReady ? {} : { previewIsolated: true }) });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Gagal menyinkronkan akun pengguna.' });
+    }
+  });
+
+  app.get('/api/user/username-available', async (req: Request, res: Response) => {
+    try {
+      const tokenUser = await resolveVerifiedUserToken(req).catch(() => null);
+      const rawUsername = String(req.query?.username || '').trim();
+      if (rawUsername.length < 3 || !/^[a-zA-Z0-9_.-]{3,32}$/.test(rawUsername)) {
+        return res.json({
+          available: false,
+          valid: false,
+          message: 'Username minimal 3–32 karakter (huruf, angka, titik, garis bawah, atau tanda hubung).',
+        });
+      }
+      let available = true;
+      if (hasDatabaseUrl()) {
+        available = await pgCheckUsernameAvailability(rawUsername, tokenUser?.uid);
+      } else {
+        const low = rawUsername.toLowerCase();
+        available = !Object.values(platformStore.users || {}).some(
+          (u: any) => String(u?.username || '').trim().toLowerCase() === low && u?.uid !== tokenUser?.uid
+        );
+      }
+      return res.json({
+        available,
+        valid: true,
+        message: available ? 'Username tersedia.' : 'Username sudah digunakan.',
+      });
+    } catch (err: any) {
+      return res.status(500).json({ available: false, error: err?.message || 'Gagal memeriksa username.' });
+    }
+  });
+
+  app.post('/api/user/complete-profile', async (req: Request, res: Response) => {
+    try {
+      const tokenUser = await resolveVerifiedUserToken(req);
+      if (!tokenUser) {
+        return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+      }
+      const uid = tokenUser.uid;
+      const body = req.body || {};
+      const fullName = String(body.fullName || '').trim();
+      const username = String(body.username || '').trim();
+      const phone = String(body.phone || '').trim();
+      const country = String(body.country || 'Indonesia').trim();
+      const roleRaw = String(body.role || 'publisher').trim().toLowerCase();
+      const referredBy = body.referredBy ? String(body.referredBy).trim() : undefined;
+      const termsAgreed = Boolean(body.termsAgreed);
+
+      if (fullName.length < 2 || fullName.length > 100) {
+        return res.status(400).json({ error: 'Nama lengkap minimal 2 karakter.' });
+      }
+      if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(username)) {
+        return res.status(400).json({
+          error: 'Username harus 3–32 karakter dan hanya boleh berisi huruf, angka, titik, garis bawah (_), atau tanda hubung (-).',
+        });
+      }
+      if (phone.replace(/\D/g, '').length < 8) {
+        return res.status(400).json({ error: 'Nomor telepon minimal 8 digit angka yang valid.' });
+      }
+      if (!country) {
+        return res.status(400).json({ error: 'Negara wajib dipilih.' });
+      }
+      if (!['publisher', 'advertiser', 'both'].includes(roleRaw)) {
+        return res.status(400).json({ error: 'Tipe akun harus Publisher, Advertiser, atau Keduanya.' });
+      }
+      if (!termsAgreed) {
+        return res.status(400).json({ error: 'Anda wajib menyetujui Syarat & Ketentuan Shortlinku.' });
+      }
+
+      const existing = await resolveAuthoritativeUserRecord(uid);
+      if (existing) {
+        const lc = getEffectiveLifecycleStatus(existing);
+        if (isAccountPermanentlyDeleted(uid, tokenUser.email) || lc === 'deleted') {
+          return res.status(403).json({ error: 'Akun telah dihapus permanen.', accountStatus: 'deleted' });
+        }
+        if (existing.status === 'suspended' || existing.status === 'banned') {
+          return res.status(403).json({ error: 'Akun sedang dibatasi dan tidak dapat melakukan aksi ini.' });
+        }
+      }
+
+      let updatedProfile: Record<string, any>;
+      if (hasDatabaseUrl()) {
+        try {
+          updatedProfile = await pgCompleteUserProfile(uid, {
+            fullName,
+            username,
+            phone,
+            country,
+            role: roleRaw as 'publisher' | 'advertiser' | 'both',
+            referredBy,
+            email: tokenUser.email,
+            emailVerified: tokenUser.emailVerified,
+            authProvider:
+              existing?.authProvider ||
+              (tokenUser.signInProvider === 'google.com' ? 'google' : 'password'),
+          });
+        } catch (err: any) {
+          if (err?.code === 'USERNAME_TAKEN') {
+            return res.status(409).json({ code: 'USERNAME_TAKEN', error: err.message });
+          }
+          throw err;
+        }
+      } else {
+        const dup = Object.values(platformStore.users || {}).some(
+          (u: any) => String(u?.username || '').trim().toLowerCase() === username.toLowerCase() && u?.uid !== uid
+        );
+        if (dup) {
+          return res.status(409).json({
+            code: 'USERNAME_TAKEN',
+            error: 'Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.',
+          });
+        }
+        const now = new Date().toISOString();
+        updatedProfile = {
+          ...(existing || upsertPreviewUserInMemory(uid, {}, { email: tokenUser.email, emailVerified: tokenUser.emailVerified })),
+          fullName: fullName.slice(0, 100),
+          username,
+          phone: phone.slice(0, 40),
+          country: country.slice(0, 80),
+          role: existing?.role === 'super_admin' || existing?.role === 'admin' ? existing.role : roleRaw,
+          activeWorkspace: roleRaw === 'advertiser' ? 'advertiser' : 'publisher',
+          ...(referredBy ? { referredBy: referredBy.slice(0, 32) } : {}),
+          profileCompleted: true,
+          profileCompletedAt: existing?.profileCompletedAt || now,
+          termsAgreedAt: existing?.termsAgreedAt || now,
+          updatedAt: now,
+        };
+      }
+
+      platformStore.users[uid] = { ...(platformStore.users[uid] || {}), ...updatedProfile };
+      scheduleSaveStore();
+      return res.json({ ok: true, profile: updatedProfile });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menyimpan kelengkapan profil akun.' });
     }
   });
 
@@ -9373,6 +9648,17 @@ async function startServer() {
     }
     if (authUser?.status === 'suspended' || authUser?.status === 'banned') {
       res.status(403).json({ error: 'Akun sedang dibatasi dan tidak dapat melakukan aksi ini.', status: authUser.status });
+      return null;
+    }
+    const isAdminAccount =
+      authUser?.role === 'super_admin' ||
+      authUser?.role === 'admin' ||
+      (tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() && Boolean(tokenUser.emailVerified));
+    if (!isAdminAccount && !authUser?.profileCompleted) {
+      res.status(403).json({
+        code: 'PROFILE_INCOMPLETE',
+        error: 'Silakan lengkapi profil akun Anda terlebih dahulu sebelum mengakses dashboard.',
+      });
       return null;
     }
     return tokenUser;
@@ -10189,8 +10475,8 @@ async function startServer() {
 
   app.post('/api/advertiser/campaigns', async (req: Request, res: Response) => {
     try {
-      const tokenUser = await resolveVerifiedUserToken(req);
-      if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
       const uid = tokenUser.uid;
       const body = req.body || {};
       const rawDest = String(body.destinationUrl || '').trim();
@@ -10320,8 +10606,8 @@ async function startServer() {
 
   app.put('/api/advertiser/campaigns/:id', async (req: Request, res: Response) => {
     try {
-      const tokenUser = await resolveVerifiedUserToken(req);
-      if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
       const uid = tokenUser.uid;
       const id = String(req.params.id || '').trim();
       let existing: Record<string, any> | null = platformStore.campaigns[id] || null;
@@ -10428,8 +10714,8 @@ async function startServer() {
 
   app.delete('/api/advertiser/campaigns/:id', async (req: Request, res: Response) => {
     try {
-      const tokenUser = await resolveVerifiedUserToken(req);
-      if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
       const uid = tokenUser.uid;
       const id = String(req.params.id || '').trim();
       const existingCmp = platformStore.campaigns[id];
@@ -10461,8 +10747,8 @@ async function startServer() {
 
   app.get('/api/advertiser/topups', async (req: Request, res: Response) => {
     try {
-      const tokenUser = await resolveVerifiedUserToken(req);
-      if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
       const uid = tokenUser.uid;
       if (!hasDatabaseUrl()) {
         const items = Object.values(platformStore.topups || {}).filter((t: any) => t?.userId === uid);
@@ -10478,8 +10764,8 @@ async function startServer() {
   });
 
   app.post('/api/advertiser/topups', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const body = req.body || {};
     const amountIdr = Math.round(Number(body.amountIdr || 0));
@@ -10536,8 +10822,8 @@ async function startServer() {
   });
 
   app.post('/api/advertiser/topups/:id/confirm', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) return res.status(401).json({ error: 'Token pengguna tidak valid.' });
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const id = String(req.params.id || '').trim();
     const referenceCode = String(req.body?.referenceCode || '').trim();
@@ -10815,10 +11101,8 @@ async function startServer() {
 
   // 0b0. Advertiser Activity Log (campaign status changes, top-ups, balance deductions, threshold changes)
   app.get('/api/advertiser/activity-logs', async (req: Request, res: Response) => {
-    const tokenUser = await resolveVerifiedUserToken(req);
-    if (!tokenUser) {
-      return res.status(401).json({ error: 'Token pengguna tidak valid.' });
-    }
+    const tokenUser = await resolveOperationalUser(req, res);
+    if (!tokenUser) return;
     const uid = tokenUser.uid;
     const storedLogs = Array.isArray(platformStore.advertiserActivityLogs?.[uid])
       ? platformStore.advertiserActivityLogs![uid]
@@ -13608,6 +13892,18 @@ Tugas evaluasi:
             updatedAt: String(item?.updatedAt || now),
           }));
       }
+      if (sanitizedPayload.authGoogleLoginEnabled !== undefined) {
+        sanitizedPayload.authGoogleLoginEnabled = sanitizedPayload.authGoogleLoginEnabled !== false;
+      }
+      if (sanitizedPayload.authGoogleRegisterEnabled !== undefined) {
+        sanitizedPayload.authGoogleRegisterEnabled = sanitizedPayload.authGoogleRegisterEnabled !== false;
+      }
+      if (sanitizedPayload.authEmailLoginEnabled !== undefined) {
+        sanitizedPayload.authEmailLoginEnabled = sanitizedPayload.authEmailLoginEnabled !== false;
+      }
+      if (sanitizedPayload.authEmailRegisterEnabled !== undefined) {
+        sanitizedPayload.authEmailRegisterEnabled = sanitizedPayload.authEmailRegisterEnabled !== false;
+      }
       platformStore.settings = {
         ...(platformStore.settings || {}),
         ...sanitizedPayload,
@@ -13616,6 +13912,7 @@ Tugas evaluasi:
       };
       cachedLiveSettingsEntry = null;
       await pgUpsertSettings(platformStore.settings!);
+      realtimeBroadcaster?.('all', 'settings:updated', { updatedAt: now });
       logAudit('admin_settings', 'public', 'Updated platform & auto-moderation settings');
       void sendAdminTemplatedEmail(
         'admin_important_activity',

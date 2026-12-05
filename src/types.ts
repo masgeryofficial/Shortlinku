@@ -153,6 +153,11 @@ export interface UserProfile {
   premiumExpiresAt?: string;
   preferredCurrency?: CurrencyCode;
   emailVerified?: boolean;
+  smtpEmailVerified?: boolean;
+  emailVerifiedAt?: string;
+  profileCompleted?: boolean;
+  profileCompletedAt?: string;
+  authProvider?: string;
   identityVerified?: boolean;
   identityVerificationStatus?: IdentityVerificationStatus;
   identityVerifiedAt?: string;
@@ -164,8 +169,6 @@ export interface UserProfile {
   badgeColor?: 'blue' | 'emerald' | 'amber' | 'violet' | 'slate';
   badgeAssignedAt?: string;
   badgeHistory?: UserBadgeRecord[];
-  smtpEmailVerified?: boolean;
-  emailVerifiedAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -1169,6 +1172,10 @@ export interface PlatformSettings {
   requireRegistrationApproval?: boolean;
   requireEmailSmtpVerification?: boolean;
   registrationSmtpNotifyEnabled?: boolean;
+  authGoogleLoginEnabled?: boolean;
+  authGoogleRegisterEnabled?: boolean;
+  authEmailLoginEnabled?: boolean;
+  authEmailRegisterEnabled?: boolean;
   midtransEnabled?: boolean;
   xenditEnabled?: boolean;
   paypalEnabled?: boolean;

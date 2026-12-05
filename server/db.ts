@@ -1340,6 +1340,24 @@ const MIGRATION_STATEMENTS: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_support_tickets_updated_at ON support_tickets (updated_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_expires ON password_reset_tokens (expires_at)`,
+
+  // 38. Profile completion enforcement for Google / OAuth & onboarding
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_completed BOOLEAN NOT NULL DEFAULT false`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_completed_at TIMESTAMPTZ`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider TEXT DEFAULT ''`,
+  `CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username)) WHERE username <> ''`,
+  `UPDATE users
+   SET profile_completed = true,
+       profile_completed_at = COALESCE(profile_completed_at, updated_at, NOW())
+   WHERE profile_completed = false
+     AND (
+       role IN ('admin', 'super_admin')
+       OR (
+         LENGTH(TRIM(full_name)) >= 2
+         AND LENGTH(TRIM(username)) >= 3
+         AND LENGTH(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g')) >= 8
+       )
+     )`,
 ];
 
 export async function runPostgresMigrations(): Promise<void> {
@@ -1480,6 +1498,20 @@ export function mapUserRow(row: QueryResultRow): Record<string, any> {
     lowBalanceAlertEnabled: Boolean(row.low_balance_alert_enabled),
     ...(row.premium_plan_id ? { premiumPlanId: String(row.premium_plan_id) } : {}),
     ...(row.premium_expires_at ? { premiumExpiresAt: new Date(row.premium_expires_at).toISOString() } : {}),
+    profileCompleted: Boolean(
+      row.profile_completed ||
+        extra.profileCompleted ||
+        String(row.role || '') === 'super_admin' ||
+        String(row.role || '') === 'admin'
+    ),
+    ...(row.profile_completed_at
+      ? { profileCompletedAt: new Date(row.profile_completed_at).toISOString() }
+      : extra.profileCompletedAt
+      ? { profileCompletedAt: String(extra.profileCompletedAt) }
+      : {}),
+    ...(row.auth_provider || extra.authProvider
+      ? { authProvider: String(row.auth_provider || extra.authProvider) }
+      : {}),
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
     updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
   });
@@ -1779,8 +1811,18 @@ export async function pgUpsertUser(u: Record<string, any>, runner?: SqlRunner): 
     'deactivatedAt', 'reactivatedAt', 'deletionCancelledAt', 'deletedAt',
     'violationCount', 'suspendDays', 'suspendedUntilMs', 'banType',
     'moderationReason', 'sessionEpoch', 'lowBalanceThreshold', 'lowBalanceAlertEnabled',
-    'premiumPlanId', 'premiumExpiresAt', 'createdAt', 'updatedAt',
+    'premiumPlanId', 'premiumExpiresAt', 'profileCompleted', 'profileCompletedAt', 'authProvider',
+    'createdAt', 'updatedAt',
   ]);
+  const profileCompleted = Boolean(
+    u.profileCompleted ||
+      String(u.role || '') === 'super_admin' ||
+      String(u.role || '') === 'admin'
+  );
+  const profileCompletedAt = profileCompleted
+    ? toTimestampOrNull(u.profileCompletedAt) || updatedAt
+    : null;
+  const authProvider = String(u.authProvider || '').trim().slice(0, 32);
   if (isVerified) {
     extra.smtpEmailVerified = true;
     if (emailVerifiedAt) extra.emailVerifiedAt = emailVerifiedAt;
@@ -1814,6 +1856,7 @@ export async function pgUpsertUser(u: Record<string, any>, runner?: SqlRunner): 
       deletion_requested_at, deletion_scheduled_at, deactivated_at, reactivated_at, deletion_cancelled_at, deleted_at,
       violation_count, suspend_days, suspended_until_ms, ban_type, moderation_reason, session_epoch,
       low_balance_threshold, low_balance_alert_enabled, premium_plan_id, premium_expires_at,
+      profile_completed, profile_completed_at, auth_provider,
       extra_data, created_at, updated_at
     ) VALUES (
       $1,$2,$3,$4,$5,$6,$7,$8,$9,
@@ -1824,7 +1867,8 @@ export async function pgUpsertUser(u: Record<string, any>, runner?: SqlRunner): 
       $32,$33,$34,$35,$36,$37,
       $38,$39,$40,$41,$42,$43,
       $44,$45,$46,$47,
-      $48::jsonb,$49,$50
+      $48,$49,$50,
+      $51::jsonb,$52,$53
     )
     ON CONFLICT (uid) DO UPDATE SET
       username = EXCLUDED.username,
@@ -1873,6 +1917,9 @@ export async function pgUpsertUser(u: Record<string, any>, runner?: SqlRunner): 
       low_balance_alert_enabled = EXCLUDED.low_balance_alert_enabled,
       premium_plan_id = EXCLUDED.premium_plan_id,
       premium_expires_at = EXCLUDED.premium_expires_at,
+      profile_completed = (users.profile_completed OR EXCLUDED.profile_completed),
+      profile_completed_at = COALESCE(users.profile_completed_at, EXCLUDED.profile_completed_at),
+      auth_provider = CASE WHEN EXCLUDED.auth_provider <> '' THEN EXCLUDED.auth_provider ELSE users.auth_provider END,
       extra_data = (users.extra_data || EXCLUDED.extra_data) || CASE
         WHEN (users.email_verified OR EXCLUDED.email_verified)
         THEN jsonb_build_object(
@@ -1935,6 +1982,9 @@ export async function pgUpsertUser(u: Record<string, any>, runner?: SqlRunner): 
       Boolean(u.lowBalanceAlertEnabled),
       u.premiumPlanId ? String(u.premiumPlanId) : null,
       toTimestampOrNull(u.premiumExpiresAt),
+      profileCompleted,
+      profileCompletedAt,
+      authProvider,
       JSON.stringify(extra),
       createdAt,
       updatedAt,
@@ -1981,6 +2031,11 @@ export async function pgUpsertUserProfileSafe(
         ...(initVerified ? { emailVerifiedAt: now } : {}),
         identityVerified: false,
         identityVerificationStatus: 'unverified',
+        profileCompleted: Boolean(profilePatch.profileCompleted),
+        ...(profilePatch.profileCompleted
+          ? { profileCompletedAt: String(profilePatch.profileCompletedAt || now) }
+          : {}),
+        ...(profilePatch.authProvider ? { authProvider: String(profilePatch.authProvider) } : {}),
         sessionEpoch: 1,
         createdAt: now,
         updatedAt: now,
@@ -2029,6 +2084,111 @@ export async function pgUpsertUserProfileSafe(
     }
     await pgUpsertUser(next, client);
     const fresh = await client.query('SELECT * FROM users WHERE uid = $1', [uid]);
+    return mapUserRow(fresh.rows[0]);
+  });
+}
+
+export async function pgCheckUsernameAvailability(username: string, excludeUid?: string): Promise<boolean> {
+  const clean = String(username || '').trim();
+  if (clean.length < 3 || !/^[a-zA-Z0-9_.-]{3,32}$/.test(clean)) return false;
+  if (!hasDatabaseUrl()) return true;
+  const res = excludeUid
+    ? await getPool().query('SELECT uid FROM users WHERE LOWER(username) = LOWER($1) AND uid <> $2 LIMIT 1', [clean, excludeUid])
+    : await getPool().query('SELECT uid FROM users WHERE LOWER(username) = LOWER($1) LIMIT 1', [clean]);
+  return res.rows.length === 0;
+}
+
+export async function pgCompleteUserProfile(
+  uid: string,
+  input: {
+    fullName: string;
+    username: string;
+    phone: string;
+    country: string;
+    role: 'publisher' | 'advertiser' | 'both';
+    referredBy?: string;
+    email?: string;
+    emailVerified?: boolean;
+    authProvider?: string;
+  }
+): Promise<Record<string, any>> {
+  return withTransaction(async (client) => {
+    const cleanUsername = String(input.username || '').trim();
+    const cleanFullName = String(input.fullName || '').trim().slice(0, 100);
+    const cleanPhone = String(input.phone || '').trim().slice(0, 40);
+    const cleanCountry = String(input.country || 'Indonesia').trim().slice(0, 80);
+
+    const dupRes = await client.query(
+      'SELECT uid FROM users WHERE LOWER(username) = LOWER($1) AND uid <> $2 LIMIT 1',
+      [cleanUsername, uid]
+    );
+    if (dupRes.rows.length > 0) {
+      const err: any = new Error('Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.');
+      err.code = 'USERNAME_TAKEN';
+      throw err;
+    }
+
+    const existingRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [uid]);
+    const now = new Date().toISOString();
+    const existing = existingRes.rows.length > 0 ? mapUserRow(existingRes.rows[0]) : null;
+    const isAdminAccount = existing?.role === 'super_admin' || existing?.role === 'admin';
+    const nextRole = isAdminAccount
+      ? existing.role
+      : ['publisher', 'advertiser', 'both'].includes(input.role)
+      ? input.role
+      : 'publisher';
+
+    const cleanReferral =
+      input.referredBy &&
+      String(input.referredBy).trim() &&
+      String(input.referredBy).trim().toUpperCase() !== String(existing?.referralCode || '').toUpperCase()
+        ? String(input.referredBy).trim().slice(0, 32)
+        : existing?.referredBy;
+
+    const isVerified = Boolean(
+      existing?.emailVerified ||
+        existing?.smtpEmailVerified ||
+        existing?.emailVerifiedAt ||
+        input.emailVerified
+    );
+
+    const nextUser: Record<string, any> = {
+      ...(existing || {
+        uid,
+        status: 'active',
+        referralCode: uid.slice(0, 8).toUpperCase(),
+        availableBalance: 0,
+        pendingBalance: 0,
+        totalPaid: 0,
+        totalEarnings: 0,
+        advertiserBalance: 0,
+        promoCreditBalance: 0,
+        identityVerified: false,
+        identityVerificationStatus: 'unverified',
+        sessionEpoch: 1,
+        createdAt: now,
+      }),
+      uid,
+      email: existing?.email || input.email || '',
+      fullName: cleanFullName,
+      username: cleanUsername,
+      phone: cleanPhone,
+      country: cleanCountry,
+      role: nextRole,
+      activeWorkspace: nextRole === 'advertiser' ? 'advertiser' : 'publisher',
+      ...(cleanReferral ? { referredBy: cleanReferral } : {}),
+      emailVerified: isVerified,
+      smtpEmailVerified: isVerified,
+      ...(isVerified ? { emailVerifiedAt: existing?.emailVerifiedAt || now } : {}),
+      profileCompleted: true,
+      profileCompletedAt: existing?.profileCompletedAt || now,
+      authProvider: String(existing?.authProvider || input.authProvider || 'google'),
+      termsAgreedAt: existing?.termsAgreedAt || now,
+      updatedAt: now,
+    };
+
+    await pgUpsertUser(nextUser, client);
+    const fresh = await client.query('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]);
     return mapUserRow(fresh.rows[0]);
   });
 }

@@ -17,6 +17,7 @@ import { ArticlesPortal } from './components/ArticlesPortal';
 import { PaymentProofsPage } from './components/PaymentProofsPage';
 import { WhyThisAdPage } from './components/WhyThisAdPage';
 import { VerifyEmailPage } from './components/VerifyEmailPage';
+import { ProfileCompletionPage } from './components/ProfileCompletionPage';
 import { TopProgressBar } from './components/TopProgressBar';
 import { ToastContainer, ToastMessage } from './components/ToastBar';
 import { generateId } from './lib/defaults';
@@ -48,6 +49,7 @@ type ViewName =
   | 'payment-proofs'
   | 'whythisad'
   | 'verify-email'
+  | 'complete-profile'
   | 'appeal'
   | 'go'
   | 'direct-go';
@@ -94,6 +96,7 @@ function parseRoute(pathname: string, historyState?: any): ParsedRoute {
   }
   if (clean === '/reset-password') return { view: 'reset-password' };
   if (clean === '/verify-email') return { view: 'verify-email' };
+  if (clean === '/complete-profile' || clean === '/lengkapi-profil') return { view: 'complete-profile' };
   if (clean === '/appeal') return { view: 'appeal' };
   if (clean === '/publisher' || clean.startsWith('/publisher/')) {
     return { view: 'dashboard', param: clean.slice(10).replace(/^\/+|\/+$/g, '') };
@@ -190,6 +193,10 @@ const PUBLIC_PAGE_TITLES: Partial<Record<ViewName, { title: string; desc: string
     title: 'Aktivasi Email Akun',
     desc: 'Verifikasi tautan aktivasi pendaftaran akun Shortlinku.',
   },
+  'complete-profile': {
+    title: 'Lengkapi Profil Akun Anda',
+    desc: 'Lengkapi data profil wajib Shortlinku Anda sebelum mengakses dashboard.',
+  },
   appeal: {
     title: 'Portal Pengajuan Banding Akun',
     desc: 'Portal resmi untuk mengajukan banding sanksi Suspend Sementara, Banned Sementara, maupun Banned Permanen.',
@@ -220,6 +227,7 @@ function AppRouter() {
     resendVerification,
     logout,
     refreshAccount,
+    needsProfileCompletion,
     loading,
   } = useAuth();
   const { syncFromSettings } = useCurrency();
@@ -521,6 +529,7 @@ function AppRouter() {
       'payment-proofs': '/bukti-pembayaran',
       whythisad: '/whythisad',
       'verify-email': '/verify-email',
+      'complete-profile': '/complete-profile',
       appeal: '/appeal',
       go: '/go',
       'direct-go': '/direct-go',
@@ -560,10 +569,35 @@ function AppRouter() {
     window.scrollTo({ top: 0 });
   }, []);
 
+  useEffect(() => {
+    if (
+      needsProfileCompletion &&
+      (route.view === 'dashboard' ||
+        route.view === 'advertiser' ||
+        route.view === 'login' ||
+        route.view === 'register' ||
+        route.view === 'forgot')
+    ) {
+      if (window.location.pathname !== '/complete-profile') {
+        window.history.replaceState({}, '', '/complete-profile');
+      }
+      setRoute({ view: 'complete-profile' });
+    }
+  }, [needsProfileCompletion, route.view]);
+
   // Redirect authenticated users cleanly after login/register
-  const handleAuthSuccess = (info?: { role: string; isAdmin: boolean; restricted?: any }) => {
+  const handleAuthSuccess = (info?: {
+    role: string;
+    isAdmin: boolean;
+    restricted?: any;
+    needsProfileCompletion?: boolean;
+  }) => {
     if (info?.restricted) return;
     const admin = info ? info.isAdmin : isAdmin;
+    if (!admin && (info?.needsProfileCompletion || needsProfileCompletion)) {
+      navigate('complete-profile');
+      return;
+    }
     const role = info ? info.role : profile?.role;
     if (admin) navigate('admin', route.view === 'admin' ? route.param : undefined);
     else if (role === 'advertiser') {
@@ -625,6 +659,7 @@ function AppRouter() {
     loading &&
     (route.view === 'dashboard' ||
       route.view === 'advertiser' ||
+      route.view === 'complete-profile' ||
       route.view === 'admin' ||
       route.view === 'admin-login')
   ) {
@@ -822,7 +857,7 @@ function AppRouter() {
     );
   }
 
-  if ((route.view === 'dashboard' || route.view === 'advertiser') && !firebaseUser) {
+  if ((route.view === 'dashboard' || route.view === 'advertiser' || route.view === 'complete-profile') && !firebaseUser) {
     return (
       <>
         <AuthPages
@@ -830,6 +865,65 @@ function AppRouter() {
           referralCode={referralFromQuery}
           onSuccess={handleAuthSuccess}
           onNavigate={(v) => navigate(v)}
+        />
+        <ToastContainer toasts={toasts} onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))} />
+      </>
+    );
+  }
+
+  if (
+    needsProfileCompletion &&
+    (route.view === 'complete-profile' ||
+      route.view === 'dashboard' ||
+      route.view === 'advertiser' ||
+      route.view === 'login' ||
+      route.view === 'register' ||
+      route.view === 'forgot')
+  ) {
+    return (
+      <>
+        <ProfileCompletionPage
+          referralCode={referralFromQuery}
+          onSuccess={handleAuthSuccess}
+          onNavigate={(v) => navigate(v)}
+          onNotify={notify}
+        />
+        <ToastContainer toasts={toasts} onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))} />
+      </>
+    );
+  }
+
+  if (route.view === 'complete-profile' && firebaseUser && !needsProfileCompletion) {
+    if (isAdmin) {
+      return (
+        <AdminPanel
+          subPath={undefined}
+          onSubPathChange={(nextSub) => navigate('admin', nextSub)}
+          onNavigate={(v) => navigate(v)}
+          onNotify={notify}
+        />
+      );
+    }
+    if (profile?.role === 'advertiser' || (profile?.role === 'both' && profile?.activeWorkspace === 'advertiser')) {
+      return (
+        <>
+          <AdvertiserDashboard
+            subPath={undefined}
+            onSubPathChange={(nextSub) => navigate('advertiser', nextSub)}
+            onNavigate={(v) => navigate(v)}
+            onNotify={notify}
+          />
+          <ToastContainer toasts={toasts} onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))} />
+        </>
+      );
+    }
+    return (
+      <>
+        <PublisherDashboard
+          subPath={undefined}
+          onSubPathChange={(nextSub) => navigate('dashboard', nextSub)}
+          onNavigate={(v) => navigate(v)}
+          onNotify={notify}
         />
         <ToastContainer toasts={toasts} onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))} />
       </>

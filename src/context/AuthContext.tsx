@@ -14,6 +14,7 @@ import { auth, googleAuthProvider } from '../lib/firebase';
 import {
   cancelAccountDeletion,
   checkAndSyncUserModerationStatus,
+  completeUserProfile,
   diagnoseAndRepairUserFirestoreDoc,
   ensureUserDocuments,
   getPlatformSettings,
@@ -77,6 +78,7 @@ interface AuthResultInfo {
   role: UserProfile['role'];
   isAdmin: boolean;
   restricted?: AccountRestrictionInfo | null;
+  needsProfileCompletion?: boolean;
 }
 
 interface AdminPanelSession {
@@ -141,8 +143,9 @@ interface AuthContextValue {
   emailVerificationDelivery: EmailVerificationDeliveryInfo | null;
   userSyncDiagnostics: UserSyncDiagnostics | null;
   verificationSyncError: string | null;
+  needsProfileCompletion: boolean;
   loading: boolean;
-  signInWithGoogle: (referredBy?: string) => Promise<AuthResultInfo>;
+  signInWithGoogle: (referredBy?: string, authMode?: 'login' | 'register') => Promise<AuthResultInfo>;
   loginWithEmail: (email: string, password: string) => Promise<AuthResultInfo>;
   registerWithEmail: (data: {
     fullName: string;
@@ -153,6 +156,15 @@ interface AuthContextValue {
     country: string;
     role: 'publisher' | 'advertiser' | 'both';
     referredBy?: string;
+  }) => Promise<AuthResultInfo>;
+  completeProfile: (input: {
+    fullName: string;
+    username: string;
+    phone: string;
+    country: string;
+    role: 'publisher' | 'advertiser' | 'both';
+    referredBy?: string;
+    termsAgreed: boolean;
   }) => Promise<AuthResultInfo>;
   loginAdminPanel: (username: string, password: string, otpCode?: string) => Promise<{ requires2FA?: boolean; message?: string }>;
   logoutAdminPanel: () => void;
@@ -627,7 +639,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           })
         ).catch(() => {});
       }
-      return { role: finalProfile.role, isAdmin: userIsAdmin, restricted: null };
+      const profileIncomplete = Boolean(
+        !userIsAdmin &&
+          !isProtectedSuperAdmin &&
+          !syncedProfile.profileCompleted
+      );
+      return {
+        role: finalProfile.role,
+        isAdmin: userIsAdmin,
+        restricted: null,
+        needsProfileCompletion: profileIncomplete,
+      };
     })();
 
     activeLoadRef.current.set(user.uid, task);
@@ -782,17 +804,45 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const signInWithGoogle = async (referredBy?: string): Promise<AuthResultInfo> => {
+  const signInWithGoogle = async (
+    referredBy?: string,
+    authMode: 'login' | 'register' = 'login'
+  ): Promise<AuthResultInfo> => {
+    const latestSettings = await getPlatformSettings({ force: true }).catch(() => platformSettings);
+    setPlatformSettings(latestSettings);
+    if (authMode === 'register' && latestSettings.authGoogleRegisterEnabled === false) {
+      const err: any = new Error('Pendaftaran akun baru menggunakan Google sedang dinonaktifkan oleh administrator.');
+      err.code = 'AUTH_GOOGLE_REGISTER_DISABLED';
+      throw err;
+    }
+    if (authMode === 'login' && latestSettings.authGoogleLoginEnabled === false) {
+      const err: any = new Error('Login menggunakan Google sedang dinonaktifkan oleh administrator.');
+      err.code = 'AUTH_GOOGLE_LOGIN_DISABLED';
+      throw err;
+    }
+
     rotateDeviceSessionId();
     forceNewSessionRef.current = true;
     suppressAuthObserverRef.current = true;
-    pendingAuthOptsRef.current = referredBy ? { referredBy, forceNewSession: true } : { forceNewSession: true };
+    const googleOpts = {
+      ...(referredBy ? { referredBy } : {}),
+      forceNewSession: true,
+      authMode,
+    };
+    pendingAuthOptsRef.current = googleOpts;
     try {
       const cred = await signInWithPopup(auth, googleAuthProvider);
-      return await loadAccountData(
-        cred.user,
-        referredBy ? { referredBy, forceNewSession: true } : { forceNewSession: true }
-      );
+      try {
+        return await loadAccountData(cred.user, googleOpts);
+      } catch (err: any) {
+        const code = String(err?.code || '').toUpperCase();
+        if (code.startsWith('AUTH_')) {
+          setProfile(null);
+          setPrivateInfo(null);
+          await signOut(auth).catch(() => {});
+        }
+        throw err;
+      }
     } finally {
       suppressAuthObserverRef.current = false;
       pendingAuthOptsRef.current = null;
@@ -801,10 +851,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const loginWithEmail = async (email: string, password: string): Promise<AuthResultInfo> => {
+    const latestSettings = await getPlatformSettings({ force: true }).catch(() => platformSettings);
+    setPlatformSettings(latestSettings);
+    if (latestSettings.authEmailLoginEnabled === false) {
+      const err: any = new Error('Login menggunakan email dan kata sandi sedang dinonaktifkan oleh administrator.');
+      err.code = 'AUTH_EMAIL_LOGIN_DISABLED';
+      throw err;
+    }
+
     rotateDeviceSessionId();
     forceNewSessionRef.current = true;
     suppressAuthObserverRef.current = true;
-    pendingAuthOptsRef.current = { forceNewSession: true };
+    pendingAuthOptsRef.current = { forceNewSession: true, authMode: 'login' };
     try {
       const preRes = await fetch('/api/auth/login-precheck', {
         method: 'POST',
@@ -830,7 +888,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           writeStoredLocalAuthSession(sess);
           const virtualUser = createVirtualLocalUser(sess);
           setFirebaseUser(virtualUser);
-          return await loadAccountData(virtualUser, { forceNewSession: true });
+          return await loadAccountData(virtualUser, { forceNewSession: true, authMode: 'login' });
         }
       }
 
@@ -846,7 +904,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       } catch {
         // Non-fatal sync
       }
-      return await loadAccountData(cred.user, { forceNewSession: true });
+      try {
+        return await loadAccountData(cred.user, { forceNewSession: true, authMode: 'login' });
+      } catch (err: any) {
+        const code = String(err?.code || '').toUpperCase();
+        if (code.startsWith('AUTH_')) {
+          setProfile(null);
+          setPrivateInfo(null);
+          await signOut(auth).catch(() => {});
+        }
+        throw err;
+      }
     } finally {
       suppressAuthObserverRef.current = false;
       pendingAuthOptsRef.current = null;
@@ -864,6 +932,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     role: 'publisher' | 'advertiser' | 'both';
     referredBy?: string;
   }): Promise<AuthResultInfo> => {
+    const latestSettings = await getPlatformSettings({ force: true }).catch(() => platformSettings);
+    setPlatformSettings(latestSettings);
+    if (latestSettings.authEmailRegisterEnabled === false) {
+      const err: any = new Error('Pendaftaran menggunakan email dan kata sandi sedang dinonaktifkan oleh administrator.');
+      err.code = 'AUTH_EMAIL_REGISTER_DISABLED';
+      throw err;
+    }
+
     rotateDeviceSessionId();
     forceNewSessionRef.current = true;
     suppressAuthObserverRef.current = true;
@@ -876,10 +952,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       role: data.role,
       referredBy: data.referredBy,
       forceNewSession: true,
+      authMode: 'register',
     };
     pendingAuthOptsRef.current = regOpts;
     try {
-      const latestSettings = await getPlatformSettings({ force: true }).catch(() => platformSettings);
       const cred = await createUserWithEmailAndPassword(auth, data.email, data.password);
       await updateProfile(cred.user, { displayName: data.fullName });
 
@@ -888,7 +964,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         void fetch('/api/auth/register-credentials', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
-          body: JSON.stringify({ password: data.password }),
+          body: JSON.stringify({ password: data.password, isRegistration: true }),
         }).catch(() => {});
         const actResp = await fetch('/api/registration/send-activation', {
           method: 'POST',
@@ -903,6 +979,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             phone: data.phone,
             country: data.country,
             role: data.role,
+            isRegistration: true,
           }),
         });
         const actJson = await actResp.json().catch(() => null);
@@ -1209,6 +1286,42 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const completeProfile = async (input: {
+    fullName: string;
+    username: string;
+    phone: string;
+    country: string;
+    role: 'publisher' | 'advertiser' | 'both';
+    referredBy?: string;
+    termsAgreed: boolean;
+  }): Promise<AuthResultInfo> => {
+    const activeUser = getActiveUser();
+    if (!activeUser) {
+      throw new Error('Sesi autentikasi tidak ditemukan. Silakan masuk ulang.');
+    }
+    const updatedProfile = await completeUserProfile(activeUser, input);
+    setProfile(updatedProfile);
+    setPrivateInfo((prev) => ({
+      ...(prev || { uid: activeUser.uid, email: updatedProfile.email || activeUser.email || '' }),
+      phone: updatedProfile.phone || input.phone,
+      country: updatedProfile.country || input.country,
+      emailVerified: Boolean(updatedProfile.emailVerified || activeUser.emailVerified),
+      updatedAt: updatedProfile.updatedAt || new Date().toISOString(),
+    }));
+    const userIsAdmin = Boolean(
+      activeUser.emailVerified &&
+        (activeUser.email === ADMIN_EMAIL ||
+          updatedProfile.role === 'admin' ||
+          updatedProfile.role === 'super_admin')
+    );
+    return {
+      role: updatedProfile.role,
+      isAdmin: userIsAdmin,
+      restricted: null,
+      needsProfileCompletion: false,
+    };
+  };
+
   const isFirebaseAdmin = Boolean(
     firebaseUser &&
       firebaseUser.emailVerified &&
@@ -1221,6 +1334,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const isAdmin = Boolean(isFirebaseAdmin || adminPanelSession);
+  const needsProfileCompletion = Boolean(
+    firebaseUser &&
+      profile &&
+      !isAdmin &&
+      !isFirebaseAdmin &&
+      firebaseUser.email !== ADMIN_EMAIL &&
+      profile.role !== 'admin' &&
+      profile.role !== 'super_admin' &&
+      !profile.profileCompleted
+  );
   const loading = !(authReady && adminSessionReady);
 
   return (
@@ -1243,10 +1366,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         emailVerificationDelivery,
         userSyncDiagnostics,
         verificationSyncError,
+        needsProfileCompletion,
         loading,
         signInWithGoogle,
         loginWithEmail,
         registerWithEmail,
+        completeProfile,
         loginAdminPanel,
         logoutAdminPanel,
         sendResetEmail,

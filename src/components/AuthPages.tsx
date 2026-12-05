@@ -34,7 +34,7 @@ interface AuthPagesProps {
   referralCode?: string;
   canViewResetSuccess?: boolean;
   onPasswordResetSuccess?: () => void;
-  onSuccess: (info?: { role: string; isAdmin: boolean; restricted?: any }) => void;
+  onSuccess: (info?: { role: string; isAdmin: boolean; restricted?: any; needsProfileCompletion?: boolean }) => void;
   onNavigate: (
     view: 'landing' | 'login' | 'register' | 'forgot' | 'reset-password' | 'reset-password-success' | 'contact' | 'admin'
   ) => void;
@@ -88,6 +88,7 @@ export function AuthPages({
   const [termsAgreed, setTermsAgreed] = useState(false);
   const [refInput, setRefInput] = useState(referralCode || '');
   const [policyModal, setPolicyModal] = useState<'terms' | 'privacy' | 'antifraud' | null>(null);
+  const [smtpNoticeDismissed, setSmtpNoticeDismissed] = useState(false);
 
   React.useEffect(() => {
     if (!detectedGeo || countryTouched) return;
@@ -179,13 +180,22 @@ export function AuthPages({
 
   const handleGoogle = async () => {
     if (submitLockRef.current || busy) return;
+    const googleMode: 'login' | 'register' = mode === 'register' ? 'register' : 'login';
+    if (googleMode === 'register' && platformSettings.authGoogleRegisterEnabled === false) {
+      setError('Pendaftaran akun baru menggunakan Google sedang dinonaktifkan oleh administrator.');
+      return;
+    }
+    if (googleMode === 'login' && platformSettings.authGoogleLoginEnabled === false) {
+      setError('Login menggunakan Google sedang dinonaktifkan oleh administrator.');
+      return;
+    }
     submitLockRef.current = true;
     setBusy(true);
     setAuthAction('google');
     setError(null);
     setNeedsEmailProviderHint(false);
     try {
-      const res = await signInWithGoogle(refInput.trim() || undefined);
+      const res = await signInWithGoogle(refInput.trim() || undefined, googleMode);
       onSuccess(res);
     } catch (err: any) {
       setError(formatAuthErrorMessage(err, 'google'));
@@ -425,6 +435,21 @@ export function AuthPages({
   const authPrimaryButtonClass =
     'w-full min-h-[46px] py-2.5 px-4 inline-flex items-center justify-center gap-2 border border-transparent bg-[#2563EB] hover:bg-[#1D4ED8] active:bg-[#1E40AF] active:scale-[0.99] text-white text-sm font-semibold tracking-[0.01em] rounded-xl shadow-xs transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6] focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#0F172A] disabled:bg-slate-200 disabled:text-slate-500 disabled:border-[#CBD5E1] disabled:hover:bg-slate-200 dark:disabled:bg-[#1E293B] dark:disabled:text-slate-400 dark:disabled:border-[#334155] dark:disabled:hover:bg-[#1E293B] disabled:shadow-none disabled:active:scale-100 disabled:cursor-not-allowed';
 
+  const googleLoginEnabled = platformSettings.authGoogleLoginEnabled !== false;
+  const googleRegisterEnabled = platformSettings.authGoogleRegisterEnabled !== false;
+  const emailLoginEnabled = platformSettings.authEmailLoginEnabled !== false;
+  const emailRegisterEnabled = platformSettings.authEmailRegisterEnabled !== false;
+
+  const isGoogleAllowedForMode =
+    mode === 'login' ? googleLoginEnabled : mode === 'register' ? googleRegisterEnabled : false;
+  const isEmailAllowedForMode =
+    mode === 'login' ? emailLoginEnabled : mode === 'register' ? emailRegisterEnabled : true;
+  const anyLoginMethodEnabled = googleLoginEnabled || emailLoginEnabled;
+  const anyRegisterMethodEnabled = googleRegisterEnabled || emailRegisterEnabled;
+  const allAuthDisabledOnActiveMode =
+    (mode === 'login' && !anyLoginMethodEnabled) ||
+    (mode === 'register' && !anyRegisterMethodEnabled);
+
   return (
     <div
       data-sl-preserve-bg="true"
@@ -565,7 +590,36 @@ export function AuthPages({
             </div>
           )}
 
-          {mode !== 'forgot' && mode !== 'reset' && (
+          {allAuthDisabledOnActiveMode && (
+            <div
+              role="status"
+              data-testid="auth-methods-disabled-notice"
+              className="p-4 sm:p-5 rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/90 dark:bg-amber-950/40 text-amber-950 dark:text-amber-100 space-y-3"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="space-y-1 text-xs sm:text-sm leading-relaxed">
+                  <p className="font-semibold">
+                    Metode autentikasi sementara tidak tersedia. Silakan hubungi administrator.
+                  </p>
+                  <p className="text-xs text-amber-900/80 dark:text-amber-200/85">
+                    {mode === 'login'
+                      ? 'Akses masuk pengguna sedang dinonaktifkan sementara oleh pengelola platform.'
+                      : 'Pendaftaran akun baru sedang ditutup sementara oleh pengelola platform.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('contact')}
+                className="inline-flex items-center justify-center px-3.5 py-2 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-[#1E293B] text-xs font-semibold text-amber-900 dark:text-amber-200 hover:bg-amber-100/70 dark:hover:bg-[#273549] cursor-pointer transition-colors"
+              >
+                Hubungi Administrator
+              </button>
+            </div>
+          )}
+
+          {(mode === 'login' || mode === 'register') && isGoogleAllowedForMode && (
             <>
               <button
                 type="button"
@@ -587,17 +641,19 @@ export function AuthPages({
                 <span>{authAction === 'google' && busy ? 'Menghubungkan ke Google...' : 'Lanjutkan dengan Google'}</span>
               </button>
 
-              <div className="relative flex items-center py-0.5">
-                <div className="flex-grow border-t border-[#E5E7EB] dark:border-[#334155]" />
-                <span className="shrink-0 mx-3 text-xs font-medium text-slate-500 dark:text-slate-300">
-                  atau gunakan email
-                </span>
-                <div className="flex-grow border-t border-[#E5E7EB] dark:border-[#334155]" />
-              </div>
+              {isEmailAllowedForMode && (
+                <div className="relative flex items-center py-0.5">
+                  <div className="flex-grow border-t border-[#E5E7EB] dark:border-[#334155]" />
+                  <span className="shrink-0 mx-3 text-xs font-medium text-slate-500 dark:text-slate-300">
+                    atau gunakan email
+                  </span>
+                  <div className="flex-grow border-t border-[#E5E7EB] dark:border-[#334155]" />
+                </div>
+              )}
             </>
           )}
 
-          {mode === 'login' && (
+          {mode === 'login' && emailLoginEnabled && (
             <form onSubmit={handleEmailLogin} className="space-y-4">
               <div>
                 <label htmlFor="login-email" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
@@ -666,7 +722,7 @@ export function AuthPages({
             </form>
           )}
 
-          {mode === 'register' && (
+          {mode === 'register' && emailRegisterEnabled && (
             <form onSubmit={handleRegister} className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -962,12 +1018,24 @@ export function AuthPages({
                 </div>
               </div>
 
-              {platformSettings.requireEmailSmtpVerification && (
-                <div className="p-3 rounded-xl border border-blue-200 dark:border-blue-800/80 bg-blue-50/70 dark:bg-blue-950/40 text-[11px] text-blue-900 dark:text-blue-200 flex items-start gap-2">
-                  <Mail className="w-3.5 h-3.5 text-blue-700 dark:text-[#60A5FA] shrink-0 mt-0.5" />
+              {platformSettings.requireEmailSmtpVerification && !smtpNoticeDismissed && (
+                <div
+                  role="status"
+                  className="relative pl-3.5 pr-10 py-3 rounded-xl border border-blue-200 dark:border-blue-800/80 bg-blue-50/80 dark:bg-blue-950/50 text-[11px] sm:text-xs text-blue-900 dark:text-blue-100 flex items-start gap-2.5 leading-relaxed"
+                >
+                  <Mail className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0 mt-0.5" aria-hidden="true" />
                   <span>
                     Setelah mendaftar, tautan aktivasi akun akan dikirim ke email Anda melalui server SMTP platform dan wajib diklik sebelum mengakses dashboard.
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => setSmtpNoticeDismissed(true)}
+                    aria-label="Tutup pemberitahuan"
+                    title="Tutup"
+                    className="absolute top-2 right-2 w-7 h-7 inline-flex items-center justify-center rounded-lg text-blue-800/80 dark:text-blue-200/85 hover:text-blue-950 dark:hover:text-white hover:bg-blue-200/60 dark:hover:bg-blue-800/60 active:bg-blue-200 dark:active:bg-blue-800/80 active:scale-90 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]"
+                  >
+                    <X className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
                 </div>
               )}
 
@@ -1138,33 +1206,35 @@ export function AuthPages({
             </div>
           )}
 
-          <div className="pt-4 border-t border-[#E5E7EB] dark:border-[#334155] text-center text-xs sm:text-[13px] text-slate-600 dark:text-slate-300">
-            <div>
-              {mode === 'login' ? (
-                <>
-                  Belum punya akun?{' '}
-                  <button
-                    type="button"
-                    onClick={() => switchMode('register')}
-                    className="font-semibold text-[#1D4ED8] dark:text-[#60A5FA] hover:text-[#1E40AF] dark:hover:text-[#93C5FD] hover:underline cursor-pointer"
-                  >
-                    Daftar Sekarang
-                  </button>
-                </>
-              ) : (
-                <>
-                  Sudah memiliki akun?{' '}
-                  <button
-                    type="button"
-                    onClick={() => switchMode('login')}
-                    className="font-semibold text-[#1D4ED8] dark:text-[#60A5FA] hover:text-[#1E40AF] dark:hover:text-[#93C5FD] hover:underline cursor-pointer"
-                  >
-                    Masuk di sini
-                  </button>
-                </>
-              )}
+          {((mode === 'login' && anyRegisterMethodEnabled) || (mode !== 'login' && anyLoginMethodEnabled)) && (
+            <div className="pt-4 border-t border-[#E5E7EB] dark:border-[#334155] text-center text-xs sm:text-[13px] text-slate-600 dark:text-slate-300">
+              <div>
+                {mode === 'login' ? (
+                  <>
+                    Belum punya akun?{' '}
+                    <button
+                      type="button"
+                      onClick={() => switchMode('register')}
+                      className="font-semibold text-[#1D4ED8] dark:text-[#60A5FA] hover:text-[#1E40AF] dark:hover:text-[#93C5FD] hover:underline cursor-pointer"
+                    >
+                      Daftar Sekarang
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    Sudah memiliki akun?{' '}
+                    <button
+                      type="button"
+                      onClick={() => switchMode('login')}
+                      className="font-semibold text-[#1D4ED8] dark:text-[#60A5FA] hover:text-[#1E40AF] dark:hover:text-[#93C5FD] hover:underline cursor-pointer"
+                    >
+                      Masuk di sini
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
-          </div>
+          )}
         </div>
         )}
       </main>

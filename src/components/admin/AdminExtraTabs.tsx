@@ -38,6 +38,10 @@ import {
   Palette,
   Power,
   Database,
+  LogIn,
+  UserPlus,
+  AlertTriangle,
+  Lock,
 } from 'lucide-react';
 import { auth, uploadPublicEmailAssetToFirebaseStorage } from '../../lib/firebase';
 import { writeAuditLog } from '../../lib/dbService';
@@ -199,6 +203,14 @@ export function AdminExtraTabs({
   const [ogPreviewBroken, setOgPreviewBroken] = useState(false);
   const [twitterPreviewBroken, setTwitterPreviewBroken] = useState(false);
   const [savingTestimonials, setSavingTestimonials] = useState(false);
+
+  // Auth Login & Register toggle settings state
+  const [savingAuthSettings, setSavingAuthSettings] = useState(false);
+  const [authConfirmModalOpen, setAuthConfirmModalOpen] = useState(false);
+  const [authSaveFeedback, setAuthSaveFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
 
   // SMTP Hosting Integration & Payment Gateway API Keys state
   const [smtpConfig, setSmtpConfig] = useState<AdminSmtpIntegrationConfig>({
@@ -1452,6 +1464,56 @@ export function AdminExtraTabs({
     } finally {
       setSavingSeo(false);
     }
+  };
+
+  const executeSaveAuthSettings = async () => {
+    setAuthConfirmModalOpen(false);
+    setSavingAuthSettings(true);
+    setAuthSaveFeedback(null);
+    try {
+      const nextSettings: PlatformSettings = {
+        ...formSettings,
+        authGoogleLoginEnabled: formSettings.authGoogleLoginEnabled !== false,
+        authGoogleRegisterEnabled: formSettings.authGoogleRegisterEnabled !== false,
+        authEmailLoginEnabled: formSettings.authEmailLoginEnabled !== false,
+        authEmailRegisterEnabled: formSettings.authEmailRegisterEnabled !== false,
+      };
+      setFormSettings(nextSettings);
+      const saved = await persistSettings(
+        nextSettings,
+        'AUTH_METHODS_SETTINGS_UPDATED',
+        `googleLogin=${nextSettings.authGoogleLoginEnabled} googleRegister=${nextSettings.authGoogleRegisterEnabled} emailLogin=${nextSettings.authEmailLoginEnabled} emailRegister=${nextSettings.authEmailRegisterEnabled}`
+      );
+      if (!saved) {
+        setAuthSaveFeedback({
+          type: 'error',
+          text: 'Gagal menyimpan pengaturan metode autentikasi. Pastikan sesi Admin masih aktif.',
+        });
+        return;
+      }
+      await onRefresh();
+      const msg = 'Pengaturan metode autentikasi Login & Register berhasil disimpan dan langsung aktif.';
+      setAuthSaveFeedback({ type: 'success', text: msg });
+      onNotify('success', msg);
+    } catch (err: any) {
+      const msg = err?.message || 'Gagal menyimpan pengaturan metode autentikasi.';
+      setAuthSaveFeedback({ type: 'error', text: msg });
+      onNotify('error', msg);
+    } finally {
+      setSavingAuthSettings(false);
+    }
+  };
+
+  const handleRequestSaveAuthSettings = () => {
+    const googleLoginOn = formSettings.authGoogleLoginEnabled !== false;
+    const googleRegisterOn = formSettings.authGoogleRegisterEnabled !== false;
+    const emailLoginOn = formSettings.authEmailLoginEnabled !== false;
+    const emailRegisterOn = formSettings.authEmailRegisterEnabled !== false;
+    if ((!googleLoginOn && !emailLoginOn) || (!googleRegisterOn && !emailRegisterOn)) {
+      setAuthConfirmModalOpen(true);
+      return;
+    }
+    void executeSaveAuthSettings();
   };
 
   const handleSaveSettings = async (e: React.FormEvent) => {
@@ -3316,9 +3378,316 @@ export function AdminExtraTabs({
         <div>
           <h2 className="text-xl font-bold text-slate-900 dark:text-white">Website, Global SEO &amp; Redirect Settings</h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Kelola identitas situs, metadata SEO global (meta tags, canonical URL, OpenGraph &amp; Twitter Card), metode transfer bank, kebijakan redirect, dan moderasi otomatis.
+            Kelola kontrol metode Login &amp; Register, identitas situs, metadata SEO global (meta tags, canonical URL, OpenGraph &amp; Twitter Card), metode transfer bank, kebijakan redirect, dan moderasi otomatis.
           </p>
         </div>
+
+        {/* 0. Pengaturan Autentikasi (Login & Register) */}
+        {(() => {
+          const googleLoginOn = formSettings.authGoogleLoginEnabled !== false;
+          const googleRegisterOn = formSettings.authGoogleRegisterEnabled !== false;
+          const emailLoginOn = formSettings.authEmailLoginEnabled !== false;
+          const emailRegisterOn = formSettings.authEmailRegisterEnabled !== false;
+          const loginAllOff = !googleLoginOn && !emailLoginOn;
+          const registerAllOff = !googleRegisterOn && !emailRegisterOn;
+
+          const loginSummaryLabel =
+            googleLoginOn && emailLoginOn
+              ? 'Google & Email/Password'
+              : googleLoginOn
+                ? 'Hanya Google (Google Only)'
+                : emailLoginOn
+                  ? 'Hanya Email & Password'
+                  : 'Semua Metode Login Nonaktif';
+
+          const registerSummaryLabel =
+            googleRegisterOn && emailRegisterOn
+              ? 'Google & Email/Password'
+              : googleRegisterOn
+                ? 'Hanya Google (Google Only)'
+                : emailRegisterOn
+                  ? 'Hanya Email & Password'
+                  : 'Semua Metode Register Nonaktif';
+
+          const authToggleItems: Array<{
+            key:
+              | 'authGoogleLoginEnabled'
+              | 'authGoogleRegisterEnabled'
+              | 'authEmailLoginEnabled'
+              | 'authEmailRegisterEnabled';
+            title: string;
+            category: 'Login' | 'Register';
+            enabled: boolean;
+            description: string;
+          }> = [
+            {
+              key: 'authGoogleLoginEnabled',
+              title: 'Google Login',
+              category: 'Login',
+              enabled: googleLoginOn,
+              description:
+                'ON: Tombol "Lanjutkan dengan Google" tampil di halaman Login. OFF: Disembunyikan dan login Google ditolak server.',
+            },
+            {
+              key: 'authGoogleRegisterEnabled',
+              title: 'Google Register',
+              category: 'Register',
+              enabled: googleRegisterOn,
+              description:
+                'ON: Tombol "Lanjutkan dengan Google" tampil di halaman Register. OFF: Disembunyikan dan daftar baru Google ditolak server.',
+            },
+            {
+              key: 'authEmailLoginEnabled',
+              title: 'Formulir Login Email & Password',
+              category: 'Login',
+              enabled: emailLoginOn,
+              description:
+                'ON: Formulir masuk Email & Password tampil dan aktif. OFF: Formulir disembunyikan dan ditolak oleh server.',
+            },
+            {
+              key: 'authEmailRegisterEnabled',
+              title: 'Formulir Register Email & Password',
+              category: 'Register',
+              enabled: emailRegisterOn,
+              description:
+                'ON: Formulir pendaftaran Email & Password tampil dan aktif. OFF: Pendaftaran email baru ditutup sementara.',
+            },
+          ];
+
+          return (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-400 flex items-center justify-center shrink-0">
+                    <Lock className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                        Pengaturan Metode Autentikasi
+                      </h3>
+                      <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                        Login &amp; Register
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      Atur metode Login dan Registrasi yang tersedia bagi pengguna Shortlinku.
+                    </p>
+                  </div>
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-1.5 shrink-0">
+                  Admin login (<span className="font-mono font-semibold text-slate-700 dark:text-slate-200">/admin/login</span>) tetap aktif
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                {authToggleItems.map((item) => {
+                  const toggleValue = () => {
+                    setAuthSaveFeedback(null);
+                    setFormSettings((prev) => ({
+                      ...prev,
+                      [item.key]: !item.enabled,
+                    }));
+                  };
+
+                  return (
+                    <div
+                      key={item.key}
+                      className={`rounded-xl border p-4 transition-colors ${
+                        item.enabled
+                          ? 'border-blue-200 dark:border-blue-900/60 bg-blue-50/40 dark:bg-blue-950/20'
+                          : 'border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            {item.category === 'Login' ? (
+                              <LogIn className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                            ) : (
+                              <UserPlus className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                            )}
+                            <span className="text-xs font-bold text-slate-900 dark:text-white">
+                              {item.title}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide ${
+                                item.enabled
+                                  ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300'
+                                  : 'bg-slate-200 text-slate-600 dark:bg-slate-700 dark:text-slate-300'
+                              }`}
+                            >
+                              {item.enabled ? 'ON' : 'OFF'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
+                            {item.description}
+                          </p>
+                        </div>
+
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={item.enabled}
+                          aria-label={item.title}
+                          onClick={toggleValue}
+                          className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500/40 ${
+                            item.enabled
+                              ? 'bg-blue-600 border-blue-600'
+                              : 'bg-slate-300 dark:bg-slate-700 border-slate-300 dark:border-slate-600'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                              item.enabled ? 'translate-x-5' : 'translate-x-1'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Ringkasan Status Metode Aktif */}
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 p-4 space-y-2.5">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Ringkasan Metode Aktif Saat Ini
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div className="flex items-center justify-between gap-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2">
+                    <span className="text-slate-600 dark:text-slate-400 font-medium">Halaman Login:</span>
+                    <span
+                      className={`font-semibold text-right ${
+                        loginAllOff
+                          ? 'text-red-600 dark:text-red-400'
+                          : 'text-slate-900 dark:text-slate-100'
+                      }`}
+                    >
+                      {loginSummaryLabel}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2">
+                    <span className="text-slate-600 dark:text-slate-400 font-medium">Halaman Register:</span>
+                    <span
+                      className={`font-semibold text-right ${
+                        registerAllOff
+                          ? 'text-red-600 dark:text-red-400'
+                          : 'text-slate-900 dark:text-slate-100'
+                      }`}
+                    >
+                      {registerSummaryLabel}
+                    </span>
+                  </div>
+                </div>
+
+                {(loginAllOff || registerAllOff) && (
+                  <div className="flex items-start gap-2.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3 py-2.5 text-xs text-amber-800 dark:text-amber-300">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-semibold">Perhatian: </span>
+                      {loginAllOff && registerAllOff
+                        ? 'Seluruh metode Login dan Register pengguna sedang OFF. Pengguna tidak dapat masuk atau mendaftar sementara.'
+                        : loginAllOff
+                          ? 'Seluruh metode Login pengguna sedang OFF. Pengguna tidak dapat masuk melalui halaman Login.'
+                          : 'Seluruh metode Register pengguna sedang OFF. Pendaftaran akun baru ditutup sementara.'}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {authSaveFeedback && (
+                <div
+                  className={`flex items-start gap-2 rounded-lg border px-3.5 py-2.5 text-xs ${
+                    authSaveFeedback.type === 'success'
+                      ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                      : 'border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300'
+                  }`}
+                >
+                  {authSaveFeedback.type === 'success' ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  ) : (
+                    <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  )}
+                  <span>{authSaveFeedback.text}</span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Perubahan diterapkan langsung pada halaman Login, Register, dan validasi server API.
+                </span>
+                <button
+                  type="button"
+                  disabled={savingAuthSettings}
+                  onClick={handleRequestSaveAuthSettings}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg cursor-pointer transition-colors"
+                >
+                  {savingAuthSettings ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Save className="w-3.5 h-3.5" />
+                  )}
+                  <span>{savingAuthSettings ? 'Menyimpan...' : 'Simpan Pengaturan'}</span>
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
+        {authConfirmModalOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4">
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="auth-disable-confirm-title"
+              className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl p-6 space-y-4"
+            >
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div className="space-y-1">
+                  <h4
+                    id="auth-disable-confirm-title"
+                    className="text-sm font-bold text-slate-900 dark:text-white"
+                  >
+                    Konfirmasi Menonaktifkan Semua Metode Autentikasi
+                  </h4>
+                  <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                    Anda menonaktifkan seluruh metode untuk{' '}
+                    {formSettings.authGoogleLoginEnabled === false &&
+                    formSettings.authEmailLoginEnabled === false &&
+                    formSettings.authGoogleRegisterEnabled === false &&
+                    formSettings.authEmailRegisterEnabled === false
+                      ? 'Login dan Register'
+                      : formSettings.authGoogleLoginEnabled === false &&
+                          formSettings.authEmailLoginEnabled === false
+                        ? 'Login'
+                        : 'Register'}
+                    . Pengguna akan melihat pesan bahwa metode autentikasi sementara tidak tersedia. Admin tetap dapat login melalui <span className="font-mono font-semibold">/admin/login</span>.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setAuthConfirmModalOpen(false)}
+                  className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void executeSaveAuthSettings()}
+                  className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold cursor-pointer"
+                >
+                  Ya, Simpan Pengaturan
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* 1. Website Identity, Monetization & Redirect Rules */}
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">

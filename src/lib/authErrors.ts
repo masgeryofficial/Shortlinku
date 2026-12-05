@@ -56,6 +56,15 @@ export function formatAuthErrorMessage(err: unknown, context: AuthErrorContext =
   if (code.includes('account-exists-with-different-credential')) {
     return 'Email ini sudah terdaftar menggunakan metode masuk lain. Silakan masuk menggunakan email & kata sandi Anda.';
   }
+  if (
+    code.includes('auth_google_login_disabled') ||
+    code.includes('auth_google_register_disabled') ||
+    code.includes('auth_email_login_disabled') ||
+    code.includes('auth_email_register_disabled') ||
+    code.includes('auth_all_disabled')
+  ) {
+    return message || 'Metode autentikasi ini sedang dinonaktifkan oleh administrator.';
+  }
   if (code.includes('operation-not-allowed')) {
     return context === 'register'
       ? 'Pendaftaran Email/Password belum diaktifkan. Gunakan tombol Google Login untuk daftar instan.'
