@@ -40,7 +40,7 @@ import {
   Database,
 } from 'lucide-react';
 import { auth, uploadPublicEmailAssetToFirebaseStorage } from '../../lib/firebase';
-import { getAdminAuthHeaders, writeAuditLog } from '../../lib/dbService';
+import { writeAuditLog } from '../../lib/dbService';
 import { AdminNeonAuditSection } from './AdminNeonAuditSection';
 import {
   DEFAULT_BANK_TRANSFER_ACCOUNTS,

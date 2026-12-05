@@ -35,6 +35,7 @@ interface NeonDeepAuditPayload {
   ok: boolean;
   auditedAt: string;
   readOnly: boolean;
+  auditQueryError?: string | null;
   summary: {
     pass: number;
     fail: number;
@@ -343,6 +344,11 @@ export const AdminNeonAuditSection: React.FC<AdminNeonAuditSectionProps> = ({
 
       {audit && (
         <div className="space-y-6">
+          {audit.auditQueryError && (
+            <div className="p-3.5 rounded-lg border border-red-200 dark:border-red-900 bg-red-50/70 dark:bg-red-950/30 text-xs text-red-700 dark:text-red-300 font-mono">
+              Query Audit Error: {audit.auditQueryError}
+            </div>
+          )}
           {/* Summary Metrics Strip */}
           <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
             <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40">

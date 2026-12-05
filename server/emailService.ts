@@ -151,8 +151,14 @@ export function toPublicEmailBaseUrl(rawUrl: string): string {
     const parsed = new URL(clean);
     if (isLoopbackHostname(parsed.hostname) || isPreviewProxyHostname(parsed.hostname)) {
       const nonPreviewPublic = resolvePublicAppBaseUrl();
-      if (nonPreviewPublic && !isPreviewProxyHostname(new URL(nonPreviewPublic).hostname)) {
-        return nonPreviewPublic;
+      if (nonPreviewPublic) {
+        try {
+          if (!isPreviewProxyHostname(new URL(nonPreviewPublic).hostname)) {
+            return nonPreviewPublic;
+          }
+        } catch {
+          // ignore malformed nonPreviewPublic
+        }
       }
       return rewriteAisDevToPre(parsed.toString());
     }
@@ -477,7 +483,6 @@ export function createSystemEmailService(deps: {
       overrideBaseUrl,
       deps.getBaseUrl?.(),
       process.env.APP_URL,
-      'https://shortlinku.app',
     ];
     for (const c of candidates) {
       const raw = String(c || '').trim();
@@ -485,7 +490,7 @@ export function createSystemEmailService(deps: {
       if (/^https?:\/\//i.test(raw)) {
         try {
           const host = new URL(raw).hostname;
-          if (!isLoopbackHostname(host) && !isPreviewProxyHostname(host)) {
+          if (!isPlaceholderOrLoopbackHost(host)) {
             return raw.replace(/\/+$/, '');
           }
         } catch {

@@ -57,6 +57,7 @@ export async function runNeonDeepAudit(params: {
   const dbConnected = hasDatabaseUrl();
   let select1Ok = false;
   let pgVersion = '';
+  let auditQueryError: string | null = null;
 
   const tableDetails: TableAuditDetail[] = [];
   let missingTables: string[] = [...EXPECTED_SHORTLINKU_TABLES];
@@ -211,7 +212,7 @@ export async function runNeonDeepAudit(params: {
           query(`
             SELECT
               COUNT(*)::int AS total_wd,
-              COUNT(*) FILTER (WHERE COALESCE(amount_usd, 0) < 0)::int AS neg_wd,
+              COUNT(*) FILTER (WHERE COALESCE(amount, 0) < 0)::int AS neg_wd,
               COUNT(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.uid = withdrawals.user_id))::int AS orphan_wd
             FROM withdrawals
           `),
@@ -369,7 +370,8 @@ export async function runNeonDeepAudit(params: {
         brandingUpdatedAt: bRow.updated_at ? String(bRow.updated_at) : '',
       };
     } catch (err: any) {
-      console.error('[neonDeepAudit] Read-only query error:', err?.message || err);
+      auditQueryError = String(err?.message || err || 'Read-only PostgreSQL query error');
+      console.error('[neonDeepAudit] Read-only query error:', auditQueryError);
     }
   }
 
@@ -439,7 +441,7 @@ export async function runNeonDeepAudit(params: {
       category: 'Firebase Auth & Neon',
       item: 'Konsistensi Saldo Users, Wallet Ledger, Withdrawals & Topups',
       status:
-        !dbConnected || !select1Ok
+        !dbConnected || !select1Ok || Boolean(auditQueryError)
           ? 'FAIL'
           : usersAudit.negativeBalances === 0 &&
             usersAudit.duplicateEmails === 0 &&
@@ -451,8 +453,12 @@ export async function runNeonDeepAudit(params: {
             payoutsAudit.orphanTopups === 0
           ? 'PASS'
           : 'FAIL',
-      evidence: `users=${usersAudit.totalUsers} (neg=${usersAudit.negativeBalances}, dupEmail=${usersAudit.duplicateEmails}), ledger=${ledgerAudit.totalEntries} (dupId=${ledgerAudit.duplicateIds}, dupRef=${ledgerAudit.duplicateReferences}), withdrawals=${payoutsAudit.totalWithdrawals} (orphan=${payoutsAudit.orphanWithdrawals}), topups=${payoutsAudit.totalTopups} (orphan=${payoutsAudit.orphanTopups})`,
-      ...(usersAudit.negativeBalances > 0 || ledgerAudit.duplicateReferences > 0
+      evidence: auditQueryError
+        ? `queryError=${auditQueryError}`
+        : `users=${usersAudit.totalUsers} (neg=${usersAudit.negativeBalances}, dupEmail=${usersAudit.duplicateEmails}), ledger=${ledgerAudit.totalEntries} (dupId=${ledgerAudit.duplicateIds}, dupRef=${ledgerAudit.duplicateReferences}), withdrawals=${payoutsAudit.totalWithdrawals} (orphan=${payoutsAudit.orphanWithdrawals}), topups=${payoutsAudit.totalTopups} (orphan=${payoutsAudit.orphanTopups})`,
+      ...(auditQueryError
+        ? { causeAndFix: `Query audit PostgreSQL gagal: ${auditQueryError}` }
+        : usersAudit.negativeBalances > 0 || ledgerAudit.duplicateReferences > 0
         ? { causeAndFix: 'Terdeteksi saldo negatif atau referensi duplikat pada ledger; audit transaksi terkait sebelum go-live.' }
         : {}),
     },
@@ -461,15 +467,19 @@ export async function runNeonDeepAudit(params: {
       category: 'Firebase Auth & Neon',
       item: 'Konsistensi Campaigns, Websites & Ad Units',
       status:
-        !dbConnected || !select1Ok
+        !dbConnected || !select1Ok || Boolean(auditQueryError)
           ? 'FAIL'
           : campaignsAudit.overspentCampaigns === 0 &&
             campaignsAudit.negativeBudgetCampaigns === 0 &&
             adUnitsAudit.orphanUnits === 0
           ? 'PASS'
           : 'FAIL',
-      evidence: `campaigns=${campaignsAudit.totalCampaigns} (active=${campaignsAudit.activeCampaigns}, funded=${campaignsAudit.fundedActiveCampaigns}, overspent=${campaignsAudit.overspentCampaigns}), websites=${websitesAudit.totalWebsites} (approved=${websitesAudit.approvedWebsites}), ad_units=${adUnitsAudit.totalUnits} (activeApprovedSite=${adUnitsAudit.approvedSiteActiveUnits}, orphan=${adUnitsAudit.orphanUnits})`,
-      ...(campaignsAudit.overspentCampaigns > 0 || adUnitsAudit.orphanUnits > 0
+      evidence: auditQueryError
+        ? `queryError=${auditQueryError}`
+        : `campaigns=${campaignsAudit.totalCampaigns} (active=${campaignsAudit.activeCampaigns}, funded=${campaignsAudit.fundedActiveCampaigns}, overspent=${campaignsAudit.overspentCampaigns}), websites=${websitesAudit.totalWebsites} (approved=${websitesAudit.approvedWebsites}), ad_units=${adUnitsAudit.totalUnits} (activeApprovedSite=${adUnitsAudit.approvedSiteActiveUnits}, orphan=${adUnitsAudit.orphanUnits})`,
+      ...(auditQueryError
+        ? { causeAndFix: `Query audit PostgreSQL gagal: ${auditQueryError}` }
+        : campaignsAudit.overspentCampaigns > 0 || adUnitsAudit.orphanUnits > 0
         ? { causeAndFix: 'Periksa kampanye overspent atau ad unit tanpa website induk yang valid.' }
         : {}),
     },
@@ -478,13 +488,18 @@ export async function runNeonDeepAudit(params: {
       category: 'Email',
       item: '65 Template Email di Neon PG & Kebersihan URL',
       status:
+        !auditQueryError &&
         emailDbAudit.totalDbTemplates >= 65 &&
         emailDbAudit.missingTemplateKeys.length === 0 &&
         emailDbAudit.templatesWithPreviewOrLocalUrl === 0
           ? 'PASS'
           : 'FAIL',
-      evidence: `dbTemplates=${emailDbAudit.totalDbTemplates}/65, missingKeys=${emailDbAudit.missingTemplateKeys.length}, staleLocalOrDevUrls=${emailDbAudit.templatesWithPreviewOrLocalUrl}`,
-      ...(emailDbAudit.missingTemplateKeys.length > 0 || emailDbAudit.templatesWithPreviewOrLocalUrl > 0
+      evidence: auditQueryError
+        ? `queryError=${auditQueryError}`
+        : `dbTemplates=${emailDbAudit.totalDbTemplates}/65, missingKeys=${emailDbAudit.missingTemplateKeys.length}, staleLocalOrDevUrls=${emailDbAudit.templatesWithPreviewOrLocalUrl}`,
+      ...(auditQueryError
+        ? { causeAndFix: `Query template email gagal: ${auditQueryError}` }
+        : emailDbAudit.missingTemplateKeys.length > 0 || emailDbAudit.templatesWithPreviewOrLocalUrl > 0
         ? { causeAndFix: 'Gunakan tombol Reset/Sync Branding Global di tab Email Templates untuk menyelaraskan seluruh 65 template.' }
         : {}),
     },
@@ -589,6 +604,7 @@ export async function runNeonDeepAudit(params: {
     ok: true,
     auditedAt: new Date().toISOString(),
     readOnly: true,
+    auditQueryError,
     summary,
     environment: {
       runtimeEnv,

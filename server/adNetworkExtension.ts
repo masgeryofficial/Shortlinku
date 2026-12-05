@@ -850,9 +850,15 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     try {
       const u = new URL(clean);
       if (isLoopbackHostname(u.hostname) || isPreviewProxyHostname(u.hostname)) {
-        const sdkHost = new URL(configuredSdk).hostname;
-        if (!isLoopbackHostname(sdkHost) && !isPreviewProxyHostname(sdkHost)) {
-          return configuredSdk;
+        if (configuredSdk) {
+          try {
+            const sdkHost = new URL(configuredSdk).hostname;
+            if (!isLoopbackHostname(sdkHost) && !isPreviewProxyHostname(sdkHost)) {
+              return configuredSdk;
+            }
+          } catch {
+            // ignore malformed configuredSdk
+          }
         }
         return rewriteAisDevToPre(u.toString());
       }
