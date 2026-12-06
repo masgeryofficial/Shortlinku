@@ -156,7 +156,6 @@ export interface AdminSettingsCenterProps {
 const CATEGORIES: SettingsCategoryMeta[] = [
   {
     id: 'cat01_seo_redirects',
-    number: '01',
     shortTitle: 'Website, SEO & Redirects',
     fullTitle: 'Website, Global SEO & Redirect Settings',
     description: 'Identitas situs, Meta/OG/Twitter/GA4/GTM, Sitemap & Robots.txt, URL Redirect Manager 301/302, dan Canonical Policy.',
@@ -171,7 +170,6 @@ const CATEGORIES: SettingsCategoryMeta[] = [
   },
   {
     id: 'cat02_auth_security',
-    number: '02',
     shortTitle: 'Auth & Security',
     fullTitle: 'Authentication & Security Settings',
     description: 'Kontrol ON/OFF Login & Register (Google & Email), status OAuth, kebijakan password/sesi/lockout & Auth Logs.',
@@ -185,7 +183,6 @@ const CATEGORIES: SettingsCategoryMeta[] = [
   },
   {
     id: 'cat03_email_smtp',
-    number: '03',
     shortTitle: 'Email & SMTP',
     fullTitle: 'Email & SMTP Management',
     description: 'Konfigurasi server SMTP, kebijakan tautan aktivasi, seluruh 65 template HTML email, & riwayat Email Logs.',
@@ -199,7 +196,6 @@ const CATEGORIES: SettingsCategoryMeta[] = [
   },
   {
     id: 'cat04_payment_gateway',
-    number: '04',
     shortTitle: 'Payment Gateways',
     fullTitle: 'Payment Gateway & API Settings',
     description: 'Kredensial Midtrans, Xendit & PayPal (masked & Super Admin), tes koneksi langsung, serta Webhook Logs & Retry.',
@@ -211,7 +207,6 @@ const CATEGORIES: SettingsCategoryMeta[] = [
   },
   {
     id: 'cat05_bank_topup',
-    number: '05',
     shortTitle: 'Bank & Top-Up',
     fullTitle: 'Bank Transfer & Advertiser Top-Up',
     description: 'Daftar rekening bank transfer penerima, batas minimal/maksimal top-up, biaya admin & antrean verifikasi transfer.',
@@ -224,7 +219,6 @@ const CATEGORIES: SettingsCategoryMeta[] = [
   },
   {
     id: 'cat06_advertising',
-    number: '06',
     shortTitle: 'Global Advertising',
     fullTitle: 'Global Advertising Settings',
     description: 'Skrip /ads.js, prioritas AdSense vs Shortlinku, Fallback Ad, Ad Units, aturan frekuensi/targeting, & Ad Health Monitor.',
@@ -239,7 +233,6 @@ const CATEGORIES: SettingsCategoryMeta[] = [
   },
   {
     id: 'cat07_homepage_testimonials',
-    number: '07',
     shortTitle: 'Homepage & Testimonials',
     fullTitle: 'Homepage & Testimonials Settings',
     description: 'Kelola 5 slot testimoni pengguna asli, rating bintang, urutan tampilan, dan konfigurasi carousel halaman depan.',
@@ -251,7 +244,6 @@ const CATEGORIES: SettingsCategoryMeta[] = [
   },
   {
     id: 'cat08_moderation_control',
-    number: '08',
     shortTitle: 'User Moderation',
     fullTitle: 'User Moderation & Account Control',
     description: 'Aturan suspend/banned otomatis anti-pelanggaran, antrean Banding Akun, dan riwayat tindakan moderasi.',
@@ -264,7 +256,6 @@ const CATEGORIES: SettingsCategoryMeta[] = [
   },
   {
     id: 'cat09_visual_branding',
-    number: '09',
     shortTitle: 'Visual Branding',
     fullTitle: 'Visual Customization Settings',
     description: 'Logo Light/Dark, Favicon, Hero Banner Desktop/Mobile, warna aksen brand, branding Welcome Email, & Theme Editor.',
@@ -276,7 +267,6 @@ const CATEGORIES: SettingsCategoryMeta[] = [
   },
   {
     id: 'cat10_general_system',
-    number: '10',
     shortTitle: 'General & System',
     fullTitle: 'General & System Settings',
     description: 'Bahasa, zona waktu, format angka/mata uang, Health Monitor server & Neon PG, Clear Cache, Maintenance & Backup.',
@@ -290,7 +280,6 @@ const CATEGORIES: SettingsCategoryMeta[] = [
   },
   {
     id: 'cat11_kyc_management',
-    number: '11',
     shortTitle: 'KYC & Identity',
     fullTitle: 'Identity Verification & KYC Management',
     description: 'Metrik verifikasi identitas, provider KYC, ambang OCR/Face Match/Liveness, review manual, & retensi dokumen terenkripsi.',
@@ -473,7 +462,7 @@ export function AdminSettingsCenter(props: AdminSettingsCenterProps) {
           >
             {filteredCategories.map((cat) => (
               <option key={cat.id} value={cat.id}>
-                {cat.number}. {cat.shortTitle} ({STATUS_BADGE_MAP[statusMap[cat.id]].label})
+                {cat.shortTitle} ({STATUS_BADGE_MAP[statusMap[cat.id]].label})
               </option>
             ))}
           </select>
@@ -503,7 +492,6 @@ export function AdminSettingsCenter(props: AdminSettingsCenterProps) {
                     <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-blue-700 dark:text-blue-300' : 'text-slate-400'}`} />
                     <div className="min-w-0">
                       <div className="text-xs font-semibold truncate">
-                        <span className="font-mono text-[10px] opacity-60 mr-1">{cat.number}.</span>
                         {cat.shortTitle}
                       </div>
                     </div>
@@ -529,7 +517,7 @@ export function AdminSettingsCenter(props: AdminSettingsCenterProps) {
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-[11px] font-mono font-bold text-blue-700 dark:text-blue-400">
-                      KATEGORI {activeMeta.number}
+                      KATEGORI PENGATURAN
                     </span>
                     <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${STATUS_BADGE_MAP[activeStatus].className}`}>
                       {STATUS_BADGE_MAP[activeStatus].label}

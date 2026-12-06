@@ -31,7 +31,6 @@ export type SettingsStatusLevel = 'configured' | 'partial' | 'not_configured' | 
 
 export interface SettingsCategoryMeta {
   id: SettingsCategoryId;
-  number: string;
   shortTitle: string;
   fullTitle: string;
   description: string;
