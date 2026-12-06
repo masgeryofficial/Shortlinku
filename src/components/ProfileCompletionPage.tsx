@@ -20,6 +20,7 @@ import { useAuth } from '../context/AuthContext';
 import { useCurrency } from '../context/CurrencyContext';
 import { useTheme } from '../context/ThemeContext';
 import { ALL_COUNTRIES } from '../lib/countries';
+import { formatAuthErrorMessage } from '../lib/authErrors';
 import { checkUsernameAvailable } from '../lib/dbService';
 
 interface ProfileCompletionPageProps {
@@ -161,7 +162,7 @@ export function ProfileCompletionPage({
       onNotify?.('success', 'Profil akun berhasil dilengkapi! Selamat datang di Shortlinku.');
       onSuccess(res);
     } catch (err: any) {
-      setError(err?.message || 'Gagal menyimpan kelengkapan profil akun.');
+      setError(formatAuthErrorMessage(err, 'google'));
     } finally {
       setBusy(false);
     }

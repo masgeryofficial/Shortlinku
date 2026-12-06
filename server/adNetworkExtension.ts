@@ -1769,14 +1769,27 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     return next();
   });
 
-  function serveAdSdkScript(req: Request, res: Response) {
+  async function serveAdSdkScript(req: Request, res: Response) {
     const host = getPublicOrigin(req);
     const forceDebug = String(req.query.debug || '') === '1';
+    const liveSettings = await getLivePlatformSettings().catch(() => platformStore.settings || {});
+    const scriptEnabled = liveSettings?.adsScriptEnabled !== false;
+    const scriptVersion = String(liveSettings?.adsScriptVersion || 'v3.0.0').slice(0, 32);
+    const cacheSeconds = Math.max(0, Math.min(86400, Number(liveSettings?.adsScriptCacheSeconds ?? 60) || 60));
+
     res.removeHeader('X-Frame-Options');
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-    res.setHeader('Cache-Control', 'public, max-age=60');
+    res.setHeader('X-Shortlinku-Ads-Version', scriptVersion);
     applySdkCors(res);
+
+    if (!scriptEnabled) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.send(`/* Shortlinku Ads SDK (${scriptVersion}) disabled by administrator */ window.ShortlinkuAds = window.ShortlinkuAds || { disabled: true, version: ${JSON.stringify(scriptVersion)} };`);
+    }
+
+    res.setHeader('Cache-Control', cacheSeconds > 0 ? `public, max-age=${cacheSeconds}` : 'no-store');
     res.send(`(function(){
+  /* Shortlinku Ads SDK ${scriptVersion} */
   var origin = ${JSON.stringify(host)};
   try {
     var cs = document.currentScript;
@@ -1793,7 +1806,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   } catch(_) {}
 
   var globalDebug = ${forceDebug ? 'true' : 'false'};
-  var sdkVersion = '3.0.0';
+  var sdkVersion = ${JSON.stringify(scriptVersion)};
   var hooks = window.__shortlinkuSdkHooks || {};
   var logs = [];
   var BLOCK_STORAGE_KEY = 'shortlinku_blocked_ads_v1';
@@ -3118,6 +3131,66 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   setTimeout(bootstrap, 1500);
 })();`);
   }
+
+  app.get('/api/admin/ad-settings/health', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    const liveSettings = await getLivePlatformSettings().catch(() => platformStore.settings || {});
+    const logRows = await pgDb
+      .query(
+        `SELECT status, COUNT(*)::int AS cnt
+         FROM ad_server_logs
+         WHERE created_at >= NOW() - INTERVAL '24 hours'
+         GROUP BY status`
+      )
+      .then((r) => r.rows)
+      .catch(() => []);
+    const recentLogs = await pgDb
+      .query(`SELECT id, event_type, unit_id, status, reason, origin, message, created_at FROM ad_server_logs ORDER BY created_at DESC LIMIT 25`)
+      .then((r) => r.rows)
+      .catch(() => []);
+
+    let totalRequests = 0;
+    let filled = 0;
+    let unfilled = 0;
+    let invalid = 0;
+    let failed = 0;
+    for (const row of logRows) {
+      const cnt = Number((row as any).cnt || 0);
+      const st = String((row as any).status || '').toLowerCase();
+      totalRequests += cnt;
+      if (st === 'filled' || st === 'ok' || st === 'served') filled += cnt;
+      else if (st === 'unfilled' || st === 'empty') unfilled += cnt;
+      else if (st === 'invalid' || st === 'blocked') invalid += cnt;
+      else failed += cnt;
+    }
+
+    const memRequests = Array.isArray(platformStore.sdkRequestLogs) ? platformStore.sdkRequestLogs.slice(0, 40) : [];
+    if (totalRequests === 0 && memRequests.length > 0) {
+      totalRequests = memRequests.length;
+      filled = memRequests.filter((x: any) => x.status === 'success' || x.status === 'served').length;
+      unfilled = memRequests.filter((x: any) => x.status === 'empty' || x.reason === 'no_active_campaign_available').length;
+      failed = memRequests.filter((x: any) => x.status === 'failed' && x.reason !== 'no_active_campaign_available').length;
+    }
+
+    return res.json({
+      scriptEnabled: liveSettings?.adsScriptEnabled !== false,
+      scriptVersion: String(liveSettings?.adsScriptVersion || 'v3.0.0'),
+      scriptCacheSeconds: Math.max(0, Number(liveSettings?.adsScriptCacheSeconds ?? 60) || 60),
+      adSourcePriority: String(liveSettings?.adSourcePriority || 'shortlinku_first'),
+      adsenseGlobalEnabled: Boolean(liveSettings?.adsenseGlobalEnabled),
+      stats24h: {
+        totalRequests,
+        filled,
+        unfilled,
+        invalid,
+        failed,
+        fillRatePct: totalRequests > 0 ? Number(((filled / totalRequests) * 100).toFixed(1)) : 0,
+      },
+      recentLogs: recentLogs.length > 0 ? recentLogs : memRequests,
+      checkedAt: new Date().toISOString(),
+    });
+  });
 
   app.get('/sdk/adnetwork.js', serveAdSdkScript);
   app.get('/ads.js', serveAdSdkScript);

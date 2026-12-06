@@ -440,13 +440,77 @@ export async function updateUserProfileDoc(patch: Record<string, any>): Promise<
   return (data?.profile as UserProfile) || null;
 }
 
-const pendingUserEnsure = new Map<string, Promise<{ profile: UserProfile; privateInfo: UserPrivate }>>();
+export interface EnsureUserSyncResult {
+  profile: UserProfile;
+  privateInfo: UserPrivate;
+  isNew?: boolean;
+  linkedFromDifferentUid?: boolean;
+  syncStatus?: 'PROFILE_CREATED' | 'PROFILE_SYNCED' | 'PROFILE_COMPLETION_REQUIRED' | 'PROFILE_COMPLETED';
+  correlationId?: string;
+}
+
+const pendingUserEnsure = new Map<string, Promise<EnsureUserSyncResult>>();
+
+function createDbSyncError(
+  message: string,
+  opts?: {
+    code?: string;
+    status?: number;
+    retryable?: boolean;
+    correlationId?: string;
+    stage?: string;
+  }
+): Error & {
+  code?: string;
+  status?: number;
+  retryable?: boolean;
+  correlationId?: string;
+  stage?: string;
+} {
+  const err: any = new Error(message);
+  if (opts?.code) err.code = String(opts.code);
+  if (typeof opts?.status === 'number') err.status = opts.status;
+  if (typeof opts?.retryable === 'boolean') err.retryable = opts.retryable;
+  if (opts?.correlationId) err.correlationId = String(opts.correlationId);
+  if (opts?.stage) err.stage = String(opts.stage);
+  return err;
+}
+
+async function fetchJsonWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 15000
+): Promise<{ resp: Response; data: any }> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      ...init,
+      signal: controller.signal,
+    });
+    const data = await resp.json().catch(() => ({}));
+    return { resp, data };
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw createDbSyncError(
+        'Waktu koneksi ke server sinkronisasi habis. Silakan coba lagi.',
+        { code: 'PROFILE_SYNC_TIMEOUT', status: 504, retryable: true }
+      );
+    }
+    throw createDbSyncError(
+      'Koneksi jaringan ke server sinkronisasi terganggu sementara. Silakan coba lagi.',
+      { code: 'NETWORK_ERROR', status: 0, retryable: true }
+    );
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
 
 function buildDeletedTombstoneProfile(
   firebaseUser: User,
   deletedAt = new Date().toISOString(),
   reason = 'Akun telah dihapus permanen setelah masa proses 30 hari berakhir.'
-): { profile: UserProfile; privateInfo: UserPrivate } {
+): EnsureUserSyncResult {
   return {
     profile: {
       uid: firebaseUser.uid,
@@ -475,6 +539,37 @@ function buildDeletedTombstoneProfile(
   };
 }
 
+export async function precheckEmailRegistration(input: {
+  email: string;
+  username: string;
+}): Promise<{ ok: true; correlationId?: string }> {
+  const { resp, data } = await fetchJsonWithTimeout(
+    '/api/auth/register-precheck',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: String(input.email || '').trim(),
+        username: String(input.username || '').trim(),
+      }),
+    },
+    10000
+  );
+  if (!resp.ok || !data?.ok) {
+    throw createDbSyncError(
+      data?.error || 'Data pendaftaran tidak valid atau sudah digunakan.',
+      {
+        code: data?.code ? String(data.code) : undefined,
+        status: resp.status,
+        retryable: Boolean(data?.retryable ?? resp.status >= 500),
+        correlationId: data?.correlationId ? String(data.correlationId) : undefined,
+        stage: data?.stage ? String(data.stage) : undefined,
+      }
+    );
+  }
+  return { ok: true, correlationId: data?.correlationId };
+}
+
 export async function ensureUserDocuments(
   firebaseUser: User,
   opts?: {
@@ -486,41 +581,80 @@ export async function ensureUserDocuments(
     referredBy?: string;
     authMode?: 'login' | 'register' | 'session_restore';
   }
-): Promise<{ profile: UserProfile; privateInfo: UserPrivate }> {
+): Promise<EnsureUserSyncResult> {
   const existingPromise = pendingUserEnsure.get(firebaseUser.uid);
   if (existingPromise) {
     return existingPromise;
   }
 
-  const run = (async (): Promise<{ profile: UserProfile; privateInfo: UserPrivate }> => {
+  const run = (async (): Promise<EnsureUserSyncResult> => {
     const idToken = await firebaseUser.getIdToken();
-    const resp = await fetch('/api/user/ensure', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
-      body: JSON.stringify({ opts: opts || {} }),
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (resp.status === 403 && data?.deleted) {
-      return buildDeletedTombstoneProfile(firebaseUser, data?.deletedAt, data?.error);
-    }
-    if (!resp.ok || !data?.profile) {
-      const err: any = new Error(data?.error || 'Gagal menyinkronkan profil pengguna dengan database.');
-      if (data?.code) err.code = String(data.code);
-      err.status = resp.status;
-      throw err;
-    }
-    return {
-      profile: data.profile as UserProfile,
-      privateInfo: (data.privateInfo as UserPrivate) || {
-        uid: firebaseUser.uid,
-        email: firebaseUser.email || '',
-        emailVerified: Boolean(firebaseUser.emailVerified),
-        updatedAt: new Date().toISOString(),
-      },
+
+    const attemptEnsure = async (): Promise<EnsureUserSyncResult> => {
+      const { resp, data } = await fetchJsonWithTimeout(
+        '/api/user/ensure',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({ opts: opts || {} }),
+        },
+        15000
+      );
+
+      if (resp.status === 403 && data?.deleted) {
+        return buildDeletedTombstoneProfile(firebaseUser, data?.deletedAt, data?.error);
+      }
+
+      if (!resp.ok || !data?.profile) {
+        const isTransient = Boolean(
+          data?.retryable ?? (resp.status === 502 || resp.status === 503 || resp.status === 504 || resp.status >= 500)
+        );
+        throw createDbSyncError(
+          data?.error || 'Gagal menyinkronkan profil pengguna dengan database.',
+          {
+            code: data?.code ? String(data.code) : resp.status >= 500 ? 'PROFILE_SYNC_FAILED' : undefined,
+            status: resp.status,
+            retryable: isTransient,
+            correlationId: data?.correlationId ? String(data.correlationId) : undefined,
+            stage: data?.stage ? String(data.stage) : undefined,
+          }
+        );
+      }
+
+      const resolvedProfile = data.profile as UserProfile;
+      return {
+        profile: resolvedProfile,
+        privateInfo: (data.privateInfo as UserPrivate) || {
+          uid: resolvedProfile.uid || firebaseUser.uid,
+          email: resolvedProfile.email || firebaseUser.email || '',
+          emailVerified: Boolean(firebaseUser.emailVerified || resolvedProfile.emailVerified),
+          updatedAt: new Date().toISOString(),
+        },
+        isNew: Boolean(data.isNew),
+        linkedFromDifferentUid: Boolean(data.linkedFromDifferentUid),
+        syncStatus: data.syncStatus,
+        correlationId: data.correlationId ? String(data.correlationId) : undefined,
+      };
     };
+
+    try {
+      return await attemptEnsure();
+    } catch (firstErr: any) {
+      const canAutoRetry =
+        Boolean(firstErr?.retryable) &&
+        (firstErr?.status === 0 ||
+          firstErr?.status === 502 ||
+          firstErr?.status === 503 ||
+          firstErr?.status === 504);
+      if (!canAutoRetry) {
+        throw firstErr;
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 600));
+      return await attemptEnsure();
+    }
   })();
 
   pendingUserEnsure.set(firebaseUser.uid, run);
@@ -566,21 +700,31 @@ export async function completeUserProfile(
   }
 ): Promise<UserProfile> {
   const idToken = await firebaseUser.getIdToken();
-  const resp = await fetch('/api/user/complete-profile', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
+  const { resp, data } = await fetchJsonWithTimeout(
+    '/api/user/complete-profile',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify(input),
     },
-    body: JSON.stringify(input),
-  });
-  const data = await resp.json().catch(() => ({}));
+    15000
+  );
   if (!resp.ok || !data?.profile) {
-    const err: any = new Error(data?.error || 'Gagal menyimpan kelengkapan profil akun.');
-    if (data?.code) err.code = String(data.code);
-    err.status = resp.status;
-    throw err;
+    throw createDbSyncError(
+      data?.error || 'Gagal menyimpan kelengkapan profil akun.',
+      {
+        code: data?.code ? String(data.code) : undefined,
+        status: resp.status,
+        retryable: Boolean(data?.retryable ?? resp.status >= 500),
+        correlationId: data?.correlationId ? String(data.correlationId) : undefined,
+        stage: data?.stage ? String(data.stage) : undefined,
+      }
+    );
   }
+  invalidatePublisherOverviewCache(firebaseUser.uid);
   return data.profile as UserProfile;
 }
 

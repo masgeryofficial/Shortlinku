@@ -1,5 +1,6 @@
 import {
   EXPECTED_SHORTLINKU_TABLES,
+  getUsersSyncSchemaStatus,
   hasDatabaseUrl,
   isBackgroundJobsEnabled,
   query,
@@ -425,6 +426,10 @@ export async function runNeonDeepAudit(params: {
     try { return effectiveSdkBase ? new URL(effectiveSdkBase).hostname : ''; } catch { return ''; }
   })();
 
+  const usersSyncSchema = dbConnected
+    ? await getUsersSyncSchemaStatus().catch(() => ({ ok: false, missingColumns: ['QUERY_ERROR'], indexes: [] }))
+    : { ok: false, missingColumns: ['NO_DB'], indexes: [] };
+
   const checks: DeepAuditCheckItem[] = [
     {
       id: 'neon_50_tables',
@@ -434,6 +439,16 @@ export async function runNeonDeepAudit(params: {
       evidence: `dbReady=${dbConnected}, select1=${select1Ok}, pg=${pgVersion || '-'}, tables=${tableDetails.filter((t) => t.exists).length}/50, indexes=${totalIndexes}, foreignKeys=${totalForeignKeys}, missing=${missingTables.length}`,
       ...(missingTables.length > 0
         ? { causeAndFix: `Tabel hilang: ${missingTables.join(', ')}. Jalankan migrasi skema non-destruktif.` }
+        : {}),
+    },
+    {
+      id: 'users_sync_schema_integrity',
+      category: 'Firebase Auth & Neon',
+      item: 'Struktur Sinkronisasi Profil Users, OAuth Subject ID & Indeks Unik',
+      status: dbConnected && select1Ok && usersSyncSchema.ok ? 'PASS' : 'FAIL',
+      evidence: `usersSyncOk=${usersSyncSchema.ok}, missingCols=${usersSyncSchema.missingColumns.join(',') || 'none'}, usersIndexes=${usersSyncSchema.indexes.length}`,
+      ...(!usersSyncSchema.ok
+        ? { causeAndFix: `Kolom sinkronisasi users belum lengkap (${usersSyncSchema.missingColumns.join(', ')}). Jalankan runPostgresMigrations.` }
         : {}),
     },
     {

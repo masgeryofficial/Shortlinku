@@ -19,6 +19,7 @@ import {
   KeyRound,
   Sun,
   Moon,
+  RefreshCw,
 } from 'lucide-react';
 import { confirmPasswordReset, verifyPasswordResetCode } from 'firebase/auth';
 import { auth } from '../lib/firebase';
@@ -26,7 +27,7 @@ import { useAuth } from '../context/AuthContext';
 import { useCurrency } from '../context/CurrencyContext';
 import { useTheme } from '../context/ThemeContext';
 import { ALL_COUNTRIES } from '../lib/countries';
-import { formatAuthErrorMessage } from '../lib/authErrors';
+import { formatAuthErrorMessage, isRetryableAuthSyncError } from '../lib/authErrors';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 interface AuthPagesProps {
@@ -50,7 +51,20 @@ export function AuthPages({
   onNavigate,
   onNotify,
 }: AuthPagesProps) {
-  const { signInWithGoogle, loginWithEmail, registerWithEmail, sendResetEmail, detectedGeo, platformSettings } = useAuth();
+  const {
+    signInWithGoogle,
+    loginWithEmail,
+    registerWithEmail,
+    sendResetEmail,
+    detectedGeo,
+    platformSettings,
+    firebaseUser,
+    profileSyncError,
+    profileSyncBusy,
+    retryProfileSync,
+    clearProfileSyncError,
+    logout,
+  } = useAuth();
   const { currency, setCurrency, hasExplicitPreference } = useCurrency();
   const { theme, toggleTheme } = useTheme();
   const [mode, setMode] = useState<'login' | 'register' | 'forgot' | 'reset' | 'reset-success'>(initialMode);
@@ -59,6 +73,7 @@ export function AuthPages({
   const [authAction, setAuthAction] = useState<'google' | 'submit' | null>(null);
   const submitLockRef = React.useRef(false);
   const [error, setError] = useState<string | null>(null);
+  const [lastErrorRetryable, setLastErrorRetryable] = useState(false);
   const [info, setInfo] = useState<string | null>(null);
   const [needsEmailProviderHint, setNeedsEmailProviderHint] = useState(false);
 
@@ -90,6 +105,26 @@ export function AuthPages({
   const [policyModal, setPolicyModal] = useState<'terms' | 'privacy' | 'antifraud' | null>(null);
   const [smtpNoticeDismissed, setSmtpNoticeDismissed] = useState(false);
 
+  const allowedRegistrationRoles = React.useMemo<Array<'publisher' | 'advertiser' | 'both'>>(() => {
+    const raw = platformSettings.allowedRegistrationRoles;
+    if (!Array.isArray(raw) || raw.length === 0) return ['publisher', 'advertiser', 'both'];
+    const filtered = raw.filter((r): r is 'publisher' | 'advertiser' | 'both' =>
+      r === 'publisher' || r === 'advertiser' || r === 'both'
+    );
+    return filtered.length > 0 ? filtered : ['publisher', 'advertiser', 'both'];
+  }, [platformSettings.allowedRegistrationRoles]);
+
+  const minPasswordLen = Math.max(6, Math.min(64, Number(platformSettings.passwordMinLength ?? 8) || 8));
+  const requirePasswordUppercase = Boolean(platformSettings.passwordRequireUppercase);
+  const requirePasswordNumber = platformSettings.passwordRequireNumber !== false;
+  const requirePasswordSymbol = Boolean(platformSettings.passwordRequireSymbol);
+
+  React.useEffect(() => {
+    if (!allowedRegistrationRoles.includes(role)) {
+      setRole(allowedRegistrationRoles[0]);
+    }
+  }, [allowedRegistrationRoles, role]);
+
   React.useEffect(() => {
     if (!detectedGeo || countryTouched) return;
     const match = ALL_COUNTRIES.find(
@@ -101,6 +136,7 @@ export function AuthPages({
   React.useEffect(() => {
     setMode(initialMode);
     setError(null);
+    setLastErrorRetryable(false);
     setInfo(null);
   }, [initialMode]);
 
@@ -173,9 +209,22 @@ export function AuthPages({
     setLocalResetConfirmed(false);
     setMode(m);
     setError(null);
+    setLastErrorRetryable(false);
+    if (!firebaseUser) clearProfileSyncError();
     setInfo(null);
     setNeedsEmailProviderHint(false);
     onNavigate(m);
+  };
+
+  const handleRetryProfileSync = async () => {
+    if (profileSyncBusy || busy) return;
+    setError(null);
+    const res = await retryProfileSync();
+    if (res) {
+      setLastErrorRetryable(false);
+      onNotify?.('success', 'Sinkronisasi profil akun berhasil.');
+      onSuccess(res);
+    }
   };
 
   const handleGoogle = async () => {
@@ -193,11 +242,13 @@ export function AuthPages({
     setBusy(true);
     setAuthAction('google');
     setError(null);
+    setLastErrorRetryable(false);
     setNeedsEmailProviderHint(false);
     try {
       const res = await signInWithGoogle(refInput.trim() || undefined, googleMode);
       onSuccess(res);
     } catch (err: any) {
+      setLastErrorRetryable(isRetryableAuthSyncError(err));
       setError(formatAuthErrorMessage(err, 'google'));
     } finally {
       submitLockRef.current = false;
@@ -222,6 +273,7 @@ export function AuthPages({
     setBusy(true);
     setAuthAction('submit');
     setError(null);
+    setLastErrorRetryable(false);
     setNeedsEmailProviderHint(false);
     try {
       const res = await loginWithEmail(cleanEmail, password);
@@ -230,6 +282,7 @@ export function AuthPages({
       if (err?.code === 'auth/operation-not-allowed') {
         setNeedsEmailProviderHint(true);
       }
+      setLastErrorRetryable(isRetryableAuthSyncError(err));
       setError(formatAuthErrorMessage(err, 'login'));
     } finally {
       submitLockRef.current = false;
@@ -265,8 +318,20 @@ export function AuthPages({
       setError('Nomor telepon minimal 8 digit angka yang valid.');
       return;
     }
-    if (password.length < 6) {
-      setError('Kata sandi minimal 6 karakter.');
+    if (password.length < minPasswordLen) {
+      setError(`Kata sandi minimal ${minPasswordLen} karakter.`);
+      return;
+    }
+    if (requirePasswordUppercase && !/[A-Z]/.test(password)) {
+      setError('Kata sandi wajib mengandung minimal 1 huruf kapital (A-Z).');
+      return;
+    }
+    if (requirePasswordNumber && !/[0-9]/.test(password)) {
+      setError('Kata sandi wajib mengandung minimal 1 angka (0-9).');
+      return;
+    }
+    if (requirePasswordSymbol && !/[^A-Za-z0-9]/.test(password)) {
+      setError('Kata sandi wajib mengandung minimal 1 simbol khusus (mis. !@#$).');
       return;
     }
     if (password !== confirmPassword) {
@@ -281,6 +346,7 @@ export function AuthPages({
     submitLockRef.current = true;
     setBusy(true);
     setAuthAction('submit');
+    setLastErrorRetryable(false);
     try {
       const res = await registerWithEmail({
         fullName: cleanFullName,
@@ -302,6 +368,7 @@ export function AuthPages({
       if (err?.code === 'auth/operation-not-allowed') {
         setNeedsEmailProviderHint(true);
       }
+      setLastErrorRetryable(isRetryableAuthSyncError(err));
       setError(formatAuthErrorMessage(err, 'register'));
     } finally {
       submitLockRef.current = false;
@@ -411,13 +478,19 @@ export function AuthPages({
   const isLoginFormValid =
     /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) && password.length > 0;
 
+  const isRegisterPasswordCompliant =
+    password.length >= minPasswordLen &&
+    (!requirePasswordUppercase || /[A-Z]/.test(password)) &&
+    (!requirePasswordNumber || /[0-9]/.test(password)) &&
+    (!requirePasswordSymbol || /[^A-Za-z0-9]/.test(password));
+
   const isRegisterFormValid =
     fullName.trim().length >= 2 &&
     username.trim().length >= 3 &&
     /^[a-zA-Z0-9_.-]+$/.test(username.trim()) &&
     /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) &&
     phone.replace(/\D/g, '').length >= 8 &&
-    password.length >= 6 &&
+    isRegisterPasswordCompliant &&
     password === confirmPassword &&
     termsAgreed;
 
@@ -564,12 +637,46 @@ export function AuthPages({
             </p>
           </div>
 
-          {error && (
-            <div className="p-3.5 rounded-xl border border-red-200 dark:border-red-800/80 bg-red-50 dark:bg-red-950/50 text-xs text-red-800 dark:text-red-200 space-y-1.5">
+          {(error || profileSyncError?.message) && (
+            <div
+              role="alert"
+              data-testid="auth-error-banner"
+              className="p-3.5 rounded-xl border border-red-200 dark:border-red-800/80 bg-red-50 dark:bg-red-950/50 text-xs text-red-800 dark:text-red-200 space-y-2.5"
+            >
               <div className="flex items-start gap-2">
                 <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
-                <span>{error}</span>
+                <span className="leading-relaxed">{error || profileSyncError?.message}</span>
               </div>
+              {firebaseUser && (lastErrorRetryable || profileSyncError?.retryable) && (
+                <div className="flex flex-wrap items-center gap-2 pt-0.5 pl-6">
+                  <button
+                    type="button"
+                    data-testid="retry-profile-sync-btn"
+                    disabled={profileSyncBusy || busy}
+                    onClick={handleRetryProfileSync}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                  >
+                    {profileSyncBusy ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <span>{profileSyncBusy ? 'Menyinkronkan...' : 'Coba Lagi'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={profileSyncBusy || busy}
+                    onClick={() => {
+                      setError(null);
+                      setLastErrorRetryable(false);
+                      void logout();
+                    }}
+                    className="inline-flex items-center px-2.5 py-1.5 rounded-lg border border-red-300 dark:border-red-700/80 bg-white/80 dark:bg-[#1E293B] text-red-800 dark:text-red-200 hover:bg-red-100/70 dark:hover:bg-[#273549] text-xs font-medium transition-colors cursor-pointer"
+                  >
+                    Keluar Akun
+                  </button>
+                </div>
+              )}
               {needsEmailProviderHint && (
                 <a
                   href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/providers`}
@@ -855,44 +962,56 @@ export function AuthPages({
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">Tipe Akun</label>
                 <div
                   data-sl-preserve-bg="true"
-                  className="grid grid-cols-3 gap-1.5 p-1 bg-slate-100 dark:bg-[#1E293B] border border-[#E5E7EB] dark:border-[#334155] rounded-xl"
+                  className={`grid gap-1.5 p-1 bg-slate-100 dark:bg-[#1E293B] border border-[#E5E7EB] dark:border-[#334155] rounded-xl ${
+                    allowedRegistrationRoles.length === 1
+                      ? 'grid-cols-1'
+                      : allowedRegistrationRoles.length === 2
+                      ? 'grid-cols-2'
+                      : 'grid-cols-3'
+                  }`}
                 >
-                  <button
-                    type="button"
-                    data-sl-preserve-bg="true"
-                    onClick={() => setRole('publisher')}
-                    className={`min-h-[36px] py-1.5 px-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
-                      role === 'publisher'
-                        ? 'bg-white dark:bg-[#0F172A] text-slate-900 dark:text-white shadow-xs'
-                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                    }`}
-                  >
-                    Publisher
-                  </button>
-                  <button
-                    type="button"
-                    data-sl-preserve-bg="true"
-                    onClick={() => setRole('advertiser')}
-                    className={`min-h-[36px] py-1.5 px-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
-                      role === 'advertiser'
-                        ? 'bg-white dark:bg-[#0F172A] text-slate-900 dark:text-white shadow-xs'
-                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                    }`}
-                  >
-                    Advertiser
-                  </button>
-                  <button
-                    type="button"
-                    data-sl-preserve-bg="true"
-                    onClick={() => setRole('both')}
-                    className={`min-h-[36px] py-1.5 px-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
-                      role === 'both'
-                        ? 'bg-white dark:bg-[#0F172A] text-[#1D4ED8] dark:text-[#60A5FA] shadow-xs'
-                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                    }`}
-                  >
-                    Keduanya
-                  </button>
+                  {allowedRegistrationRoles.includes('publisher') && (
+                    <button
+                      type="button"
+                      data-sl-preserve-bg="true"
+                      onClick={() => setRole('publisher')}
+                      className={`min-h-[36px] py-1.5 px-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                        role === 'publisher'
+                          ? 'bg-white dark:bg-[#0F172A] text-slate-900 dark:text-white shadow-xs'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      Publisher
+                    </button>
+                  )}
+                  {allowedRegistrationRoles.includes('advertiser') && (
+                    <button
+                      type="button"
+                      data-sl-preserve-bg="true"
+                      onClick={() => setRole('advertiser')}
+                      className={`min-h-[36px] py-1.5 px-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                        role === 'advertiser'
+                          ? 'bg-white dark:bg-[#0F172A] text-slate-900 dark:text-white shadow-xs'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      Advertiser
+                    </button>
+                  )}
+                  {allowedRegistrationRoles.includes('both') && (
+                    <button
+                      type="button"
+                      data-sl-preserve-bg="true"
+                      onClick={() => setRole('both')}
+                      className={`min-h-[36px] py-1.5 px-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                        role === 'both'
+                          ? 'bg-white dark:bg-[#0F172A] text-[#1D4ED8] dark:text-[#60A5FA] shadow-xs'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      Keduanya
+                    </button>
+                  )}
                 </div>
                 <p className="text-[11px] text-slate-500 dark:text-slate-300 mt-1.5">
                   {role === 'publisher' && 'Monetisasi website, ad unit, dan short link.'}
@@ -915,7 +1034,7 @@ export function AuthPages({
                       required
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Min. 6 karakter"
+                      placeholder={`Min. ${minPasswordLen} karakter`}
                       className={`${authInputClass} pl-3.5 pr-9`}
                     />
                     <button
@@ -959,6 +1078,14 @@ export function AuthPages({
               {confirmPassword.length > 0 && password !== confirmPassword && (
                 <p className="text-[11px] font-medium text-red-600 dark:text-red-400">
                   Konfirmasi kata sandi tidak cocok dengan kata sandi di atas.
+                </p>
+              )}
+              {(minPasswordLen > 6 || requirePasswordUppercase || requirePasswordNumber || requirePasswordSymbol) && (
+                <p className="text-[11px] text-slate-500 dark:text-slate-300">
+                  Syarat sandi: min. {minPasswordLen} karakter
+                  {requirePasswordUppercase ? ', 1 huruf kapital' : ''}
+                  {requirePasswordNumber ? ', 1 angka' : ''}
+                  {requirePasswordSymbol ? ', 1 simbol khusus' : ''}.
                 </p>
               )}
 

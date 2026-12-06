@@ -35,6 +35,7 @@ import { BrandMark } from './BrandMark';
 interface AccountRestrictionScreenProps {
   restriction: AccountRestrictionInfo;
   contactEmail: string;
+  allowAppeals?: boolean;
   onExit: () => void;
   onRetryCheck?: () => Promise<RefreshAccountResult | void>;
   onCancelDeletion?: () => Promise<void>;
@@ -90,6 +91,7 @@ function readFileAsDataUrl(file: File): Promise<string> {
 export function AccountRestrictionScreen({
   restriction,
   contactEmail,
+  allowAppeals = true,
   onExit,
   onRetryCheck,
   onCancelDeletion,
@@ -914,22 +916,28 @@ export function AccountRestrictionScreen({
 
               {/* Primary CTA below violation reason and BEFORE Logout */}
               <div className="space-y-3 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setAppealSectionOpen((v) => !v)}
-                  className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
-                >
-                  <Scale className="w-4 h-4" />
-                  <span>
-                    {appealSectionOpen
-                      ? 'Tutup Form Pengajuan Banding Akun'
-                      : appeals.length > 0
-                      ? `Ajukan / Pantau Banding Akun (${appeals.length})`
-                      : 'Ajukan Banding Akun'}
-                  </span>
-                </button>
+                {allowAppeals || appeals.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => setAppealSectionOpen((v) => !v)}
+                    className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  >
+                    <Scale className="w-4 h-4" />
+                    <span>
+                      {appealSectionOpen
+                        ? 'Tutup Form Pengajuan Banding Akun'
+                        : appeals.length > 0
+                        ? `Pantau / Kelola Banding Akun (${appeals.length})`
+                        : 'Ajukan Banding Akun'}
+                    </span>
+                  </button>
+                ) : (
+                  <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 text-xs text-slate-600 dark:text-slate-300">
+                    Pengajuan banding akun mandiri saat ini dinonaktifkan oleh Administrator. Silakan hubungi tim dukungan resmi melalui <span className="font-mono font-semibold">{contactEmail}</span>.
+                  </div>
+                )}
 
-                {appealSectionOpen && (
+                {appealSectionOpen && (allowAppeals || appeals.length > 0) && (
                   <div className="border border-slate-200 dark:border-slate-700 rounded-xl p-4 sm:p-5 bg-slate-50/70 dark:bg-slate-800/40 space-y-5">
                     <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-700">
                       <div>
@@ -1121,7 +1129,7 @@ export function AccountRestrictionScreen({
                     )}
 
                     {/* Submit New Appeal Form when no open appeal exists */}
-                    {!hasOpenAppeal && (restriction.appealAccessToken || auth.currentUser) && (
+                    {allowAppeals && !hasOpenAppeal && (restriction.appealAccessToken || auth.currentUser) && (
                       <form onSubmit={handleSubmitAppeal} className="space-y-4 text-xs">
                         {/* Read-only DB pre-filled context */}
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-3.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">

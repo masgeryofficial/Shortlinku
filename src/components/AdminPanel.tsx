@@ -3345,6 +3345,9 @@ export function AdminPanel({
                 setTickets((prev) => prev.map((tk) => (tk.id === updated.id ? { ...tk, ...updated } : tk)));
               }}
               onNotify={onNotify}
+              isSuperAdmin={effectiveIsSuperAdmin}
+              identityVerifications={identityVerifications}
+              onNavigateTab={(nextTab) => setTab(nextTab as AdminTab)}
             />
           )}
         </main>

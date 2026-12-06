@@ -1,13 +1,56 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
+import { useAuth } from '../context/AuthContext';
+import { useTheme } from '../context/ThemeContext';
 
 interface BrandMarkProps {
   onClick?: () => void;
   inverted?: boolean;
   compactOnMobile?: boolean;
+  logoLightUrl?: string;
+  logoDarkUrl?: string;
 }
 
-export function BrandMark({ onClick, inverted = false, compactOnMobile = false }: BrandMarkProps) {
-  const content = (
+function isSafeLogoSrc(raw?: string): boolean {
+  const val = String(raw || '').trim();
+  if (!val) return false;
+  return /^(https?:\/\/|\/[^/]|data:image\/(png|jpeg|jpg|webp|svg\+xml);base64,)/i.test(val);
+}
+
+export function BrandMark({
+  onClick,
+  inverted = false,
+  compactOnMobile = false,
+  logoLightUrl,
+  logoDarkUrl,
+}: BrandMarkProps) {
+  const { platformSettings } = useAuth();
+  const { isDark } = useTheme();
+  const [imgError, setImgError] = useState(false);
+
+  const effectiveLight = (logoLightUrl ?? platformSettings?.logoLightUrl ?? '').trim();
+  const effectiveDark = (logoDarkUrl ?? platformSettings?.logoDarkUrl ?? '').trim();
+  const preferredUrl = inverted || isDark ? effectiveDark || effectiveLight : effectiveLight || effectiveDark;
+  const showCustomImage = isSafeLogoSrc(preferredUrl) && !imgError;
+
+  useEffect(() => {
+    setImgError(false);
+  }, [preferredUrl]);
+
+  const content = showCustomImage ? (
+    <span className="inline-flex items-center whitespace-nowrap shrink-0">
+      <img
+        src={preferredUrl}
+        alt={platformSettings?.siteName || 'SHORTLINKU'}
+        referrerPolicy="no-referrer"
+        onError={() => setImgError(true)}
+        className={
+          compactOnMobile
+            ? 'h-7 sm:h-8 w-auto max-w-[140px] sm:max-w-[170px] object-contain'
+            : 'h-8 w-auto max-w-[180px] object-contain'
+        }
+      />
+    </span>
+  ) : (
     <span
       className={`inline-flex items-center whitespace-nowrap shrink-0 ${
         compactOnMobile ? 'gap-1.5 sm:gap-2.5' : 'gap-2.5'

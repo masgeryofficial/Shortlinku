@@ -31,7 +31,7 @@ import { LanguageMenu } from './LanguageMenu';
 import { CurrencyMenu } from './CurrencyMenu';
 import { MobileBottomNav } from './MobileBottomNav';
 import { PublicFooter } from './PublicFooter';
-import { PublicTestimonialsCarousel } from './PublicTestimonialsCarousel';
+import { PublicTestimonialsCarousel, TestimonialCarouselSettings } from './PublicTestimonialsCarousel';
 import { createShortLinkDoc, getCountryCpmRates } from '../lib/dbService';
 import { DEFAULT_CPM_RATES, PAYMENT_METHODS, formatIdr, isSafeHttpUrl } from '../lib/defaults';
 import { CountryCpmRate, PublicTestimonial } from '../types';
@@ -90,6 +90,7 @@ export function LandingPage({ onNavigate, onNotify }: LandingPageProps) {
     totalEarningsUsd: number;
   } | null>(null);
   const [serverTestimonials, setServerTestimonials] = useState<PublicTestimonial[] | null>(null);
+  const [heroBannerBroken, setHeroBannerBroken] = useState(false);
 
   const [activeNav, setActiveNav] = useState<'home' | 'features' | 'publisher' | 'advertiser' | 'pricing' | 'articles' | 'api' | 'faq' | 'payment-proofs' | 'help'>('home');
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
@@ -110,6 +111,10 @@ export function LandingPage({ onNavigate, onNotify }: LandingPageProps) {
   const [contactSent, setContactSent] = useState(false);
 
   const urlInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setHeroBannerBroken(false);
+  }, [platformSettings.heroBannerDesktopUrl, platformSettings.heroBannerMobileUrl]);
 
   useEffect(() => {
     let active = true;
@@ -616,20 +621,48 @@ export function LandingPage({ onNavigate, onNotify }: LandingPageProps) {
                   </div>
                 )}
 
-                {/* 3 Trust Indicators */}
-                <div className="flex flex-wrap items-center gap-x-6 gap-y-2 pt-1 text-xs font-semibold text-[#64748B] dark:text-slate-300">
-                  <span className="inline-flex items-center gap-1.5">
-                    <Check className="w-4 h-4 text-[#2563EB]" />
-                    <span>Gratis</span>
-                  </span>
-                  <span className="inline-flex items-center gap-1.5">
-                    <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                    <span>Aman &amp; Terpercaya</span>
-                  </span>
-                  <span className="inline-flex items-center gap-1.5">
-                    <BarChart3 className="w-4 h-4 text-[#7C3AED]" />
-                    <span>Analytics Lengkap</span>
-                  </span>
+                {/* 3 Trust Indicators + Optional Brand Hero CTA */}
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs font-semibold text-[#64748B] dark:text-slate-300">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Check className="w-4 h-4 text-[#2563EB]" />
+                      <span>Gratis</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                      <span>Aman &amp; Terpercaya</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <BarChart3 className="w-4 h-4 text-[#7C3AED]" />
+                      <span>Analytics Lengkap</span>
+                    </span>
+                  </div>
+                  {platformSettings.heroCtaText?.trim() && (() => {
+                    const ctaHref = String(platformSettings.heroCtaUrl || '').trim();
+                    const isRelative = ctaHref.startsWith('/');
+                    const safeHref = isRelative ? ctaHref : isSafeHttpUrl(ctaHref).valid ? ctaHref : '';
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!safeHref || safeHref === '/register') {
+                            onNavigate('register');
+                          } else if (safeHref === '/login') {
+                            onNavigate('login');
+                          } else if (isRelative) {
+                            window.history.pushState({}, '', safeHref);
+                            window.dispatchEvent(new PopStateEvent('popstate'));
+                          } else {
+                            window.location.assign(safeHref);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 text-xs font-bold text-[#2563EB] dark:text-blue-400 hover:underline cursor-pointer"
+                      >
+                        <span>{platformSettings.heroCtaText.trim()}</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    );
+                  })()}
                 </div>
               </div>
             </div>
@@ -638,12 +671,26 @@ export function LandingPage({ onNavigate, onNotify }: LandingPageProps) {
             <div className="lg:col-span-6 relative">
               <div className="relative rounded-3xl p-3 bg-gradient-to-br from-blue-600/15 via-blue-500/10 to-violet-600/20 border border-white/80 dark:border-slate-700 shadow-[0_24px_60px_rgba(37,99,235,0.16)] backdrop-blur-sm">
                 <div className="rounded-2xl overflow-hidden bg-white dark:bg-slate-900 aspect-[4/3]">
-                  <img
-                    src={heroWomanImg}
-                    alt="Profesional SHORTLINKU menunjuk ke statistik klik dan pertumbuhan penghasilan"
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover"
-                  />
+                  {(() => {
+                    const desktopBanner = String(platformSettings.heroBannerDesktopUrl || '').trim();
+                    const mobileBanner = String(platformSettings.heroBannerMobileUrl || '').trim();
+                    const canDesktop = !heroBannerBroken && /^(https?:\/\/|\/)/i.test(desktopBanner);
+                    const canMobile = !heroBannerBroken && /^(https?:\/\/|\/)/i.test(mobileBanner);
+                    const fallbackDesktop = canDesktop ? desktopBanner : heroWomanImg;
+                    const fallbackMobile = canMobile ? mobileBanner : fallbackDesktop;
+                    return (
+                      <picture>
+                        {canMobile && <source media="(max-width: 639px)" srcSet={fallbackMobile} />}
+                        <img
+                          src={fallbackDesktop}
+                          alt="Profesional SHORTLINKU menunjuk ke statistik klik dan pertumbuhan penghasilan"
+                          referrerPolicy="no-referrer"
+                          onError={() => setHeroBannerBroken(true)}
+                          className="w-full h-full object-cover"
+                        />
+                      </picture>
+                    );
+                  })()}
                 </div>
 
                 {/* Top-Left Floating Shortlink Card */}
@@ -882,6 +929,16 @@ export function LandingPage({ onNavigate, onNotify }: LandingPageProps) {
           Array.isArray(platformSettings.testimonials) && platformSettings.testimonials.length > 0
             ? platformSettings.testimonials
             : serverTestimonials || []
+        }
+        carouselSettings={
+          {
+            autoplayEnabled: Boolean(platformSettings.testimonialAutoplayEnabled),
+            autoplayIntervalMs: platformSettings.testimonialAutoplayIntervalMs,
+            animationMs: platformSettings.testimonialAnimationMs,
+            swipeEnabled: platformSettings.testimonialSwipeEnabled,
+            showArrows: Boolean(platformSettings.testimonialShowArrows),
+            cardsDesktop: platformSettings.testimonialCardsDesktop,
+          } satisfies TestimonialCarouselSettings
         }
         isAdmin={isAdmin}
         onOpenAdminSettings={() => onNavigate('admin', 'settings')}

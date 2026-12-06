@@ -1077,6 +1077,9 @@ export interface BankTransferAccount {
   accountNumber: string;
   accountHolder: string;
   enabled: boolean;
+  logoUrl?: string;
+  instructions?: string;
+  updatedAt?: string;
 }
 
 export interface PublicTestimonial {
@@ -1179,7 +1182,156 @@ export interface PlatformSettings {
   midtransEnabled?: boolean;
   xenditEnabled?: boolean;
   paypalEnabled?: boolean;
+  // Category 1: Website, Global SEO & Redirect Extensions
+  googleSiteVerification?: string;
+  bingSiteVerification?: string;
+  ga4MeasurementId?: string;
+  gtmContainerId?: string;
+  customMetaTags?: Array<{ id?: string; attrType: 'name' | 'property'; key: string; content: string }>;
+  sitemapExcludedPaths?: string;
+  sitemapIncludedPaths?: string;
+  robotsCustomRules?: string;
+  canonicalForceHttps?: boolean;
+  canonicalWwwPolicy?: 'keep' | 'force_www' | 'strip_www';
+  canonicalTrailingSlash?: 'keep' | 'always' | 'never';
+  headerScriptsHtml?: string;
+  footerScriptsHtml?: string;
+  custom404Title?: string;
+  custom404Description?: string;
+  // Category 2: Authentication & Security Extensions
+  allowedRegistrationRoles?: Array<'publisher' | 'advertiser' | 'both'>;
+  googleOAuthEnabled?: boolean;
+  googleOAuthClientIdPreview?: string;
+  passwordMinLength?: number;
+  passwordRequireUppercase?: boolean;
+  passwordRequireNumber?: boolean;
+  passwordRequireSymbol?: boolean;
+  sessionLifetimeHours?: number;
+  maxConcurrentSessions?: number;
+  loginMaxAttempts?: number;
+  loginLockoutMinutes?: number;
+  csrfProtectionEnabled?: boolean;
+  apiRateLimitPerMin?: number;
+  cookieSecureMode?: 'auto' | 'strict' | 'lax';
+  // Category 3: Email & SMTP Extensions
+  emailProviderType?: 'auto_relay' | 'custom_smtp' | 'api_fallback';
+  emailFallbackEnabled?: boolean;
+  emailVerificationTtlHours?: number;
+  emailResendCooldownSeconds?: number;
+  // Category 5: Bank Transfer & Advertiser Top-Up Extensions
+  minTopupIdr?: number;
+  maxTopupIdr?: number;
+  topupPaymentDeadlineHours?: number;
+  topupAdminFeePct?: number;
+  topupTransferInstructions?: string;
+  // Category 6: Global Advertising Script & Targeting Extensions
+  adsScriptEnabled?: boolean;
+  adsScriptVersion?: string;
+  adsScriptCacheSeconds?: number;
+  adsGeoTargetingDefault?: string;
+  adsDeviceTargetingDefault?: 'all' | 'desktop' | 'mobile';
+  // Category 7: Homepage Testimonials Carousel Extensions
+  testimonialAutoplayEnabled?: boolean;
+  testimonialAutoplayIntervalMs?: number;
+  testimonialAnimationMs?: number;
+  testimonialSwipeEnabled?: boolean;
+  testimonialShowArrows?: boolean;
+  testimonialCardsDesktop?: 1 | 2 | 3;
+  // Category 8: User Moderation Extensions
+  autoModerationAllowAppeals?: boolean;
+  permanentBanRequireExplicitConfirm?: boolean;
+  // Category 9: Visual Customization & Brand Assets
+  logoLightUrl?: string;
+  logoDarkUrl?: string;
+  heroBannerDesktopUrl?: string;
+  heroBannerMobileUrl?: string;
+  heroCtaText?: string;
+  heroCtaUrl?: string;
+  brandAccentColor?: string;
+  // Category 10: General & System Localization Defaults
+  defaultLanguage?: 'id' | 'en';
+  timezone?: string;
+  dateFormat?: 'dd/MM/yyyy' | 'yyyy-MM-dd' | 'dd MMM yyyy';
+  numberFormat?: 'id-ID' | 'en-US';
+  defaultCurrency?: 'IDR' | 'USD' | 'EUR' | 'GBP' | 'SGD';
+  defaultPaginationSize?: 10 | 20 | 50 | 100;
+  defaultNotificationChannels?: Array<'in_app' | 'email'>;
+  // Category 11: Identity Verification & KYC Extensions
+  kycProvider?: 'gemini_vision' | 'manual_only' | 'external_unconfigured' | 'veriff_external' | 'sumsub_external';
+  kycMinOcrConfidence?: number;
+  kycRequireTamperingCheck?: boolean;
+  kycRequireConsistencyCheck?: boolean;
+  kycMinFaceMatchScore?: number;
+  kycRequireFaceDetection?: boolean;
+  kycRequireLivenessCheck?: boolean;
+  kycAllowManualResubmit?: boolean;
+  kycRetentionDays?: number;
   updatedAt: string;
+}
+
+export interface SeoRedirectRule {
+  id: string;
+  sourcePath: string;
+  targetUrl: string;
+  statusCode: 301 | 302 | 307 | 308;
+  isActive: boolean;
+  preserveQuery: boolean;
+  notes?: string;
+  hitCount: number;
+  lastHitAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuthSecurityLog {
+  id: string;
+  userId: string;
+  username?: string;
+  email?: string;
+  role?: string;
+  eventType: string;
+  method?: string;
+  status: string;
+  ipMasked?: string;
+  deviceInfo?: string;
+  details?: string;
+  createdAt: string;
+}
+
+export interface PaymentWebhookLog {
+  id: string;
+  provider: string;
+  orderId: string;
+  transactionId?: string;
+  eventType?: string;
+  httpStatus: number;
+  signatureValid: boolean;
+  processStatus: string;
+  errorMessage?: string;
+  payloadSummary?: Record<string, any>;
+  retryCount?: number;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface SystemHealthSnapshot {
+  checkedAt: string;
+  app: { status: 'healthy' | 'degraded'; uptimeSeconds: number; nodeVersion: string; memoryMb: number };
+  database: { status: 'healthy' | 'unconfigured' | 'error'; latencyMs: number; tableCount: number; engine: string };
+  smtp: { status: 'healthy' | 'auto_relay' | 'unconfigured' | 'error'; mode: string; detail: string };
+  paymentGateways: {
+    midtrans: { enabled: boolean; configured: boolean; environment: string };
+    xendit: { enabled: boolean; configured: boolean; environment: string };
+    paypal: { enabled: boolean; configured: boolean; environment: string };
+  };
+  ads: {
+    scriptEnabled: boolean;
+    scriptVersion: string;
+    totalRequests24h: number;
+    filledRequests24h: number;
+    fillRatePct: number;
+    failedOrEmpty24h: number;
+  };
 }
 
 export interface AuditLog {

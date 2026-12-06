@@ -236,28 +236,43 @@ export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>,
   let attempt = 0;
   while (true) {
     attempt += 1;
-    const client = await getPool().connect();
+    let client: PoolClient | null = null;
     try {
+      client = await getPool().connect();
       await client.query('BEGIN');
       const result = await fn(client);
       await client.query('COMMIT');
       return result;
     } catch (err: any) {
-      try {
-        await client.query('ROLLBACK');
-      } catch {
-        // ignore rollback failure
+      if (client) {
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          // ignore rollback failure
+        }
       }
       const code = String(err?.code || '');
+      const msg = String(err?.message || '').toLowerCase();
       const isRetryableLock = code === '40P01' || code === '40001';
-      if (isRetryableLock && attempt < maxRetries) {
-        const delayMs = Math.min(400, 35 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 45));
+      const isRetryableConn =
+        code === '57P01' ||
+        code === '08006' ||
+        code === '08003' ||
+        code === '08000' ||
+        code === 'ECONNRESET' ||
+        code === 'ETIMEDOUT' ||
+        msg.includes('connection terminated unexpectedly') ||
+        msg.includes('timeout expired');
+      if ((isRetryableLock || isRetryableConn) && attempt < maxRetries) {
+        const delayMs = Math.min(500, 45 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 45));
         await new Promise((resolve) => setTimeout(resolve, delayMs));
         continue;
       }
       throw err;
     } finally {
-      client.release();
+      if (client) {
+        client.release();
+      }
     }
   }
 }
@@ -328,6 +343,9 @@ export const EXPECTED_SHORTLINKU_TABLES: readonly string[] = [
   'live_chat_sessions',
   'live_chat_messages',
   'direct_link_ad_slot_settings',
+  'seo_redirects',
+  'auth_security_logs',
+  'payment_webhook_logs',
 ];
 
 export interface ReadOnlyPostgresInspection {
@@ -1341,11 +1359,14 @@ const MIGRATION_STATEMENTS: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_support_tickets_updated_at ON support_tickets (updated_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_expires ON password_reset_tokens (expires_at)`,
 
-  // 38. Profile completion enforcement for Google / OAuth & onboarding
+  // 38. Profile completion enforcement & OAuth provider identity linkage
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_completed BOOLEAN NOT NULL DEFAULT false`,
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_completed_at TIMESTAMPTZ`,
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider TEXT DEFAULT ''`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS oauth_provider TEXT DEFAULT ''`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS oauth_subject_id TEXT DEFAULT ''`,
   `CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username)) WHERE username <> ''`,
+  `CREATE INDEX IF NOT EXISTS idx_users_oauth_identity ON users (oauth_provider, oauth_subject_id) WHERE oauth_subject_id <> ''`,
   `UPDATE users
    SET profile_completed = true,
        profile_completed_at = COALESCE(profile_completed_at, updated_at, NOW())
@@ -1358,6 +1379,60 @@ const MIGRATION_STATEMENTS: string[] = [
          AND LENGTH(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g')) >= 8
        )
      )`,
+
+  // 39. SEO Redirect Manager rules
+  `CREATE TABLE IF NOT EXISTS seo_redirects (
+    id TEXT PRIMARY KEY,
+    source_path TEXT NOT NULL,
+    target_url TEXT NOT NULL,
+    status_code INTEGER NOT NULL DEFAULT 301,
+    is_active BOOLEAN NOT NULL DEFAULT true,
+    preserve_query BOOLEAN NOT NULL DEFAULT true,
+    notes TEXT NOT NULL DEFAULT '',
+    hit_count INTEGER NOT NULL DEFAULT 0,
+    last_hit_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_seo_redirects_source_lower ON seo_redirects (LOWER(source_path))`,
+  `CREATE INDEX IF NOT EXISTS idx_seo_redirects_active ON seo_redirects (is_active, updated_at DESC)`,
+
+  // 40. Auth & Security audit event logs
+  `CREATE TABLE IF NOT EXISTS auth_security_logs (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL DEFAULT '',
+    username TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL,
+    method TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'success',
+    ip_masked TEXT NOT NULL DEFAULT '',
+    device_info TEXT NOT NULL DEFAULT '',
+    details TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_auth_security_logs_created ON auth_security_logs (created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_auth_security_logs_email ON auth_security_logs (LOWER(email), created_at DESC)`,
+
+  // 41. Payment Gateway Webhook & Signature logs
+  `CREATE TABLE IF NOT EXISTS payment_webhook_logs (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    order_id TEXT NOT NULL DEFAULT '',
+    transaction_id TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL DEFAULT '',
+    http_status INTEGER NOT NULL DEFAULT 200,
+    signature_valid BOOLEAN NOT NULL DEFAULT false,
+    process_status TEXT NOT NULL DEFAULT 'received',
+    error_message TEXT NOT NULL DEFAULT '',
+    payload_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_payment_webhook_logs_created ON payment_webhook_logs (created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_payment_webhook_logs_order ON payment_webhook_logs (order_id, created_at DESC)`,
 ];
 
 export async function runPostgresMigrations(): Promise<void> {
@@ -1393,6 +1468,60 @@ export async function runPostgresMigrations(): Promise<void> {
         throw err;
       }
     }
+
+    // Safely enforce partial unique indexes when legacy data has no duplicates
+    try {
+      const dupUsernameRes = await client.query<{ cnt: number }>(`
+        SELECT COUNT(*)::int AS cnt FROM (
+          SELECT LOWER(username)
+          FROM users
+          WHERE COALESCE(username, '') <> ''
+            AND COALESCE(account_status, 'active') <> 'deleted'
+            AND COALESCE(deletion_status, 'none') <> 'deleted'
+          GROUP BY LOWER(username)
+          HAVING COUNT(*) > 1
+        ) d
+      `);
+      if (Number(dupUsernameRes.rows[0]?.cnt || 0) === 0) {
+        await client.query(`
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_unique_lower
+          ON users (LOWER(username))
+          WHERE COALESCE(username, '') <> ''
+            AND COALESCE(account_status, 'active') <> 'deleted'
+            AND COALESCE(deletion_status, 'none') <> 'deleted'
+        `);
+      } else {
+        console.warn('[pg] Skipping unique username index creation due to legacy duplicate usernames.');
+      }
+
+      const dupOauthRes = await client.query<{ cnt: number }>(`
+        SELECT COUNT(*)::int AS cnt FROM (
+          SELECT oauth_provider, oauth_subject_id
+          FROM users
+          WHERE COALESCE(oauth_provider, '') <> ''
+            AND COALESCE(oauth_subject_id, '') <> ''
+            AND COALESCE(account_status, 'active') <> 'deleted'
+            AND COALESCE(deletion_status, 'none') <> 'deleted'
+          GROUP BY oauth_provider, oauth_subject_id
+          HAVING COUNT(*) > 1
+        ) d
+      `);
+      if (Number(dupOauthRes.rows[0]?.cnt || 0) === 0) {
+        await client.query(`
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_users_oauth_subject_unique
+          ON users (oauth_provider, oauth_subject_id)
+          WHERE COALESCE(oauth_provider, '') <> ''
+            AND COALESCE(oauth_subject_id, '') <> ''
+            AND COALESCE(account_status, 'active') <> 'deleted'
+            AND COALESCE(deletion_status, 'none') <> 'deleted'
+        `);
+      } else {
+        console.warn('[pg] Skipping unique oauth_subject_id index creation due to legacy duplicates.');
+      }
+    } catch (idxErr: any) {
+      console.warn('[pg] Non-fatal partial unique index check warning:', idxErr?.message || idxErr);
+    }
+
     schemaInitialized = true;
   } finally {
     if (lockAcquired) {
@@ -1404,6 +1533,62 @@ export async function runPostgresMigrations(): Promise<void> {
 
 export function isSchemaReady(): boolean {
   return schemaInitialized;
+}
+
+let inFlightSchemaReadyPromise: Promise<void> | null = null;
+export async function ensurePostgresSchemaReady(): Promise<boolean> {
+  if (!hasDatabaseUrl()) return false;
+  if (schemaInitialized) return true;
+  if (!inFlightSchemaReadyPromise) {
+    inFlightSchemaReadyPromise = runPostgresMigrations().finally(() => {
+      inFlightSchemaReadyPromise = null;
+    });
+  }
+  await inFlightSchemaReadyPromise;
+  return schemaInitialized;
+}
+
+export async function getUsersSyncSchemaStatus(): Promise<{
+  ok: boolean;
+  missingColumns: string[];
+  indexes: string[];
+}> {
+  if (!hasDatabaseUrl()) {
+    return { ok: false, missingColumns: ['DATABASE_URL'], indexes: [] };
+  }
+  const requiredCols = [
+    'uid',
+    'username',
+    'email',
+    'full_name',
+    'role',
+    'status',
+    'account_status',
+    'email_verified',
+    'email_verified_at',
+    'profile_completed',
+    'profile_completed_at',
+    'auth_provider',
+    'oauth_provider',
+    'oauth_subject_id',
+    'extra_data',
+  ];
+  const [colRes, idxRes] = await Promise.all([
+    query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users'`
+    ),
+    query<{ indexname: string }>(
+      `SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'users' ORDER BY indexname ASC`
+    ),
+  ]);
+  const colSet = new Set(colRes.rows.map((r) => String(r.column_name)));
+  const missingColumns = requiredCols.filter((c) => !colSet.has(c));
+  const indexes = idxRes.rows.map((r) => String(r.indexname));
+  return {
+    ok: missingColumns.length === 0,
+    missingColumns,
+    indexes,
+  };
 }
 
 // --- Entity Row Mappers (SQL <-> App Objects) ---
@@ -1511,6 +1696,12 @@ export function mapUserRow(row: QueryResultRow): Record<string, any> {
       : {}),
     ...(row.auth_provider || extra.authProvider
       ? { authProvider: String(row.auth_provider || extra.authProvider) }
+      : {}),
+    ...(row.oauth_provider || extra.oauthProvider
+      ? { oauthProvider: String(row.oauth_provider || extra.oauthProvider) }
+      : {}),
+    ...(row.oauth_subject_id || extra.oauthSubjectId
+      ? { oauthSubjectId: String(row.oauth_subject_id || extra.oauthSubjectId) }
       : {}),
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
     updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
@@ -1812,6 +2003,7 @@ export async function pgUpsertUser(u: Record<string, any>, runner?: SqlRunner): 
     'violationCount', 'suspendDays', 'suspendedUntilMs', 'banType',
     'moderationReason', 'sessionEpoch', 'lowBalanceThreshold', 'lowBalanceAlertEnabled',
     'premiumPlanId', 'premiumExpiresAt', 'profileCompleted', 'profileCompletedAt', 'authProvider',
+    'oauthProvider', 'oauthSubjectId',
     'createdAt', 'updatedAt',
   ]);
   const profileCompleted = Boolean(
@@ -1823,6 +2015,8 @@ export async function pgUpsertUser(u: Record<string, any>, runner?: SqlRunner): 
     ? toTimestampOrNull(u.profileCompletedAt) || updatedAt
     : null;
   const authProvider = String(u.authProvider || '').trim().slice(0, 32);
+  const oauthProvider = String(u.oauthProvider || '').trim().slice(0, 32);
+  const oauthSubjectId = String(u.oauthSubjectId || '').trim().slice(0, 128);
   if (isVerified) {
     extra.smtpEmailVerified = true;
     if (emailVerifiedAt) extra.emailVerifiedAt = emailVerifiedAt;
@@ -1856,7 +2050,7 @@ export async function pgUpsertUser(u: Record<string, any>, runner?: SqlRunner): 
       deletion_requested_at, deletion_scheduled_at, deactivated_at, reactivated_at, deletion_cancelled_at, deleted_at,
       violation_count, suspend_days, suspended_until_ms, ban_type, moderation_reason, session_epoch,
       low_balance_threshold, low_balance_alert_enabled, premium_plan_id, premium_expires_at,
-      profile_completed, profile_completed_at, auth_provider,
+      profile_completed, profile_completed_at, auth_provider, oauth_provider, oauth_subject_id,
       extra_data, created_at, updated_at
     ) VALUES (
       $1,$2,$3,$4,$5,$6,$7,$8,$9,
@@ -1867,8 +2061,8 @@ export async function pgUpsertUser(u: Record<string, any>, runner?: SqlRunner): 
       $32,$33,$34,$35,$36,$37,
       $38,$39,$40,$41,$42,$43,
       $44,$45,$46,$47,
-      $48,$49,$50,
-      $51::jsonb,$52,$53
+      $48,$49,$50,$51,$52,
+      $53::jsonb,$54,$55
     )
     ON CONFLICT (uid) DO UPDATE SET
       username = EXCLUDED.username,
@@ -1920,7 +2114,9 @@ export async function pgUpsertUser(u: Record<string, any>, runner?: SqlRunner): 
       profile_completed = (users.profile_completed OR EXCLUDED.profile_completed),
       profile_completed_at = COALESCE(users.profile_completed_at, EXCLUDED.profile_completed_at),
       auth_provider = CASE WHEN EXCLUDED.auth_provider <> '' THEN EXCLUDED.auth_provider ELSE users.auth_provider END,
-      extra_data = (users.extra_data || EXCLUDED.extra_data) || CASE
+      oauth_provider = CASE WHEN COALESCE(EXCLUDED.oauth_provider, '') <> '' THEN EXCLUDED.oauth_provider ELSE users.oauth_provider END,
+      oauth_subject_id = CASE WHEN COALESCE(EXCLUDED.oauth_subject_id, '') <> '' THEN EXCLUDED.oauth_subject_id ELSE users.oauth_subject_id END,
+      extra_data = (COALESCE(users.extra_data, '{}'::jsonb) || EXCLUDED.extra_data) || CASE
         WHEN (users.email_verified OR EXCLUDED.email_verified)
         THEN jsonb_build_object(
           'smtpEmailVerified', true,
@@ -1985,6 +2181,8 @@ export async function pgUpsertUser(u: Record<string, any>, runner?: SqlRunner): 
       profileCompleted,
       profileCompletedAt,
       authProvider,
+      oauthProvider,
+      oauthSubjectId,
       JSON.stringify(extra),
       createdAt,
       updatedAt,
@@ -2002,15 +2200,27 @@ export async function pgUpsertUserProfileSafe(
   opts: { email?: string; emailVerified?: boolean; defaultRole?: string } = {}
 ): Promise<Record<string, any>> {
   return withTransaction(async (client) => {
-    const existingRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [uid]);
+    const existingRes = await client.query(
+      `SELECT * FROM users
+       WHERE uid = $1
+          OR (COALESCE(extra_data->'linkedUids', '[]'::jsonb) @> $2::jsonb)
+       ORDER BY (CASE WHEN uid = $1 THEN 0 ELSE 1 END), created_at ASC
+       LIMIT 1
+       FOR UPDATE`,
+      [uid, JSON.stringify([uid])]
+    );
     const now = new Date().toISOString();
     if (existingRes.rows.length === 0) {
       const requestedRole = String(profilePatch.role || opts.defaultRole || 'publisher').toLowerCase();
       const safeInitialRole = ['publisher', 'advertiser', 'both'].includes(requestedRole) ? requestedRole : 'publisher';
       const initVerified = Boolean(opts.emailVerified ?? profilePatch.smtpEmailVerified ?? profilePatch.emailVerified);
+      const preserveEmptyUsername = profilePatch.profileCompleted === false && profilePatch.username !== undefined;
+      const initialUsername = preserveEmptyUsername
+        ? String(profilePatch.username || '').trim()
+        : String(profilePatch.username || `user_${uid.slice(0, 6)}`).trim();
       const newUser: Record<string, any> = {
         uid,
-        username: String(profilePatch.username || `user_${uid.slice(0, 6)}`),
+        username: initialUsername,
         email: String(opts.email || profilePatch.email || ''),
         fullName: String(profilePatch.fullName || 'Pengguna Shortlinku'),
         avatarUrl: String(profilePatch.avatarUrl || ''),
@@ -2036,11 +2246,12 @@ export async function pgUpsertUserProfileSafe(
           ? { profileCompletedAt: String(profilePatch.profileCompletedAt || now) }
           : {}),
         ...(profilePatch.authProvider ? { authProvider: String(profilePatch.authProvider) } : {}),
+        ...(profilePatch.oauthProvider ? { oauthProvider: String(profilePatch.oauthProvider) } : {}),
+        ...(profilePatch.oauthSubjectId ? { oauthSubjectId: String(profilePatch.oauthSubjectId) } : {}),
         sessionEpoch: 1,
         createdAt: now,
         updatedAt: now,
       };
-      // Pass safe preferences
       for (const k of [
         'language', 'timezone', 'preferredDateFormat', 'preferredTimeFormat',
         'preferredCurrency', 'taxId', 'taxCountry', 'autoPayoutEnabled',
@@ -2050,12 +2261,26 @@ export async function pgUpsertUserProfileSafe(
       ]) {
         if (profilePatch[k] !== undefined) newUser[k] = profilePatch[k];
       }
-      await pgUpsertUser(newUser, client);
+      try {
+        await pgUpsertUser(newUser, client);
+      } catch (err: any) {
+        if (err?.code === '23505') {
+          const detail = String(err?.detail || err?.message || '').toLowerCase();
+          if (detail.includes('username')) {
+            const dupErr: any = new Error('Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.');
+            dupErr.code = 'USERNAME_TAKEN';
+            dupErr.statusCode = 409;
+            throw dupErr;
+          }
+        }
+        throw err;
+      }
       const fresh = await client.query('SELECT * FROM users WHERE uid = $1', [uid]);
       return mapUserRow(fresh.rows[0]);
     }
 
     const existing = mapUserRow(existingRes.rows[0]);
+    const authoritativeUid = String(existing.uid);
     const allowedKeys = [
       'username', 'fullName', 'avatarUrl', 'phone', 'country', 'language',
       'timezone', 'preferredDateFormat', 'preferredTimeFormat', 'preferredCurrency',
@@ -2067,10 +2292,32 @@ export async function pgUpsertUserProfileSafe(
     const next: Record<string, any> = { ...existing, updatedAt: now };
     for (const k of allowedKeys) {
       if (profilePatch[k] !== undefined) {
+        if ((k === 'username' || k === 'fullName' || k === 'avatarUrl' || k === 'phone' || k === 'country') &&
+            String(profilePatch[k] || '').trim() === '' &&
+            String(existing[k] || '').trim() !== '') {
+          continue;
+        }
         next[k] = profilePatch[k];
       }
     }
-    if (opts.email) next.email = opts.email;
+    if (next.username && String(next.username).toLowerCase() !== String(existing.username || '').toLowerCase()) {
+      const dupUsername = await client.query(
+        `SELECT uid FROM users
+         WHERE LOWER(username) = LOWER($1)
+           AND uid <> $2
+           AND COALESCE(account_status, 'active') <> 'deleted'
+           AND COALESCE(deletion_status, 'none') <> 'deleted'
+         LIMIT 1`,
+        [String(next.username).trim(), authoritativeUid]
+      );
+      if (dupUsername.rows.length > 0) {
+        const dupErr: any = new Error('Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.');
+        dupErr.code = 'USERNAME_TAKEN';
+        dupErr.statusCode = 409;
+        throw dupErr;
+      }
+    }
+    if (opts.email && !existing.email) next.email = opts.email;
     const isVerified = Boolean(
       existing.emailVerified ||
         existing.smtpEmailVerified ||
@@ -2083,7 +2330,7 @@ export async function pgUpsertUserProfileSafe(
       next.emailVerifiedAt = now;
     }
     await pgUpsertUser(next, client);
-    const fresh = await client.query('SELECT * FROM users WHERE uid = $1', [uid]);
+    const fresh = await client.query('SELECT * FROM users WHERE uid = $1', [authoritativeUid]);
     return mapUserRow(fresh.rows[0]);
   });
 }
@@ -2093,9 +2340,472 @@ export async function pgCheckUsernameAvailability(username: string, excludeUid?:
   if (clean.length < 3 || !/^[a-zA-Z0-9_.-]{3,32}$/.test(clean)) return false;
   if (!hasDatabaseUrl()) return true;
   const res = excludeUid
-    ? await getPool().query('SELECT uid FROM users WHERE LOWER(username) = LOWER($1) AND uid <> $2 LIMIT 1', [clean, excludeUid])
-    : await getPool().query('SELECT uid FROM users WHERE LOWER(username) = LOWER($1) LIMIT 1', [clean]);
+    ? await getPool().query(
+        `SELECT uid FROM users
+         WHERE LOWER(username) = LOWER($1)
+           AND uid <> $2
+           AND NOT (COALESCE(extra_data->'linkedUids', '[]'::jsonb) @> $3::jsonb)
+           AND COALESCE(account_status, 'active') <> 'deleted'
+           AND COALESCE(deletion_status, 'none') <> 'deleted'
+         LIMIT 1`,
+        [clean, excludeUid, JSON.stringify([excludeUid])]
+      )
+    : await getPool().query(
+        `SELECT uid FROM users
+         WHERE LOWER(username) = LOWER($1)
+           AND COALESCE(account_status, 'active') <> 'deleted'
+           AND COALESCE(deletion_status, 'none') <> 'deleted'
+         LIMIT 1`,
+        [clean]
+      );
   return res.rows.length === 0;
+}
+
+export async function pgCheckRegisterPrecheck(input: {
+  email: string;
+  username: string;
+}): Promise<{ ok: true } | { ok: false; code: 'EMAIL_EXISTS' | 'USERNAME_TAKEN'; error: string }> {
+  const cleanEmail = String(input.email || '').trim().toLowerCase();
+  const cleanUsername = String(input.username || '').trim();
+  if (!hasDatabaseUrl()) return { ok: true };
+
+  if (cleanUsername) {
+    const uRes = await query(
+      `SELECT uid FROM users
+       WHERE LOWER(username) = LOWER($1)
+         AND COALESCE(account_status, 'active') <> 'deleted'
+         AND COALESCE(deletion_status, 'none') <> 'deleted'
+       LIMIT 1`,
+      [cleanUsername]
+    );
+    if (uRes.rows.length > 0) {
+      return {
+        ok: false,
+        code: 'USERNAME_TAKEN',
+        error: 'Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.',
+      };
+    }
+  }
+
+  if (cleanEmail) {
+    const eRes = await query(
+      `SELECT uid FROM users
+       WHERE LOWER(email) = LOWER($1)
+         AND COALESCE(account_status, 'active') <> 'deleted'
+         AND COALESCE(deletion_status, 'none') <> 'deleted'
+       LIMIT 1`,
+      [cleanEmail]
+    );
+    if (eRes.rows.length > 0) {
+      return {
+        ok: false,
+        code: 'EMAIL_EXISTS',
+        error: 'Email ini sudah terdaftar di Shortlinku. Silakan masuk menggunakan email tersebut atau klik Lupa Kata Sandi.',
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
+export type ProfileSyncStatusCode =
+  | 'PROFILE_CREATED'
+  | 'PROFILE_SYNCED'
+  | 'PROFILE_COMPLETION_REQUIRED'
+  | 'PROFILE_COMPLETED';
+
+export interface PgSyncAuthenticatedUserInput {
+  tokenUid: string;
+  email: string;
+  emailVerified: boolean;
+  signInProvider: string;
+  oauthProvider?: string;
+  oauthSubjectId?: string;
+  displayName?: string;
+  avatarUrl?: string;
+  authMode?: string;
+  isSuperAdmin?: boolean;
+  settings?: Record<string, any> | null;
+  opts?: {
+    fullName?: string;
+    username?: string;
+    phone?: string;
+    country?: string;
+    role?: string;
+    referredBy?: string;
+  };
+  evaluateAuthGate: (params: {
+    isNewUser: boolean;
+    hasActiveSession: boolean;
+  }) => { allowed: true } | { allowed: false; code: string; error: string };
+}
+
+export interface PgSyncAuthenticatedUserResult {
+  profile: Record<string, any>;
+  isNew: boolean;
+  linkedFromDifferentUid: boolean;
+  syncStatus: ProfileSyncStatusCode;
+  actUsedAt?: string;
+}
+
+export async function pgSyncAuthenticatedUser(
+  input: PgSyncAuthenticatedUserInput
+): Promise<PgSyncAuthenticatedUserResult> {
+  return withTransaction(async (client) => {
+    const tokenUid = String(input.tokenUid || '').trim();
+    const cleanEmail = String(input.email || '').trim().toLowerCase();
+    const signInProvider = String(input.signInProvider || 'password').toLowerCase();
+    const isGoogleProvider = signInProvider === 'google.com' || signInProvider === 'google';
+    const oauthProvider = isGoogleProvider ? 'google' : String(input.oauthProvider || '').trim().toLowerCase();
+    const oauthSubjectId = String(input.oauthSubjectId || '').trim();
+    const now = new Date().toISOString();
+    const opts = input.opts || {};
+    const authMode = String(input.authMode || '').trim().toLowerCase();
+
+    let matchedRow: QueryResultRow | null = null;
+
+    // 1. Lookup by verified OAuth provider + subject ID first
+    if (oauthProvider && oauthSubjectId) {
+      const oauthRes = await client.query(
+        `SELECT * FROM users
+         WHERE oauth_provider = $1 AND oauth_subject_id = $2
+           AND COALESCE(account_status, 'active') <> 'deleted'
+           AND COALESCE(deletion_status, 'none') <> 'deleted'
+         ORDER BY created_at ASC
+         LIMIT 1
+         FOR UPDATE`,
+        [oauthProvider, oauthSubjectId]
+      );
+      if (oauthRes.rows.length > 0) {
+        matchedRow = oauthRes.rows[0];
+      }
+    }
+
+    // 2. Lookup by primary uid or previously linked Firebase/Auth UIDs
+    if (!matchedRow) {
+      const uidRes = await client.query(
+        `SELECT * FROM users
+         WHERE uid = $1
+            OR (COALESCE(extra_data->'linkedUids', '[]'::jsonb) @> $2::jsonb)
+         ORDER BY (CASE WHEN uid = $1 THEN 0 ELSE 1 END), created_at ASC
+         LIMIT 1
+         FOR UPDATE`,
+        [tokenUid, JSON.stringify([tokenUid])]
+      );
+      if (uidRes.rows.length > 0) {
+        matchedRow = uidRes.rows[0];
+      }
+    }
+
+    // 3. Verified email conflict / safe auto-linking lookup
+    let linkedFromDifferentUid = false;
+    if (!matchedRow && cleanEmail) {
+      const emailRes = await client.query(
+        `SELECT * FROM users
+         WHERE LOWER(email) = LOWER($1)
+           AND COALESCE(account_status, 'active') <> 'deleted'
+           AND COALESCE(deletion_status, 'none') <> 'deleted'
+         ORDER BY created_at ASC
+         LIMIT 1
+         FOR UPDATE`,
+        [cleanEmail]
+      );
+      if (emailRes.rows.length > 0) {
+        const candidate = emailRes.rows[0];
+        const candidateExtra = candidate.extra_data && typeof candidate.extra_data === 'object' ? candidate.extra_data : {};
+        const candidateEmailVerified = Boolean(
+          candidate.email_verified ||
+            candidate.email_verified_at ||
+            candidateExtra.smtpEmailVerified ||
+            candidateExtra.emailVerified
+        );
+
+        if (!input.emailVerified || !candidateEmailVerified) {
+          const err: any = new Error(
+            'Email ini sudah terdaftar menggunakan metode masuk lain. Silakan masuk dengan metode awal Anda atau verifikasi email terlebih dahulu.'
+          );
+          err.code = 'EMAIL_ACCOUNT_CONFLICT';
+          err.statusCode = 409;
+          throw err;
+        }
+
+        const existingSub = String(candidate.oauth_subject_id || '').trim();
+        const existingOauthProv = String(candidate.oauth_provider || '').trim().toLowerCase();
+        if (oauthProvider && oauthSubjectId && existingOauthProv === oauthProvider && existingSub && existingSub !== oauthSubjectId) {
+          const err: any = new Error(
+            'Identitas akun Google untuk email ini tidak cocok dengan profil yang tertaut sebelumnya.'
+          );
+          err.code = 'OAUTH_IDENTITY_MISMATCH';
+          err.statusCode = 409;
+          throw err;
+        }
+
+        matchedRow = candidate;
+        linkedFromDifferentUid = String(candidate.uid) !== tokenUid;
+      }
+    }
+
+    const authoritativeUid = matchedRow ? String(matchedRow.uid) : tokenUid;
+
+    // 4. Check persistent user_sessions in PostgreSQL for accurate auth gate check
+    const sessRes = await client.query(
+      `SELECT 1 FROM user_sessions
+       WHERE uid IN ($1, $2) AND revoked = false
+       LIMIT 1`,
+      [authoritativeUid, tokenUid]
+    );
+    const hasActiveSession = sessRes.rows.length > 0;
+
+    // 5. Evaluate admin login/register ON/OFF gates
+    const gate = input.evaluateAuthGate({
+      isNewUser: !matchedRow,
+      hasActiveSession,
+    });
+    if (!gate.allowed) {
+      const err: any = new Error(gate.error);
+      err.code = gate.code;
+      err.statusCode = 403;
+      throw err;
+    }
+
+    // Check email activation table for verification latch
+    const actRes = await client.query(
+      `SELECT used_at FROM email_activations WHERE uid IN ($1, $2) AND used_at IS NOT NULL ORDER BY used_at ASC LIMIT 1`,
+      [authoritativeUid, tokenUid]
+    );
+    const actUsedAt = actRes.rows[0]?.used_at ? new Date(actRes.rows[0].used_at).toISOString() : undefined;
+
+    if (matchedRow) {
+      const cur = mapUserRow(matchedRow);
+      const shouldBeVerified = Boolean(
+        input.isSuperAdmin ||
+          input.emailVerified ||
+          cur.smtpEmailVerified ||
+          cur.emailVerified ||
+          cur.emailVerifiedAt ||
+          actUsedAt
+      );
+
+      const curLinkedUids: string[] = Array.isArray(cur.linkedUids)
+        ? cur.linkedUids.map((x: any) => String(x)).filter(Boolean)
+        : [];
+      const nextLinkedUids =
+        tokenUid !== authoritativeUid && !curLinkedUids.includes(tokenUid)
+          ? [...curLinkedUids, tokenUid]
+          : curLinkedUids;
+
+      const curAuthProvider = String(cur.authProvider || '').trim();
+      let nextAuthProvider = curAuthProvider;
+      if (!curAuthProvider) {
+        nextAuthProvider = isGoogleProvider ? 'google' : 'password';
+      } else if (isGoogleProvider && curAuthProvider === 'password') {
+        nextAuthProvider = 'password,google';
+      } else if (!isGoogleProvider && curAuthProvider === 'google') {
+        nextAuthProvider = 'google,password';
+      }
+
+      let dirty = false;
+      const updatedUser: Record<string, any> = { ...cur };
+
+      if (nextAuthProvider !== curAuthProvider) {
+        updatedUser.authProvider = nextAuthProvider;
+        dirty = true;
+      }
+      if (oauthProvider && oauthSubjectId && (!cur.oauthSubjectId || !cur.oauthProvider)) {
+        updatedUser.oauthProvider = oauthProvider;
+        updatedUser.oauthSubjectId = oauthSubjectId;
+        dirty = true;
+      }
+      if (nextLinkedUids.length !== curLinkedUids.length) {
+        updatedUser.linkedUids = nextLinkedUids;
+        dirty = true;
+      }
+      if (!cur.avatarUrl && input.avatarUrl) {
+        updatedUser.avatarUrl = String(input.avatarUrl).slice(0, 500);
+        dirty = true;
+      }
+      if (!cur.email && cleanEmail) {
+        updatedUser.email = cleanEmail;
+        dirty = true;
+      }
+      if (input.isSuperAdmin && (cur.role !== 'super_admin' || cur.status !== 'active' || !cur.profileCompleted)) {
+        updatedUser.role = 'super_admin';
+        updatedUser.status = 'active';
+        updatedUser.smtpEmailVerified = true;
+        updatedUser.emailVerified = true;
+        updatedUser.emailVerifiedAt = cur.emailVerifiedAt || now;
+        updatedUser.profileCompleted = true;
+        updatedUser.profileCompletedAt = cur.profileCompletedAt || now;
+        updatedUser.updatedAt = now;
+        dirty = true;
+      } else if (shouldBeVerified && (!cur.emailVerified || !cur.smtpEmailVerified || !cur.emailVerifiedAt)) {
+        updatedUser.emailVerified = true;
+        updatedUser.smtpEmailVerified = true;
+        updatedUser.emailVerifiedAt = String(cur.emailVerifiedAt || actUsedAt || now);
+        updatedUser.updatedAt = now;
+        dirty = true;
+      }
+
+      if (dirty) {
+        updatedUser.updatedAt = now;
+        await pgUpsertUser(updatedUser, client);
+      }
+
+      const freshRes = await client.query('SELECT * FROM users WHERE uid = $1 LIMIT 1', [authoritativeUid]);
+      const finalUser = mapUserRow(freshRes.rows[0]);
+      const isComplete = Boolean(
+        finalUser.profileCompleted ||
+          finalUser.role === 'super_admin' ||
+          finalUser.role === 'admin'
+      );
+      return {
+        profile: finalUser,
+        isNew: false,
+        linkedFromDifferentUid,
+        syncStatus: isComplete ? 'PROFILE_SYNCED' : 'PROFILE_COMPLETION_REQUIRED',
+        actUsedAt,
+      };
+    }
+
+    // 6. New user creation (atomic & idempotent)
+    const liveSettings = input.settings || {};
+    const initialStatus = !input.isSuperAdmin && liveSettings?.requireRegistrationApproval ? 'pending' : 'active';
+    const smtpEmailVerified = Boolean(
+      input.isSuperAdmin ||
+        input.emailVerified ||
+        actUsedAt ||
+        !liveSettings?.requireEmailSmtpVerification
+    );
+    const allowedRolesList =
+      Array.isArray(liveSettings?.allowedRegistrationRoles) && liveSettings.allowedRegistrationRoles.length > 0
+        ? liveSettings.allowedRegistrationRoles
+        : ['publisher', 'advertiser', 'both'];
+    const defaultAllowedRole = allowedRolesList.includes('publisher') ? 'publisher' : allowedRolesList[0] || 'publisher';
+    const candidateRole =
+      opts.role === 'advertiser' ? 'advertiser' : opts.role === 'both' ? 'both' : 'publisher';
+    if (!input.isSuperAdmin && !isGoogleProvider && opts.role && !allowedRolesList.includes(candidateRole)) {
+      const err: any = new Error('Tipe akun yang dipilih saat ini dinonaktifkan oleh administrator.');
+      err.code = 'ROLE_REGISTRATION_DISABLED';
+      err.statusCode = 403;
+      throw err;
+    }
+    const requestedRole = input.isSuperAdmin
+      ? 'super_admin'
+      : allowedRolesList.includes(candidateRole)
+      ? candidateRole
+      : defaultAllowedRole;
+
+    const cleanProvidedUsername = String(opts.username || '').trim();
+    const cleanFullName = String(opts.fullName || input.displayName || cleanEmail.split('@')[0] || 'Pengguna Shortlinku')
+      .trim()
+      .slice(0, 100);
+    const cleanPhone = String(opts.phone || '').trim().slice(0, 40);
+    const cleanCountry = String(opts.country || 'Indonesia').trim().slice(0, 80);
+
+    let resolvedUsername = '';
+    if (!isGoogleProvider && cleanProvidedUsername) {
+      if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(cleanProvidedUsername)) {
+        const err: any = new Error(
+          'Username harus 3–32 karakter dan hanya boleh berisi huruf, angka, titik, garis bawah (_), atau tanda hubung (-).'
+        );
+        err.code = 'INVALID_USERNAME';
+        err.statusCode = 400;
+        throw err;
+      }
+      const dupUsername = await client.query(
+        `SELECT uid FROM users
+         WHERE LOWER(username) = LOWER($1)
+           AND COALESCE(account_status, 'active') <> 'deleted'
+           AND COALESCE(deletion_status, 'none') <> 'deleted'
+         LIMIT 1`,
+        [cleanProvidedUsername]
+      );
+      if (dupUsername.rows.length > 0) {
+        const err: any = new Error('Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.');
+        err.code = 'USERNAME_TAKEN';
+        err.statusCode = 409;
+        throw err;
+      }
+      resolvedUsername = cleanProvidedUsername;
+    } else if (input.isSuperAdmin) {
+      resolvedUsername = 'superadmin';
+    }
+
+    const hasFullRegistrationFields = Boolean(
+      !isGoogleProvider &&
+        cleanFullName.length >= 2 &&
+        resolvedUsername.length >= 3 &&
+        cleanPhone.replace(/\D/g, '').length >= 8
+    );
+    const profileCompleted = Boolean(input.isSuperAdmin || hasFullRegistrationFields);
+
+    const newUser: Record<string, any> = {
+      uid: tokenUid,
+      username: resolvedUsername,
+      email: cleanEmail || `${tokenUid.slice(0, 12)}@users.shortlinku`,
+      fullName: cleanFullName,
+      avatarUrl: String(input.avatarUrl || '').slice(0, 500),
+      role: requestedRole,
+      activeWorkspace: requestedRole === 'advertiser' ? 'advertiser' : 'publisher',
+      status: initialStatus,
+      accountStatus: 'active',
+      deletionStatus: 'none',
+      referralCode: tokenUid.slice(0, 8).toUpperCase(),
+      ...(opts.referredBy ? { referredBy: String(opts.referredBy).trim().slice(0, 32) } : {}),
+      availableBalance: 0,
+      pendingBalance: 0,
+      totalPaid: 0,
+      totalEarnings: 0,
+      advertiserBalance: 0,
+      promoCreditBalance: 0,
+      country: cleanCountry,
+      phone: cleanPhone,
+      emailVerified: Boolean(input.emailVerified || smtpEmailVerified),
+      smtpEmailVerified: Boolean(input.emailVerified || smtpEmailVerified),
+      ...(input.emailVerified || smtpEmailVerified ? { emailVerifiedAt: actUsedAt || now } : {}),
+      identityVerified: false,
+      identityVerificationStatus: 'unverified',
+      profileCompleted,
+      ...(profileCompleted ? { profileCompletedAt: now } : {}),
+      authProvider: isGoogleProvider ? 'google' : authMode === 'register' ? 'password' : signInProvider || 'password',
+      ...(oauthProvider ? { oauthProvider } : {}),
+      ...(oauthSubjectId ? { oauthSubjectId } : {}),
+      sessionEpoch: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    try {
+      await pgUpsertUser(newUser, client);
+    } catch (err: any) {
+      if (err?.code === '23505') {
+        const detail = String(err?.detail || err?.message || '').toLowerCase();
+        if (detail.includes('username')) {
+          const dupErr: any = new Error('Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.');
+          dupErr.code = 'USERNAME_TAKEN';
+          dupErr.statusCode = 409;
+          throw dupErr;
+        }
+        if (detail.includes('oauth')) {
+          const oauthErr: any = new Error('Akun Google ini sudah terhubung dengan profil lain.');
+          oauthErr.code = 'OAUTH_IDENTITY_CONFLICT';
+          oauthErr.statusCode = 409;
+          throw oauthErr;
+        }
+      }
+      throw err;
+    }
+
+    const freshRes = await client.query('SELECT * FROM users WHERE uid = $1 LIMIT 1', [tokenUid]);
+    const finalUser = mapUserRow(freshRes.rows[0]);
+    return {
+      profile: finalUser,
+      isNew: true,
+      linkedFromDifferentUid: false,
+      syncStatus: profileCompleted ? 'PROFILE_CREATED' : 'PROFILE_COMPLETION_REQUIRED',
+      actUsedAt,
+    };
+  });
 }
 
 export async function pgCompleteUserProfile(
@@ -2110,6 +2820,8 @@ export async function pgCompleteUserProfile(
     email?: string;
     emailVerified?: boolean;
     authProvider?: string;
+    oauthProvider?: string;
+    oauthSubjectId?: string;
   }
 ): Promise<Record<string, any>> {
   return withTransaction(async (client) => {
@@ -2118,19 +2830,35 @@ export async function pgCompleteUserProfile(
     const cleanPhone = String(input.phone || '').trim().slice(0, 40);
     const cleanCountry = String(input.country || 'Indonesia').trim().slice(0, 80);
 
+    const existingRes = await client.query(
+      `SELECT * FROM users
+       WHERE uid = $1
+          OR (COALESCE(extra_data->'linkedUids', '[]'::jsonb) @> $2::jsonb)
+       ORDER BY (CASE WHEN uid = $1 THEN 0 ELSE 1 END), created_at ASC
+       LIMIT 1
+       FOR UPDATE`,
+      [uid, JSON.stringify([uid])]
+    );
+    const now = new Date().toISOString();
+    const existing = existingRes.rows.length > 0 ? mapUserRow(existingRes.rows[0]) : null;
+    const authoritativeUid = existing ? String(existing.uid) : uid;
+
     const dupRes = await client.query(
-      'SELECT uid FROM users WHERE LOWER(username) = LOWER($1) AND uid <> $2 LIMIT 1',
-      [cleanUsername, uid]
+      `SELECT uid FROM users
+       WHERE LOWER(username) = LOWER($1)
+         AND uid <> $2
+         AND COALESCE(account_status, 'active') <> 'deleted'
+         AND COALESCE(deletion_status, 'none') <> 'deleted'
+       LIMIT 1`,
+      [cleanUsername, authoritativeUid]
     );
     if (dupRes.rows.length > 0) {
       const err: any = new Error('Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.');
       err.code = 'USERNAME_TAKEN';
+      err.statusCode = 409;
       throw err;
     }
 
-    const existingRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [uid]);
-    const now = new Date().toISOString();
-    const existing = existingRes.rows.length > 0 ? mapUserRow(existingRes.rows[0]) : null;
     const isAdminAccount = existing?.role === 'super_admin' || existing?.role === 'admin';
     const nextRole = isAdminAccount
       ? existing.role
@@ -2154,9 +2882,9 @@ export async function pgCompleteUserProfile(
 
     const nextUser: Record<string, any> = {
       ...(existing || {
-        uid,
+        uid: authoritativeUid,
         status: 'active',
-        referralCode: uid.slice(0, 8).toUpperCase(),
+        referralCode: authoritativeUid.slice(0, 8).toUpperCase(),
         availableBalance: 0,
         pendingBalance: 0,
         totalPaid: 0,
@@ -2168,7 +2896,7 @@ export async function pgCompleteUserProfile(
         sessionEpoch: 1,
         createdAt: now,
       }),
-      uid,
+      uid: authoritativeUid,
       email: existing?.email || input.email || '',
       fullName: cleanFullName,
       username: cleanUsername,
@@ -2183,12 +2911,24 @@ export async function pgCompleteUserProfile(
       profileCompleted: true,
       profileCompletedAt: existing?.profileCompletedAt || now,
       authProvider: String(existing?.authProvider || input.authProvider || 'google'),
+      ...(input.oauthProvider && !existing?.oauthProvider ? { oauthProvider: input.oauthProvider } : {}),
+      ...(input.oauthSubjectId && !existing?.oauthSubjectId ? { oauthSubjectId: input.oauthSubjectId } : {}),
       termsAgreedAt: existing?.termsAgreedAt || now,
       updatedAt: now,
     };
 
-    await pgUpsertUser(nextUser, client);
-    const fresh = await client.query('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]);
+    try {
+      await pgUpsertUser(nextUser, client);
+    } catch (err: any) {
+      if (err?.code === '23505' && String(err?.detail || err?.message || '').toLowerCase().includes('username')) {
+        const dupErr: any = new Error('Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.');
+        dupErr.code = 'USERNAME_TAKEN';
+        dupErr.statusCode = 409;
+        throw dupErr;
+      }
+      throw err;
+    }
+    const fresh = await client.query('SELECT * FROM users WHERE uid = $1 LIMIT 1', [authoritativeUid]);
     return mapUserRow(fresh.rows[0]);
   });
 }
@@ -5262,9 +6002,37 @@ export async function pgUpsertEmailPreference(input: {
 // --- Authoritative Email Verification & Activation Persistence (Neon PostgreSQL) ---
 export async function pgGetUserByUid(uid: string): Promise<Record<string, any> | null> {
   if (!uid || !hasDatabaseUrl()) return null;
-  const res = await query('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]);
+  const res = await query(
+    `SELECT * FROM users
+     WHERE uid = $1
+        OR (COALESCE(extra_data->'linkedUids', '[]'::jsonb) @> $2::jsonb)
+     ORDER BY (CASE WHEN uid = $1 THEN 0 ELSE 1 END), created_at ASC
+     LIMIT 1`,
+    [uid, JSON.stringify([uid])]
+  );
   if (res.rows.length === 0) return null;
   return mapUserRow(res.rows[0]);
+}
+
+export async function pgResolveAuthoritativeUserIdentity(params: {
+  tokenUid: string;
+  oauthProvider?: string;
+  oauthSubjectId?: string;
+}): Promise<Record<string, any> | null> {
+  if (!params?.tokenUid || !hasDatabaseUrl()) return null;
+  if (params.oauthProvider && params.oauthSubjectId) {
+    const byOauth = await query(
+      `SELECT * FROM users
+       WHERE oauth_provider = $1 AND oauth_subject_id = $2
+         AND COALESCE(account_status, 'active') <> 'deleted'
+         AND COALESCE(deletion_status, 'none') <> 'deleted'
+       ORDER BY created_at ASC
+       LIMIT 1`,
+      [String(params.oauthProvider), String(params.oauthSubjectId)]
+    );
+    if (byOauth.rows.length > 0) return mapUserRow(byOauth.rows[0]);
+  }
+  return pgGetUserByUid(params.tokenUid);
 }
 
 export async function pgGetEmailActivation(uid: string): Promise<Record<string, any> | null> {
@@ -6503,7 +7271,9 @@ export async function pgGetUserCredentialByEmail(email: string): Promise<{
     `SELECT uid, email, full_name, username, role, status, account_status, password_hash, local_password_override
      FROM users
      WHERE LOWER(email) = $1
-     ORDER BY created_at DESC
+       AND COALESCE(account_status, 'active') <> 'deleted'
+       AND COALESCE(deletion_status, 'none') <> 'deleted'
+     ORDER BY created_at ASC
      LIMIT 1`,
     [cleanEmail]
   );
@@ -6526,17 +7296,20 @@ export async function pgUpdateUserPasswordCredentials(input: {
   uid: string;
   passwordHash: string;
   localPasswordOverride?: boolean;
-}): Promise<void> {
-  if (!input?.uid || !hasDatabaseUrl()) return;
-  await query(
+}): Promise<boolean> {
+  if (!input?.uid || !hasDatabaseUrl()) return false;
+  const cleanUid = String(input.uid);
+  const res = await query(
     `UPDATE users
      SET password_hash = $2,
          local_password_override = $3,
          password_updated_at = NOW(),
          updated_at = NOW()
-     WHERE uid = $1`,
-    [String(input.uid), String(input.passwordHash), Boolean(input.localPasswordOverride)]
+     WHERE uid = $1
+        OR (COALESCE(extra_data->'linkedUids', '[]'::jsonb) @> $4::jsonb)`,
+    [cleanUid, String(input.passwordHash), Boolean(input.localPasswordOverride), JSON.stringify([cleanUid])]
   );
+  return res.rowCount > 0;
 }
 
 export async function pgCreatePasswordResetToken(input: {
@@ -7068,6 +7841,299 @@ export async function pgUpdateLiveChatSession(input: {
     return mapLiveChatSessionRow(upd.rows[0]);
   });
 }
+
+// ============================================================
+// 11-Category Admin Settings Extension Helpers (Cat 1, 2, 4, 11)
+// ============================================================
+
+function mapSeoRedirectRow(row: QueryResultRow) {
+  return {
+    id: String(row.id),
+    sourcePath: String(row.source_path || '/'),
+    targetUrl: String(row.target_url || '/'),
+    statusCode: ([301, 302, 307, 308].includes(Number(row.status_code)) ? Number(row.status_code) : 301) as 301 | 302 | 307 | 308,
+    isActive: Boolean(row.is_active),
+    preserveQuery: Boolean(row.preserve_query),
+    notes: String(row.notes || ''),
+    hitCount: toInt(row.hit_count, 0),
+    lastHitAt: row.last_hit_at ? new Date(row.last_hit_at).toISOString() : null,
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  };
+}
+
+export async function pgListSeoRedirects(): Promise<ReturnType<typeof mapSeoRedirectRow>[]> {
+  if (!hasDatabaseUrl()) return [];
+  const res = await query(`SELECT * FROM seo_redirects ORDER BY updated_at DESC, created_at DESC LIMIT 500`);
+  return res.rows.map(mapSeoRedirectRow);
+}
+
+export async function pgFindActiveSeoRedirectByPath(sourcePath: string): Promise<ReturnType<typeof mapSeoRedirectRow> | null> {
+  if (!hasDatabaseUrl() || !sourcePath) return null;
+  const res = await query(
+    `SELECT * FROM seo_redirects WHERE LOWER(source_path) = LOWER($1) AND is_active = true LIMIT 1`,
+    [sourcePath]
+  );
+  return res.rows.length > 0 ? mapSeoRedirectRow(res.rows[0]) : null;
+}
+
+export async function pgUpsertSeoRedirect(input: {
+  id?: string;
+  sourcePath: string;
+  targetUrl: string;
+  statusCode: number;
+  isActive: boolean;
+  preserveQuery: boolean;
+  notes?: string;
+}): Promise<ReturnType<typeof mapSeoRedirectRow>> {
+  const id = input.id && input.id.trim() ? input.id.trim() : genId('redir');
+  const code = [301, 302, 307, 308].includes(Number(input.statusCode)) ? Number(input.statusCode) : 301;
+  const res = await query(
+    `INSERT INTO seo_redirects (id, source_path, target_url, status_code, is_active, preserve_query, notes, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
+     ON CONFLICT (id) DO UPDATE SET
+       source_path = EXCLUDED.source_path,
+       target_url = EXCLUDED.target_url,
+       status_code = EXCLUDED.status_code,
+       is_active = EXCLUDED.is_active,
+       preserve_query = EXCLUDED.preserve_query,
+       notes = EXCLUDED.notes,
+       updated_at = NOW()
+     RETURNING *`,
+    [id, input.sourcePath, input.targetUrl, code, Boolean(input.isActive), Boolean(input.preserveQuery), String(input.notes || '').slice(0, 300)]
+  );
+  return mapSeoRedirectRow(res.rows[0]);
+}
+
+export async function pgDeleteSeoRedirect(id: string): Promise<boolean> {
+  if (!hasDatabaseUrl() || !id) return false;
+  const res = await query(`DELETE FROM seo_redirects WHERE id = $1`, [String(id)]);
+  return (res.rowCount || 0) > 0;
+}
+
+export async function pgRecordSeoRedirectHit(id: string): Promise<void> {
+  if (!hasDatabaseUrl() || !id) return;
+  await query(
+    `UPDATE seo_redirects SET hit_count = hit_count + 1, last_hit_at = NOW() WHERE id = $1`,
+    [String(id)]
+  ).catch(() => {});
+}
+
+export async function pgInsertAuthSecurityLog(input: {
+  userId?: string;
+  username?: string;
+  email?: string;
+  role?: string;
+  eventType: string;
+  method?: string;
+  status?: string;
+  ipMasked?: string;
+  deviceInfo?: string;
+  details?: string;
+}): Promise<void> {
+  if (!hasDatabaseUrl()) return;
+  const id = genId('authlog');
+  await query(
+    `INSERT INTO auth_security_logs (id, user_id, username, email, role, event_type, method, status, ip_masked, device_info, details, created_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW())`,
+    [
+      id,
+      String(input.userId || '').slice(0, 128),
+      String(input.username || '').slice(0, 128),
+      String(input.email || '').slice(0, 200),
+      String(input.role || '').slice(0, 48),
+      String(input.eventType || 'auth_event').slice(0, 80),
+      String(input.method || '').slice(0, 48),
+      String(input.status || 'success').slice(0, 32),
+      String(input.ipMasked || '').slice(0, 80),
+      String(input.deviceInfo || '').slice(0, 180),
+      String(input.details || '').slice(0, 500),
+    ]
+  ).catch((err) => {
+    console.warn('[auth_security_logs] insert skipped:', err?.message || err);
+  });
+}
+
+export async function pgListAuthSecurityLogs(limit = 120): Promise<any[]> {
+  if (!hasDatabaseUrl()) return [];
+  const safeLimit = Math.max(10, Math.min(300, Number(limit) || 120));
+  const res = await query(
+    `SELECT * FROM auth_security_logs ORDER BY created_at DESC LIMIT $1`,
+    [safeLimit]
+  );
+  return res.rows.map((r) => ({
+    id: String(r.id),
+    userId: String(r.user_id || ''),
+    username: String(r.username || ''),
+    email: String(r.email || ''),
+    role: String(r.role || ''),
+    eventType: String(r.event_type || ''),
+    method: String(r.method || ''),
+    status: String(r.status || ''),
+    ipMasked: String(r.ip_masked || ''),
+    deviceInfo: String(r.device_info || ''),
+    details: String(r.details || ''),
+    createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+  }));
+}
+
+export async function pgUpsertPaymentWebhookLog(input: {
+  id?: string;
+  provider: string;
+  orderId?: string;
+  transactionId?: string;
+  eventType?: string;
+  httpStatus?: number;
+  signatureValid?: boolean;
+  processStatus?: string;
+  errorMessage?: string;
+  payloadSummary?: Record<string, any>;
+  incrementRetry?: boolean;
+}): Promise<any> {
+  if (!hasDatabaseUrl()) return null;
+  const id = input.id && input.id.trim() ? input.id.trim() : genId('pwh');
+  const safeSummary = input.payloadSummary && typeof input.payloadSummary === 'object' ? input.payloadSummary : {};
+  const res = await query(
+    `INSERT INTO payment_webhook_logs (
+      id, provider, order_id, transaction_id, event_type, http_status, signature_valid,
+      process_status, error_message, payload_summary, retry_count, created_at, updated_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,0,NOW(),NOW())
+    ON CONFLICT (id) DO UPDATE SET
+      http_status = EXCLUDED.http_status,
+      signature_valid = EXCLUDED.signature_valid,
+      process_status = EXCLUDED.process_status,
+      error_message = EXCLUDED.error_message,
+      retry_count = CASE WHEN $11 THEN payment_webhook_logs.retry_count + 1 ELSE payment_webhook_logs.retry_count END,
+      updated_at = NOW()
+    RETURNING *`,
+    [
+      id,
+      String(input.provider || 'unknown').slice(0, 48),
+      String(input.orderId || '').slice(0, 128),
+      String(input.transactionId || '').slice(0, 128),
+      String(input.eventType || '').slice(0, 80),
+      Number.isFinite(Number(input.httpStatus)) ? Number(input.httpStatus) : 200,
+      Boolean(input.signatureValid),
+      String(input.processStatus || 'received').slice(0, 48),
+      String(input.errorMessage || '').slice(0, 500),
+      JSON.stringify(safeSummary),
+      Boolean(input.incrementRetry),
+    ]
+  );
+  const r = res.rows[0];
+  return r
+    ? {
+        id: String(r.id),
+        provider: String(r.provider),
+        orderId: String(r.order_id || ''),
+        transactionId: String(r.transaction_id || ''),
+        eventType: String(r.event_type || ''),
+        httpStatus: toInt(r.http_status, 200),
+        signatureValid: Boolean(r.signature_valid),
+        processStatus: String(r.process_status || ''),
+        errorMessage: String(r.error_message || ''),
+        payloadSummary: r.payload_summary || {},
+        retryCount: toInt(r.retry_count, 0),
+        createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+        updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
+      }
+    : null;
+}
+
+export async function pgListPaymentWebhookLogs(limit = 100): Promise<any[]> {
+  if (!hasDatabaseUrl()) return [];
+  const safeLimit = Math.max(10, Math.min(300, Number(limit) || 100));
+  const res = await query(
+    `SELECT * FROM payment_webhook_logs ORDER BY created_at DESC LIMIT $1`,
+    [safeLimit]
+  );
+  return res.rows.map((r) => ({
+    id: String(r.id),
+    provider: String(r.provider),
+    orderId: String(r.order_id || ''),
+    transactionId: String(r.transaction_id || ''),
+    eventType: String(r.event_type || ''),
+    httpStatus: toInt(r.http_status, 200),
+    signatureValid: Boolean(r.signature_valid),
+    processStatus: String(r.process_status || ''),
+    errorMessage: String(r.error_message || ''),
+    payloadSummary: r.payload_summary || {},
+    retryCount: toInt(r.retry_count, 0),
+    createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
+  }));
+}
+
+export async function pgGetPaymentWebhookLogById(id: string): Promise<any | null> {
+  if (!hasDatabaseUrl() || !id) return null;
+  const res = await query(`SELECT * FROM payment_webhook_logs WHERE id = $1 LIMIT 1`, [String(id)]);
+  if (res.rows.length === 0) return null;
+  const r = res.rows[0];
+  return {
+    id: String(r.id),
+    provider: String(r.provider),
+    orderId: String(r.order_id || ''),
+    transactionId: String(r.transaction_id || ''),
+    eventType: String(r.event_type || ''),
+    httpStatus: toInt(r.http_status, 200),
+    signatureValid: Boolean(r.signature_valid),
+    processStatus: String(r.process_status || ''),
+    errorMessage: String(r.error_message || ''),
+    payloadSummary: r.payload_summary || {},
+    retryCount: toInt(r.retry_count, 0),
+    createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
+  };
+}
+
+export async function pgPurgeExpiredKycRecords(retentionDays: number): Promise<{
+  purgedCount: number;
+  removedImageFilenames: string[];
+}> {
+  if (!hasDatabaseUrl()) return { purgedCount: 0, removedImageFilenames: [] };
+  const safeDays = Math.max(7, Math.min(3650, Number(retentionDays) || 90));
+  return withTransaction(async (client) => {
+    const expiredRes = await client.query<{
+      id: string;
+      ktp_image_url: string;
+      selfie_image_url: string;
+      extra_data: any;
+    }>(
+      `SELECT id, ktp_image_url, selfie_image_url, extra_data
+       FROM identity_verifications
+       WHERE status IN ('approved', 'rejected')
+         AND COALESCE(updated_at, created_at) < NOW() - ($1::text || ' days')::interval
+         AND (COALESCE(ktp_image_url, '') <> '' OR COALESCE(selfie_image_url, '') <> '')`,
+      [String(safeDays)]
+    );
+    const filenames: string[] = [];
+    const ids: string[] = [];
+    for (const row of expiredRes.rows) {
+      ids.push(String(row.id));
+      for (const rawUrl of [row.ktp_image_url, row.selfie_image_url]) {
+        const s = String(rawUrl || '');
+        const match = s.match(/\/api\/kyc\/image\/([^?#\s]+)/i);
+        if (match && match[1]) filenames.push(decodeURIComponent(match[1]));
+      }
+    }
+    if (ids.length > 0) {
+      await client.query(
+        `UPDATE identity_verifications
+         SET ktp_image_url = '',
+             selfie_image_url = '',
+             extra_data = COALESCE(extra_data, '{}'::jsonb) || jsonb_build_object('imagesPurgedAt', NOW()::text, 'retentionPurged', true),
+             updated_at = NOW()
+         WHERE id = ANY($1::text[])`,
+        [ids]
+      );
+    }
+    return {
+      purgedCount: ids.length,
+      removedImageFilenames: Array.from(new Set(filenames)),
+    };
+  });
+}
+
 
 
 

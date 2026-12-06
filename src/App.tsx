@@ -310,7 +310,7 @@ function AppRouter() {
     };
   }, [route.view, setExternalRestrictionNotice]);
 
-  // Sync global SEO metadata, canonical URL, OpenGraph, Twitter Card, JSON-LD, & favicon
+  // Sync global SEO metadata, canonical URL, OpenGraph, Twitter Card, verification tags, analytics & favicon
   useEffect(() => {
     const upsertMeta = (attr: 'name' | 'property', key: string, content?: string) => {
       const selector = `meta[${attr}="${key}"]`;
@@ -336,6 +336,31 @@ function AppRouter() {
       return `${window.location.origin}/${val}`;
     };
 
+    const normalizeCanonicalPolicy = (rawUrl: string): string => {
+      try {
+        const parsed = new URL(rawUrl);
+        const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+        if (platformSettings.canonicalForceHttps && !isLocal && parsed.protocol === 'http:') {
+          parsed.protocol = 'https:';
+        }
+        if (!isLocal) {
+          if (platformSettings.canonicalWwwPolicy === 'force_www' && !parsed.hostname.startsWith('www.')) {
+            parsed.hostname = `www.${parsed.hostname}`;
+          } else if (platformSettings.canonicalWwwPolicy === 'strip_www' && parsed.hostname.startsWith('www.')) {
+            parsed.hostname = parsed.hostname.slice(4);
+          }
+        }
+        if (platformSettings.canonicalTrailingSlash === 'always' && !parsed.pathname.endsWith('/')) {
+          parsed.pathname = `${parsed.pathname}/`;
+        } else if (platformSettings.canonicalTrailingSlash === 'never' && parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {
+          parsed.pathname = parsed.pathname.replace(/\/+$/, '');
+        }
+        return parsed.toString();
+      } catch {
+        return rawUrl;
+      }
+    };
+
     const siteName = (platformSettings.siteName || 'Shortlinku').trim();
     const pageMeta = PUBLIC_PAGE_TITLES[route.view];
     const baseSeoTitle = (platformSettings.seoTitle || `${siteName} — Digital Advertising Network`).trim();
@@ -352,10 +377,11 @@ function AppRouter() {
       .trim()
       .replace(/\/+$/, '');
     const currentPath = window.location.pathname || '/';
-    const resolvedCanonical =
+    const rawCanonical =
       platformSettings.seoAutoCanonical !== false
         ? `${baseCanonical}${currentPath === '/' ? '/' : currentPath}`
         : baseCanonical || `${window.location.origin}/`;
+    const resolvedCanonical = normalizeCanonicalPolicy(rawCanonical);
 
     const ogImg = resolveAbsoluteUrl(platformSettings.ogImageUrl);
     const twitterImg = resolveAbsoluteUrl(platformSettings.twitterImageUrl || platformSettings.ogImageUrl);
@@ -381,6 +407,8 @@ function AppRouter() {
     upsertMeta('name', 'keywords', platformSettings.seoKeywords);
     upsertMeta('name', 'author', platformSettings.seoAuthor || siteName);
     upsertMeta('name', 'robots', platformSettings.seoRobots || 'index, follow');
+    upsertMeta('name', 'google-site-verification', platformSettings.googleSiteVerification);
+    upsertMeta('name', 'msvalidate.01', platformSettings.bingSiteVerification);
 
     upsertMeta('property', 'og:type', 'website');
     upsertMeta('property', 'og:site_name', siteName);
@@ -394,6 +422,89 @@ function AppRouter() {
     upsertMeta('name', 'twitter:description', ogDescription);
     upsertMeta('name', 'twitter:site', platformSettings.twitterHandle);
     upsertMeta('name', 'twitter:image', twitterImg);
+
+    // Custom meta tags (strictly sanitized attributes only)
+    document.querySelectorAll('meta[data-sl-custom-meta="1"]').forEach((node) => node.remove());
+    if (Array.isArray(platformSettings.customMetaTags)) {
+      for (const tag of platformSettings.customMetaTags.slice(0, 25)) {
+        const attrType = tag?.attrType === 'property' ? 'property' : 'name';
+        const key = String(tag?.key || '').trim();
+        const content = String(tag?.content || '').trim();
+        if (!key || !content || !/^[a-zA-Z0-9._:-]{1,64}$/.test(key)) continue;
+        const m = document.createElement('meta');
+        m.setAttribute('data-sl-custom-meta', '1');
+        m.setAttribute(attrType, key);
+        m.content = content.slice(0, 500);
+        document.head.appendChild(m);
+      }
+    }
+
+    // Parse only <meta> tags from headerScriptsHtml (never eval arbitrary inline scripts)
+    document.querySelectorAll('meta[data-sl-header-meta="1"]').forEach((node) => node.remove());
+    if (platformSettings.headerScriptsHtml && platformSettings.headerScriptsHtml.trim()) {
+      try {
+        const parsedDoc = new DOMParser().parseFromString(platformSettings.headerScriptsHtml, 'text/html');
+        const metas = parsedDoc.head.querySelectorAll('meta');
+        metas.forEach((srcMeta, idx) => {
+          if (idx >= 15) return;
+          const attrName = srcMeta.getAttribute('name');
+          const attrProp = srcMeta.getAttribute('property');
+          const attrContent = srcMeta.getAttribute('content');
+          const key = (attrName || attrProp || '').trim();
+          if (!key || !attrContent || !/^[a-zA-Z0-9._:-]{1,64}$/.test(key)) return;
+          const m = document.createElement('meta');
+          m.setAttribute('data-sl-header-meta', '1');
+          m.setAttribute(attrName ? 'name' : 'property', key);
+          m.content = attrContent.trim().slice(0, 500);
+          document.head.appendChild(m);
+        });
+      } catch {
+        // Ignore malformed header HTML
+      }
+    }
+
+    // Validated Google Analytics 4 (G-XXXXXXXXXX)
+    const ga4Raw = String(platformSettings.ga4MeasurementId || '').trim().toUpperCase();
+    const ga4Valid = /^G-[A-Z0-9]{4,20}$/.test(ga4Raw) ? ga4Raw : '';
+    const existingGa4Src = document.getElementById('shortlinku-ga4-src') as HTMLScriptElement | null;
+    const existingGa4Init = document.getElementById('shortlinku-ga4-init') as HTMLScriptElement | null;
+    if (ga4Valid) {
+      if (!existingGa4Src || existingGa4Src.dataset.gaId !== ga4Valid) {
+        existingGa4Src?.remove();
+        existingGa4Init?.remove();
+        const s = document.createElement('script');
+        s.id = 'shortlinku-ga4-src';
+        s.async = true;
+        s.dataset.gaId = ga4Valid;
+        s.src = `https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(ga4Valid)}`;
+        document.head.appendChild(s);
+
+        const init = document.createElement('script');
+        init.id = 'shortlinku-ga4-init';
+        init.textContent = `window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','${ga4Valid}');`;
+        document.head.appendChild(init);
+      }
+    } else {
+      existingGa4Src?.remove();
+      existingGa4Init?.remove();
+    }
+
+    // Validated Google Tag Manager (GTM-XXXXXXX)
+    const gtmRaw = String(platformSettings.gtmContainerId || '').trim().toUpperCase();
+    const gtmValid = /^GTM-[A-Z0-9]{4,20}$/.test(gtmRaw) ? gtmRaw : '';
+    const existingGtm = document.getElementById('shortlinku-gtm-init') as HTMLScriptElement | null;
+    if (gtmValid) {
+      if (!existingGtm || existingGtm.dataset.gtmId !== gtmValid) {
+        existingGtm?.remove();
+        const gtm = document.createElement('script');
+        gtm.id = 'shortlinku-gtm-init';
+        gtm.dataset.gtmId = gtmValid;
+        gtm.textContent = `(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src='https://www.googletagmanager.com/gtm.js?id='+i+dl;f.parentNode.insertBefore(j,f);})(window,document,'script','dataLayer','${gtmValid}');`;
+        document.head.appendChild(gtm);
+      }
+    } else {
+      existingGtm?.remove();
+    }
 
     const schemaId = 'shortlinku-jsonld';
     let schemaEl = document.getElementById(schemaId) as HTMLScriptElement | null;
@@ -472,6 +583,15 @@ function AppRouter() {
     platformSettings.seoRobots,
     platformSettings.canonicalUrl,
     platformSettings.seoAutoCanonical,
+    platformSettings.canonicalForceHttps,
+    platformSettings.canonicalWwwPolicy,
+    platformSettings.canonicalTrailingSlash,
+    platformSettings.googleSiteVerification,
+    platformSettings.bingSiteVerification,
+    platformSettings.ga4MeasurementId,
+    platformSettings.gtmContainerId,
+    platformSettings.customMetaTags,
+    platformSettings.headerScriptsHtml,
     platformSettings.ogTitle,
     platformSettings.ogDescription,
     platformSettings.ogImageUrl,
@@ -480,6 +600,16 @@ function AppRouter() {
     platformSettings.twitterImageUrl,
     platformSettings.seoSchemaEnabled,
   ]);
+
+  useEffect(() => {
+    const rawAccent = String(platformSettings.brandAccentColor || '').trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(rawAccent)) {
+      document.documentElement.style.setProperty('--sl-brand-accent', rawAccent);
+      if (rawAccent.toLowerCase() !== '#2563eb') {
+        document.documentElement.style.setProperty('--sl-accent', rawAccent);
+      }
+    }
+  }, [platformSettings.brandAccentColor]);
 
   const notify = useCallback((type: ToastMessage['type'], text: string) => {
     const id = generateId('tst');
@@ -751,6 +881,7 @@ function AppRouter() {
         <AccountRestrictionScreen
           restriction={activeRestriction}
           contactEmail={platformSettings.contactEmail || 'support@shortlinku.app'}
+          allowAppeals={platformSettings.autoModerationAllowAppeals !== false}
           onExit={async () => {
             await logout();
             clearRestriction();
@@ -857,7 +988,10 @@ function AppRouter() {
     );
   }
 
-  if ((route.view === 'dashboard' || route.view === 'advertiser' || route.view === 'complete-profile') && !firebaseUser) {
+  if (
+    (route.view === 'dashboard' || route.view === 'advertiser' || route.view === 'complete-profile') &&
+    (!firebaseUser || (!profile && !isAdmin))
+  ) {
     return (
       <>
         <AuthPages
@@ -865,6 +999,7 @@ function AppRouter() {
           referralCode={referralFromQuery}
           onSuccess={handleAuthSuccess}
           onNavigate={(v) => navigate(v)}
+          onNotify={notify}
         />
         <ToastContainer toasts={toasts} onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))} />
       </>

@@ -910,6 +910,11 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
   if (!firebaseUser || !profile) return null;
 
   const usdRate = platformSettings.usdToIdrRate || 16000;
+  const minTopupIdr = Math.max(10000, Number(platformSettings.minTopupIdr ?? 50000) || 50000);
+  const maxTopupIdr = Math.max(minTopupIdr, Number(platformSettings.maxTopupIdr ?? 100000000) || 100000000);
+  const topupAdminFeePct = Math.max(0, Math.min(25, Number(platformSettings.topupAdminFeePct ?? 0) || 0));
+  const topupPaymentDeadlineHours = Math.max(1, Number(platformSettings.topupPaymentDeadlineHours ?? 24) || 24);
+  const topupTransferInstructions = String(platformSettings.topupTransferInstructions || '').trim();
   const activeMethodConfig =
     availableTopupMethods.find((m) => m.id === topupMethod) || availableTopupMethods[0] || TOPUP_METHODS[0];
   const computedTopupUsd = Number((Math.max(0, topupAmountIdr) / usdRate).toFixed(4));
@@ -927,8 +932,12 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     methodToUse: TopupMethod,
     channelToUse: string
   ) => {
-    if (!Number.isFinite(numericIdr) || numericIdr < 50000) {
-      onNotify('error', 'Nominal top up minimal adalah Rp 50.000.');
+    if (!Number.isFinite(numericIdr) || numericIdr < minTopupIdr) {
+      onNotify('error', `Nominal top up minimal adalah ${formatIdr(minTopupIdr)}.`);
+      return;
+    }
+    if (numericIdr > maxTopupIdr) {
+      onNotify('error', `Nominal top up maksimal adalah ${formatIdr(maxTopupIdr)}.`);
       return;
     }
 
@@ -4666,7 +4675,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                     <div>
                       <h2 className="text-base font-bold text-slate-900 dark:text-white">Top Up Saldo Iklan</h2>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Minimal top up Rp 50.000 · Kurs 1 USD = {formatIdr(usdRate)}
+                        Minimal {formatIdr(minTopupIdr)} · Maks {formatIdr(maxTopupIdr)} · Kurs 1 USD = {formatIdr(usdRate)}
                       </p>
                     </div>
                   </div>
@@ -4702,18 +4711,22 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                   <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
                     {TOPUP_PRESETS_IDR.map((preset) => {
                       const active = Number(topupCustomInput) === preset.amountIdr;
+                      const outOfBounds = preset.amountIdr < minTopupIdr || preset.amountIdr > maxTopupIdr;
                       return (
                         <button
                           key={preset.amountIdr}
                           type="button"
+                          disabled={outOfBounds}
                           onClick={() => {
                             setTopupAmountIdr(preset.amountIdr);
                             setTopupCustomInput(String(preset.amountIdr));
                           }}
-                          className={`px-3 py-2.5 rounded-lg border text-xs font-bold transition-all cursor-pointer text-center ${
-                            active
-                              ? 'border-blue-700 bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 shadow-xs'
-                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-slate-300 dark:hover:border-slate-600'
+                          className={`px-3 py-2.5 rounded-lg border text-xs font-bold transition-all text-center ${
+                            outOfBounds
+                              ? 'border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 text-slate-400 cursor-not-allowed opacity-50'
+                              : active
+                              ? 'border-blue-700 bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 shadow-xs cursor-pointer'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-slate-300 dark:hover:border-slate-600 cursor-pointer'
                           }`}
                         >
                           {preset.label}
@@ -4727,11 +4740,12 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Atau Nominal Custom (IDR, Min Rp 50.000)
+                      Atau Nominal Custom (IDR, Min {formatIdr(minTopupIdr)})
                     </label>
                     <input
                       type="number"
-                      min={50000}
+                      min={minTopupIdr}
+                      max={maxTopupIdr}
                       step={1000}
                       required
                       value={topupCustomInput}
@@ -4844,9 +4858,19 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                   )}
                 </div>
 
+                {(topupTransferInstructions || topupAdminFeePct > 0 || topupPaymentDeadlineHours > 0) && (
+                  <div className="p-3 rounded-lg border border-blue-200 dark:border-blue-900/70 bg-blue-50/50 dark:bg-blue-950/30 text-[11px] text-slate-700 dark:text-slate-300 space-y-1">
+                    {topupTransferInstructions && <p>{topupTransferInstructions}</p>}
+                    <p className="font-mono text-slate-600 dark:text-slate-400">
+                      Tenggat pembayaran: {topupPaymentDeadlineHours} jam
+                      {topupAdminFeePct > 0 ? ` · Biaya admin: ${topupAdminFeePct}%` : ''}
+                    </p>
+                  </div>
+                )}
+
                 <button
                   type="submit"
-                  disabled={topupCreating || Number(topupCustomInput) < 50000}
+                  disabled={topupCreating || Number(topupCustomInput) < minTopupIdr || Number(topupCustomInput) > maxTopupIdr}
                   className="w-full py-2.5 px-5 bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-sm font-semibold rounded-lg cursor-pointer transition-colors"
                 >
                   {topupCreating
