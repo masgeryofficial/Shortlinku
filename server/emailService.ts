@@ -1,5 +1,8 @@
 import crypto from 'node:crypto';
-import nodemailer from 'nodemailer';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import nodemailer, { type SendMailOptions } from 'nodemailer';
 import {
   buildFallbackBrandedEmailHtml,
   createDefaultEmailTemplates,
@@ -20,6 +23,7 @@ import {
   OFFICIAL_GLOBAL_EMAIL_LOGO_PATH,
   extractResetTokenFromUrl,
   isDefaultCatalogEmailAssetUrl,
+  isLegacyFirebaseStorageEmailAssetUrl,
   isLoginRedirectUrl,
   isPasswordChangedTemplateKey,
   isPasswordResetTemplateKey,
@@ -31,6 +35,7 @@ import {
 import {
   pgEnqueueEmail,
   pgGetDueEmailQueue,
+  pgGetEmailAsset,
   pgGetEmailPreference,
   pgHasRecentDedupEmail,
   pgUpdateEmailQueue,
@@ -42,6 +47,166 @@ import {
   resolvePublicAppBaseUrl,
   rewriteAisDevToPre,
 } from './publicUrlConfig.ts';
+
+const EMAIL_SERVICE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const INTERNAL_EMAIL_ASSETS_DIR = path.resolve(EMAIL_SERVICE_DIR, '..', 'public', 'email-assets');
+
+function inferEmailAssetMimeType(filename: string, rawMime?: string): string {
+  const cleanMime = String(rawMime || '').trim().toLowerCase();
+  if (cleanMime.startsWith('image/')) return cleanMime;
+  const ext = path.extname(filename).slice(1).toLowerCase();
+  if (ext === 'png') return 'image/png';
+  if (ext === 'webp') return 'image/webp';
+  return 'image/jpeg';
+}
+
+function resolveInternalAssetFilenameForCid(rawSrc: string): string | null {
+  const decoded = String(rawSrc || '')
+    .trim()
+    .replace(/&amp;/gi, '&');
+  if (!decoded || /^cid:/i.test(decoded)) return null;
+
+  if (isRetiredEmailAssetUrl(decoded) || isLegacyFirebaseStorageEmailAssetUrl(decoded)) {
+    return decoded.toLowerCase().includes('logo')
+      ? EMAIL_WELCOME_LOGO_FILE
+      : EMAIL_GLOBAL_BANNER_FILE;
+  }
+
+  let pathname = '';
+  if (decoded.startsWith('/email-assets/')) {
+    pathname = decoded.split('?')[0].split('#')[0];
+  } else {
+    try {
+      const parsed = new URL(decoded);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      pathname = parsed.pathname || '';
+    } catch {
+      return null;
+    }
+  }
+
+  if (!pathname.startsWith('/email-assets/')) return null;
+  const baseName = path.basename(pathname);
+  if (!/^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp)$/i.test(baseName)) return null;
+  return baseName;
+}
+
+async function loadInternalEmailAssetBuffer(
+  filename: string
+): Promise<{ filename: string; mimeType: string; buffer: Buffer } | null> {
+  const safeName = path.basename(String(filename || '').trim());
+  if (!/^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp)$/i.test(safeName)) return null;
+  const destPath = path.resolve(INTERNAL_EMAIL_ASSETS_DIR, safeName);
+  if (!destPath.startsWith(INTERNAL_EMAIL_ASSETS_DIR + path.sep)) return null;
+
+  try {
+    if (fs.existsSync(destPath)) {
+      const buf = fs.readFileSync(destPath);
+      if (buf.length > 0) {
+        return {
+          filename: safeName,
+          mimeType: inferEmailAssetMimeType(safeName),
+          buffer: buf,
+        };
+      }
+    }
+  } catch {
+    // Fallback to Neon PostgreSQL
+  }
+
+  try {
+    const pgRow = await pgGetEmailAsset(safeName);
+    if (pgRow && pgRow.buffer.length > 0) {
+      try {
+        fs.mkdirSync(INTERNAL_EMAIL_ASSETS_DIR, { recursive: true });
+        fs.writeFileSync(destPath, pgRow.buffer);
+      } catch {
+        // Best-effort disk cache write
+      }
+      return {
+        filename: safeName,
+        mimeType: inferEmailAssetMimeType(safeName, pgRow.mimeType),
+        buffer: pgRow.buffer,
+      };
+    }
+  } catch {
+    // Non-fatal DB asset fallback failure
+  }
+  return null;
+}
+
+export async function prepareSmtpInlineCidEmail(rawHtml: string): Promise<{
+  html: string;
+  attachments: NonNullable<SendMailOptions['attachments']>;
+  embeddedFiles: string[];
+}> {
+  const html = String(rawHtml || '');
+  const imgSrcRegex = /(<img\b[^>]*?\bsrc=)(["'])([^"']+)\2/gi;
+  const candidateFiles = new Set<string>();
+
+  let match: RegExpExecArray | null;
+  while ((match = imgSrcRegex.exec(html)) !== null) {
+    const safeName = resolveInternalAssetFilenameForCid(match[3]);
+    if (safeName) candidateFiles.add(safeName);
+  }
+
+  if (candidateFiles.size === 0) {
+    return { html, attachments: [], embeddedFiles: [] };
+  }
+
+  const loadedEntries = await Promise.all(
+    Array.from(candidateFiles).map(async (file) => {
+      const asset = await loadInternalEmailAssetBuffer(file);
+      return asset ? { file, asset } : null;
+    })
+  );
+
+  const loadedMap = new Map<
+    string,
+    { cid: string; filename: string; buffer: Buffer; mimeType: string }
+  >();
+  for (const item of loadedEntries) {
+    if (!item) continue;
+    const cid = `${item.asset.filename.replace(/[^a-zA-Z0-9._-]/g, '_')}@shortlinku.app`;
+    loadedMap.set(item.file, {
+      cid,
+      filename: item.asset.filename,
+      buffer: item.asset.buffer,
+      mimeType: item.asset.mimeType,
+    });
+  }
+
+  if (loadedMap.size === 0) {
+    return { html, attachments: [], embeddedFiles: [] };
+  }
+
+  const outHtml = html.replace(
+    /(<img\b[^>]*?\bsrc=)(["'])([^"']+)\2/gi,
+    (full, prefix, quote, srcVal) => {
+      const safeName = resolveInternalAssetFilenameForCid(srcVal);
+      if (!safeName) return full;
+      const entry = loadedMap.get(safeName);
+      if (!entry) return full;
+      return `${prefix}${quote}cid:${entry.cid}${quote}`;
+    }
+  );
+
+  const attachments: NonNullable<SendMailOptions['attachments']> = Array.from(
+    loadedMap.values()
+  ).map((entry) => ({
+    filename: entry.filename,
+    content: entry.buffer,
+    contentType: entry.mimeType,
+    cid: entry.cid,
+    contentDisposition: 'inline',
+  }));
+
+  return {
+    html: outHtml,
+    attachments,
+    embeddedFiles: Array.from(loadedMap.keys()),
+  };
+}
 
 export {
   DEFAULT_EMAIL_TEMPLATES,
@@ -103,6 +268,7 @@ export interface EmailSendResult {
   smtpMode?: SmtpActiveMode;
   queueId?: string;
   dedupSkipped?: boolean;
+  inlineAttachmentsCount?: number;
 }
 
 export interface EmailAttemptLogInput {
@@ -191,7 +357,7 @@ export function normalizeEmailAssetUrl(
 ): string {
   const cleanBase = resolveEmailAssetBaseUrl({ reqUrl: activeBaseUrl || undefined });
   const trimmed = String(rawUrl || '').trim();
-  if (!trimmed || isRetiredEmailAssetUrl(trimmed)) {
+  if (!trimmed || isRetiredEmailAssetUrl(trimmed) || isLegacyFirebaseStorageEmailAssetUrl(trimmed)) {
     return fallbackUrl ? normalizeEmailAssetUrl(fallbackUrl, cleanBase) : cleanBase;
   }
   if (/^(data:|javascript:|vbscript:)/i.test(trimmed)) {
@@ -204,14 +370,6 @@ export function normalizeEmailAssetUrl(
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
       return fallbackUrl ? normalizeEmailAssetUrl(fallbackUrl, cleanBase) : cleanBase;
-    }
-    // Preserve verified public CDN / Firebase Storage URLs untouched
-    if (
-      parsed.hostname.toLowerCase() === 'firebasestorage.googleapis.com' ||
-      parsed.hostname.toLowerCase().endsWith('.storage.googleapis.com') ||
-      parsed.hostname.toLowerCase() === 'storage.googleapis.com'
-    ) {
-      return parsed.toString();
     }
     if (isPlaceholderOrLoopbackHost(parsed.hostname) && parsed.pathname.startsWith('/email-assets/')) {
       return `${cleanBase}${parsed.pathname}${parsed.search}`;
@@ -950,6 +1108,7 @@ export function createSystemEmailService(deps: {
 
     const replyToRaw = String(deps.getContactEmail?.() || '').trim();
     const replyToHeader = isValidEmailAddress(replyToRaw) ? replyToRaw : undefined;
+    const cidPrepared = await prepareSmtpInlineCidEmail(brandedHtml);
 
     const attemptSend = async (cfg: ResolvedSmtpTransportConfig) => {
       const transporter = nodemailer.createTransport(buildNodemailerTransportOptions(cfg));
@@ -959,7 +1118,8 @@ export function createSystemEmailService(deps: {
         to: cleanRecipient,
         subject: params.subject,
         text: params.text,
-        html: brandedHtml,
+        html: cidPrepared.html,
+        ...(cidPrepared.attachments.length > 0 ? { attachments: cidPrepared.attachments } : {}),
       });
     };
 
@@ -990,6 +1150,7 @@ export function createSystemEmailService(deps: {
         messageId: info.messageId || undefined,
         smtpMode: smtpCfg.mode,
         queueId,
+        inlineAttachmentsCount: cidPrepared.attachments.length,
       });
     } catch (firstErr: any) {
       if (smtpCfg.mode === 'auto_ethereal') {
@@ -1019,6 +1180,7 @@ export function createSystemEmailService(deps: {
               messageId: retryInfo.messageId || undefined,
               smtpMode: 'auto_ethereal',
               queueId,
+              inlineAttachmentsCount: cidPrepared.attachments.length,
             });
           } catch (retryErr: any) {
             const errMsg = retryErr?.message || 'SMTP delivery failed.';
@@ -1086,6 +1248,7 @@ export function createSystemEmailService(deps: {
     for (const item of dueItems) {
       processed += 1;
       try {
+        const cidPrepared = await prepareSmtpInlineCidEmail(item.html);
         const transporter = nodemailer.createTransport(buildNodemailerTransportOptions(smtpCfg));
         const info = await transporter.sendMail({
           from: smtpCfg.from,
@@ -1093,7 +1256,8 @@ export function createSystemEmailService(deps: {
           to: item.recipient,
           subject: item.subject,
           text: item.textBody,
-          html: item.html,
+          html: cidPrepared.html,
+          ...(cidPrepared.attachments.length > 0 ? { attachments: cidPrepared.attachments } : {}),
         });
         await pgUpdateEmailQueue({
           id: item.id,
@@ -1176,7 +1340,7 @@ export function createSystemEmailService(deps: {
 
     const sanitizeCandidate = (val?: string) => {
       const clean = String(val || '').trim();
-      if (!clean || isRetiredEmailAssetUrl(clean)) return '';
+      if (!clean || isRetiredEmailAssetUrl(clean) || isLegacyFirebaseStorageEmailAssetUrl(clean)) return '';
       return clean;
     };
 

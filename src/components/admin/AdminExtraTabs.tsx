@@ -25,7 +25,7 @@ import {
   Power,
   Database,
 } from 'lucide-react';
-import { auth, uploadPublicEmailAssetToFirebaseStorage } from '../../lib/firebase';
+import { auth } from '../../lib/firebase';
 import { writeAuditLog } from '../../lib/dbService';
 import { AdminNeonAuditSection } from './AdminNeonAuditSection';
 import { AdminSettingsCenter } from './settings/AdminSettingsCenter';
@@ -37,8 +37,6 @@ import {
   generateId,
 } from '../../lib/defaults';
 import {
-  EMAIL_GLOBAL_BANNER_FILE,
-  EMAIL_WELCOME_LOGO_FILE,
   EMAIL_TEMPLATE_KEYS,
   EMAIL_TEMPLATE_META_LIST,
   EMAIL_TEMPLATE_META_MAP,
@@ -48,6 +46,7 @@ import {
   ensurePasswordResetCtaTemplate,
   getDefaultPasswordResetCtaUrl,
   isDefaultCatalogEmailAssetUrl,
+  isLegacyFirebaseStorageEmailAssetUrl,
   isLoginRedirectUrl,
   isPasswordChangedTemplateKey,
   isPasswordResetTemplateKey,
@@ -311,12 +310,21 @@ export function AdminExtraTabs({
   });
   const [savingBranding, setSavingBranding] = useState(false);
   const [uploadingGlobalAsset, setUploadingGlobalAsset] = useState<'logo' | 'banner' | null>(null);
-  const [syncingFirebaseAssets, setSyncingFirebaseAssets] = useState(false);
+  const [syncingInternalAssets, setSyncingInternalAssets] = useState(false);
   const [verifyingAssets, setVerifyingAssets] = useState(false);
   const [assetVerifyResult, setAssetVerifyResult] = useState<{
     ok: boolean;
-    logoProbe?: { url?: string; ok?: boolean; status?: number | null; contentType?: string; isPreviewCookieGate?: boolean; isFirebaseStorage?: boolean; error?: string | null };
-    bannerProbe?: { url?: string; ok?: boolean; status?: number | null; contentType?: string; isPreviewCookieGate?: boolean; isFirebaseStorage?: boolean; error?: string | null };
+    internalHostingOk?: boolean;
+    smtpInlineCidReady?: boolean;
+    externalOk?: boolean;
+    activePublicBaseUrl?: string;
+    isPreviewRuntime?: boolean;
+    internalProbes?: {
+      logo?: { path?: string; ok?: boolean; status?: number | null; contentType?: string; error?: string | null };
+      banner?: { path?: string; ok?: boolean; status?: number | null; contentType?: string; error?: string | null };
+    };
+    logoProbe?: { url?: string; ok?: boolean; status?: number | null; contentType?: string; isPreviewCookieGate?: boolean; error?: string | null };
+    bannerProbe?: { url?: string; ok?: boolean; status?: number | null; contentType?: string; isPreviewCookieGate?: boolean; error?: string | null };
     urlConfig?: { emailAssetBaseUrl?: string; publicAppUrl?: string; sdkBaseUrl?: string };
   } | null>(null);
   const [templateTestEmail, setTemplateTestEmail] = useState('');
@@ -1731,7 +1739,9 @@ export function AdminExtraTabs({
     const rawOrigin = activePublicBaseUrl || (typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app');
     const cleanBase = toPublicClientEmailOrigin(rawOrigin);
     const clean = String(u || '').trim();
-    if (!clean || isRetiredEmailAssetUrl(clean)) return `${cleanBase}${fallbackPath}`;
+    if (!clean || isRetiredEmailAssetUrl(clean) || isLegacyFirebaseStorageEmailAssetUrl(clean)) {
+      return `${cleanBase}${fallbackPath}`;
+    }
     if (/^\//.test(clean) && !clean.startsWith('//')) return `${cleanBase}${clean}`;
     try {
       const parsed = new URL(clean);
@@ -1782,14 +1792,22 @@ export function AdminExtraTabs({
         : `${origin}/contact`
       : design.ctaUrl || `${origin}${meta.defaultCtaPath}`;
     const useGlobalBranding = emailBranding.applyGlobally !== false;
-    const cleanGlobalLogo = isRetiredEmailAssetUrl(emailBranding.logoUrl)
-      ? OFFICIAL_GLOBAL_EMAIL_LOGO_PATH
-      : String(emailBranding.logoUrl || '').trim() || OFFICIAL_GLOBAL_EMAIL_LOGO_PATH;
-    const cleanGlobalBanner = isRetiredEmailAssetUrl(emailBranding.bannerUrl)
-      ? OFFICIAL_GLOBAL_EMAIL_BANNER_PATH
-      : String(emailBranding.bannerUrl || '').trim() || OFFICIAL_GLOBAL_EMAIL_BANNER_PATH;
-    const cleanDesignLogo = isRetiredEmailAssetUrl(design.logoUrl) ? '' : String(design.logoUrl || '').trim();
-    const cleanDesignBanner = isRetiredEmailAssetUrl(design.bannerUrl) ? '' : String(design.bannerUrl || '').trim();
+    const cleanGlobalLogo =
+      isRetiredEmailAssetUrl(emailBranding.logoUrl) || isLegacyFirebaseStorageEmailAssetUrl(emailBranding.logoUrl)
+        ? OFFICIAL_GLOBAL_EMAIL_LOGO_PATH
+        : String(emailBranding.logoUrl || '').trim() || OFFICIAL_GLOBAL_EMAIL_LOGO_PATH;
+    const cleanGlobalBanner =
+      isRetiredEmailAssetUrl(emailBranding.bannerUrl) || isLegacyFirebaseStorageEmailAssetUrl(emailBranding.bannerUrl)
+        ? OFFICIAL_GLOBAL_EMAIL_BANNER_PATH
+        : String(emailBranding.bannerUrl || '').trim() || OFFICIAL_GLOBAL_EMAIL_BANNER_PATH;
+    const cleanDesignLogo =
+      isRetiredEmailAssetUrl(design.logoUrl) || isLegacyFirebaseStorageEmailAssetUrl(design.logoUrl)
+        ? ''
+        : String(design.logoUrl || '').trim();
+    const cleanDesignBanner =
+      isRetiredEmailAssetUrl(design.bannerUrl) || isLegacyFirebaseStorageEmailAssetUrl(design.bannerUrl)
+        ? ''
+        : String(design.bannerUrl || '').trim();
     const hasLogoOverride = Boolean(cleanDesignLogo) && !isDefaultCatalogEmailAssetUrl(cleanDesignLogo);
     const hasBannerOverride = Boolean(cleanDesignBanner) && !isDefaultCatalogEmailAssetUrl(cleanDesignBanner);
     const effectiveLogoCandidate = useGlobalBranding
@@ -1879,6 +1897,9 @@ export function AdminExtraTabs({
     if (isRetiredEmailAssetUrl(trimmed)) {
       return `${label} menggunakan file aset lama yang telah dihentikan. Gunakan ${OFFICIAL_GLOBAL_EMAIL_LOGO_PATH}, ${OFFICIAL_GLOBAL_EMAIL_BANNER_PATH}, atau unggah gambar baru.`;
     }
+    if (isLegacyFirebaseStorageEmailAssetUrl(trimmed)) {
+      return `${label} menggunakan URL Firebase Storage yang sudah tidak dipakai. Gunakan aset internal ${OFFICIAL_GLOBAL_EMAIL_LOGO_PATH}, ${OFFICIAL_GLOBAL_EMAIL_BANNER_PATH}, atau Upload Gambar internal.`;
+    }
     if (trimmed.startsWith('/email-assets/')) return null;
     if (/^(data:|javascript:|vbscript:)/i.test(trimmed)) {
       return `${label} tidak boleh memakai data URI atau script. Gunakan URL HTTPS publik atau Upload Gambar.`;
@@ -1905,16 +1926,6 @@ export function AdminExtraTabs({
     if (file.size > 2 * 1024 * 1024) {
       throw new Error('Ukuran gambar maksimal 2 MB.');
     }
-    if (auth.currentUser) {
-      try {
-        const fbRes = await uploadPublicEmailAssetToFirebaseStorage(assetType, file, file.type);
-        if (fbRes?.url) {
-          return fbRes.url;
-        }
-      } catch {
-        // Fallback to server upload endpoint if Firebase Storage rules or network fail
-      }
-    }
     const imageData = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
       reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
@@ -1931,7 +1942,7 @@ export function AdminExtraTabs({
     if (!resp.ok || !data?.ok) {
       throw new Error(data?.error || 'Gagal mengunggah aset gambar.');
     }
-    return String(data.assetUrl || data.url || '');
+    return String(data.relativePath || data.assetUrl || data.url || '');
   };
 
   const handleVerifyEmailAssetsAnonymous = async (logoOverride?: string, bannerOverride?: string) => {
@@ -1948,71 +1959,55 @@ export function AdminExtraTabs({
       });
       const data = await resp.json().catch(() => null);
       if (!resp.ok || !data) {
-        throw new Error(data?.error || 'Gagal memverifikasi akses publik aset email.');
+        throw new Error(data?.error || 'Gagal memverifikasi akses aset email.');
       }
       setAssetVerifyResult(data);
       if (data.ok) {
-        onNotify('success', 'Logo dan Banner email lolos uji akses anonim HTTPS (200 OK tanpa cookie) dan siap dimuat Gmail.');
+        onNotify('success', 'Hosting internal, lampiran inline CID SMTP, dan URL HTTPS publik siap penuh untuk Gmail.');
+      } else if (data.internalHostingOk && (data.logoProbe?.isPreviewCookieGate || data.bannerProbe?.isPreviewCookieGate)) {
+        onNotify(
+          'success',
+          'Hosting internal aktif (200 image/png) dan pengiriman SMTP otomatis menyematkan gambar inline CID agar tetap tampil sempurna di Gmail meski proxy Preview aktif.'
+        );
       } else {
-        onNotify('info', 'Sebagian atau seluruh aset masih mengarah ke origin Preview yang memerlukan cookie. Gunakan Firebase Storage Publik atau EMAIL_ASSET_BASE_URL Production.');
+        onNotify('info', 'Hosting internal diverifikasi; periksa detail hasil probe akses publik pada panel di bawah.');
       }
     } catch (err: any) {
-      onNotify('error', err?.message || 'Gagal menguji akses anonim aset email.');
+      onNotify('error', err?.message || 'Gagal menguji akses aset email.');
     } finally {
       setVerifyingAssets(false);
     }
   };
 
-  const handleSyncAssetsToFirebaseStorage = async () => {
-    if (!auth.currentUser) {
-      onNotify('error', 'Login menggunakan Google/Firebase Super Admin terlebih dahulu untuk menyinkronkan aset ke Firebase Storage publik.');
-      return;
-    }
-    setSyncingFirebaseAssets(true);
+  const handleSyncInternalEmailAssets = async () => {
+    setSyncingInternalAssets(true);
     try {
-      const fetchBlobFromSameOrigin = async (pathOrUrl: string, fallbackPath: string): Promise<Blob> => {
-        const tryPath = pathOrUrl.startsWith('/') ? pathOrUrl : fallbackPath;
-        const resp = await fetch(tryPath, { cache: 'no-store' });
-        if (!resp.ok) throw new Error(`Gagal membaca aset lokal ${tryPath}`);
-        return await resp.blob();
-      };
-      const logoBlob = await fetchBlobFromSameOrigin(
-        `/email-assets/${EMAIL_WELCOME_LOGO_FILE}`,
-        `/email-assets/${EMAIL_WELCOME_LOGO_FILE}`
-      );
-      const bannerBlob = await fetchBlobFromSameOrigin(
-        '/email-assets/banner-welcome-publisher.png',
-        '/email-assets/banner-welcome-publisher.png'
-      );
-      const [logoUploaded, bannerUploaded] = await Promise.all([
-        uploadPublicEmailAssetToFirebaseStorage('logo', logoBlob, logoBlob.type || 'image/png', EMAIL_WELCOME_LOGO_FILE),
-        uploadPublicEmailAssetToFirebaseStorage('banner', bannerBlob, bannerBlob.type || 'image/png', EMAIL_GLOBAL_BANNER_FILE),
-      ]);
-      const nextBranding: EmailBrandingConfig = {
-        ...emailBranding,
-        logoUrl: logoUploaded.url,
-        bannerUrl: bannerUploaded.url,
-        applyGlobally: true,
-      };
-      setEmailBranding(nextBranding);
       const headers = await getAdminAuthHeaders();
-      const saveResp = await fetch('/api/admin/email-branding', {
-        method: 'PUT',
+      const resp = await fetch('/api/admin/email-templates/sync-internal-assets', {
+        method: 'POST',
         headers,
-        body: JSON.stringify({ ...nextBranding, applyToAllTemplates: true }),
+        body: JSON.stringify({}),
       });
-      const saveData = await saveResp.json().catch(() => null);
-      if (!saveResp.ok || !saveData?.ok) {
-        throw new Error(saveData?.error || 'Aset berhasil diunggah ke Firebase Storage, tetapi gagal disimpan ke Neon PostgreSQL.');
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.ok) {
+        throw new Error(data?.error || 'Gagal menyinkronkan aset internal email.');
       }
-      if (saveData?.emailBranding) setEmailBranding(saveData.emailBranding);
-      if (saveData?.emailTemplates) setEmailTemplates(saveData.emailTemplates);
+      if (data?.emailBranding) setEmailBranding(data.emailBranding);
+      if (data?.emailTemplates) setEmailTemplates(data.emailTemplates);
+      if (data?.activePublicBaseUrl) setActivePublicBaseUrl(String(data.activePublicBaseUrl));
       setServerPreview(null);
-      await handleVerifyEmailAssetsAnonymous(logoUploaded.url, bannerUploaded.url);
+      onNotify(
+        'success',
+        `Aset internal & URL Global resmi (/email-assets/) disinkronkan ke seluruh ${data?.syncedCount || EMAIL_TEMPLATE_KEYS.length} template.`
+      );
+      await handleVerifyEmailAssetsAnonymous(
+        data?.emailBranding?.logoUrl || OFFICIAL_GLOBAL_EMAIL_LOGO_PATH,
+        data?.emailBranding?.bannerUrl || OFFICIAL_GLOBAL_EMAIL_BANNER_PATH
+      );
     } catch (err: any) {
-      onNotify('error', err?.message || 'Gagal menyinkronkan aset ke Firebase Storage publik.');
+      onNotify('error', err?.message || 'Gagal menyinkronkan aset internal email.');
     } finally {
-      setSyncingFirebaseAssets(false);
+      setSyncingInternalAssets(false);
     }
   };
 
@@ -2232,12 +2227,12 @@ export function AdminExtraTabs({
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
-                disabled={syncingFirebaseAssets}
-                onClick={() => void handleSyncAssetsToFirebaseStorage()}
+                disabled={syncingInternalAssets}
+                onClick={() => void handleSyncInternalEmailAssets()}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-300 dark:border-blue-800 bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 text-[11px] font-semibold hover:border-blue-500 whitespace-nowrap cursor-pointer disabled:opacity-50"
               >
-                <Upload className="w-3.5 h-3.5" />
-                <span>{syncingFirebaseAssets ? 'Menyinkronkan...' : 'Sinkronkan ke Firebase Storage'}</span>
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>{syncingInternalAssets ? 'Menyinkronkan...' : 'Sinkronkan Aset Internal & Reset URL'}</span>
               </button>
               <button
                 type="button"
@@ -2269,18 +2264,40 @@ export function AdminExtraTabs({
           </div>
 
           {assetVerifyResult && (
-            <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white/90 dark:bg-slate-900/90 text-[11px] space-y-1">
-              <div className="font-semibold text-slate-900 dark:text-white">
-                Hasil Probe HTTP Anonim (Tanpa Cookie / Simulasi Gmail Image Proxy):{' '}
-                <span className={assetVerifyResult.ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-700 dark:text-red-400'}>
-                  {assetVerifyResult.ok ? 'PASS (Siap Gmail)' : 'FAIL / NOT CONFIGURED'}
+            <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white/90 dark:bg-slate-900/90 text-[11px] space-y-1.5">
+              <div className="font-semibold text-slate-900 dark:text-white flex flex-wrap items-center gap-2">
+                <span>Hasil Uji Hosting Internal &amp; Pengiriman Email:</span>
+                <span className={assetVerifyResult.internalHostingOk ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-700 dark:text-red-400'}>
+                  Internal &amp; Inline CID SMTP: {assetVerifyResult.internalHostingOk ? 'PASS (Siap Gmail)' : 'FAIL'}
+                </span>
+                <span className="text-slate-400">·</span>
+                <span
+                  className={
+                    assetVerifyResult.ok
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : assetVerifyResult.isPreviewRuntime
+                      ? 'text-amber-700 dark:text-amber-400'
+                      : 'text-red-700 dark:text-red-400'
+                  }
+                >
+                  Probe URL Eksternal:{' '}
+                  {assetVerifyResult.ok
+                    ? 'PASS (Publik)'
+                    : assetVerifyResult.isPreviewRuntime
+                    ? 'PREVIEW PROXY (__cookie_check, tertutup aman oleh Inline CID)'
+                    : 'FAIL'}
                 </span>
               </div>
+              {assetVerifyResult.internalProbes && (
+                <div className="font-mono text-slate-600 dark:text-slate-300 break-all">
+                  Server Internal: logo={assetVerifyResult.internalProbes.logo?.status ?? '-'} ({assetVerifyResult.internalProbes.logo?.contentType || '-'}) · banner={assetVerifyResult.internalProbes.banner?.status ?? '-'} ({assetVerifyResult.internalProbes.banner?.contentType || '-'})
+                </div>
+              )}
               <div className="font-mono text-slate-600 dark:text-slate-300 break-all">
-                Logo: status={assetVerifyResult.logoProbe?.status ?? 'NOT CONFIGURED'} · ct={assetVerifyResult.logoProbe?.contentType || '-'} · firebase={String(Boolean(assetVerifyResult.logoProbe?.isFirebaseStorage))} {assetVerifyResult.logoProbe?.error ? `· ${assetVerifyResult.logoProbe.error}` : ''}
+                Logo HTTPS ({assetVerifyResult.logoProbe?.url || '-'}): status={assetVerifyResult.logoProbe?.status ?? '-'} · ct={assetVerifyResult.logoProbe?.contentType || '-'} {assetVerifyResult.logoProbe?.error ? `· ${assetVerifyResult.logoProbe.error}` : ''}
               </div>
               <div className="font-mono text-slate-600 dark:text-slate-300 break-all">
-                Banner: status={assetVerifyResult.bannerProbe?.status ?? 'NOT CONFIGURED'} · ct={assetVerifyResult.bannerProbe?.contentType || '-'} · firebase={String(Boolean(assetVerifyResult.bannerProbe?.isFirebaseStorage))} {assetVerifyResult.bannerProbe?.error ? `· ${assetVerifyResult.bannerProbe.error}` : ''}
+                Banner HTTPS ({assetVerifyResult.bannerProbe?.url || '-'}): status={assetVerifyResult.bannerProbe?.status ?? '-'} · ct={assetVerifyResult.bannerProbe?.contentType || '-'} {assetVerifyResult.bannerProbe?.error ? `· ${assetVerifyResult.bannerProbe.error}` : ''}
               </div>
             </div>
           )}

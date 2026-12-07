@@ -441,15 +441,11 @@ export const AdminNeonAuditSection: React.FC<AdminNeonAuditSectionProps> = ({
               })}
             </div>
 
-            {audit.environment.urlConfig.firebaseStorage && (
-              <div className="text-[11px] text-slate-600 dark:text-slate-300 pt-1">
-                Firebase Storage Publik:{' '}
-                <span className="font-mono font-semibold">
-                  {audit.environment.urlConfig.firebaseStorage.bucket || 'NOT CONFIGURED'}
-                </span>{' '}
-                (prefix: <span className="font-mono">{audit.environment.urlConfig.firebaseStorage.publicEmailAssetsPrefix}</span>)
-              </div>
-            )}
+            <div className="text-[11px] text-slate-600 dark:text-slate-300 pt-1">
+              Hosting Aset Email Internal:{' '}
+              <span className="font-mono font-semibold">/email-assets/</span>{' '}
+              (disajikan langsung oleh server aplikasi &amp; fallback Neon PostgreSQL, tanpa Firebase Storage).
+            </div>
           </div>
 
           {/* Detailed Verification Checks Table */}

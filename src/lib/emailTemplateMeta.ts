@@ -153,6 +153,15 @@ export function isRetiredEmailAssetUrl(rawUrl: string | undefined): boolean {
   return false;
 }
 
+export function isLegacyFirebaseStorageEmailAssetUrl(rawUrl: string | undefined): boolean {
+  const s = String(rawUrl || '').trim().toLowerCase();
+  if (!s) return false;
+  return (
+    s.includes('firebasestorage.googleapis.com') ||
+    s.includes('storage.googleapis.com')
+  );
+}
+
 const COMMON_VARS = ['{{siteName}}', '{{logoUrl}}', '{{bannerUrl}}', '{{primaryColor}}', '{{contactEmail}}', '{{year}}', '{{unsubscribeUrl}}'];
 
 export const EMAIL_TEMPLATE_META_LIST: EmailTemplateMeta[] = [
@@ -1133,7 +1142,7 @@ export function buildSampleTemplateVariables(
   const nowStr = new Date().toLocaleString('id-ID');
   return {
     siteName,
-    logoUrl: `${base}/email-assets/${EMAIL_LOGO_FILE}`,
+    logoUrl: `${base}/email-assets/${EMAIL_WELCOME_LOGO_FILE}`,
     bannerUrl: `${base}/email-assets/${EMAIL_BANNER_FILES.welcome_publisher}`,
     primaryColor: '#2563eb',
     contactEmail,

@@ -337,7 +337,7 @@ export async function runNeonDeepAudit(params: {
       let badTplUrls = 0;
       for (const row of tplRes.rows) {
         const serialized = `${String(row.html || '')} ${JSON.stringify(row.design_config || {})}`;
-        if (/(ais-dev-|localhost|127\.0\.0\.1|custom_logo_mxbuf12j_b26f5b96\.png|custom_banner_mxbuf8r1_a854a944\.jpg)/i.test(serialized)) {
+        if (/(ais-dev-|localhost|127\.0\.0\.1|custom_logo_mxbuf12j_b26f5b96\.png|custom_banner_mxbuf8r1_a854a944\.jpg|firebasestorage\.googleapis\.com)/i.test(serialized)) {
           badTplUrls += 1;
         }
       }
@@ -346,8 +346,7 @@ export async function runNeonDeepAudit(params: {
       const rawLogo = String(bRow.logo_url || params.emailBranding?.logoUrl || '/email-assets/shortlinku-email-logo.png').trim();
       const rawBanner = String(bRow.banner_url || params.emailBranding?.bannerUrl || '/email-assets/banner-welcome-publisher.png').trim();
       const resolveAuditAssetUrl = (rawVal: string, fallbackPath: string): string => {
-        const clean = rawVal || fallbackPath;
-        if (/^https:\/\/firebasestorage\.googleapis\.com\//i.test(clean)) return clean;
+        const clean = /firebasestorage\.googleapis\.com/i.test(rawVal) ? fallbackPath : rawVal || fallbackPath;
         if (clean.startsWith('/')) {
           return emailAssetBase ? `${emailAssetBase}${clean}` : `NOT CONFIGURED (${clean})`;
         }
@@ -376,12 +375,28 @@ export async function runNeonDeepAudit(params: {
     }
   }
 
-  // Anonymous external probes (SSRF-safe, cookieless — only when a non-preview public URL or Firebase Storage URL exists)
+  // Anonymous external probes (SSRF-safe, cookieless — internal hosting + configured public URL)
   const effectiveSdkBase = urlConfig.sdkBaseUrl;
   const effectiveAppBase = urlConfig.publicAppUrl;
   const isProbeableHttpUrl = (val: string) => /^https?:\/\//i.test(val);
 
-  const [logoProbe, bannerProbe, sdkProbe, localSdkCheck, localAssetCheck] = await Promise.all([
+  const probeInternalEmailAsset = async (assetPath: string) => {
+    try {
+      const r = await fetch(`http://127.0.0.1:${params.port}${assetPath}`, {
+        method: 'GET',
+        signal: AbortSignal.timeout(3000),
+      });
+      const ct = String(r.headers.get('content-type') || '').toLowerCase();
+      try {
+        await r.body?.cancel();
+      } catch {}
+      return { ok: r.status === 200 && ct.startsWith('image/'), status: r.status, contentType: ct };
+    } catch {
+      return { ok: false, status: 0, contentType: '' };
+    }
+  };
+
+  const [logoProbe, bannerProbe, sdkProbe, localSdkCheck, localLogoCheck, localBannerCheck] = await Promise.all([
     isProbeableHttpUrl(emailDbAudit.brandingLogoUrl)
       ? probePublicAssetAnonymous(emailDbAudit.brandingLogoUrl, 'image')
       : Promise.resolve(null),
@@ -402,19 +417,14 @@ export async function runNeonDeepAudit(params: {
         return { ok: r.status === 200 && acao === '*' && corp === 'cross-origin' && !xfo, status: r.status, acao, corp, xfo };
       })
       .catch(() => ({ ok: false, status: 0, acao: '', corp: '', xfo: '' })),
-    fetch(`http://127.0.0.1:${params.port}/email-assets/shortlinku-email-logo.png`, {
-      method: 'GET',
-      signal: AbortSignal.timeout(3000),
-    })
-      .then(async (r) => {
-        const ct = r.headers.get('content-type') || '';
-        try {
-          await r.body?.cancel();
-        } catch {}
-        return { ok: r.status === 200 && ct.startsWith('image/'), status: r.status, contentType: ct };
-      })
-      .catch(() => ({ ok: false, status: 0, contentType: '' })),
+    probeInternalEmailAsset('/email-assets/shortlinku-email-logo.png'),
+    probeInternalEmailAsset('/email-assets/banner-welcome-publisher.png'),
   ]);
+  const localAssetCheck = {
+    ok: localLogoCheck.ok && localBannerCheck.ok,
+    status: localLogoCheck.status && localBannerCheck.status ? Math.max(localLogoCheck.status, localBannerCheck.status) : 0,
+    contentType: localLogoCheck.contentType || localBannerCheck.contentType || '',
+  };
 
   const logoHost = (() => {
     try { return new URL(emailDbAudit.brandingLogoUrl).hostname; } catch { return ''; }
@@ -521,21 +531,34 @@ export async function runNeonDeepAudit(params: {
     {
       id: 'email_public_logo_banner_probe',
       category: 'Email',
-      item: 'Akses Anonim HTTPS Logo & Banner Email Tanpa Cookie (Untuk Gmail)',
-      status:
-        logoProbe?.ok &&
-        bannerProbe?.ok &&
-        !isPreviewProxyHostname(logoHost) &&
-        !isLoopbackHostname(logoHost) &&
-        !isPreviewProxyHostname(bannerHost) &&
-        !isLoopbackHostname(bannerHost)
-          ? 'PASS'
-          : 'FAIL',
-      evidence: `logo=[status=${logoProbe?.status ?? 'NOT CONFIGURED'}, ct=${logoProbe?.contentType || '-'}, firebase=${Boolean(logoProbe?.isFirebaseStorage)}, cookieGate=${Boolean(logoProbe?.isPreviewCookieGate)}], banner=[status=${bannerProbe?.status ?? 'NOT CONFIGURED'}, ct=${bannerProbe?.contentType || '-'}, cookieGate=${Boolean(bannerProbe?.isPreviewCookieGate)}], emailAssetBase=${urlConfig.emailAssetBaseUrl || 'NOT CONFIGURED'}, localExpress=${localAssetCheck.ok ? '200 image/png' : 'ERR'}`,
-      ...(!(logoProbe?.ok && bannerProbe?.ok)
+      item: 'Hosting Internal & Akses Anonim HTTPS Logo & Banner Email',
+      status: !localAssetCheck.ok
+        ? 'FAIL'
+        : !urlConfig.emailAssetBaseUrl
+        ? 'NOT VERIFIED'
+        : logoProbe?.ok &&
+          bannerProbe?.ok &&
+          !isPreviewProxyHostname(logoHost) &&
+          !isLoopbackHostname(logoHost) &&
+          !isPreviewProxyHostname(bannerHost) &&
+          !isLoopbackHostname(bannerHost)
+        ? 'PASS'
+        : 'FAIL',
+      evidence: `internalHosting=[logo=${localLogoCheck.ok ? '200 image/png' : 'ERR'}, banner=${localBannerCheck.ok ? '200 image/png' : 'ERR'}], prodAssetBase=${urlConfig.emailAssetBaseUrl || 'NOT CONFIGURED (mode Preview internal)'}, logo=[status=${logoProbe?.status ?? '-'}, ct=${logoProbe?.contentType || '-'}], banner=[status=${bannerProbe?.status ?? '-'}, ct=${bannerProbe?.contentType || '-'}]`,
+      ...(!localAssetCheck.ok
         ? {
             causeAndFix:
-              'EMAIL_ASSET_BASE_URL berstatus NOT CONFIGURED dan logo/banner belum disinkronkan ke Firebase Storage publik (tanpa fallback Preview ais-pre). Klik "Sinkronkan ke Firebase Storage" di tab Email Templates atau isi EMAIL_ASSET_BASE_URL setelah hosting Cloud Run / custom domain aktif.',
+              'File public/email-assets/shortlinku-email-logo.png atau banner-welcome-publisher.png gagal diakses secara internal. Klik "Sinkronkan Aset Internal & Reset URL" di tab Email Templates.',
+          }
+        : !urlConfig.emailAssetBaseUrl
+        ? {
+            causeAndFix:
+              'Hosting internal aktif (HTTP 200 image/png tanpa login). Variabel EMAIL_ASSET_BASE_URL / PUBLIC_APP_URL belum diisi untuk domain Production terpisah.',
+          }
+        : !(logoProbe?.ok && bannerProbe?.ok)
+        ? {
+            causeAndFix:
+              'Pastikan domain Production pada EMAIL_ASSET_BASE_URL / PUBLIC_APP_URL mengizinkan akses anonim ke /email-assets/*.',
           }
         : {}),
     },

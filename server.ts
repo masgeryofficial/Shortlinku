@@ -158,6 +158,7 @@ import {
   type EmailTemplateType,
 } from './server/emailService.ts';
 import {
+  EMAIL_GLOBAL_BANNER_FILE,
   EMAIL_TEMPLATE_META_LIST,
   EMAIL_WELCOME_LOGO_FILE,
   OFFICIAL_GLOBAL_EMAIL_BANNER_PATH,
@@ -165,6 +166,7 @@ import {
   buildSampleTemplateVariables,
   ensurePasswordResetCtaTemplate,
   isDefaultCatalogEmailAssetUrl,
+  isLegacyFirebaseStorageEmailAssetUrl,
   isLoginRedirectUrl,
   isPasswordChangedTemplateKey,
   isPasswordResetTemplateKey,
@@ -5097,7 +5099,7 @@ async function startServer() {
     canonicalPath: string
   ): string {
     const trimmed = String(rawInput ?? '').trim();
-    if (!trimmed || isRetiredEmailAssetUrl(trimmed)) {
+    if (!trimmed || isRetiredEmailAssetUrl(trimmed) || isLegacyFirebaseStorageEmailAssetUrl(trimmed)) {
       return canonicalPath;
     }
     if (/^\//.test(trimmed) && !trimmed.startsWith('//')) {
@@ -5144,6 +5146,12 @@ async function startServer() {
       return {
         ok: false,
         error: `${fieldLabel} tidak boleh menggunakan aset lama yang sudah dihentikan (${trimmed}). Gunakan ${OFFICIAL_GLOBAL_EMAIL_LOGO_PATH} atau ${OFFICIAL_GLOBAL_EMAIL_BANNER_PATH}.`,
+      };
+    }
+    if (isLegacyFirebaseStorageEmailAssetUrl(trimmed)) {
+      return {
+        ok: false,
+        error: `${fieldLabel} tidak boleh menggunakan Firebase Storage (paket Spark tidak mendukung Firebase Storage). Gunakan aset internal ${OFFICIAL_GLOBAL_EMAIL_LOGO_PATH}, ${OFFICIAL_GLOBAL_EMAIL_BANNER_PATH}, atau Upload Gambar internal.`,
       };
     }
     if (/^\//.test(trimmed) && !trimmed.startsWith('//')) {
@@ -5227,7 +5235,12 @@ async function startServer() {
     baseUrl: string
   ): string {
     const trimmed = String(rawVal || '').trim();
-    if (!trimmed || isRetiredEmailAssetUrl(trimmed) || isDefaultCatalogEmailAssetUrl(trimmed)) {
+    if (
+      !trimmed ||
+      isRetiredEmailAssetUrl(trimmed) ||
+      isLegacyFirebaseStorageEmailAssetUrl(trimmed) ||
+      isDefaultCatalogEmailAssetUrl(trimmed)
+    ) {
       return '';
     }
     if (trimmed.startsWith('/email-assets/')) {
@@ -6761,49 +6774,156 @@ async function startServer() {
       }
     }
 
-    let firebasePublicUrl = '';
-    if (String(process.env.GOOGLE_APPLICATION_CREDENTIALS || '').trim() && firebaseConfig.storageBucket) {
-      try {
-        const adminMod: any = await import('firebase-admin');
-        const fbAdmin = adminMod?.default || adminMod;
-        if (!fbAdmin?.apps?.length) {
-          fbAdmin.initializeApp({
-            projectId: firebaseConfig.projectId,
-            storageBucket: firebaseConfig.storageBucket,
-          });
-        }
-        const bucket = fbAdmin.storage().bucket(firebaseConfig.storageBucket);
-        const dlToken = crypto.randomUUID();
-        const objectPath = `public-email-assets/${filename}`;
-        const fileRef = bucket.file(objectPath);
-        await fileRef.save(buffer, {
-          contentType: mimeType,
-          metadata: {
-            cacheControl: 'public, max-age=604800',
-            metadata: { firebaseStorageDownloadTokens: dlToken },
-          },
-        });
-        firebasePublicUrl = `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(firebaseConfig.storageBucket)}/o/${encodeURIComponent(objectPath)}?alt=media&token=${encodeURIComponent(dlToken)}`;
-      } catch {
-        // Fallback smoothly to Neon PG / public domain asset serving
-      }
-    }
-
-    const baseUrl = resolveEmailAssetBaseUrl({
-      reqUrl: resolveAppBaseUrl(req),
-      settingsSiteUrl: String(platformStore.settings?.siteUrl || ''),
-    });
+    const baseUrl = toPublicEmailBaseUrl(
+      resolveEmailAssetBaseUrl({
+        reqUrl: resolveAppBaseUrl(req),
+        settingsSiteUrl: String(platformStore.settings?.siteUrl || ''),
+      })
+    );
     const publicPath = `/email-assets/${filename}`;
-    const fullPublicUrl = firebasePublicUrl || `${baseUrl}${publicPath}`;
+    const fullPublicUrl = `${baseUrl}${publicPath}`;
     return res.json({
       ok: true,
       url: fullPublicUrl,
       assetUrl: fullPublicUrl,
       relativePath: publicPath,
       filename,
-      storageMode: firebasePublicUrl ? 'firebase_storage_public' : 'server_and_postgres',
+      storageMode: hasDatabaseUrl() ? 'internal_server_and_postgres' : 'internal_server',
       persistedInDatabase: hasDatabaseUrl(),
     });
+  });
+
+  app.post('/api/admin/email-templates/sync-internal-assets', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+
+    const baseUrl = toPublicEmailBaseUrl(resolveAppBaseUrl(req));
+    const integ = ensureIntegrationsStore();
+    const now = new Date().toISOString();
+
+    const ensureOfficialAsset = async (
+      filename: string,
+      assetType: 'logo' | 'banner'
+    ): Promise<{ ok: boolean; path: string; sizeBytes: number }> => {
+      const destPath = path.resolve(EMAIL_ASSETS_DIR, filename);
+      if (!destPath.startsWith(EMAIL_ASSETS_DIR + path.sep)) {
+        return { ok: false, path: '', sizeBytes: 0 };
+      }
+      let buf: Buffer | null = null;
+      if (fs.existsSync(destPath)) {
+        buf = fs.readFileSync(destPath);
+      } else if (hasDatabaseUrl()) {
+        const pgRow = await pgGetEmailAsset(filename).catch(() => null);
+        if (pgRow && pgRow.buffer.length > 0) {
+          buf = pgRow.buffer;
+          fs.mkdirSync(EMAIL_ASSETS_DIR, { recursive: true });
+          fs.writeFileSync(destPath, buf);
+        }
+      }
+      if (!buf || buf.length === 0) {
+        return { ok: false, path: destPath, sizeBytes: 0 };
+      }
+      if (hasDatabaseUrl()) {
+        await pgUpsertEmailAsset({
+          filename,
+          mimeType: 'image/png',
+          dataBase64: buf.toString('base64'),
+          assetType,
+        }).catch(() => {});
+      }
+      return { ok: true, path: `/email-assets/${filename}`, sizeBytes: buf.length };
+    };
+
+    const [logoCheck, bannerCheck] = await Promise.all([
+      ensureOfficialAsset(EMAIL_WELCOME_LOGO_FILE, 'logo'),
+      ensureOfficialAsset(EMAIL_GLOBAL_BANNER_FILE, 'banner'),
+    ]);
+    if (!logoCheck.ok || !bannerCheck.ok) {
+      return res.status(500).json({
+        error: `Aset resmi internal tidak lengkap di ${EMAIL_ASSETS_DIR}. Pastikan ${EMAIL_WELCOME_LOGO_FILE} dan ${EMAIL_GLOBAL_BANNER_FILE} tersedia.`,
+      });
+    }
+
+    const prevBranding = integ.emailBranding || getDefaultEmailBrandingConfig(baseUrl);
+    const nextBranding: EmailBrandingStoreConfig = {
+      ...prevBranding,
+      id: 'global',
+      logoUrl: OFFICIAL_GLOBAL_EMAIL_LOGO_PATH,
+      bannerUrl: OFFICIAL_GLOBAL_EMAIL_BANNER_PATH,
+      applyGlobally: true,
+      updatedAt: now,
+    };
+
+    const freshDefaults = createDefaultEmailTemplates(baseUrl, nextBranding);
+    const current = { ...(integ.emailTemplates || freshDefaults) } as AdminEmailTemplatesConfig;
+    let migratedCount = 0;
+
+    try {
+      if (hasDatabaseUrl()) {
+        await pgUpsertEmailBrandingConfig(nextBranding);
+      }
+
+      for (const k of ALL_EMAIL_TEMPLATE_KEYS) {
+        const meta = EMAIL_TEMPLATE_META_MAP[k];
+        const curTpl = current[k] || freshDefaults[k];
+        const curDesign = curTpl.designConfig || getTemplateDefaultDesign(k, baseUrl, nextBranding);
+        const hadCustomOrLegacy =
+          Boolean(String(curDesign.logoUrl || '').trim()) ||
+          Boolean(String(curDesign.bannerUrl || '').trim());
+        if (hadCustomOrLegacy) migratedCount += 1;
+
+        const nextDesign: NonNullable<EmailTemplateConfig['designConfig']> = {
+          ...upgradeTemplateDesignAssets(k, curDesign, baseUrl, getTemplateDefaultDesign(k, baseUrl, nextBranding), true, nextBranding),
+          logoUrl: '',
+          bannerUrl: '',
+          showBanner: curDesign.showBanner !== false,
+        };
+        const upgradedHtml = upgradeEmailTemplateImgHtml(upgradeSecurityEmailTemplateHtml(k, curTpl.html));
+        current[k] = {
+          ...curTpl,
+          html: upgradedHtml,
+          designConfig: nextDesign,
+          updatedAt: now,
+        };
+        if (hasDatabaseUrl()) {
+          await pgUpsertEmailTemplate({
+            templateKey: k,
+            roleGroup: meta.roleGroup,
+            category: meta.category,
+            subject: current[k].subject,
+            html: current[k].html,
+            enabled: current[k].enabled !== false,
+            designConfig: nextDesign,
+            version: 2,
+          });
+        }
+      }
+
+      integ.emailBranding = nextBranding;
+      integ.emailTemplates = current;
+      platformStore.integrations = integ;
+      if (hasDatabaseUrl()) {
+        await pgUpsertKv('integrations', integ);
+      }
+      saveStoreNow();
+
+      return res.json({
+        ok: true,
+        emailBranding: nextBranding,
+        emailTemplates: current,
+        activePublicBaseUrl: baseUrl,
+        syncedCount: ALL_EMAIL_TEMPLATE_KEYS.length,
+        migratedCount,
+        filesStatus: {
+          logo: logoCheck,
+          banner: bannerCheck,
+        },
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        error: `Gagal menyinkronkan aset email internal: ${err?.message || 'Internal error'}`,
+      });
+    }
   });
 
   app.post('/api/admin/email-templates/verify-assets', async (req: Request, res: Response) => {
@@ -6811,27 +6931,105 @@ async function startServer() {
     if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
     const integ = ensureIntegrationsStore();
     const reqBase = resolveAppBaseUrl(req);
+    const activePublicBaseUrl = toPublicEmailBaseUrl(
+      resolveEmailAssetBaseUrl({
+        reqUrl: reqBase,
+        settingsSiteUrl: String(platformStore.settings?.siteUrl || ''),
+      })
+    );
     const configuredEmailBase = resolveConfiguredProductionEmailAssetBaseUrl();
-    const resolveVerifyTarget = (raw: string): string => {
+
+    const extractInternalRelPath = (raw: string, fallbackPath: string): string => {
       const clean = String(raw || '').trim();
-      if (/^https:\/\/firebasestorage\.googleapis\.com\//i.test(clean)) return clean;
+      if (!clean || isRetiredEmailAssetUrl(clean) || isLegacyFirebaseStorageEmailAssetUrl(clean)) {
+        return fallbackPath;
+      }
+      if (clean.startsWith('/email-assets/')) return clean;
+      try {
+        const p = new URL(clean);
+        if (p.pathname.startsWith('/email-assets/')) return `${p.pathname}${p.search}`;
+      } catch {
+        // ignore invalid external url
+      }
+      return '';
+    };
+
+    const resolveExternalTarget = (raw: string, fallbackPath: string): string => {
+      const clean = String(raw || '').trim();
+      if (!clean || isRetiredEmailAssetUrl(clean) || isLegacyFirebaseStorageEmailAssetUrl(clean)) {
+        const base = configuredEmailBase || activePublicBaseUrl;
+        return base ? `${base}${fallbackPath}` : '';
+      }
       if (clean.startsWith('/')) {
-        return configuredEmailBase ? `${configuredEmailBase}${clean}` : '';
+        const base = configuredEmailBase || activePublicBaseUrl;
+        return base ? `${base}${clean}` : '';
       }
       try {
         const p = new URL(clean);
-        if (p.hostname.startsWith('ais-dev-') || p.hostname.startsWith('ais-pre-') || p.hostname === 'localhost' || p.hostname === '127.0.0.1') {
-          return configuredEmailBase ? `${configuredEmailBase}${p.pathname}` : '';
+        if (
+          p.hostname.startsWith('ais-dev-') ||
+          p.hostname.startsWith('ais-pre-') ||
+          p.hostname === 'localhost' ||
+          p.hostname === '127.0.0.1'
+        ) {
+          const base = configuredEmailBase || activePublicBaseUrl;
+          return base ? `${base}${p.pathname}${p.search}` : '';
         }
-        return clean;
+        return toPublicEmailBaseUrl(p.toString());
       } catch {
         return '';
       }
     };
+
+    const probeInternalExpressAsset = async (relPath: string) => {
+      if (!relPath) {
+        return {
+          path: '-',
+          ok: false,
+          status: null as number | null,
+          contentType: '',
+          error: 'Menggunakan URL eksternal custom (bukan path /email-assets/).',
+        };
+      }
+      try {
+        const internalUrl = `http://127.0.0.1:${PORT}${relPath}`;
+        const resp = await fetch(internalUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: AbortSignal.timeout(4000),
+        });
+        const ct = String(resp.headers.get('content-type') || '').toLowerCase();
+        try {
+          await resp.body?.cancel();
+        } catch {
+          // ignore
+        }
+        const ok = resp.status === 200 && ct.startsWith('image/');
+        return {
+          path: relPath,
+          ok,
+          status: resp.status,
+          contentType: ct,
+          error: ok ? null : `HTTP ${resp.status} (${ct || 'unknown'})`,
+        };
+      } catch (err: any) {
+        return {
+          path: relPath,
+          ok: false,
+          status: null as number | null,
+          contentType: '',
+          error: err?.message || 'Gagal menghubungi server internal.',
+        };
+      }
+    };
+
     const logoRaw = String(req.body?.logoUrl || integ.emailBranding?.logoUrl || OFFICIAL_GLOBAL_EMAIL_LOGO_PATH);
     const bannerRaw = String(req.body?.bannerUrl || integ.emailBranding?.bannerUrl || OFFICIAL_GLOBAL_EMAIL_BANNER_PATH);
-    const logoCandidate = resolveVerifyTarget(logoRaw);
-    const bannerCandidate = resolveVerifyTarget(bannerRaw);
+    const logoRel = extractInternalRelPath(logoRaw, OFFICIAL_GLOBAL_EMAIL_LOGO_PATH);
+    const bannerRel = extractInternalRelPath(bannerRaw, OFFICIAL_GLOBAL_EMAIL_BANNER_PATH);
+    const logoCandidate = resolveExternalTarget(logoRaw, OFFICIAL_GLOBAL_EMAIL_LOGO_PATH);
+    const bannerCandidate = resolveExternalTarget(bannerRaw, OFFICIAL_GLOBAL_EMAIL_BANNER_PATH);
+
     const notConfiguredResult = (labelUrl: string) => ({
       url: `NOT CONFIGURED (${labelUrl})`,
       ok: false,
@@ -6840,21 +7038,41 @@ async function startServer() {
       redirectedTo: '',
       isPreviewCookieGate: false,
       isFirebaseStorage: false,
-      error: 'EMAIL_ASSET_BASE_URL berstatus NOT CONFIGURED dan aset belum disinkronkan ke Firebase Storage publik.',
+      error: 'URL HTTPS aktif tidak tersedia untuk probe eksternal.',
     });
-    const [logoProbe, bannerProbe] = await Promise.all([
+
+    const [internalLogoProbe, internalBannerProbe, logoProbe, bannerProbe] = await Promise.all([
+      probeInternalExpressAsset(logoRel),
+      probeInternalExpressAsset(bannerRel),
       logoCandidate ? probePublicAssetAnonymous(logoCandidate, 'image') : Promise.resolve(notConfiguredResult(logoRaw)),
       bannerCandidate ? probePublicAssetAnonymous(bannerCandidate, 'image') : Promise.resolve(notConfiguredResult(bannerRaw)),
     ]);
+
+    const internalHostingOk = Boolean(
+      (logoRel ? internalLogoProbe.ok : logoProbe.ok) &&
+      (bannerRel ? internalBannerProbe.ok : bannerProbe.ok)
+    );
+    const externalOk = Boolean(logoProbe.ok && bannerProbe.ok);
+    const snapshot = buildPublicUrlConfigSnapshot({
+      reqUrl: reqBase,
+      settingsSiteUrl: String(platformStore.settings?.siteUrl || ''),
+      firebaseStorageBucket: String(firebaseConfig.storageBucket || ''),
+    });
+
     return res.json({
-      ok: Boolean(logoProbe.ok && bannerProbe.ok),
+      ok: Boolean(internalHostingOk && externalOk),
+      internalHostingOk,
+      smtpInlineCidReady: internalHostingOk,
+      externalOk,
+      activePublicBaseUrl,
+      isPreviewRuntime: snapshot.isPreviewOrigin && !configuredEmailBase,
+      internalProbes: {
+        logo: internalLogoProbe,
+        banner: internalBannerProbe,
+      },
       logoProbe,
       bannerProbe,
-      urlConfig: buildPublicUrlConfigSnapshot({
-        reqUrl: reqBase,
-        settingsSiteUrl: String(platformStore.settings?.siteUrl || ''),
-        firebaseStorageBucket: String(firebaseConfig.storageBucket || ''),
-      }),
+      urlConfig: snapshot,
     });
   });
 
