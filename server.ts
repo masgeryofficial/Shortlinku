@@ -5372,6 +5372,24 @@ async function startServer() {
   async function syncEmailTemplatesWithPostgres() {
     if (!hasDatabaseUrl()) return;
     try {
+      const syncAssetFile = async (filename: string, assetType: 'logo' | 'banner') => {
+        const diskPath = path.resolve(EMAIL_ASSETS_DIR, filename);
+        if (!diskPath.startsWith(EMAIL_ASSETS_DIR + path.sep) || !fs.existsSync(diskPath)) return;
+        const buf = fs.readFileSync(diskPath);
+        if (buf.length > 0) {
+          await pgUpsertEmailAsset({
+            filename,
+            mimeType: 'image/png',
+            dataBase64: buf.toString('base64'),
+            assetType,
+          }).catch(() => {});
+        }
+      };
+      await Promise.all([
+        syncAssetFile(EMAIL_WELCOME_LOGO_FILE, 'logo'),
+        syncAssetFile(EMAIL_GLOBAL_BANNER_FILE, 'banner'),
+      ]);
+
       const baseUrl = toPublicEmailBaseUrl(resolveAppBaseUrl());
       const [pgRowsList, pgBranding] = await Promise.all([
         pgGetAllEmailTemplates(),

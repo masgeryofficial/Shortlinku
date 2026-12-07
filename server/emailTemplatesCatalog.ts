@@ -36,10 +36,12 @@ export function buildGlobalEmailHeaderHtml(roleTag = 'Official Notification'): s
       <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;border-collapse:collapse;">
         <tr>
           <td style="vertical-align:middle;">
-            <img src="{{logoUrl}}" alt="{{siteName}}" border="0" style="display:block;max-height:42px;width:auto;max-width:180px;height:auto;border:0;outline:none;text-decoration:none;" />
+            <span data-logo-light-box="1" style="display:inline-block;background-color:#ffffff;background-image:linear-gradient(#ffffff,#ffffff);padding:6px 12px;border-radius:10px;border:1px solid #e2e8f0;line-height:0;">
+              <img src="{{logoUrl}}" alt="{{siteName}}" height="38" border="0" style="display:block;height:38px;width:auto;max-width:176px;border:0;outline:none;text-decoration:none;" />
+            </span>
           </td>
           <td style="vertical-align:middle;text-align:right;">
-            <span style="display:inline-block;padding:5px 11px;border-radius:6px;background-color:#eff6ff;border:1px solid #bfdbfe;color:#1d4ed8;font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;">${roleTag}</span>
+            <span style="display:inline-block;padding:5px 11px;border-radius:6px;background-color:#eff6ff;border:1px solid #bfdbfe;color:#1d4ed8;font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;white-space:nowrap;">${roleTag}</span>
           </td>
         </tr>
       </table>
@@ -1559,7 +1561,11 @@ export function upgradeEmailTemplateImgHtml(html: string): string {
   );
   out = out.replace(
     'width="168" style="display:block;width:168px;max-width:100%;height:auto;border:0;outline:none;text-decoration:none;"',
-    'style="display:block;max-height:42px;width:auto;max-width:180px;height:auto;border:0;outline:none;text-decoration:none;"'
+    'height="38" border="0" style="display:block;height:38px;width:auto;max-width:176px;border:0;outline:none;text-decoration:none;"'
+  );
+  out = out.replace(
+    /border="0"\s+style="display:block;max-height:42px;width:auto;max-width:180px;height:auto;border:0;outline:none;text-decoration:none;"/gi,
+    'height="38" border="0" style="display:block;height:38px;width:auto;max-width:176px;border:0;outline:none;text-decoration:none;"'
   );
   out = out.replace(
     'style="display:block;width:100%;max-width:600px;height:auto;max-height:210px;object-fit:cover;border:0;"',
@@ -1569,6 +1575,14 @@ export function upgradeEmailTemplateImgHtml(html: string): string {
   out = out.replace(
     /(<td[^>]*data-(?:global-brand-header|welcome-brand-header)="1"[^>]*>[\s\S]*?<img\b[^>]*\bsrc=")[^"]*(")/i,
     '$1{{logoUrl}}$2'
+  );
+  // Wrap global brand header logo in a Gmail Dark-Mode-resistant light container if not yet wrapped
+  out = out.replace(
+    /(<td[^>]*data-(?:global-brand-header|welcome-brand-header)="1"[^>]*>[\s\S]*?<td[^>]*>\s*)(<img\b[^>]*>)/i,
+    (_m, prefix, imgTag) => {
+      if (/data-logo-light-box="1"/i.test(prefix)) return `${prefix}${imgTag}`;
+      return `${prefix}<span data-logo-light-box="1" style="display:inline-block;background-color:#ffffff;background-image:linear-gradient(#ffffff,#ffffff);padding:6px 12px;border-radius:10px;border:1px solid #e2e8f0;line-height:0;">${imgTag}</span>`;
+    }
   );
   out = out.replace(
     /(<td[^>]*data-global-hero-banner="1"[^>]*>[\s\S]*?<img\b[^>]*\bsrc=")[^"]*(")/i,

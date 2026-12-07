@@ -262,7 +262,7 @@ export function AdminExtraTabs({
     return EMAIL_TEMPLATE_META_LIST.reduce((acc, meta) => {
       acc[meta.key] = {
         subject: `${meta.label} — {{siteName}}`,
-        html: `<table data-shortlinku-template-v2="1" data-template-key="${meta.key}" role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"><tr><td data-global-brand-header="1" data-welcome-brand-header="1" style="background:#ffffff;padding:16px 24px;border-bottom:1px solid #e2e8f0;"><img src="{{logoUrl}}" alt="{{siteName}}" style="display:block;max-height:42px;width:auto;max-width:180px;height:auto;border:0;outline:none;text-decoration:none;" /></td></tr><tr><td data-global-hero-banner="1" style="background:#0f172a;padding:0;line-height:0;"><img src="{{bannerUrl}}" alt="${meta.label}" width="600" style="display:block;width:100%;max-width:600px;height:auto;border:0;outline:none;text-decoration:none;" /></td></tr><tr><td style="padding:24px;color:#0f172a;font-size:14px;line-height:1.6;"><h2 style="margin:0 0 10px;">${meta.label}</h2><p style="margin:0 0 14px;">${meta.description}</p><a href="{{ctaUrl}}" style="display:inline-block;background:{{primaryColor}};color:#ffffff;padding:11px 22px;border-radius:8px;text-decoration:none;font-weight:700;">{{ctaText}}</a></td></tr></table>`,
+        html: `<table data-shortlinku-template-v2="1" data-template-key="${meta.key}" role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"><tr><td data-global-brand-header="1" data-welcome-brand-header="1" style="background:#ffffff;padding:16px 24px;border-bottom:1px solid #e2e8f0;"><span data-logo-light-box="1" style="display:inline-block;background-color:#ffffff;background-image:linear-gradient(#ffffff,#ffffff);padding:6px 12px;border-radius:10px;border:1px solid #e2e8f0;line-height:0;"><img src="{{logoUrl}}" alt="{{siteName}}" height="38" border="0" style="display:block;height:38px;width:auto;max-width:176px;border:0;outline:none;text-decoration:none;" /></span></td></tr><tr><td data-global-hero-banner="1" style="background:#0f172a;padding:0;line-height:0;"><img src="{{bannerUrl}}" alt="${meta.label}" width="600" style="display:block;width:100%;max-width:600px;height:auto;border:0;outline:none;text-decoration:none;" /></td></tr><tr><td style="padding:24px;color:#0f172a;font-size:14px;line-height:1.6;"><h2 style="margin:0 0 10px;">${meta.label}</h2><p style="margin:0 0 14px;">${meta.description}</p><a href="{{ctaUrl}}" style="display:inline-block;background:{{primaryColor}};color:#ffffff;padding:11px 22px;border-radius:8px;text-decoration:none;font-weight:700;">{{ctaText}}</a></td></tr></table>`,
         enabled: true,
         designConfig: {
           logoUrl: '',
@@ -299,6 +299,8 @@ export function AdminExtraTabs({
     logoUrl: string;
     bannerUrl: string;
   } | null>(null);
+  const [previewAssetDataUrls, setPreviewAssetDataUrls] = useState<Record<string, string>>({});
+  const [assetPreloadNonce, setAssetPreloadNonce] = useState(0);
   const [emailBranding, setEmailBranding] = useState<EmailBrandingConfig>({
     id: 'global',
     logoUrl: OFFICIAL_GLOBAL_EMAIL_LOGO_PATH,
@@ -505,6 +507,101 @@ export function AdminExtraTabs({
     emailBranding.applyGlobally,
     adminToken,
     isFirebaseAdmin,
+  ]);
+
+  const extractInternalEmailAssetPath = (rawUrl: string | undefined): string | null => {
+    const clean = String(rawUrl || '').trim();
+    if (!clean || isRetiredEmailAssetUrl(clean) || isLegacyFirebaseStorageEmailAssetUrl(clean)) {
+      return null;
+    }
+    if (/^\/email-assets\/[A-Za-z0-9._-]+$/i.test(clean)) {
+      return clean;
+    }
+    try {
+      const parsed = new URL(clean);
+      const h = parsed.hostname.toLowerCase();
+      const browserHost = typeof window !== 'undefined' ? window.location.hostname.toLowerCase() : '';
+      let activeHost = '';
+      try {
+        activeHost = activePublicBaseUrl ? new URL(activePublicBaseUrl).hostname.toLowerCase() : '';
+      } catch {
+        activeHost = '';
+      }
+      const isAppHost =
+        h === 'localhost' ||
+        h === '127.0.0.1' ||
+        h === '0.0.0.0' ||
+        h === 'shortlinku.app' ||
+        h === 'www.shortlinku.app' ||
+        h.startsWith('ais-dev-') ||
+        h.startsWith('ais-pre-') ||
+        (browserHost && h === browserHost) ||
+        (activeHost && h === activeHost);
+      if (isAppHost && /^\/email-assets\/[A-Za-z0-9._-]+$/i.test(parsed.pathname)) {
+        return parsed.pathname;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
+  useEffect(() => {
+    if (tab !== 'website_settings' && tab !== 'system') return;
+    if (typeof window === 'undefined') return;
+    let cancelled = false;
+    const candidates = new Set<string>([
+      OFFICIAL_GLOBAL_EMAIL_LOGO_PATH,
+      OFFICIAL_GLOBAL_EMAIL_BANNER_PATH,
+    ]);
+    const maybeAdd = (raw: string | undefined) => {
+      const p = extractInternalEmailAssetPath(raw);
+      if (p) candidates.add(p);
+    };
+    maybeAdd(emailBranding.logoUrl);
+    maybeAdd(emailBranding.bannerUrl);
+    maybeAdd(activeDraftForPreview?.designConfig?.logoUrl);
+    maybeAdd(activeDraftForPreview?.designConfig?.bannerUrl);
+    maybeAdd(serverPreview?.logoUrl);
+    maybeAdd(serverPreview?.bannerUrl);
+
+    for (const relPath of candidates) {
+      if (previewAssetDataUrls[relPath] && assetPreloadNonce === 0) continue;
+      (async () => {
+        try {
+          const sameOriginUrl = `${window.location.origin.replace(/\/+$/, '')}${relPath}`;
+          const resp = await fetch(sameOriginUrl, { credentials: 'include', cache: 'no-cache' });
+          if (!resp.ok || cancelled) return;
+          const ct = resp.headers.get('content-type') || '';
+          if (!ct.toLowerCase().startsWith('image/')) return;
+          const blob = await resp.blob();
+          if (cancelled || blob.size === 0) return;
+          const dataUrl = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onerror = () => reject(new Error('Failed to read image blob'));
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.readAsDataURL(blob);
+          });
+          if (!cancelled && dataUrl.startsWith('data:image/')) {
+            setPreviewAssetDataUrls((prev) => (prev[relPath] === dataUrl ? prev : { ...prev, [relPath]: dataUrl }));
+          }
+        } catch {
+          // Keep same-origin URL fallback if offline
+        }
+      })();
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    tab,
+    assetPreloadNonce,
+    emailBranding.logoUrl,
+    emailBranding.bannerUrl,
+    activeDraftForPreview?.designConfig?.logoUrl,
+    activeDraftForPreview?.designConfig?.bannerUrl,
+    serverPreview?.logoUrl,
+    serverPreview?.bannerUrl,
   ]);
 
   const compressSeoImageFile = (file: File): Promise<string> =>
@@ -1719,6 +1816,13 @@ export function AdminExtraTabs({
     </div>
   );
 
+  const getBrowserSameOriginBase = () => {
+    if (typeof window !== 'undefined' && window.location?.origin) {
+      return window.location.origin.replace(/\/+$/, '');
+    }
+    return toPublicClientEmailOrigin(activePublicBaseUrl || 'https://shortlinku.app');
+  };
+
   const toPublicClientEmailOrigin = (rawUrl: string) => {
     const clean = String(rawUrl || '').trim().replace(/\/+$/, '');
     if (!clean) return 'https://shortlinku.app';
@@ -1736,47 +1840,56 @@ export function AdminExtraTabs({
   };
 
   const resolveEditorAssetUrl = (u: string | undefined, fallbackPath: string) => {
-    const rawOrigin = activePublicBaseUrl || (typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app');
-    const cleanBase = toPublicClientEmailOrigin(rawOrigin);
+    const sameOriginBase = getBrowserSameOriginBase();
+    const fallbackInternal = extractInternalEmailAssetPath(fallbackPath) || OFFICIAL_GLOBAL_EMAIL_LOGO_PATH;
     const clean = String(u || '').trim();
     if (!clean || isRetiredEmailAssetUrl(clean) || isLegacyFirebaseStorageEmailAssetUrl(clean)) {
-      return `${cleanBase}${fallbackPath}`;
+      return previewAssetDataUrls[fallbackInternal] || `${sameOriginBase}${fallbackInternal}`;
     }
-    if (/^\//.test(clean) && !clean.startsWith('//')) return `${cleanBase}${clean}`;
+    const internalPath = extractInternalEmailAssetPath(clean);
+    if (internalPath) {
+      return previewAssetDataUrls[internalPath] || `${sameOriginBase}${internalPath}`;
+    }
+    if (/^\//.test(clean) && !clean.startsWith('//')) {
+      return `${sameOriginBase}${clean}`;
+    }
     try {
       const parsed = new URL(clean);
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return `${cleanBase}${fallbackPath}`;
-      const h = parsed.hostname.toLowerCase();
-      if (
-        (h === 'localhost' ||
-          h === '127.0.0.1' ||
-          h === '0.0.0.0' ||
-          h === 'shortlinku.app' ||
-          h === 'www.shortlinku.app' ||
-          h.startsWith('ais-dev-')) &&
-        parsed.pathname.startsWith('/email-assets/')
-      ) {
-        return `${cleanBase}${parsed.pathname}${parsed.search}`;
-      }
-      if (h.startsWith('ais-dev-')) {
-        parsed.protocol = 'https:';
-        parsed.hostname = parsed.hostname.replace(/^ais-dev-/i, 'ais-pre-');
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        return previewAssetDataUrls[fallbackInternal] || `${sameOriginBase}${fallbackInternal}`;
       }
       return parsed.toString();
     } catch {
-      return `${cleanBase}${fallbackPath}`;
+      return previewAssetDataUrls[fallbackInternal] || `${sameOriginBase}${fallbackInternal}`;
     }
+  };
+
+  const rewritePreviewHtmlAssetsForSandbox = (rawHtml: string) => {
+    const sameOriginBase = getBrowserSameOriginBase();
+    return String(rawHtml || '').replace(/(<img\b[^>]*\bsrc=)(["'])([^"']+)\2/gi, (_m, prefix, quote, rawSrc) => {
+      const decodedSrc = String(rawSrc || '').replace(/&amp;/g, '&').trim();
+      const internalPath = extractInternalEmailAssetPath(decodedSrc);
+      if (internalPath) {
+        const nextSrc = previewAssetDataUrls[internalPath] || `${sameOriginBase}${internalPath}`;
+        return `${prefix}${quote}${nextSrc}${quote}`;
+      }
+      return `${prefix}${quote}${rawSrc}${quote}`;
+    });
   };
 
   const renderEmailTemplatePreviewHtml = (type: EmailTemplateType) => {
     if (serverPreview && serverPreview.key === type && serverPreview.html) {
-      return { renderedSubject: serverPreview.subject, srcDoc: serverPreview.html };
+      return {
+        renderedSubject: serverPreview.subject,
+        srcDoc: rewritePreviewHtmlAssetsForSandbox(serverPreview.html),
+      };
     }
     const meta = EMAIL_TEMPLATE_META_MAP[type];
     const tpl = emailTemplates[type] || defaultEmailTemplates[type] || FALLBACK_EMAIL_TEMPLATES[type];
     const origin = toPublicClientEmailOrigin(
       activePublicBaseUrl || (typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app')
     );
+    const sameOriginBase = getBrowserSameOriginBase();
     const baseVars = buildSampleTemplateVariables(
       origin,
       formSettings.siteName || 'SHORTLINKU',
@@ -1846,8 +1959,13 @@ export function AdminExtraTabs({
         .replace(/"/g, '&quot;');
     const resolveAssetUrl = (u: string) => {
       const clean = String(u || '').trim();
-      if (!clean) return origin;
-      if (/^\//.test(clean) && !clean.startsWith('//')) return `${origin}${clean}`;
+      if (!clean) return sameOriginBase;
+      if (clean.startsWith('data:image/')) return clean;
+      const internalPath = extractInternalEmailAssetPath(clean);
+      if (internalPath) {
+        return previewAssetDataUrls[internalPath] || `${sameOriginBase}${internalPath}`;
+      }
+      if (/^\//.test(clean) && !clean.startsWith('//')) return `${sameOriginBase}${clean}`;
       if (/^(https?:|mailto:)/i.test(clean)) return clean;
       return origin;
     };
@@ -1877,7 +1995,10 @@ export function AdminExtraTabs({
     );
     const rawRenderedBody = String(tpl?.html || '').replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_, k) => {
       const val = sampleVars[k] ?? '';
-      if (urlKeys.has(k)) return escapeHtml(resolveAssetUrl(val));
+      if (urlKeys.has(k)) {
+        const resolved = resolveAssetUrl(val);
+        return resolved.startsWith('data:image/') ? resolved : escapeHtml(resolved);
+      }
       if (k === 'primaryColor') return /^#[0-9a-fA-F]{6}$/.test(val) ? val : '#2563eb';
       return escapeHtml(val);
     });
@@ -1996,6 +2117,8 @@ export function AdminExtraTabs({
       if (data?.emailTemplates) setEmailTemplates(data.emailTemplates);
       if (data?.activePublicBaseUrl) setActivePublicBaseUrl(String(data.activePublicBaseUrl));
       setServerPreview(null);
+      setPreviewAssetDataUrls({});
+      setAssetPreloadNonce((n) => n + 1);
       onNotify(
         'success',
         `Aset internal & URL Global resmi (/email-assets/) disinkronkan ke seluruh ${data?.syncedCount || EMAIL_TEMPLATE_KEYS.length} template.`
@@ -2303,15 +2426,15 @@ export function AdminExtraTabs({
           )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div className="space-y-1.5">
+            <div className="space-y-1.5 min-w-0">
               <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                 URL Logo Header Email Global
               </label>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
                 <img
                   src={resolveEditorAssetUrl(emailBranding.logoUrl, OFFICIAL_GLOBAL_EMAIL_LOGO_PATH)}
                   alt="Logo Global"
-                  className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 bg-white object-contain shrink-0"
+                  className="w-24 sm:w-28 h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-white p-1.5 object-contain shrink-0"
                 />
                 <input
                   type="text"
@@ -2321,7 +2444,7 @@ export function AdminExtraTabs({
                     setServerPreview(null);
                     setEmailBranding((prev) => ({ ...prev, logoUrl: e.target.value }));
                   }}
-                  className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-slate-100"
+                  className="flex-1 min-w-[130px] px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-slate-100"
                 />
                 <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-500 cursor-pointer shrink-0">
                   <Upload className="w-3.5 h-3.5" />
@@ -2341,15 +2464,15 @@ export function AdminExtraTabs({
               </div>
             </div>
 
-            <div className="space-y-1.5">
+            <div className="space-y-1.5 min-w-0">
               <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                 URL Banner Hero Email Global
               </label>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
                 <img
                   src={resolveEditorAssetUrl(emailBranding.bannerUrl, OFFICIAL_GLOBAL_EMAIL_BANNER_PATH)}
                   alt="Banner Global"
-                  className="w-14 h-8 rounded border border-slate-300 dark:border-slate-700 bg-slate-900 object-cover shrink-0"
+                  className="w-20 sm:w-24 h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-900 object-cover shrink-0"
                 />
                 <input
                   type="text"
@@ -2359,7 +2482,7 @@ export function AdminExtraTabs({
                     setServerPreview(null);
                     setEmailBranding((prev) => ({ ...prev, bannerUrl: e.target.value }));
                   }}
-                  className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-slate-100"
+                  className="flex-1 min-w-[130px] px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-slate-100"
                 />
                 <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-500 cursor-pointer shrink-0">
                   <ImageIcon className="w-3.5 h-3.5" />
@@ -2776,7 +2899,7 @@ export function AdminExtraTabs({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div className="space-y-1.5">
+            <div className="space-y-1.5 min-w-0">
               <div className="flex items-center justify-between gap-2">
                 <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
                   URL Logo Header Email
@@ -2794,21 +2917,21 @@ export function AdminExtraTabs({
                   </button>
                 )}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
                 <img
                   src={resolveEditorAssetUrl(
                     String(design.logoUrl || '').trim() || emailBranding.logoUrl,
                     OFFICIAL_GLOBAL_EMAIL_LOGO_PATH
                   )}
                   alt="Logo Email"
-                  className="w-10 h-8 rounded border border-slate-300 dark:border-slate-700 bg-white object-contain shrink-0"
+                  className="w-24 sm:w-28 h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-white p-1.5 object-contain shrink-0"
                 />
                 <input
                   type="text"
                   value={design.logoUrl ?? ''}
                   placeholder={`Mengikuti Global (${emailBranding.logoUrl || OFFICIAL_GLOBAL_EMAIL_LOGO_PATH})`}
                   onChange={(e) => syncAssetValueInEditorState(activeTemplateTab, 'logo', e.target.value)}
-                  className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono text-slate-900 dark:text-slate-100"
+                  className="flex-1 min-w-[130px] px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono text-slate-900 dark:text-slate-100"
                 />
                 <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-500 cursor-pointer shrink-0">
                   <Upload className="w-3.5 h-3.5" />
@@ -2827,7 +2950,7 @@ export function AdminExtraTabs({
                 </label>
               </div>
             </div>
-            <div className="space-y-1.5">
+            <div className="space-y-1.5 min-w-0">
               <div className="flex items-center justify-between gap-2">
                 <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
                   URL Banner Hero Email
@@ -2850,14 +2973,14 @@ export function AdminExtraTabs({
                   </button>
                 )}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
                 <img
                   src={resolveEditorAssetUrl(
                     String(design.bannerUrl || '').trim() || emailBranding.bannerUrl,
                     OFFICIAL_GLOBAL_EMAIL_BANNER_PATH
                   )}
                   alt="Banner Email"
-                  className={`w-12 h-8 rounded border border-slate-300 dark:border-slate-700 bg-slate-900 object-cover shrink-0 ${
+                  className={`w-20 sm:w-24 h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-900 object-cover shrink-0 ${
                     design.showBanner === false ? 'opacity-40' : ''
                   }`}
                 />
@@ -2867,7 +2990,7 @@ export function AdminExtraTabs({
                   value={design.bannerUrl ?? ''}
                   placeholder={`Mengikuti Global (${emailBranding.bannerUrl || OFFICIAL_GLOBAL_EMAIL_BANNER_PATH})`}
                   onChange={(e) => syncAssetValueInEditorState(activeTemplateTab, 'banner', e.target.value)}
-                  className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                  className="flex-1 min-w-[130px] px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono text-slate-900 dark:text-slate-100 disabled:opacity-50"
                 />
                 <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-500 cursor-pointer shrink-0">
                   <ImageIcon className="w-3.5 h-3.5" />
