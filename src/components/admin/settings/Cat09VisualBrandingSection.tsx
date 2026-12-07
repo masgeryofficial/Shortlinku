@@ -109,12 +109,13 @@ export function Cat09VisualBrandingSection({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-medium mb-1">Email Logo Header URL (HTTPS)</label>
+            <label className="block text-xs font-medium mb-1">URL Logo Header Email Global</label>
             <div className="flex gap-2">
               <input
                 type="text"
                 value={emailBranding.logoUrl}
                 onChange={(e) => setEmailBranding({ ...emailBranding, logoUrl: e.target.value })}
+                placeholder="/email-assets/shortlinku-email-logo.png"
                 className="flex-1 px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono"
               />
               <button
@@ -133,12 +134,13 @@ export function Cat09VisualBrandingSection({
             )}
           </div>
           <div>
-            <label className="block text-xs font-medium mb-1">Email Hero Banner URL (HTTPS)</label>
+            <label className="block text-xs font-medium mb-1">URL Banner Hero Email Global</label>
             <div className="flex gap-2">
               <input
                 type="text"
                 value={emailBranding.bannerUrl}
                 onChange={(e) => setEmailBranding({ ...emailBranding, bannerUrl: e.target.value })}
+                placeholder="/email-assets/banner-welcome-publisher.png"
                 className="flex-1 px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono"
               />
               <button

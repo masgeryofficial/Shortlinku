@@ -146,6 +146,7 @@ import {
   normalizeEmailLinkUrl,
   normalizeSmtpSecurity,
   renderEmailTemplate,
+  stripHeroBannerFromHtml,
   toPublicEmailBaseUrl,
   upgradeEmailTemplateImgHtml,
   upgradeSecurityEmailTemplateHtml,
@@ -159,12 +160,15 @@ import {
 import {
   EMAIL_TEMPLATE_META_LIST,
   EMAIL_WELCOME_LOGO_FILE,
+  OFFICIAL_GLOBAL_EMAIL_BANNER_PATH,
+  OFFICIAL_GLOBAL_EMAIL_LOGO_PATH,
   buildSampleTemplateVariables,
   ensurePasswordResetCtaTemplate,
   isDefaultCatalogEmailAssetUrl,
   isLoginRedirectUrl,
   isPasswordChangedTemplateKey,
   isPasswordResetTemplateKey,
+  isRetiredEmailAssetUrl,
 } from './src/lib/emailTemplateMeta.ts';
 import {
   SUPER_ADMIN_DEFAULT_UID,
@@ -182,6 +186,8 @@ import {
 } from './server/themeDefaults.ts';
 import {
   buildPublicUrlConfigSnapshot,
+  isLoopbackHostname,
+  isPreviewProxyHostname,
   probePublicAssetAnonymous,
   resolveConfiguredProductionEmailAssetBaseUrl,
   resolveConfiguredProductionSdkBaseUrl,
@@ -5086,6 +5092,47 @@ async function startServer() {
 
   const ALL_EMAIL_TEMPLATE_KEYS: EmailTemplateType[] = EMAIL_TEMPLATE_KEYS;
 
+  function normalizeStoredEmailBrandingAssetUrl(
+    rawInput: unknown,
+    canonicalPath: string
+  ): string {
+    const trimmed = String(rawInput ?? '').trim();
+    if (!trimmed || isRetiredEmailAssetUrl(trimmed)) {
+      return canonicalPath;
+    }
+    if (/^\//.test(trimmed) && !trimmed.startsWith('//')) {
+      if (trimmed.startsWith('/email-assets/')) {
+        return isDefaultCatalogEmailAssetUrl(trimmed) ? canonicalPath : trimmed;
+      }
+      return canonicalPath;
+    }
+    if (/^(data:|javascript:|vbscript:)/i.test(trimmed)) {
+      return canonicalPath;
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        return canonicalPath;
+      }
+      const host = parsed.hostname.toLowerCase();
+      if (
+        parsed.pathname.startsWith('/email-assets/') &&
+        (isLoopbackHostname(host) ||
+          isPreviewProxyHostname(host) ||
+          host === 'shortlinku.app' ||
+          host === 'www.shortlinku.app' ||
+          isDefaultCatalogEmailAssetUrl(parsed.pathname))
+      ) {
+        return isDefaultCatalogEmailAssetUrl(parsed.pathname)
+          ? canonicalPath
+          : `${parsed.pathname}${parsed.search}`;
+      }
+      return parsed.toString();
+    } catch {
+      return canonicalPath;
+    }
+  }
+
   function validatePublicEmailAssetUrlInput(
     rawInput: unknown,
     baseUrl: string,
@@ -5093,9 +5140,15 @@ async function startServer() {
   ): { ok: true; url: string } | { ok: false; error: string } {
     const trimmed = String(rawInput ?? '').trim();
     if (!trimmed) return { ok: true, url: '' };
+    if (isRetiredEmailAssetUrl(trimmed)) {
+      return {
+        ok: false,
+        error: `${fieldLabel} tidak boleh menggunakan aset lama yang sudah dihentikan (${trimmed}). Gunakan ${OFFICIAL_GLOBAL_EMAIL_LOGO_PATH} atau ${OFFICIAL_GLOBAL_EMAIL_BANNER_PATH}.`,
+      };
+    }
     if (/^\//.test(trimmed) && !trimmed.startsWith('//')) {
       if (trimmed.startsWith('/email-assets/')) {
-        return { ok: true, url: `${baseUrl}${trimmed}` };
+        return { ok: true, url: trimmed };
       }
       return {
         ok: false,
@@ -5120,7 +5173,17 @@ async function startServer() {
           error: `${fieldLabel} wajib menggunakan HTTPS (https://...) agar gambar dapat dibuka di klien email (Gmail/Outlook).`,
         };
       }
-      return { ok: true, url: normalizeEmailAssetUrl(parsed.toString(), baseUrl) };
+      const host = parsed.hostname.toLowerCase();
+      if (
+        parsed.pathname.startsWith('/email-assets/') &&
+        (isLoopbackHostname(host) ||
+          isPreviewProxyHostname(host) ||
+          host === 'shortlinku.app' ||
+          host === 'www.shortlinku.app')
+      ) {
+        return { ok: true, url: `${parsed.pathname}${parsed.search}` };
+      }
+      return { ok: true, url: parsed.toString() };
     } catch {
       return {
         ok: false,
@@ -5129,12 +5192,11 @@ async function startServer() {
     }
   }
 
-  function getDefaultEmailBrandingConfig(baseUrl: string): EmailBrandingStoreConfig {
-    const assetBase = resolveEmailAssetBaseUrl({ reqUrl: baseUrl });
+  function getDefaultEmailBrandingConfig(_baseUrl: string): EmailBrandingStoreConfig {
     return {
       id: 'global',
-      logoUrl: `${assetBase}/email-assets/${EMAIL_WELCOME_LOGO_FILE}`,
-      bannerUrl: `${assetBase}/email-assets/banner-welcome-publisher.png`,
+      logoUrl: OFFICIAL_GLOBAL_EMAIL_LOGO_PATH,
+      bannerUrl: OFFICIAL_GLOBAL_EMAIL_BANNER_PATH,
       primaryColor: '#2563eb',
       headerBgColor: '#ffffff',
       footerText: '© {{year}} {{siteName}} · Platform Shortlink & Jaringan Iklan Digital',
@@ -5145,28 +5207,51 @@ async function startServer() {
 
   function reconcileGlobalEmailBranding(
     rawBranding: EmailBrandingStoreConfig | undefined,
-    templates: Partial<AdminEmailTemplatesConfig> | undefined,
+    _templates: Partial<AdminEmailTemplatesConfig> | undefined,
     baseUrl: string
   ): EmailBrandingStoreConfig {
     const def = getDefaultEmailBrandingConfig(baseUrl);
-    const resolved: EmailBrandingStoreConfig = rawBranding
-      ? {
-          ...def,
-          ...rawBranding,
-          applyGlobally: rawBranding.applyGlobally !== false,
-          logoUrl: normalizeEmailAssetUrl(rawBranding.logoUrl, baseUrl, def.logoUrl),
-          bannerUrl: normalizeEmailAssetUrl(rawBranding.bannerUrl, baseUrl, def.bannerUrl),
-        }
-      : def;
+    if (!rawBranding) return def;
+    return {
+      ...def,
+      ...rawBranding,
+      applyGlobally: rawBranding.applyGlobally !== false,
+      logoUrl: normalizeStoredEmailBrandingAssetUrl(rawBranding.logoUrl, OFFICIAL_GLOBAL_EMAIL_LOGO_PATH),
+      bannerUrl: normalizeStoredEmailBrandingAssetUrl(rawBranding.bannerUrl, OFFICIAL_GLOBAL_EMAIL_BANNER_PATH),
+    };
+  }
 
-    const welcomeDesign = templates?.welcome?.designConfig;
-    if (welcomeDesign?.logoUrl && isDefaultCatalogEmailAssetUrl(resolved.logoUrl) && !isDefaultCatalogEmailAssetUrl(welcomeDesign.logoUrl)) {
-      resolved.logoUrl = normalizeEmailAssetUrl(welcomeDesign.logoUrl, baseUrl, def.logoUrl);
+  function normalizePerTemplateOverrideUrl(
+    rawVal: unknown,
+    globalUrl: string | undefined,
+    baseUrl: string
+  ): string {
+    const trimmed = String(rawVal || '').trim();
+    if (!trimmed || isRetiredEmailAssetUrl(trimmed) || isDefaultCatalogEmailAssetUrl(trimmed)) {
+      return '';
     }
-    if (welcomeDesign?.bannerUrl && isDefaultCatalogEmailAssetUrl(resolved.bannerUrl) && !isDefaultCatalogEmailAssetUrl(welcomeDesign.bannerUrl)) {
-      resolved.bannerUrl = normalizeEmailAssetUrl(welcomeDesign.bannerUrl, baseUrl, def.bannerUrl);
+    if (trimmed.startsWith('/email-assets/')) {
+      return trimmed === String(globalUrl || '').trim() ? '' : trimmed;
     }
-    return resolved;
+    try {
+      const parsed = new URL(trimmed);
+      const host = parsed.hostname.toLowerCase();
+      if (
+        parsed.pathname.startsWith('/email-assets/') &&
+        (isLoopbackHostname(host) ||
+          isPreviewProxyHostname(host) ||
+          host === 'shortlinku.app' ||
+          host === 'www.shortlinku.app')
+      ) {
+        return '';
+      }
+      const normIncoming = normalizeEmailAssetUrl(trimmed, baseUrl);
+      const normGlobal = normalizeEmailAssetUrl(globalUrl, baseUrl);
+      if (normIncoming === normGlobal) return '';
+      return parsed.toString();
+    } catch {
+      return '';
+    }
   }
 
   function upgradeTemplateDesignAssets(
@@ -5174,27 +5259,9 @@ async function startServer() {
     rawDesign: Record<string, any> | undefined,
     baseUrl: string,
     defaultDesign: Required<EmailTemplateConfig['designConfig']>,
-    isAlreadyV2 = false,
+    _isAlreadyV2 = false,
     globalBranding?: EmailBrandingStoreConfig | null
   ) {
-    let rawLogo = String(rawDesign?.logoUrl || '').trim();
-    let rawBanner = String(rawDesign?.bannerUrl || '').trim();
-    if (tKey === 'welcome' && !isAlreadyV2) {
-      if (!rawLogo || /\/email-assets\/shortlinku-logo\.png$/i.test(rawLogo)) {
-        rawLogo = `${baseUrl}/email-assets/${EMAIL_WELCOME_LOGO_FILE}`;
-      }
-      if (!rawBanner || /\/email-assets\/banner-welcome-publisher\.jpg$/i.test(rawBanner)) {
-        rawBanner = `${baseUrl}/email-assets/banner-welcome-publisher.png`;
-      }
-    }
-    if (globalBranding && globalBranding.applyGlobally !== false) {
-      if (globalBranding.logoUrl && (!rawLogo || isDefaultCatalogEmailAssetUrl(rawLogo))) {
-        rawLogo = globalBranding.logoUrl;
-      }
-      if (globalBranding.bannerUrl && (!rawBanner || isDefaultCatalogEmailAssetUrl(rawBanner))) {
-        rawBanner = globalBranding.bannerUrl;
-      }
-    }
     let nextCtaUrl = normalizeEmailLinkUrl(rawDesign?.ctaUrl, baseUrl, defaultDesign?.ctaUrl || baseUrl);
     if (isPasswordResetTemplateKey(tKey)) {
       nextCtaUrl = ensurePasswordResetCtaTemplate(nextCtaUrl, baseUrl);
@@ -5207,8 +5274,9 @@ async function startServer() {
     return {
       ...(defaultDesign || {}),
       ...(rawDesign || {}),
-      logoUrl: normalizeEmailAssetUrl(rawLogo, baseUrl, globalBranding?.applyGlobally !== false ? globalBranding?.logoUrl || defaultDesign?.logoUrl || '' : defaultDesign?.logoUrl || ''),
-      bannerUrl: normalizeEmailAssetUrl(rawBanner, baseUrl, globalBranding?.applyGlobally !== false ? globalBranding?.bannerUrl || defaultDesign?.bannerUrl || '' : defaultDesign?.bannerUrl || ''),
+      logoUrl: normalizePerTemplateOverrideUrl(rawDesign?.logoUrl, globalBranding?.logoUrl, baseUrl),
+      bannerUrl: normalizePerTemplateOverrideUrl(rawDesign?.bannerUrl, globalBranding?.bannerUrl, baseUrl),
+      showBanner: rawDesign?.showBanner !== false,
       ctaUrl: nextCtaUrl,
     };
   }
@@ -5489,6 +5557,7 @@ async function startServer() {
     getSiteName: () => String(platformStore.settings?.siteName || 'Shortlinku'),
     getContactEmail: () => String(platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim(),
     getBaseUrl: () => toPublicEmailBaseUrl(resolveAppBaseUrl()),
+    getSettingsSiteUrl: () => String(platformStore.settings?.siteUrl || ''),
     getEmailTemplates: () => ensureIntegrationsStore().emailTemplates,
     getEmailBranding: () => ensureIntegrationsStore().emailBranding,
     buildUnsubscribeUrl: (email) => buildSignedUnsubscribeUrl(email),
@@ -6160,11 +6229,15 @@ async function startServer() {
       try {
         const pgBranding = await pgGetEmailBrandingConfig();
         if (pgBranding) {
-          integ.emailBranding = {
+          const cleanedBranding: EmailBrandingStoreConfig = {
             ...pgBranding,
-            logoUrl: normalizeEmailAssetUrl(pgBranding.logoUrl, baseUrl, getDefaultEmailBrandingConfig(baseUrl).logoUrl),
-            bannerUrl: normalizeEmailAssetUrl(pgBranding.bannerUrl, baseUrl, getDefaultEmailBrandingConfig(baseUrl).bannerUrl),
+            logoUrl: normalizeStoredEmailBrandingAssetUrl(pgBranding.logoUrl, OFFICIAL_GLOBAL_EMAIL_LOGO_PATH),
+            bannerUrl: normalizeStoredEmailBrandingAssetUrl(pgBranding.bannerUrl, OFFICIAL_GLOBAL_EMAIL_BANNER_PATH),
           };
+          if (cleanedBranding.logoUrl !== pgBranding.logoUrl || cleanedBranding.bannerUrl !== pgBranding.bannerUrl) {
+            await pgUpsertEmailBrandingConfig(cleanedBranding).catch(() => {});
+          }
+          integ.emailBranding = cleanedBranding;
           platformStore.integrations = integ;
         }
       } catch (err: any) {
@@ -6206,7 +6279,7 @@ async function startServer() {
       : prevBranding.primaryColor || '#2563eb';
     const nextHeaderBg = /^#[0-9a-fA-F]{6}$/.test(String(body.headerBgColor || ''))
       ? String(body.headerBgColor)
-      : prevBranding.headerBgColor || '#0f172a';
+      : prevBranding.headerBgColor || '#ffffff';
     const nextFooterText = String(body.footerText ?? prevBranding.footerText ?? '').trim().slice(0, 300) ||
       '© {{year}} {{siteName}} · Platform Shortlink & Jaringan Iklan Digital';
     const applyGlobally = body.applyGlobally !== undefined ? Boolean(body.applyGlobally) : prevBranding.applyGlobally;
@@ -6215,8 +6288,8 @@ async function startServer() {
 
     const nextBranding: EmailBrandingStoreConfig = {
       id: 'global',
-      logoUrl: logoCheck.url || prevBranding.logoUrl,
-      bannerUrl: bannerCheck.url || prevBranding.bannerUrl,
+      logoUrl: normalizeStoredEmailBrandingAssetUrl(logoCheck.url || prevBranding.logoUrl, OFFICIAL_GLOBAL_EMAIL_LOGO_PATH),
+      bannerUrl: normalizeStoredEmailBrandingAssetUrl(bannerCheck.url || prevBranding.bannerUrl, OFFICIAL_GLOBAL_EMAIL_BANNER_PATH),
       primaryColor: nextPrimary,
       headerBgColor: nextHeaderBg,
       footerText: nextFooterText,
@@ -6237,10 +6310,17 @@ async function startServer() {
         for (const k of ALL_EMAIL_TEMPLATE_KEYS) {
           const curTpl = current[k] || freshDefaults[k];
           const meta = EMAIL_TEMPLATE_META_MAP[k];
+          const curDesign = curTpl.designConfig || getTemplateDefaultDesign(k, baseUrl, nextBranding);
           const nextDesign = {
-            ...(curTpl.designConfig || getTemplateDefaultDesign(k, baseUrl, nextBranding)),
-            ...(logoCheck.url ? { logoUrl: logoCheck.url } : {}),
-            ...(bannerCheck.url ? { bannerUrl: bannerCheck.url } : {}),
+            ...curDesign,
+            // Kosongkan per-template logoUrl/bannerUrl saat menerapkan Global sehingga selalu mengikuti satu sumber Global
+            logoUrl: applyToAllTemplates
+              ? ''
+              : normalizePerTemplateOverrideUrl(curDesign.logoUrl, nextBranding.logoUrl, baseUrl),
+            bannerUrl: applyToAllTemplates
+              ? ''
+              : normalizePerTemplateOverrideUrl(curDesign.bannerUrl, nextBranding.bannerUrl, baseUrl),
+            showBanner: curDesign.showBanner !== false,
             ...(body.primaryColor && /^#[0-9a-fA-F]{6}$/.test(String(body.primaryColor)) ? { primaryColor: nextPrimary } : {}),
             ...(nextFooterText ? { footerText: nextFooterText } : {}),
           };
@@ -6392,8 +6472,6 @@ async function startServer() {
     const activeBranding = integ.emailBranding || getDefaultEmailBrandingConfig(baseUrl);
     const freshDefaults = createDefaultEmailTemplates(baseUrl, activeBranding);
     const current = { ...(integ.emailTemplates || {}) } as AdminEmailTemplatesConfig;
-    const prevWelcomeLogo = String(current.welcome?.designConfig?.logoUrl || activeBranding.logoUrl || '').trim();
-    const prevWelcomeBanner = String(current.welcome?.designConfig?.bannerUrl || activeBranding.bannerUrl || '').trim();
     const updatedKeys: EmailTemplateType[] = [];
 
     for (const k of ALL_EMAIL_TEMPLATE_KEYS) {
@@ -6414,18 +6492,12 @@ async function startServer() {
         const rawDesign = patch.designConfig && typeof patch.designConfig === 'object' ? patch.designConfig : {};
         const prevDesign = current[k]?.designConfig || {};
 
-        const logoCheck = validatePublicEmailAssetUrlInput(
-          rawDesign.logoUrl !== undefined ? rawDesign.logoUrl : prevDesign.logoUrl ?? defaultDesign.logoUrl,
-          baseUrl,
-          `Logo Header (${k})`
-        );
+        const incomingLogo = rawDesign.logoUrl !== undefined ? rawDesign.logoUrl : prevDesign.logoUrl ?? '';
+        const logoCheck = validatePublicEmailAssetUrlInput(incomingLogo, baseUrl, `Logo Header (${k})`);
         if (!logoCheck.ok) return res.status(400).json({ error: logoCheck.error });
 
-        const bannerCheck = validatePublicEmailAssetUrlInput(
-          rawDesign.bannerUrl !== undefined ? rawDesign.bannerUrl : prevDesign.bannerUrl ?? defaultDesign.bannerUrl,
-          baseUrl,
-          `Banner Hero (${k})`
-        );
+        const incomingBanner = rawDesign.bannerUrl !== undefined ? rawDesign.bannerUrl : prevDesign.bannerUrl ?? '';
+        const bannerCheck = validatePublicEmailAssetUrlInput(incomingBanner, baseUrl, `Banner Hero (${k})`);
         if (!bannerCheck.ok) return res.status(400).json({ error: bannerCheck.error });
 
         const rawCtaCandidate = String(rawDesign.ctaUrl ?? prevDesign.ctaUrl ?? defaultDesign.ctaUrl).trim().slice(0, 600);
@@ -6452,8 +6524,10 @@ async function startServer() {
         }
 
         const nextDesign = {
-          logoUrl: logoCheck.url || defaultDesign.logoUrl,
-          bannerUrl: bannerCheck.url || defaultDesign.bannerUrl,
+          logoUrl: normalizePerTemplateOverrideUrl(logoCheck.url, activeBranding.logoUrl, baseUrl),
+          bannerUrl: normalizePerTemplateOverrideUrl(bannerCheck.url, activeBranding.bannerUrl, baseUrl),
+          showBanner:
+            rawDesign.showBanner !== undefined ? rawDesign.showBanner !== false : prevDesign.showBanner !== false,
           primaryColor: /^#[0-9a-fA-F]{6}$/.test(String(rawDesign.primaryColor || ''))
             ? String(rawDesign.primaryColor)
             : prevDesign.primaryColor || defaultDesign.primaryColor,
@@ -6472,61 +6546,11 @@ async function startServer() {
       }
     }
 
-    // Sinkronisasi SSOT Logo & Banner ke Branding Email Global & seluruh 65 template
-    const newWelcomeLogo = String(current.welcome?.designConfig?.logoUrl || '').trim();
-    const newWelcomeBanner = String(current.welcome?.designConfig?.bannerUrl || '').trim();
-    const welcomeLogoChanged = updatedKeys.includes('welcome') && Boolean(newWelcomeLogo) && newWelcomeLogo !== prevWelcomeLogo;
-    const welcomeBannerChanged = updatedKeys.includes('welcome') && Boolean(newWelcomeBanner) && newWelcomeBanner !== prevWelcomeBanner;
-    const fallbackGlobalLogo =
-      !welcomeLogoChanged && activeBranding.applyGlobally !== false
-        ? updatedKeys
-            .map((k) => String(current[k]?.designConfig?.logoUrl || '').trim())
-            .find((u) => Boolean(u) && u !== String(activeBranding.logoUrl || '').trim())
-        : undefined;
-    const fallbackGlobalBanner =
-      !welcomeBannerChanged && activeBranding.applyGlobally !== false
-        ? updatedKeys
-            .map((k) => String(current[k]?.designConfig?.bannerUrl || '').trim())
-            .find((u) => Boolean(u) && u !== String(activeBranding.bannerUrl || '').trim())
-        : undefined;
-    const nextLogoToPropagate = welcomeLogoChanged ? newWelcomeLogo : fallbackGlobalLogo || '';
-    const nextBannerToPropagate = welcomeBannerChanged ? newWelcomeBanner : fallbackGlobalBanner || '';
-    const brandingAssetsChanged = Boolean(nextLogoToPropagate || nextBannerToPropagate);
-    const nextBranding: EmailBrandingStoreConfig = {
-      ...activeBranding,
-      ...(nextLogoToPropagate ? { logoUrl: nextLogoToPropagate } : {}),
-      ...(nextBannerToPropagate ? { bannerUrl: nextBannerToPropagate } : {}),
-      ...(brandingAssetsChanged ? { updatedAt: now } : {}),
-    };
+    const nextBranding: EmailBrandingStoreConfig = reconcileGlobalEmailBranding(activeBranding, current, baseUrl);
     const keysToPersist = new Set<EmailTemplateType>(updatedKeys);
-
-    if (nextBranding.applyGlobally !== false && brandingAssetsChanged) {
-      for (const k of ALL_EMAIL_TEMPLATE_KEYS) {
-        const tplDesign = current[k]?.designConfig || getTemplateDefaultDesign(k, baseUrl, nextBranding);
-        const nextDesignSynced = {
-          ...tplDesign,
-          ...(nextLogoToPropagate ? { logoUrl: nextLogoToPropagate } : {}),
-          ...(nextBannerToPropagate ? { bannerUrl: nextBannerToPropagate } : {}),
-        };
-        if (
-          nextDesignSynced.logoUrl !== tplDesign.logoUrl ||
-          nextDesignSynced.bannerUrl !== tplDesign.bannerUrl
-        ) {
-          current[k] = {
-            ...current[k],
-            designConfig: nextDesignSynced,
-            updatedAt: now,
-          };
-          keysToPersist.add(k);
-        }
-      }
-    }
 
     try {
       if (hasDatabaseUrl()) {
-        if (brandingAssetsChanged) {
-          await pgUpsertEmailBrandingConfig(nextBranding);
-        }
         for (const k of keysToPersist) {
           const meta = EMAIL_TEMPLATE_META_MAP[k];
           await pgUpsertEmailTemplate({
@@ -6804,8 +6828,8 @@ async function startServer() {
         return '';
       }
     };
-    const logoRaw = String(req.body?.logoUrl || integ.emailBranding?.logoUrl || `/email-assets/${EMAIL_WELCOME_LOGO_FILE}`);
-    const bannerRaw = String(req.body?.bannerUrl || integ.emailBranding?.bannerUrl || '/email-assets/banner-welcome-publisher.png');
+    const logoRaw = String(req.body?.logoUrl || integ.emailBranding?.logoUrl || OFFICIAL_GLOBAL_EMAIL_LOGO_PATH);
+    const bannerRaw = String(req.body?.bannerUrl || integ.emailBranding?.bannerUrl || OFFICIAL_GLOBAL_EMAIL_BANNER_PATH);
     const logoCandidate = resolveVerifyTarget(logoRaw);
     const bannerCandidate = resolveVerifyTarget(bannerRaw);
     const notConfiguredResult = (labelUrl: string) => ({
@@ -8204,52 +8228,33 @@ async function startServer() {
       const contactEmail = String(liveSettings?.contactEmail || platformStore.settings?.contactEmail || SUPER_ADMIN_EMAIL).trim();
       const integ = ensureIntegrationsStore();
       const pendingTpl = integ.emailTemplates?.admin_important_activity || createDefaultEmailTemplates(baseUrl, integ.emailBranding).admin_important_activity;
-      const brandingCfg = integ.emailBranding;
-      const useGlobalPending = brandingCfg?.applyGlobally !== false;
-      const resolvedPendingLogo = normalizeEmailAssetUrl(
-        useGlobalPending ? brandingCfg?.logoUrl || pendingTpl.designConfig?.logoUrl : pendingTpl.designConfig?.logoUrl || brandingCfg?.logoUrl,
-        baseUrl,
-        `${baseUrl}/email-assets/${EMAIL_WELCOME_LOGO_FILE}`
-      );
-      const resolvedPendingBanner = normalizeEmailAssetUrl(
-        useGlobalPending ? brandingCfg?.bannerUrl || pendingTpl.designConfig?.bannerUrl : pendingTpl.designConfig?.bannerUrl || brandingCfg?.bannerUrl,
-        baseUrl,
-        `${baseUrl}/email-assets/banner-welcome-publisher.png`
-      );
       if (isValidEmailAddress(cleanEmail)) {
-        const renderedUser = renderEmailTemplate(
-          {
+        const renderedUser = emailService.renderTemplatePreview('admin_important_activity', {
+          to: cleanEmail,
+          baseUrl,
+          draftTemplate: {
             ...pendingTpl,
             html: upgradeEmailTemplateImgHtml(pendingTpl.html),
             subject: `Pendaftaran Akun Anda Sedang Ditinjau — ${siteName}`,
           },
-          {
+          vars: {
             siteName,
             contactEmail,
             year: String(new Date().getFullYear()),
-            footerText: pendingTpl.designConfig?.footerText || brandingCfg?.footerText || `© ${new Date().getFullYear()} ${siteName} · Platform Shortlink & Jaringan Iklan Digital`,
-            logoUrl: resolvedPendingLogo,
-            bannerUrl: resolvedPendingBanner,
-            primaryColor: pendingTpl.designConfig?.primaryColor || brandingCfg?.primaryColor || '#2563eb',
             activityTitle: 'Pendaftaran Menunggu Persetujuan Admin',
             actorInfo: `${fullName} (@${username}) · ${String(nextUser.role).toUpperCase()}`,
             occurredAt: new Date().toLocaleString('id-ID'),
             activityDetail: `Akun Anda (${cleanEmail}) saat ini berstatus Menunggu Persetujuan Admin. Anda akan menerima email selamat datang segera setelah disetujui.`,
             ctaText: 'Buka Halaman Login',
             ctaUrl: `${baseUrl}/login`,
-            helpUrl: `${baseUrl}/pusat-bantuan`,
-            privacyUrl: `${baseUrl}/privacy`,
-            termsUrl: `${baseUrl}/terms`,
             preferencesUrl: `${baseUrl}/login`,
-            unsubscribeUrl: buildSignedUnsubscribeUrl(cleanEmail, baseUrl),
           },
-          baseUrl
-        );
+        });
         userDelivery = await sendPlatformEmail({
           to: cleanEmail,
           subject: renderedUser.subject,
           templateType: 'registration_pending',
-          html: renderedUser.html,
+          html: pendingTpl.designConfig?.showBanner === false ? stripHeroBannerFromHtml(renderedUser.innerHtml) : renderedUser.innerHtml,
           text: renderedUser.text,
           dedupKey: `reg_pending_user_${uid}`,
           dedupTtlMinutes: 60,

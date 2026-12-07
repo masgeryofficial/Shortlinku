@@ -1,7 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   BadgeCheck,
   Building2,
+  ChevronRight,
   CreditCard,
   Globe,
   Lock,
@@ -14,6 +16,7 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
+  X,
 } from 'lucide-react';
 import { DEFAULT_PLATFORM_SETTINGS } from '../../../lib/defaults';
 import {
@@ -45,7 +48,6 @@ import {
   SettingsCategoryId,
   SettingsCategoryMeta,
   SettingsStatusLevel,
-  STATUS_BADGE_MAP,
   isMaskedOrPlaceholderSecret,
 } from './settingsTypes';
 
@@ -308,6 +310,9 @@ const CATEGORY_ICONS: Record<SettingsCategoryId, React.ComponentType<{ className
 };
 
 export function AdminSettingsCenter(props: AdminSettingsCenterProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [viewMode, setViewMode] = useState<'grid' | 'detail'>('grid');
+  const [hasSelectedOnce, setHasSelectedOnce] = useState(false);
   const [activeCategory, setActiveCategory] = useState<SettingsCategoryId>('cat01_seo_redirects');
   const [subTabMap, setSubTabMap] = useState<Record<SettingsCategoryId, string>>({
     cat01_seo_redirects: 'identity',
@@ -327,7 +332,7 @@ export function AdminSettingsCenter(props: AdminSettingsCenterProps) {
 
   const { formSettings, smtpStatus, paymentGateways, currentBankAccounts, identityVerifications, isSuperAdmin } = props;
 
-  // Honest status indicators computed strictly from real runtime state
+  // Internal configuration health map preserved silently for backend/diagnostic continuity
   const statusMap = useMemo<Record<SettingsCategoryId, SettingsStatusLevel>>(() => {
     const fs = formSettings;
     const seoConfigured = Boolean(fs.siteName?.trim() && fs.siteUrl?.trim() && fs.seoTitle?.trim());
@@ -359,6 +364,7 @@ export function AdminSettingsCenter(props: AdminSettingsCenterProps) {
       cat11_kyc_management: pendingKycs > 0 ? 'attention' : 'configured',
     };
   }, [formSettings, smtpStatus, paymentGateways, currentBankAccounts, identityVerifications]);
+  void statusMap;
 
   const filteredCategories = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -376,11 +382,23 @@ export function AdminSettingsCenter(props: AdminSettingsCenterProps) {
   const activeMeta = CATEGORIES.find((c) => c.id === activeCategory) || CATEGORIES[0];
   const activeSubTab = subTabMap[activeCategory] || activeMeta.subTabs[0].id;
 
-  const setCategoryAndSubTab = (catId: SettingsCategoryId, subId?: string) => {
+  const scrollToSettingsTop = () => {
+    containerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  const openCategoryDetail = (catId: SettingsCategoryId, subId?: string) => {
     setActiveCategory(catId);
+    setHasSelectedOnce(true);
     if (subId) {
       setSubTabMap((prev) => ({ ...prev, [catId]: subId }));
     }
+    setViewMode('detail');
+    scrollToSettingsTop();
+  };
+
+  const handleBackToCards = () => {
+    setViewMode('grid');
+    scrollToSettingsTop();
   };
 
   const handleResetDefaults = async () => {
@@ -399,144 +417,195 @@ export function AdminSettingsCenter(props: AdminSettingsCenterProps) {
   };
 
   const ActiveIcon = CATEGORY_ICONS[activeCategory];
-  const activeStatus = statusMap[activeCategory];
 
   return (
-    <div className="space-y-5">
-      {/* Top Header & Global Search */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-lg font-bold text-slate-900 dark:text-white">
-              Admin Settings Center (11 Kategori Terpadu)
-            </h2>
-            <span
-              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${
-                isSuperAdmin
-                  ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-              }`}
-            >
-              {isSuperAdmin ? <ShieldCheck className="w-3 h-3" /> : <Lock className="w-3 h-3" />}
-              <span>{isSuperAdmin ? 'Super Admin Full Access' : 'Admin Mode'}</span>
-            </span>
+    <div ref={containerRef} className="space-y-5">
+      {viewMode === 'grid' ? (
+        <>
+          {/* Top Header & Search Controls */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-1 min-w-0">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <span className="inline-flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-300">
+                  {isSuperAdmin ? <ShieldCheck className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" /> : <Lock className="w-3.5 h-3.5" />}
+                  <span>{isSuperAdmin ? 'Super Admin' : 'Admin'}</span>
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>Pengaturan Platform</span>
+              </div>
+              <h2 className="text-lg font-bold text-slate-900 dark:text-white tracking-tight">
+                Admin Settings Center
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Pilih salah satu kategori pengaturan untuk mengelola konfigurasi SHORTLINKU secara langsung.
+              </p>
+            </div>
+
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
+              <div className="relative flex-1 sm:w-64">
+                <Search className="w-4 h-4 text-slate-400 dark:text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Cari kategori atau fitur..."
+                  aria-label="Cari kategori pengaturan"
+                  className="w-full min-h-[40px] pl-9 pr-8 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-blue-600 dark:focus:ring-blue-500"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Hapus pencarian"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmResetOpen(true)}
+                className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700/80 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Reset Default</span>
+              </button>
+            </div>
           </div>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Pusat pengaturan platform SHORTLINKU yang tersinkron langsung ke Neon PostgreSQL, Express API, dan Public Runtime.
-          </p>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative flex-1 sm:w-64">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Cari pengaturan (SEO, SMTP, KYC, Midtrans...)"
-              className="w-full pl-8 pr-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-lg text-xs"
-            />
-          </div>
-          <button
-            type="button"
-            onClick={() => setConfirmResetOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>Reset Default</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Main Split Layout: Sticky Sidebar (Desktop) + Category Select (Mobile) + Active Panel */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Mobile Category Selector */}
-        <div className="lg:hidden space-y-2">
-          <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500">
-            Pilih Kategori Pengaturan ({filteredCategories.length}/11)
-          </label>
-          <select
-            value={activeCategory}
-            onChange={(e) => setCategoryAndSubTab(e.target.value as SettingsCategoryId)}
-            className="w-full px-3 py-2.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white rounded-xl text-xs font-semibold"
-          >
-            {filteredCategories.map((cat) => (
-              <option key={cat.id} value={cat.id}>
-                {cat.shortTitle} ({STATUS_BADGE_MAP[statusMap[cat.id]].label})
-              </option>
-            ))}
-          </select>
-        </div>
-
-        {/* Desktop Sticky Navigation Sidebar */}
-        <aside className="hidden lg:block lg:col-span-4 xl:col-span-3 sticky top-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5 space-y-1">
+          {/* 11 Category Card Tabs Grid: 2 Columns on Mobile, 3 Columns on Desktop */}
           {filteredCategories.length === 0 ? (
-            <p className="p-4 text-xs text-center text-slate-500">Tidak ada kategori cocok dengan "{searchQuery}".</p>
-          ) : (
-            filteredCategories.map((cat) => {
-              const Icon = CATEGORY_ICONS[cat.id];
-              const isActive = cat.id === activeCategory;
-              const badge = STATUS_BADGE_MAP[statusMap[cat.id]];
-              return (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-10 text-center space-y-3">
+              <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+                Kategori tidak ditemukan
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Tidak ada kategori pengaturan yang cocok dengan kata kunci &ldquo;{searchQuery}&rdquo;.
+              </p>
+              <div>
                 <button
-                  key={cat.id}
                   type="button"
-                  onClick={() => setCategoryAndSubTab(cat.id)}
-                  className={`w-full text-left px-3 py-2.5 rounded-lg transition-colors flex items-center justify-between gap-2 cursor-pointer ${
-                    isActive
-                      ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-200 border border-blue-200 dark:border-blue-800'
-                      : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 border border-transparent'
-                  }`}
+                  onClick={() => setSearchQuery('')}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer transition-colors"
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-blue-700 dark:text-blue-300' : 'text-slate-400'}`} />
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold truncate">
-                        {cat.shortTitle}
-                      </div>
-                    </div>
-                  </div>
-                  <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase border shrink-0 ${badge.className}`}>
-                    {badge.label}
-                  </span>
+                  Tampilkan Semua Kategori
                 </button>
-              );
-            })
-          )}
-        </aside>
+              </div>
+            </div>
+          ) : (
+            <div
+              role="list"
+              aria-label="Kategori Pengaturan Admin"
+              className="grid grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4"
+            >
+              {filteredCategories.map((cat) => {
+                const Icon = CATEGORY_ICONS[cat.id];
+                const isLastSelected = hasSelectedOnce && cat.id === activeCategory;
+                return (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => openCategoryDetail(cat.id)}
+                    className={`group relative flex flex-col justify-between text-left p-4 sm:p-5 rounded-xl border bg-white dark:bg-slate-900 transition-[transform,border-color,background-color,box-shadow] duration-150 ease-out cursor-pointer hover:-translate-y-0.5 hover:shadow-md active:translate-y-0 active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-slate-950 ${
+                      isLastSelected
+                        ? 'border-blue-500 dark:border-blue-500 ring-1 ring-blue-500/20 shadow-sm'
+                        : 'border-slate-200 dark:border-slate-800 hover:border-blue-500/60 dark:hover:border-blue-400/60'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2 w-full mb-3.5">
+                      <div
+                        className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 transition-colors duration-150 ${
+                          isLastSelected
+                            ? 'bg-blue-50 dark:bg-blue-950/80 text-blue-700 dark:text-blue-300'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 group-hover:bg-blue-50 dark:group-hover:bg-blue-950/70 group-hover:text-blue-700 dark:group-hover:text-blue-300'
+                        }`}
+                      >
+                        <Icon className="w-5 h-5" />
+                      </div>
+                      <ChevronRight
+                        className={`w-4 h-4 mt-1 shrink-0 transition-[transform,color] duration-150 group-hover:translate-x-0.5 ${
+                          isLastSelected
+                            ? 'text-blue-600 dark:text-blue-400'
+                            : 'text-slate-300 dark:text-slate-600 group-hover:text-blue-600 dark:group-hover:text-blue-400'
+                        }`}
+                      />
+                    </div>
 
-        {/* Active Category Workspace */}
-        <div className="lg:col-span-8 xl:col-span-9 space-y-4 min-w-0">
-          {/* Category Banner + Sub-Tabs */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div className="flex items-start gap-3">
-                <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 flex items-center justify-center shrink-0">
-                  <ActiveIcon className="w-5 h-5" />
-                </div>
-                <div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[11px] font-mono font-bold text-blue-700 dark:text-blue-400">
-                      KATEGORI PENGATURAN
-                    </span>
-                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${STATUS_BADGE_MAP[activeStatus].className}`}>
-                      {STATUS_BADGE_MAP[activeStatus].label}
-                    </span>
-                  </div>
-                  <h3 className="text-base font-bold text-slate-900 dark:text-white mt-0.5">{activeMeta.fullTitle}</h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">{activeMeta.description}</p>
-                </div>
+                    <div className="min-w-0 space-y-1.5">
+                      <h3
+                        className={`text-[13px] sm:text-sm font-semibold leading-snug transition-colors duration-150 ${
+                          isLastSelected
+                            ? 'text-blue-700 dark:text-blue-300'
+                            : 'text-slate-900 dark:text-white group-hover:text-blue-700 dark:group-hover:text-blue-300'
+                        }`}
+                      >
+                        {cat.shortTitle}
+                      </h3>
+                      <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 leading-relaxed line-clamp-2">
+                        {cat.description}
+                      </p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </>
+      ) : (
+        /* Category Detail Workspace View */
+        <div className="space-y-4 min-w-0">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 space-y-4">
+            {/* Top Back & Breadcrumb Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                <button
+                  type="button"
+                  onClick={handleBackToCards}
+                  className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700/80 text-xs font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Kembali</span>
+                </button>
+                <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 min-w-0">
+                  <button
+                    type="button"
+                    onClick={handleBackToCards}
+                    className="hover:text-slate-900 dark:hover:text-white hover:underline cursor-pointer whitespace-nowrap"
+                  >
+                    Admin Settings Center
+                  </button>
+                  <span aria-hidden="true">/</span>
+                  <span className="font-semibold text-slate-900 dark:text-white truncate">
+                    {activeMeta.shortTitle}
+                  </span>
+                </nav>
               </div>
             </div>
 
-            {/* Sub-Tabs */}
-            <div className="flex flex-wrap gap-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+            {/* Active Category Title & Description */}
+            <div className="flex items-start gap-3.5 pt-1">
+              <div className="w-11 h-11 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 flex items-center justify-center shrink-0">
+                <ActiveIcon className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-base font-bold text-slate-900 dark:text-white leading-snug">
+                  {activeMeta.fullTitle}
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                  {activeMeta.description}
+                </p>
+              </div>
+            </div>
+
+            {/* Sub-Tabs Navigation */}
+            <div className="flex flex-wrap gap-1.5 pt-3 border-t border-slate-100 dark:border-slate-800">
               {activeMeta.subTabs.map((st) => (
                 <button
                   key={st.id}
                   type="button"
                   onClick={() => setSubTabMap((prev) => ({ ...prev, [activeCategory]: st.id }))}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                     activeSubTab === st.id
                       ? 'bg-slate-900 dark:bg-blue-700 text-white'
                       : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
@@ -587,7 +656,7 @@ export function AdminSettingsCenter(props: AdminSettingsCenterProps) {
             <Cat11KycManagementSection activeSubTab={activeSubTab} {...props} />
           )}
         </div>
-      </div>
+      )}
 
       {confirmResetOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4">

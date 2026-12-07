@@ -337,7 +337,7 @@ export async function runNeonDeepAudit(params: {
       let badTplUrls = 0;
       for (const row of tplRes.rows) {
         const serialized = `${String(row.html || '')} ${JSON.stringify(row.design_config || {})}`;
-        if (/(ais-dev-|localhost|127\.0\.0\.1)/i.test(serialized)) {
+        if (/(ais-dev-|localhost|127\.0\.0\.1|custom_logo_mxbuf12j_b26f5b96\.png|custom_banner_mxbuf8r1_a854a944\.jpg)/i.test(serialized)) {
           badTplUrls += 1;
         }
       }

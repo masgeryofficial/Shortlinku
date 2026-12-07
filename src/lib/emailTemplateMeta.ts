@@ -88,6 +88,7 @@ export type EmailTemplateType =
 export interface EmailTemplateDesignConfig {
   logoUrl?: string;
   bannerUrl?: string;
+  showBanner?: boolean;
   primaryColor?: string;
   accentColor?: string;
   ctaText?: string;
@@ -134,6 +135,23 @@ export const EMAIL_BANNER_FILES: Record<EmailTemplateCategory, string> = {
 
 export const EMAIL_LOGO_FILE = 'shortlinku-logo.png';
 export const EMAIL_WELCOME_LOGO_FILE = 'shortlinku-email-logo.png';
+export const EMAIL_GLOBAL_BANNER_FILE = 'banner-welcome-publisher.png';
+export const OFFICIAL_GLOBAL_EMAIL_LOGO_PATH = `/email-assets/${EMAIL_WELCOME_LOGO_FILE}`;
+export const OFFICIAL_GLOBAL_EMAIL_BANNER_PATH = `/email-assets/${EMAIL_GLOBAL_BANNER_FILE}`;
+
+export const RETIRED_CUSTOM_EMAIL_ASSET_FILENAMES = new Set<string>([
+  'custom_logo_mxbuf12j_b26f5b96.png',
+  'custom_banner_mxbuf8r1_a854a944.jpg',
+]);
+
+export function isRetiredEmailAssetUrl(rawUrl: string | undefined): boolean {
+  const s = String(rawUrl || '').trim().toLowerCase();
+  if (!s) return false;
+  for (const retired of RETIRED_CUSTOM_EMAIL_ASSET_FILENAMES) {
+    if (s.includes(retired)) return true;
+  }
+  return false;
+}
 
 const COMMON_VARS = ['{{siteName}}', '{{logoUrl}}', '{{bannerUrl}}', '{{primaryColor}}', '{{contactEmail}}', '{{year}}', '{{unsubscribeUrl}}'];
 

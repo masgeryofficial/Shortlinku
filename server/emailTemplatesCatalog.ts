@@ -1,6 +1,6 @@
 import {
-  EMAIL_LOGO_FILE,
   EMAIL_WELCOME_LOGO_FILE,
+  EMAIL_GLOBAL_BANNER_FILE,
   EMAIL_TEMPLATE_META_LIST,
   EMAIL_TEMPLATE_META_MAP,
   EMAIL_TEMPLATE_KEYS,
@@ -54,6 +54,15 @@ export function buildGlobalEmailHeroBannerHtml(altText = '{{siteName}}'): string
       <img src="{{bannerUrl}}" alt="${altText}" width="600" border="0" style="display:block;width:100%;max-width:600px;height:auto;border:0;outline:none;text-decoration:none;" />
     </td>
   </tr>`;
+}
+
+export function stripHeroBannerFromHtml(html: string): string {
+  return String(html || '')
+    .replace(
+      /\s*(?:<!--\s*Banner Hero Resmi Shortlinku \(GlobalEmailHeroBanner\)\s*-->\s*)?<tr>\s*<td[^>]*data-global-hero-banner="1"[^>]*>[\s\S]*?<\/td>\s*<\/tr>/gi,
+      ''
+    )
+    .trim();
 }
 
 export function buildGlobalEmailFooterHtml(isPromotional = false): string {
@@ -1603,14 +1612,6 @@ export function createDefaultEmailTemplates(
   const now = new Date().toISOString();
   const result = {} as AdminEmailTemplatesConfig;
   const useGlobal = globalBranding?.applyGlobally !== false;
-  const sharedLogo =
-    useGlobal && globalBranding?.logoUrl
-      ? globalBranding.logoUrl
-      : `${cleanBase}/email-assets/${EMAIL_WELCOME_LOGO_FILE}`;
-  const sharedBanner =
-    useGlobal && globalBranding?.bannerUrl
-      ? globalBranding.bannerUrl
-      : `${cleanBase}/email-assets/banner-welcome-publisher.png`;
   const sharedFooter =
     (useGlobal && globalBranding?.footerText) ||
     '© {{year}} {{siteName}} · Platform Shortlink & Jaringan Iklan Digital';
@@ -1621,8 +1622,10 @@ export function createDefaultEmailTemplates(
       ? getDefaultPasswordResetCtaUrl(cleanBase)
       : `${cleanBase}${meta.defaultCtaPath}`;
     const designConfig: EmailTemplateDesignConfig = {
-      logoUrl: useGlobal ? sharedLogo : `${cleanBase}/email-assets/${meta.logoFile || EMAIL_WELCOME_LOGO_FILE}`,
-      bannerUrl: useGlobal ? sharedBanner : `${cleanBase}/email-assets/${meta.bannerFile}`,
+      // Kosongkan URL per-template agar otomatis mengikuti URL Logo & Banner Global (SSOT)
+      logoUrl: '',
+      bannerUrl: '',
+      showBanner: true,
       primaryColor: meta.primaryColor,
       ctaText: spec.ctaText === '{{ctaText}}' || !spec.ctaText ? meta.defaultCtaText : spec.ctaText,
       ctaUrl: defaultCtaUrl,
@@ -1673,10 +1676,11 @@ export function getTemplateDefaultDesign(
   return {
     logoUrl:
       (useGlobal && globalBranding?.logoUrl) ||
-      `${cleanBase}/email-assets/${meta.logoFile || EMAIL_WELCOME_LOGO_FILE}`,
+      `${cleanBase}/email-assets/${EMAIL_WELCOME_LOGO_FILE}`,
     bannerUrl:
       (useGlobal && globalBranding?.bannerUrl) ||
-      `${cleanBase}/email-assets/${meta.bannerFile || 'banner-welcome-publisher.png'}`,
+      `${cleanBase}/email-assets/${EMAIL_GLOBAL_BANNER_FILE}`,
+    showBanner: true,
     primaryColor: meta.primaryColor,
     accentColor: meta.primaryColor,
     ctaText: meta.defaultCtaText,
