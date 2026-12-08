@@ -88,10 +88,10 @@ export function PublisherFraudAppealsTab({ websites, onNotify }: PublisherFraudA
     <div className="space-y-6">
       <div>
         <h1 className="text-xl font-bold text-slate-900 dark:text-white">
-          Kualitas Trafik, Deteksi Fraud &amp; Pengajuan Banding
+          Traffic &amp; Compliance — Kualitas Trafik &amp; Pengajuan Banding
         </h1>
         <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-          Pantau skor kualitas lalu lintas website Anda, potongan invalid traffic, serta ajukan banding jika mendeteksi false positive.
+          Pantau skor kualitas lalu lintas website Anda, kepatuhan kebijakan iklan, potongan invalid traffic, serta ajukan banding jika mendeteksi false positive.
         </p>
       </div>
 

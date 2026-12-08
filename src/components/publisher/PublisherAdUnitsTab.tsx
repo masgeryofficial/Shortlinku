@@ -492,14 +492,14 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
       {websites.length === 0 ? (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-3 shadow-sm">
           <p className="text-sm text-slate-700 dark:text-slate-300">
-            Anda belum memiliki domain terdaftar. Tambahkan website Anda terlebih dahulu di menu <strong>My Websites</strong>.
+            Anda belum memiliki domain terdaftar. Tambahkan website Anda terlebih dahulu di menu <strong>Create Websites → My Website</strong>.
           </p>
           <button
             type="button"
             onClick={onGoToWebsites}
             className="px-4 py-2 bg-gradient-to-r from-blue-600 to-blue-500 hover:from-blue-700 hover:to-blue-600 text-white text-xs font-semibold rounded-lg cursor-pointer"
           >
-            Buka My Websites
+            Buka My Website
           </button>
         </div>
       ) : (
@@ -511,7 +511,7 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
             <h2 className="text-sm font-bold text-slate-900 dark:text-white">Buat Unit Iklan Baru</h2>
             {verifiedSites.length === 0 && (
               <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
-                Catatan: Verifikasi domain di My Websites memastikan penayangan optimal di website lain.
+                Catatan: Verifikasi domain di My Website memastikan penayangan optimal di website lain.
               </span>
             )}
           </div>
@@ -1066,13 +1066,13 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
                   <p className="font-bold">Cara Pasang di Postingan, Gadget &amp; Tema Blogger:</p>
                   <p>1. <strong>Dalam Postingan Artikel:</strong> Buka Postingan → klik ikon <strong>Pensil</strong> di kiri atas → ganti ke <strong>Tampilan HTML</strong> → tempel kode di posisi yang diinginkan → <strong>Publikasikan</strong>.</p>
                   <p>2. <strong>Sidebar / Tema XML:</strong> Tempel di <strong>Tata Letak → Tambahkan Gadget → HTML/JavaScript</strong> atau di <strong>Tema → Edit HTML</strong> (kode sudah XML-safe tanpa karakter terlarang).</p>
-                  <p>3. Pastikan domain blog Anda (<code>{codeModalUnit.websiteDomain}</code>) terdaftar di <strong>My Websites</strong>. Untuk memverifikasi tata letak sebelum kampanye aktif penuh, aktifkan sementara <strong>Mode Uji</strong> lalu nonaktifkan kembali untuk traffic live.</p>
+                  <p>3. Pastikan domain blog Anda (<code>{codeModalUnit.websiteDomain}</code>) terdaftar di <strong>My Website</strong>. Untuk memverifikasi tata letak sebelum kampanye aktif penuh, aktifkan sementara <strong>Mode Uji</strong> lalu nonaktifkan kembali untuk traffic live.</p>
                 </>
               ) : embedPlatform === 'php' ? (
                 <>
                   <p className="font-bold">Cara Pasang di Website PHP:</p>
                   <p>1. Tempelkan snippet di template PHP (mis. <code>header.php</code>, <code>sidebar.php</code>, atau di tengah artikel).</p>
-                  <p>2. Pastikan domain website PHP Anda cocok dengan domain yang terdaftar di <strong>My Websites</strong>.</p>
+                  <p>2. Pastikan domain website PHP Anda cocok dengan domain yang terdaftar di <strong>My Website</strong>.</p>
                 </>
               ) : (
                 <>

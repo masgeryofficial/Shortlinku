@@ -122,23 +122,78 @@ export function PublisherSummaryCards({
     }
   };
 
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const swipeMovedRef = useRef(false);
+
+  const handleCardTouchStart = (e: React.TouchEvent<HTMLElement>) => {
+    const touch = e.touches[0];
+    if (!touch) return;
+    touchStartRef.current = { x: touch.clientX, y: touch.clientY };
+    swipeMovedRef.current = false;
+  };
+
+  const handleCardTouchMove = (e: React.TouchEvent<HTMLElement>) => {
+    const start = touchStartRef.current;
+    const touch = e.touches[0];
+    if (!start || !touch) return;
+    if (Math.abs(touch.clientX - start.x) > 10 || Math.abs(touch.clientY - start.y) > 10) {
+      swipeMovedRef.current = true;
+    }
+  };
+
+  const handleEarningsCardClick = (e: React.MouseEvent<HTMLElement>) => {
+    if (swipeMovedRef.current) {
+      swipeMovedRef.current = false;
+      return;
+    }
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('[data-carousel-control="true"]')) {
+      return;
+    }
+    onOpenEarnings();
+  };
+
+  const handleEarningsCardKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      onOpenEarnings();
+    }
+  };
+
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-5 items-stretch">
-      {/* CARD 1: ESTIMATED EARNINGS (3-item Swipeable Carousel) */}
+      {/* CARD 1: ESTIMATED EARNINGS (Clickable -> /publisher/earning + 3-item Swipeable Carousel) */}
       <section
         data-sl-preserve-bg="true"
-        aria-label="Estimated Earnings"
-        className="h-full rounded-2xl bg-gradient-to-br from-[#1967D2] via-[#1967D2] to-[#1557B0] text-white border border-blue-400/25 dark:border-blue-400/20 p-4 sm:p-5 lg:p-6 shadow-[0_6px_24px_rgba(25,103,210,0.20)] dark:shadow-[0_8px_28px_rgba(0,0,0,0.38)] flex flex-col justify-between gap-4 min-w-0"
+        role="link"
+        tabIndex={0}
+        aria-label="Estimated Earnings — Buka halaman Publisher Earnings & Taxes"
+        onClick={handleEarningsCardClick}
+        onKeyDown={handleEarningsCardKeyDown}
+        onTouchStart={handleCardTouchStart}
+        onTouchMove={handleCardTouchMove}
+        className="group h-full rounded-2xl bg-gradient-to-br from-[#1967D2] via-[#1967D2] to-[#1557B0] hover:from-[#175EC2] hover:to-[#134FA2] text-white border border-blue-400/25 dark:border-blue-400/20 p-4 sm:p-5 lg:p-6 shadow-[0_6px_24px_rgba(25,103,210,0.20)] hover:shadow-[0_10px_28px_rgba(25,103,210,0.32)] dark:shadow-[0_8px_28px_rgba(0,0,0,0.38)] flex flex-col justify-between gap-4 min-w-0 cursor-pointer transition-all duration-150 focus-visible:outline-2 focus-visible:outline-white"
       >
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-sm sm:text-base font-bold tracking-tight text-white">
-            Estimated Earnings
-          </h2>
+          <div className="flex items-center gap-2 min-w-0">
+            <h2 className="text-sm sm:text-base font-bold tracking-tight text-white">
+              Estimated Earnings
+            </h2>
+            <span className="hidden sm:inline-flex items-center gap-0.5 text-[11px] font-semibold text-blue-100/90 group-hover:text-white transition-colors">
+              <span>Detail &amp; Pajak</span>
+              <ChevronRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
+            </span>
+          </div>
           <button
             type="button"
-            onClick={onOpenEarnings}
-            aria-label="Buka halaman Pendapatan & Pajak Publisher"
-            title="Pendapatan & Pajak Publisher"
+            data-carousel-control="true"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenEarnings();
+            }}
+            aria-label="Buka halaman Publisher Earnings & Taxes"
+            title="Publisher Earnings & Taxes"
             className="w-9 h-9 -mr-1.5 rounded-full inline-flex items-center justify-center text-blue-100 hover:text-white hover:bg-white/15 active:bg-white/25 transition-colors cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-white"
           >
             <MoreVertical className="w-5 h-5" />
@@ -154,7 +209,7 @@ export function PublisherSummaryCards({
           tabIndex={0}
           onScroll={handleCarouselScroll}
           onKeyDown={handleCarouselKeyDown}
-          className="flex overflow-x-auto snap-x snap-mandatory scroll-smooth touch-pan-x [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden rounded-xl bg-white/12 border border-white/15 focus-visible:outline-2 focus-visible:outline-white/80"
+          className="flex overflow-x-auto snap-x snap-mandatory scroll-smooth touch-pan-x [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden rounded-xl bg-white/12 group-hover:bg-white/16 border border-white/15 transition-colors focus-visible:outline-2 focus-visible:outline-white/80"
         >
           {earningsSlides.map((slide) => (
             <div
@@ -181,9 +236,13 @@ export function PublisherSummaryCards({
                   key={slide.key}
                   type="button"
                   role="tab"
+                  data-carousel-control="true"
                   aria-selected={isActive}
                   aria-label={`Tampilkan ${slide.label}`}
-                  onClick={() => goToSlide(idx)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    goToSlide(idx);
+                  }}
                   className="py-2 px-1 flex items-center justify-center cursor-pointer focus-visible:outline-2 focus-visible:outline-white rounded"
                 >
                   <span
@@ -199,7 +258,11 @@ export function PublisherSummaryCards({
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => goToSlide(activeSlide - 1)}
+              data-carousel-control="true"
+              onClick={(e) => {
+                e.stopPropagation();
+                goToSlide(activeSlide - 1);
+              }}
               aria-label="Slide pendapatan sebelumnya"
               title="Sebelumnya"
               className="w-9 h-9 rounded-lg bg-white/15 hover:bg-white/25 active:bg-white/30 text-white inline-flex items-center justify-center transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-white"
@@ -208,7 +271,11 @@ export function PublisherSummaryCards({
             </button>
             <button
               type="button"
-              onClick={() => goToSlide(activeSlide + 1)}
+              data-carousel-control="true"
+              onClick={(e) => {
+                e.stopPropagation();
+                goToSlide(activeSlide + 1);
+              }}
               aria-label="Slide pendapatan berikutnya"
               title="Berikutnya"
               className="w-9 h-9 rounded-lg bg-white/15 hover:bg-white/25 active:bg-white/30 text-white inline-flex items-center justify-center transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-white"

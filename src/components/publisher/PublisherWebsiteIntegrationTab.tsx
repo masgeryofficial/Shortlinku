@@ -107,7 +107,7 @@ export const PublisherWebsiteIntegrationTab: React.FC<PublisherWebsiteIntegratio
 
   const handleDownloadVerificationFile = () => {
     if (!activeSite) {
-      onNotify('info', 'Tambahkan website Anda terlebih dahulu di menu Website Saya untuk mengunduh file verifikasi khusus domain.');
+      onNotify('info', 'Tambahkan website Anda terlebih dahulu di menu Create Websites → My Website untuk mengunduh file verifikasi khusus domain.');
       onGoToWebsites();
       return;
     }
@@ -145,7 +145,7 @@ export const PublisherWebsiteIntegrationTab: React.FC<PublisherWebsiteIntegratio
             className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 text-xs font-semibold rounded-lg cursor-pointer"
           >
             <Globe className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-            <span>Website Saya ({websites.length})</span>
+            <span>My Website ({websites.length})</span>
           </button>
           <button
             type="button"
@@ -189,7 +189,7 @@ export const PublisherWebsiteIntegrationTab: React.FC<PublisherWebsiteIntegratio
             </p>
             <p className="text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
               Anda tetap dapat membaca seluruh panduan instalasi di bawah ini. Tambahkan domain Anda di menu{' '}
-              <strong>Website Saya</strong> agar Token Verifikasi dan Site ID terisi otomatis pada setiap blok kode.
+              <strong>My Website</strong> agar Token Verifikasi dan Site ID terisi otomatis pada setiap blok kode.
             </p>
           </div>
           <button
@@ -280,7 +280,7 @@ export const PublisherWebsiteIntegrationTab: React.FC<PublisherWebsiteIntegratio
             {
               step: 'Langkah 1',
               title: 'Daftarkan Domain',
-              desc: 'Tambahkan URL domain Anda di menu Website Saya dan tentukan metode verifikasi.',
+              desc: 'Tambahkan URL domain Anda di menu Create Websites → My Website dan tentukan metode verifikasi.',
             },
             {
               step: 'Langkah 2',
@@ -662,7 +662,7 @@ export const PublisherWebsiteIntegrationTab: React.FC<PublisherWebsiteIntegratio
                 7. Format Webhook Payload Event Real-Time
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Jika Anda mengisi Webhook URL pada domain di menu Website Saya, server Shortlinku akan mengirim HTTP POST JSON ke endpoint Anda untuk event{' '}
+                Jika Anda mengisi Webhook URL pada domain di menu My Website, server Shortlinku akan mengirim HTTP POST JSON ke endpoint Anda untuk event{' '}
                 <code className="font-mono">ad:impression</code>, <code className="font-mono">ad:click</code>, dan{' '}
                 <code className="font-mono">link:click</code>.
               </p>

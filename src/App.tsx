@@ -666,9 +666,10 @@ function AppRouter() {
       'direct-go': '/direct-go',
     };
     const cleanSub = (subPath || '').replace(/^\/+|\/+$/g, '');
+    const normalizedDashSub = cleanSub === 'analytics' ? 'analytics/' : cleanSub;
     const targetPath =
-      view === 'dashboard' && cleanSub
-        ? `/publisher/${cleanSub}`
+      view === 'dashboard' && normalizedDashSub
+        ? `/publisher/${normalizedDashSub}`
         : view === 'advertiser' && cleanSub
         ? `/advertiser/dashboard/${cleanSub}`
         : view === 'admin' && cleanSub

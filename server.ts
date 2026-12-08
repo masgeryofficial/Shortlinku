@@ -3489,7 +3489,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
       res.setHeader('Content-Type', contentType);
-      res.setHeader('Cache-Control', 'public, max-age=604800');
+      res.setHeader('Cache-Control', 'public, max-age=300, must-revalidate');
     };
     const targetPath = path.resolve(EMAIL_ASSETS_DIR, safeName);
     if (targetPath.startsWith(EMAIL_ASSETS_DIR + path.sep) && fs.existsSync(targetPath)) {

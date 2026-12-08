@@ -35,8 +35,8 @@ export function buildGlobalEmailHeaderHtml(roleTag = 'Official Notification'): s
     <td data-global-brand-header="1" data-welcome-brand-header="1" style="background-color:#ffffff;padding:16px 24px;border-bottom:1px solid #e2e8f0;">
       <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="width:100%;border-collapse:collapse;">
         <tr>
-          <td style="vertical-align:middle;">
-            <img src="{{logoUrl}}" alt="{{siteName}}" border="0" style="display:block;max-height:42px;width:auto;max-width:180px;height:auto;border:0;outline:none;text-decoration:none;" />
+          <td style="vertical-align:middle;padding-right:12px;">
+            <img src="{{logoUrl}}" alt="{{siteName}}" width="168" border="0" style="display:block;max-height:40px;width:auto;max-width:176px;height:auto;border:0;outline:none;text-decoration:none;" />
           </td>
           <td style="vertical-align:middle;text-align:right;">
             <span style="display:inline-block;padding:5px 11px;border-radius:6px;background-color:#eff6ff;border:1px solid #bfdbfe;color:#1d4ed8;font-size:10.5px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;white-space:nowrap;">${roleTag}</span>

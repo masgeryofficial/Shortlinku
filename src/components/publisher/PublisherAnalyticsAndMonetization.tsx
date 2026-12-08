@@ -18,6 +18,14 @@ import {
   Paperclip,
   X,
   FileText,
+  BarChart3,
+  Globe,
+  Eye,
+  MousePointerClick,
+  DollarSign,
+  ArrowUpRight,
+  History,
+  FileBarChart2,
 } from 'lucide-react';
 import { auth } from '../../lib/firebase';
 import {
@@ -48,23 +56,29 @@ import {
 } from 'recharts';
 import { TrafficSourcesWidget } from './TrafficSourcesWidget';
 import { PublisherAccountSettingsTab } from './PublisherAccountSettingsTab';
+import { PublisherReportsTab } from './PublisherReportsTab';
 import { WorldClickHeatmap } from './WorldClickHeatmap';
 import { PayoutHistorySection } from './PayoutHistorySection';
 import { TopReferrersCard } from './TopReferrersCard';
 import { SupportLiveChatPanel } from '../SupportLiveChatPanel';
 import { LiveChatWorkspace } from '../LiveChatWorkspace';
 import { VerificationBadge } from '../VerificationBadge';
+import { PubTab } from '../../lib/publisherRoutes';
 import {
   ApiKey,
   CountryCpmRate,
+  DirectLink,
   LinkClick,
   NotificationItem,
   PlatformSettings,
+  PublisherAdUnit,
+  ShortLink,
   SupportAttachment,
   SupportTicket,
   UserPrivate,
   UserProfile,
   WebhookDeliveryLog,
+  Website,
   Withdrawal,
 } from '../../types';
 
@@ -79,6 +93,11 @@ interface SubViewProps {
   apiKeys: ApiKey[];
   notifications: NotificationItem[];
   tickets: SupportTicket[];
+  websites?: Website[];
+  adUnits?: PublisherAdUnit[];
+  shortLinks?: ShortLink[];
+  directLinks?: DirectLink[];
+  onOpenTab?: (tab: PubTab) => void;
   onRefresh: (opts?: { keepInDashboard?: boolean }) => Promise<void>;
   onTicketUpdated?: (ticket: SupportTicket) => void;
   onOpenIdentityVerification?: () => void;
@@ -100,6 +119,11 @@ export function PublisherAnalyticsAndMonetization({
   apiKeys,
   notifications,
   tickets,
+  websites = [],
+  adUnits = [],
+  shortLinks = [],
+  directLinks = [],
+  onOpenTab,
   onRefresh,
   onTicketUpdated,
   onOpenIdentityVerification,
@@ -110,6 +134,8 @@ export function PublisherAnalyticsAndMonetization({
   onLogoutAll,
 }: SubViewProps) {
   const [notifFilter, setNotifFilter] = useState<'all' | 'unread' | 'withdrawal' | 'kyc' | 'system'>('all');
+  const [analyticsTimeframe, setAnalyticsTimeframe] = useState<'daily' | 'weekly' | 'monthly'>('daily');
+  const [analyticsSectionMode, setAnalyticsSectionMode] = useState<'overview' | 'reports'>('overview');
   const { isAdmin } = useAuth();
   const { formatMoney } = useCurrency();
   const isPrivilegedAdmin = Boolean(
@@ -192,7 +218,7 @@ export function PublisherAnalyticsAndMonetization({
     setTimeout(() => setCopiedId(null), 1800);
   };
 
-  // --- ANALYTICS TAB ---
+  // --- ANALYTICS TAB (Publisher Analytics Dashboard — /publisher/analytics/) ---
   if (tab === 'analytics') {
     const groupBy = (key: keyof LinkClick) => {
       const map = new Map<string, { total: number; valid: number; earned: number }>();
@@ -213,151 +239,514 @@ export function PublisherAnalyticsAndMonetization({
     const byDevice = groupBy('device');
     const byBrowser = groupBy('browser');
     const byReferrer = groupBy('referrer');
-    const validCount = clicks.filter((c) => c.isValid).length;
+    const validLinkClicks = clicks.filter((c) => c.isValid).length;
     const botCount = clicks.filter((c) => c.isBot).length;
-    const duplicateCount = clicks.length - validCount - botCount;
+    const duplicateCount = Math.max(0, clicks.length - validLinkClicks - botCount);
 
-    const dailyPerf = Array.from({ length: 14 }).map((_, i) => {
-      const d = new Date(Date.now() - (13 - i) * 86400000).toISOString().slice(0, 10);
-      const dayClicks = clicks.filter((c) => c.createdAt.startsWith(d));
-      const dayValid = dayClicks.filter((c) => c.isValid).length;
-      const dayEarned = dayClicks.reduce((s, c) => s + Number(c.earnedAmount || 0), 0);
-      const dayCtr = dayClicks.length > 0 ? Number(((dayValid / dayClicks.length) * 100).toFixed(1)) : 0;
+    const adUnitImpressions = adUnits.reduce((s, u) => s + Number(u.impressions || 0), 0);
+    const adUnitClicks = adUnits.reduce((s, u) => s + Number(u.clicks || 0), 0);
+    const adUnitEarnings = adUnits.reduce((s, u) => s + Number(u.earningsUsd || 0), 0);
+    const clickEarnings = clicks.reduce((s, c) => s + Number(c.earnedAmount || 0), 0);
+
+    const totalImpressions = adUnitImpressions + clicks.length;
+    const totalClicks = adUnitClicks + validLinkClicks;
+    const overallCtr = totalImpressions > 0 ? (totalClicks / totalImpressions) * 100 : 0;
+    const estimatedRevenueUsd = Math.max(
+      Number(profile.totalEarnings || 0),
+      adUnitEarnings + clickEarnings
+    );
+
+    // Daily (14 hari), Weekly (8 minggu), Monthly (6 bulan) real performance series from clicks
+    const perfSeries = (() => {
+      if (analyticsTimeframe === 'weekly') {
+        const now = new Date();
+        return Array.from({ length: 8 }).map((_, i) => {
+          const endMs = now.getTime() - (7 - i) * 7 * 86400000;
+          const startMs = endMs - 7 * 86400000;
+          const bucketClicks = clicks.filter((c) => {
+            const t = new Date(c.createdAt).getTime();
+            return t >= startMs && t < endMs;
+          });
+          const valid = bucketClicks.filter((c) => c.isValid).length;
+          const earned = bucketClicks.reduce((s, c) => s + Number(c.earnedAmount || 0), 0);
+          const ctrPct = bucketClicks.length > 0 ? Number(((valid / bucketClicks.length) * 100).toFixed(1)) : 0;
+          const dLabel = new Date(startMs).toISOString().slice(5, 10);
+          return {
+            label: `Mgg ${dLabel}`,
+            impressions: bucketClicks.length,
+            validClicks: valid,
+            ctrPct,
+            earningsUsd: Number(earned.toFixed(4)),
+          };
+        });
+      }
+
+      if (analyticsTimeframe === 'monthly') {
+        const now = new Date();
+        return Array.from({ length: 6 }).map((_, i) => {
+          const target = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (5 - i), 1));
+          const prefix = target.toISOString().slice(0, 7);
+          const monthClicks = clicks.filter((c) => c.createdAt.startsWith(prefix));
+          const valid = monthClicks.filter((c) => c.isValid).length;
+          const earned = monthClicks.reduce((s, c) => s + Number(c.earnedAmount || 0), 0);
+          const ctrPct = monthClicks.length > 0 ? Number(((valid / monthClicks.length) * 100).toFixed(1)) : 0;
+          return {
+            label: prefix,
+            impressions: monthClicks.length,
+            validClicks: valid,
+            ctrPct,
+            earningsUsd: Number(earned.toFixed(4)),
+          };
+        });
+      }
+
+      return Array.from({ length: 14 }).map((_, i) => {
+        const d = new Date(Date.now() - (13 - i) * 86400000).toISOString().slice(0, 10);
+        const dayClicks = clicks.filter((c) => c.createdAt.startsWith(d));
+        const dayValid = dayClicks.filter((c) => c.isValid).length;
+        const dayEarned = dayClicks.reduce((s, c) => s + Number(c.earnedAmount || 0), 0);
+        const dayCtr = dayClicks.length > 0 ? Number(((dayValid / dayClicks.length) * 100).toFixed(1)) : 0;
+        return {
+          label: d.slice(5),
+          impressions: dayClicks.length,
+          validClicks: dayValid,
+          ctrPct: dayCtr,
+          earningsUsd: Number(dayEarned.toFixed(4)),
+        };
+      });
+    })();
+
+    const periodImpressions = perfSeries.reduce((s, p) => s + p.impressions, 0);
+    const periodValid = perfSeries.reduce((s, p) => s + p.validClicks, 0);
+    const periodEarned = perfSeries.reduce((s, p) => s + p.earningsUsd, 0);
+
+    const websitePerfRows = websites.map((w) => {
+      const wUnits = adUnits.filter((u) => u.websiteId === w.id);
+      const wDirect = directLinks.filter((d) => d.websiteId === w.id);
+      const imp =
+        wUnits.reduce((s, u) => s + Number(u.impressions || 0), 0) +
+        wDirect.reduce((s, d) => s + Number(d.totalClicks || 0), 0);
+      const clk =
+        wUnits.reduce((s, u) => s + Number(u.clicks || 0), 0) +
+        wDirect.reduce((s, d) => s + Number(d.validClicks || 0), 0);
+      const rev =
+        wUnits.reduce((s, u) => s + Number(u.earningsUsd || 0), 0) +
+        wDirect.reduce((s, d) => s + Number(d.earnings || 0), 0);
+      const ctr = imp > 0 ? (clk / imp) * 100 : 0;
       return {
-        label: d.slice(5),
-        totalClicks: dayClicks.length,
-        validClicks: dayValid,
-        ctrPct: dayCtr,
-        earningsUsd: Number(dayEarned.toFixed(4)),
+        id: w.id,
+        name: w.name,
+        domain: w.domain,
+        status: w.verificationStatus,
+        unitsCount: wUnits.length,
+        impressions: imp,
+        clicks: clk,
+        ctr,
+        revenueUsd: rev,
       };
     });
 
     return (
       <div className="space-y-6">
-        <div>
-          <h2 className="text-xl font-bold text-slate-900 dark:text-white">Analitik Traffic &amp; Performance Dashboard</h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Statistik real-time negara, peta klik D3.js, tren CTR, perangkat, browser, referrer, dan deteksi traffic tidak valid.
-          </p>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-            <p className="text-xs text-slate-500 dark:text-slate-400">Total Klik Tercatat</p>
-            <p className="text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">{clicks.length}</p>
-          </div>
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-            <p className="text-xs text-slate-500 dark:text-slate-400">Klik Manusia Valid</p>
-            <p className="text-2xl font-bold text-emerald-700 dark:text-emerald-400 mt-1 tabular-nums">{validCount}</p>
-          </div>
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-            <p className="text-xs text-slate-500 dark:text-slate-400">Bot Terblokir</p>
-            <p className="text-2xl font-bold text-red-700 dark:text-red-400 mt-1 tabular-nums">{botCount}</p>
-          </div>
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-            <p className="text-xs text-slate-500 dark:text-slate-400">Klik Ganda / Cooldown</p>
-            <p className="text-2xl font-bold text-amber-700 dark:text-amber-400 mt-1 tabular-nums">{duplicateCount}</p>
-          </div>
-        </div>
-
-        {/* Performance Dashboard Recharts (Impressions, Valid Clicks, CTR Over Time) */}
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-              Performance Dashboard (14 Hari — Tayangan, Klik Valid &amp; Rasio Validitas)
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Pantau fluktuasi kunjungan, konversi klik valid, dan tingkat keabsahan trafik harian
+            <h1 className="text-xl font-bold text-slate-900 dark:text-white">
+              Publisher Analytics Dashboard
+            </h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Traffic Overview, Total Impressions, Click Through Rate (CTR), Estimated Revenue, Performa Website, dan Traffic Sources berbasis data nyata.
             </p>
           </div>
-          <div className="h-64 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <ComposedChart data={dailyPerf} margin={{ top: 8, right: 12, left: -14, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" opacity={0.45} />
-                <XAxis dataKey="label" tick={{ fontSize: 11 }} />
-                <YAxis yAxisId="left" allowDecimals={false} tick={{ fontSize: 11 }} />
-                <YAxis yAxisId="right" orientation="right" domain={[0, 100]} tick={{ fontSize: 11 }} unit="%" />
-                <Tooltip contentStyle={{ fontSize: '12px', borderRadius: '10px' }} />
-                <Area
-                  yAxisId="left"
-                  type="monotone"
-                  dataKey="totalClicks"
-                  name="Total Trafik"
-                  fill="#93C5FD"
-                  fillOpacity={0.3}
-                  stroke="#2563EB"
-                  strokeWidth={2}
-                />
-                <Line
-                  yAxisId="left"
-                  type="monotone"
-                  dataKey="validClicks"
-                  name="Klik Valid"
-                  stroke="#16A34A"
-                  strokeWidth={2}
-                  dot={false}
-                />
-                <Line
-                  yAxisId="right"
-                  type="monotone"
-                  dataKey="ctrPct"
-                  name="Rasio Valid (%)"
-                  stroke="#F59E0B"
-                  strokeWidth={2}
-                  dot={false}
-                />
-              </ComposedChart>
-            </ResponsiveContainer>
+          <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1 self-start sm:self-auto shrink-0">
+            <button
+              type="button"
+              onClick={() => setAnalyticsSectionMode('overview')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                analyticsSectionMode === 'overview'
+                  ? 'bg-blue-600 text-white'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <BarChart3 className="w-3.5 h-3.5" />
+              <span>Traffic &amp; Performance</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setAnalyticsSectionMode('reports')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                analyticsSectionMode === 'reports'
+                  ? 'bg-blue-600 text-white'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <FileBarChart2 className="w-3.5 h-3.5" />
+              <span>Laporan 12 Dimensi</span>
+            </button>
           </div>
         </div>
 
-        <WorldClickHeatmap clicks={clicks} />
-
-        <TrafficSourcesWidget clicks={clicks} />
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-          {[
-            { title: 'Statistik Negara', rows: byCountry },
-            { title: 'Statistik Perangkat', rows: byDevice },
-            { title: 'Statistik Browser', rows: byBrowser },
-            { title: 'Statistik Referrer', rows: byReferrer },
-          ].map((panel) => (
-            <div key={panel.title} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 font-semibold text-sm text-slate-900 dark:text-white">
-                {panel.title}
+        {analyticsSectionMode === 'reports' ? (
+          <PublisherReportsTab
+            profile={profile}
+            clicks={clicks}
+            shortLinks={shortLinks}
+            directLinks={directLinks}
+            websites={websites}
+            adUnits={adUnits}
+          />
+        ) : (
+          <>
+            {/* Traffic Overview KPI Cards */}
+            <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+                <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                  <span>Total Impressions</span>
+                  <Eye className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                </div>
+                <p className="text-2xl font-bold text-slate-900 dark:text-white mt-1.5 font-mono tabular-nums">
+                  {totalImpressions.toLocaleString('id-ID')}
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  Ad Units + Shortlink &amp; Direct Traffic
+                </p>
               </div>
-              {panel.rows.length === 0 ? (
-                <p className="p-5 text-xs text-slate-500 dark:text-slate-400">Belum ada data klik tercatat.</p>
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+                <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                  <span>Total Clicks</span>
+                  <MousePointerClick className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                </div>
+                <p className="text-2xl font-bold text-emerald-700 dark:text-emerald-400 mt-1.5 font-mono tabular-nums">
+                  {totalClicks.toLocaleString('id-ID')}
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  Klik manusia valid terverifikasi
+                </p>
+              </div>
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+                <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                  <span>Click Through Rate (CTR)</span>
+                  <BarChart3 className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                </div>
+                <p className="text-2xl font-bold text-slate-900 dark:text-white mt-1.5 font-mono tabular-nums">
+                  {overallCtr.toFixed(2)}%
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  Rasio klik dibanding tayangan
+                </p>
+              </div>
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+                <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                  <span>Estimated Revenue</span>
+                  <DollarSign className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                </div>
+                <p className="text-2xl font-bold text-blue-700 dark:text-blue-400 mt-1.5 font-mono tabular-nums">
+                  {formatMoney(estimatedRevenueUsd)}
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  Estimasi komisi bersih publisher
+                </p>
+              </div>
+              <div className="col-span-2 lg:col-span-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+                <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                  <span>Invalid / Bot Filtered</span>
+                  <ShieldAlert className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
+                </div>
+                <p className="text-2xl font-bold text-red-700 dark:text-red-400 mt-1.5 font-mono tabular-nums">
+                  {(botCount + duplicateCount).toLocaleString('id-ID')}
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  Bot: {botCount} · Ganda: {duplicateCount}
+                </p>
+              </div>
+            </div>
+
+            {/* Daily / Weekly / Monthly Performance Chart */}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                    {analyticsTimeframe === 'daily'
+                      ? 'Daily Performance (14 Hari Terakhir)'
+                      : analyticsTimeframe === 'weekly'
+                      ? 'Weekly Performance (8 Minggu Terakhir)'
+                      : 'Monthly Performance (6 Bulan Terakhir)'}
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                    Trafik periode ini: {periodImpressions.toLocaleString('id-ID')} · Klik valid:{' '}
+                    {periodValid.toLocaleString('id-ID')} · Pendapatan: {formatMoney(periodEarned)}
+                  </p>
+                </div>
+                <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-0.5 self-start sm:self-auto">
+                  {(
+                    [
+                      { id: 'daily', label: 'Daily' },
+                      { id: 'weekly', label: 'Weekly' },
+                      { id: 'monthly', label: 'Monthly' },
+                    ] as const
+                  ).map((tf) => (
+                    <button
+                      key={tf.id}
+                      type="button"
+                      onClick={() => setAnalyticsTimeframe(tf.id)}
+                      className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                        analyticsTimeframe === tf.id
+                          ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {tf.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {clicks.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 p-8 text-center space-y-2">
+                  <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                    Belum Ada Aktivitas Trafik pada Periode Ini
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                    Grafik Daily, Weekly, dan Monthly akan terisi otomatis begitu tautan shortlink, direct link, atau unit iklan website Anda menerima kunjungan.
+                  </p>
+                </div>
               ) : (
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
-                      <th className="py-2.5 px-4">Sumber</th>
-                      <th className="py-2.5 px-4 text-right">Total</th>
-                      <th className="py-2.5 px-4 text-right">Valid</th>
-                      <th className="py-2.5 px-4 text-right">Pendapatan</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {panel.rows.slice(0, 8).map((r) => (
-                      <tr key={r.name}>
-                        <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100 truncate max-w-[160px]">{r.name}</td>
-                        <td className="py-2.5 px-4 text-right font-mono tabular-nums dark:text-slate-300">{r.total}</td>
-                        <td className="py-2.5 px-4 text-right font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">{r.valid}</td>
-                        <td className="py-2.5 px-4 text-right font-mono tabular-nums dark:text-slate-200">{formatUsdClean(r.earned)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+                <div className="h-64 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <ComposedChart data={perfSeries} margin={{ top: 8, right: 12, left: -14, bottom: 0 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" opacity={0.45} />
+                      <XAxis dataKey="label" tick={{ fontSize: 11 }} />
+                      <YAxis yAxisId="left" allowDecimals={false} tick={{ fontSize: 11 }} />
+                      <YAxis yAxisId="right" orientation="right" domain={[0, 100]} tick={{ fontSize: 11 }} unit="%" />
+                      <Tooltip contentStyle={{ fontSize: '12px', borderRadius: '10px' }} />
+                      <Area
+                        yAxisId="left"
+                        type="monotone"
+                        dataKey="impressions"
+                        name="Total Trafik"
+                        fill="#93C5FD"
+                        fillOpacity={0.3}
+                        stroke="#2563EB"
+                        strokeWidth={2}
+                      />
+                      <Line
+                        yAxisId="left"
+                        type="monotone"
+                        dataKey="validClicks"
+                        name="Klik Valid"
+                        stroke="#16A34A"
+                        strokeWidth={2}
+                        dot={false}
+                      />
+                      <Line
+                        yAxisId="right"
+                        type="monotone"
+                        dataKey="ctrPct"
+                        name="Rasio Valid / CTR (%)"
+                        stroke="#F59E0B"
+                        strokeWidth={2}
+                        dot={false}
+                      />
+                    </ComposedChart>
+                  </ResponsiveContainer>
+                </div>
               )}
             </div>
-          ))}
-        </div>
+
+            {/* Website Performance Table & Mobile Cards */}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Globe className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                  <h2 className="font-semibold text-sm text-slate-900 dark:text-white">
+                    Website Performance ({websitePerfRows.length})
+                  </h2>
+                </div>
+                {onOpenTab && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenTab('my_websites')}
+                    className="text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline cursor-pointer"
+                  >
+                    Kelola My Website →
+                  </button>
+                )}
+              </div>
+
+              {websitePerfRows.length === 0 ? (
+                <div className="p-6 text-xs text-slate-500 dark:text-slate-400 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <p>
+                    Belum ada website terdaftar. Tambahkan domain Anda di menu{' '}
+                    <strong className="text-slate-700 dark:text-slate-200">Create Websites → My Website</strong> untuk memantau tayangan, klik, CTR, dan revenue per website.
+                  </p>
+                  {onOpenTab && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenTab('my_websites')}
+                      className="px-3.5 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer shrink-0 self-start sm:self-auto"
+                    >
+                      Buka My Website
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800">
+                    {websitePerfRows.map((row) => (
+                      <div key={row.id} className="p-4 space-y-2 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="font-bold text-slate-900 dark:text-white truncate">{row.name}</p>
+                            <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                              {row.domain}
+                            </p>
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase shrink-0 ${
+                              row.status === 'verified'
+                                ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                : row.status === 'rejected' || row.status === 'suspended'
+                                ? 'bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300'
+                                : 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                            }`}
+                          >
+                            {row.status}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-4 gap-2 pt-1 text-[11px]">
+                          <div>
+                            <p className="text-slate-500 dark:text-slate-400">Impr.</p>
+                            <p className="font-mono font-semibold tabular-nums text-slate-900 dark:text-white">
+                              {row.impressions.toLocaleString('id-ID')}
+                            </p>
+                          </div>
+                          <div>
+                            <p className="text-slate-500 dark:text-slate-400">Clicks</p>
+                            <p className="font-mono font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
+                              {row.clicks.toLocaleString('id-ID')}
+                            </p>
+                          </div>
+                          <div>
+                            <p className="text-slate-500 dark:text-slate-400">CTR</p>
+                            <p className="font-mono font-semibold tabular-nums text-slate-900 dark:text-white">
+                              {row.ctr.toFixed(2)}%
+                            </p>
+                          </div>
+                          <div>
+                            <p className="text-slate-500 dark:text-slate-400">Revenue</p>
+                            <p className="font-mono font-semibold tabular-nums text-blue-700 dark:text-blue-400">
+                              {formatMoney(row.revenueUsd)}
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="hidden md:block overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                          <th className="py-2.5 px-4">Website / Domain</th>
+                          <th className="py-2.5 px-4">Status</th>
+                          <th className="py-2.5 px-4 text-right">Ad Units</th>
+                          <th className="py-2.5 px-4 text-right">Impressions</th>
+                          <th className="py-2.5 px-4 text-right">Clicks</th>
+                          <th className="py-2.5 px-4 text-right">CTR</th>
+                          <th className="py-2.5 px-4 text-right">Estimated Revenue</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {websitePerfRows.map((row) => (
+                          <tr key={row.id}>
+                            <td className="py-2.5 px-4">
+                              <p className="font-semibold text-slate-900 dark:text-white">{row.name}</p>
+                              <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">{row.domain}</p>
+                            </td>
+                            <td className="py-2.5 px-4">
+                              <span
+                                className={`inline-flex px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
+                                  row.status === 'verified'
+                                    ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                    : row.status === 'rejected' || row.status === 'suspended'
+                                    ? 'bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300'
+                                    : 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                                }`}
+                              >
+                                {row.status}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                              {row.unitsCount}
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-900 dark:text-white">
+                              {row.impressions.toLocaleString('id-ID')}
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                              {row.clicks.toLocaleString('id-ID')}
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                              {row.ctr.toFixed(2)}%
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-blue-700 dark:text-blue-400">
+                              {formatMoney(row.revenueUsd)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </div>
+
+            <WorldClickHeatmap clicks={clicks} />
+
+            <TrafficSourcesWidget clicks={clicks} />
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              {[
+                { title: 'Statistik Negara', rows: byCountry },
+                { title: 'Statistik Perangkat', rows: byDevice },
+                { title: 'Statistik Browser', rows: byBrowser },
+                { title: 'Statistik Referrer / Traffic Sources', rows: byReferrer },
+              ].map((panel) => (
+                <div key={panel.title} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                  <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 font-semibold text-sm text-slate-900 dark:text-white">
+                    {panel.title}
+                  </div>
+                  {panel.rows.length === 0 ? (
+                    <p className="p-5 text-xs text-slate-500 dark:text-slate-400">Belum ada data klik tercatat.</p>
+                  ) : (
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                          <th className="py-2.5 px-4">Sumber</th>
+                          <th className="py-2.5 px-4 text-right">Total</th>
+                          <th className="py-2.5 px-4 text-right">Valid</th>
+                          <th className="py-2.5 px-4 text-right">Pendapatan</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {panel.rows.slice(0, 8).map((r) => (
+                          <tr key={r.name}>
+                            <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100 truncate max-w-[160px]">{r.name}</td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums dark:text-slate-300">{r.total}</td>
+                            <td className="py-2.5 px-4 text-right font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">{r.valid}</td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums dark:text-slate-200">{formatUsdClean(r.earned)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              ))}
+            </div>
+          </>
+        )}
       </div>
     );
   }
 
-  // --- EARNINGS TAB ---
+  // --- EARNINGS TAB (Publisher Earnings & Taxes — /publisher/earning) ---
   if (tab === 'earnings') {
     const todayPrefix = new Date().toISOString().slice(0, 10);
     const weekCutoff = Date.now() - 7 * 86400000;
@@ -403,11 +792,33 @@ export function PublisherAnalyticsAndMonetization({
 
     return (
       <div className="space-y-6">
-        <div>
-          <h2 className="text-xl font-bold text-slate-900 dark:text-white">Pendapatan &amp; Pajak Publisher</h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Ringkasan penghasilan harian, mingguan, bulanan, tahunan, potongan invalid traffic, serta konfigurasi Automatic Payout &amp; NPWP/Tax ID ({platformSettings.publisherRevenueSharePct}% bagi hasil).
-          </p>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h1 className="text-xl font-bold text-slate-900 dark:text-white">Publisher Earnings &amp; Taxes</h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Ringkasan pendapatan Publisher, riwayat penghasilan &amp; pembayaran, potongan invalid traffic, serta konfigurasi Automatic Payout &amp; NPWP/Tax ID ({platformSettings.publisherRevenueSharePct}% bagi hasil).
+            </p>
+          </div>
+          {onOpenTab && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => onOpenTab('withdrawals')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                <ArrowUpRight className="w-3.5 h-3.5" />
+                <span>Tarik Dana (Withdraw)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenTab('payment_history')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                <History className="w-3.5 h-3.5" />
+                <span>Riwayat Pembayaran</span>
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -634,6 +1045,61 @@ export function PublisherAnalyticsAndMonetization({
               ))}
             </tbody>
           </table>
+        </div>
+
+        {/* Riwayat Penghasilan & Pembayaran Terintegrasi di Publisher Earnings & Taxes */}
+        <PayoutHistorySection
+          clicks={clicks}
+          withdrawals={withdrawals}
+          publisherName={profile.fullName || profile.username}
+          publisherEmail={profile.email || ''}
+        />
+
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+            <span className="font-semibold text-sm text-slate-900 dark:text-white">
+              Riwayat Pembayaran Terbaru ({withdrawals.length})
+            </span>
+            {onOpenTab && (
+              <button
+                type="button"
+                onClick={() => onOpenTab('payment_history')}
+                className="text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline cursor-pointer"
+              >
+                Lihat Semua &amp; Kwitansi →
+              </button>
+            )}
+          </div>
+          {withdrawals.length === 0 ? (
+            <p className="p-5 text-xs text-slate-500 dark:text-slate-400">
+              Belum ada riwayat penarikan dana tercatat pada akun Anda.
+            </p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                    <th className="py-2.5 px-4">ID Transaksi</th>
+                    <th className="py-2.5 px-4">Metode</th>
+                    <th className="py-2.5 px-4 text-right">Nominal</th>
+                    <th className="py-2.5 px-4">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {withdrawals.slice(0, 5).map((w) => (
+                    <tr key={w.id}>
+                      <td className="py-2.5 px-4 font-mono text-slate-700 dark:text-slate-300">{w.id}</td>
+                      <td className="py-2.5 px-4 text-slate-900 dark:text-slate-100">{w.method}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums dark:text-slate-200">
+                        {formatUsdClean(w.amount)} ({formatIdr(w.amountIdr)})
+                      </td>
+                      <td className="py-2.5 px-4 uppercase font-semibold">{w.status}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       </div>
     );

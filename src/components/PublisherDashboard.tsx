@@ -175,11 +175,11 @@ const PUBLISHER_SIDEBAR_NAV: SidebarNavGroup[] = [
   },
   {
     key: 'my_websites_group',
-    label: 'My Websites',
+    label: 'Create Websites',
     icon: Globe,
     matchTabs: ['my_websites', 'ad_units', 'website_integration', 'adsense'],
     children: [
-      { id: 'my_websites', label: 'Website Saya' },
+      { id: 'my_websites', label: 'My Website' },
       { id: 'ad_units', label: 'Ad Units' },
       { id: 'website_integration', label: 'Website Integration' },
       { id: 'adsense', label: 'Ad Slots (BYO)' },
@@ -190,25 +190,28 @@ const PUBLISHER_SIDEBAR_NAV: SidebarNavGroup[] = [
     label: 'Analytics',
     icon: BarChart3,
     matchTabs: ['analytics', 'reports'],
-    children: [{ id: 'reports', label: 'Laporan Performa' }],
+    children: [
+      { id: 'analytics', label: 'Traffic & Performance Analytics' },
+    ],
   },
   {
     key: 'earnings_group',
-    label: 'Earnings',
+    label: 'Earning',
     icon: Wallet,
     matchTabs: ['earnings', 'payment_history', 'withdrawals'],
     children: [
+      { id: 'earnings', label: 'Publisher Earnings & Taxes' },
       { id: 'payment_history', label: 'Payment History' },
       { id: 'withdrawals', label: 'Withdraw Funds' },
     ],
   },
   {
     key: 'traffic_banding_group',
-    label: 'Traffic & Banding',
+    label: 'Traffic & Compliance',
     icon: Shield,
     matchTabs: ['fraud_appeals', 'api'],
     children: [
-      { id: 'fraud_appeals', label: 'Traffic Banding' },
+      { id: 'fraud_appeals', label: 'Traffic & Compliance' },
       { id: 'api', label: 'API Management' },
     ],
   },
@@ -233,16 +236,16 @@ const MENU_ITEMS: { id: PubTab; label: string; icon: React.ComponentType<{ class
   { id: 'create_link', label: 'Create Short Link', icon: Link2 },
   { id: 'direct_links', label: 'Direct Link', icon: Zap },
   { id: 'my_links', label: 'My Links', icon: ListChecks },
-  { id: 'my_websites', label: 'My Websites', icon: Globe },
+  { id: 'my_websites', label: 'My Website', icon: Globe },
   { id: 'ad_units', label: 'Ad Units', icon: LayoutGrid },
   { id: 'website_integration', label: 'Website Integration', icon: Code2 },
   { id: 'adsense', label: 'Ad Slots (BYO)', icon: BadgeDollarSign },
-  { id: 'analytics', label: 'Analytics', icon: BarChart3 },
+  { id: 'analytics', label: 'Publisher Analytics Dashboard', icon: BarChart3 },
   { id: 'reports', label: 'Laporan Performa', icon: FileBarChart2 },
-  { id: 'earnings', label: 'Earnings', icon: Wallet },
+  { id: 'earnings', label: 'Publisher Earnings & Taxes', icon: Wallet },
   { id: 'payment_history', label: 'Payment History', icon: History },
   { id: 'withdrawals', label: 'Withdraw Funds', icon: ArrowUpRight },
-  { id: 'fraud_appeals', label: 'Traffic & Banding', icon: Shield },
+  { id: 'fraud_appeals', label: 'Traffic & Compliance', icon: Shield },
   { id: 'referrals', label: 'Referral Program', icon: Users },
   { id: 'premium', label: 'Premium', icon: Crown },
   { id: 'api', label: 'API Management', icon: KeyRound },
@@ -310,6 +313,9 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
       if (g.children && g.matchTabs?.includes(tab)) {
         setOpenSidebarGroups((prev) => (prev[g.key] ? prev : { ...prev, [g.key]: true }));
       }
+    }
+    if (tab === 'analytics' && typeof window !== 'undefined' && window.location.pathname === '/publisher/analytics') {
+      window.history.replaceState({}, '', `/publisher/analytics/${window.location.search}${window.location.hash}`);
     }
   }, [tab]);
 
@@ -1324,7 +1330,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                     />
                   </button>
                   {isOpen && (
-                    <div className="pl-6 pr-1 py-0.5 space-y-0.5">
+                    <div className="pl-5 pr-1 py-0.5 space-y-0.5">
                       {group.children.map((child) => {
                         const childActive = tab === child.id;
                         const href = getPublisherTabFullPath(child.id);
@@ -1332,19 +1338,20 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                           <a
                             key={child.id}
                             href={href}
+                            aria-current={childActive ? 'page' : undefined}
                             onClick={(e) => {
                               if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
                                 e.preventDefault();
                                 setTab(child.id);
                               }
                             }}
-                            className={`w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg text-xs transition-colors cursor-pointer ${
+                            className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs leading-snug transition-colors cursor-pointer ${
                               childActive
                                 ? 'bg-gradient-to-r from-blue-600 to-blue-500 text-white font-semibold shadow-[0_3px_10px_rgba(37,99,235,0.25)]'
                                 : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white'
                             }`}
                           >
-                            <span className="truncate">{child.label}</span>
+                            <span className="break-words">{child.label}</span>
                           </a>
                         );
                       })}
@@ -1509,13 +1516,15 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                         <ChevronDown className={`w-3.5 h-3.5 shrink-0 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
                       </button>
                       {isOpen && (
-                        <div className="pl-6 pr-1 py-0.5 space-y-0.5">
+                        <div className="pl-5 pr-1 py-0.5 space-y-0.5">
                           {group.children.map((child) => {
+                            const childActive = tab === child.id;
                             const href = getPublisherTabFullPath(child.id);
                             return (
                               <a
                                 key={child.id}
                                 href={href}
+                                aria-current={childActive ? 'page' : undefined}
                                 onClick={(e) => {
                                   if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
                                     e.preventDefault();
@@ -1523,13 +1532,13 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                                     setMobileMenuOpen(false);
                                   }
                                 }}
-                                className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs ${
-                                  tab === child.id
+                                className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs leading-snug ${
+                                  childActive
                                     ? 'bg-gradient-to-r from-blue-600 to-blue-500 text-white font-semibold shadow-sm'
                                     : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
                                 }`}
                               >
-                                <span className="truncate">{child.label}</span>
+                                <span className="break-words">{child.label}</span>
                               </a>
                             );
                           })}
@@ -2312,7 +2321,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                   {websites.length === 0 && shortLinks.length === 0 && directLinks.length === 0 ? (
                     <div className="p-5 text-xs text-slate-500 dark:text-slate-400 space-y-2">
                       <p>
-                        Belum ada website atau shortlink aktif. Tambahkan domain di menu My Websites atau buat Short Link pertama Anda.
+                        Belum ada website atau shortlink aktif. Tambahkan domain di menu Create Websites → My Website atau buat Short Link pertama Anda.
                       </p>
                       <button
                         type="button"
@@ -3081,11 +3090,11 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
             </div>
           )}
 
-          {/* TAB 5: MY WEBSITES */}
+          {/* TAB 5: MY WEBSITE */}
           {tab === 'my_websites' && (
             <div className="space-y-6">
               <div>
-                <h1 className="text-xl font-bold text-slate-900 dark:text-white">Website Eksternal Saya</h1>
+                <h1 className="text-xl font-bold text-slate-900 dark:text-white">My Website</h1>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                   Tambahkan dan verifikasi kepemilikan domain Anda sebelum mengaktifkan integrasi Google AdSense atau JS tracking.
                 </p>
@@ -3372,14 +3381,14 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
               {verifiedWebsites.length === 0 ? (
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 text-sm text-slate-600 dark:text-slate-300 space-y-3">
                   <p>
-                    Anda belum memiliki domain dengan status <strong>VERIFIED</strong>. Tambahkan domain di menu <strong>My Websites</strong> dan lakukan verifikasi terlebih dahulu (atau minta Admin menyetujui domain Anda).
+                    Anda belum memiliki domain dengan status <strong>VERIFIED</strong>. Tambahkan domain di menu <strong>Create Websites → My Website</strong> dan lakukan verifikasi terlebih dahulu (atau minta Admin menyetujui domain Anda).
                   </p>
                   <button
                     type="button"
                     onClick={() => setTab('my_websites')}
                     className="px-4 py-2 bg-slate-900 dark:bg-blue-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
                   >
-                    Kelola My Websites
+                    Kelola My Website
                   </button>
                 </div>
               ) : (
@@ -3566,6 +3575,11 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
               apiKeys={apiKeys}
               notifications={publisherVisibleNotifications}
               tickets={tickets}
+              websites={websites}
+              adUnits={adUnits}
+              shortLinks={shortLinks}
+              directLinks={directLinks}
+              onOpenTab={setTab}
               onRefresh={async (opts) => {
                 await refreshAccount(opts);
                 await loadAll();
