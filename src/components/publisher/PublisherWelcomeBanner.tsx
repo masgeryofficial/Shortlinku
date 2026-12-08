@@ -1,53 +1,51 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
+import { Settings } from 'lucide-react';
 
 interface PublisherWelcomeBannerProps {
   fullName?: string | null;
-  referralCode?: string | null;
-  status?: string | null;
+  username?: string | null;
+  avatarUrl?: string | null;
+  createdAt?: string | null;
+  onOpenSettings?: () => void;
+}
+
+function formatMemberSince(rawDate?: string | null): string {
+  const value = (rawDate || '').trim();
+  if (!value) return 'Anggota terdaftar';
+  const parsed = new Date(value);
+  if (!Number.isFinite(parsed.getTime())) return 'Anggota terdaftar';
+  const formatted = new Intl.DateTimeFormat('id-ID', {
+    month: 'long',
+    year: 'numeric',
+  }).format(parsed);
+  return `Anggota sejak ${formatted}`;
 }
 
 export function PublisherWelcomeBanner({
   fullName,
-  referralCode,
-  status,
+  username,
+  avatarUrl,
+  createdAt,
+  onOpenSettings,
 }: PublisherWelcomeBannerProps) {
-  const displayName = (fullName || '').trim() || 'Publisher Shortlinku';
-  const cleanReferral = (referralCode || '').trim();
-  const referralLabel = cleanReferral || 'Belum tersedia';
+  const cleanFullName = (fullName || '').trim();
+  const cleanUsername = (username || '').trim();
+  const displayName = cleanFullName || cleanUsername || 'Publisher';
+  const cleanAvatarUrl = (avatarUrl || '').trim();
+  const [avatarLoadError, setAvatarLoadError] = useState(false);
 
-  const rawStatus = (status || '').trim().toLowerCase();
-  const displayStatus = rawStatus || 'inactive';
+  useEffect(() => {
+    setAvatarLoadError(false);
+  }, [cleanAvatarUrl]);
 
-  const statusStyles: Record<string, { badge: string; dot: string }> = {
-    active: {
-      badge: 'bg-[#DCFCE7] text-[#15803D] border-[#86EFAC]',
-      dot: 'bg-[#16A34A]',
-    },
-    pending: {
-      badge: 'bg-[#FEF9C3] text-[#A16207] border-[#FDE047]',
-      dot: 'bg-[#CA8A04]',
-    },
-    suspended: {
-      badge: 'bg-[#FEE2E2] text-[#B91C1C] border-[#FCA5A5]',
-      dot: 'bg-[#DC2626]',
-    },
-    banned: {
-      badge: 'bg-[#FEE2E2] text-[#B91C1C] border-[#FCA5A5]',
-      dot: 'bg-[#DC2626]',
-    },
-    inactive: {
-      badge: 'bg-[#E2E8F0] text-[#475569] border-[#CBD5E1]',
-      dot: 'bg-[#64748B]',
-    },
-  };
-
-  const activeStyle = statusStyles[displayStatus] || statusStyles.inactive;
+  const avatarInitial = displayName.charAt(0).toUpperCase() || 'P';
+  const memberSinceLabel = formatMemberSince(createdAt);
 
   return (
     <section
       data-sl-preserve-bg="true"
-      aria-label="Sambutan Dashboard Publisher"
-      className="relative w-full overflow-hidden rounded-2xl border border-[#BFDBFE] bg-gradient-to-r from-[#EFF6FF] via-[#E1EEFF] to-[#CEE3FF] shadow-[0_6px_22px_rgba(37,99,235,0.08)] p-4 sm:p-5 lg:p-6 min-h-[150px] md:min-h-[156px] lg:min-h-[172px] flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 sm:gap-5"
+      aria-label="Profil Publisher Dashboard"
+      className="relative w-full overflow-hidden rounded-2xl border border-[#BFDBFE] bg-gradient-to-r from-[#EFF6FF] via-[#E1EEFF] to-[#CEE3FF] shadow-[0_6px_22px_rgba(37,99,235,0.08)] p-4 sm:p-5 lg:p-6 min-h-[150px] md:min-h-[156px] lg:min-h-[172px] flex flex-col sm:flex-row sm:items-center justify-between gap-4 sm:gap-5"
     >
       {/* Subtle Transparent World Map SVG Background */}
       <svg
@@ -122,40 +120,55 @@ export function PublisherWelcomeBanner({
         <circle cx="696" cy="186" r="4" fill="#1D4ED8" fillOpacity="0.7" />
       </svg>
 
-      {/* Left Content Area: Dynamic Greeting, Referral Code & Account Status */}
-      <div className="relative z-10 min-w-0 flex-1 space-y-2 sm:space-y-2.5">
-        <h1
-          data-no-translate="true"
-          className="text-lg min-[375px]:text-xl md:text-2xl lg:text-[26px] font-extrabold text-[#0B2249] tracking-tight leading-snug break-words"
+      {/* Left Content Area: Dynamic Profile Header Card */}
+      <div className="relative z-10 min-w-0 flex-1 max-w-xl">
+        <div
+          data-sl-preserve-bg="true"
+          className="w-full rounded-xl bg-gradient-to-br from-[#1967D2] via-[#1967D2] to-[#1557B0] border border-blue-400/35 shadow-[0_6px_18px_rgba(25,103,210,0.22)] px-4 py-3.5 sm:px-5 sm:py-4 flex items-center justify-between gap-3 sm:gap-4"
         >
-          Halo, {displayName}
-        </h1>
+          <div className="flex items-center gap-3 sm:gap-3.5 min-w-0 flex-1">
+            {cleanAvatarUrl && !avatarLoadError ? (
+              <img
+                src={cleanAvatarUrl}
+                alt={displayName}
+                referrerPolicy="no-referrer"
+                onError={() => setAvatarLoadError(true)}
+                className="w-12 h-12 sm:w-14 sm:h-14 rounded-full object-cover border-2 border-white/35 bg-white/15 shrink-0"
+              />
+            ) : (
+              <div
+                aria-hidden="true"
+                className="w-12 h-12 sm:w-14 sm:h-14 rounded-full border-2 border-white/35 bg-white/20 text-white font-display text-lg sm:text-xl font-extrabold flex items-center justify-center shrink-0 select-none"
+              >
+                {avatarInitial}
+              </div>
+            )}
 
-        <div className="flex flex-col min-[520px]:flex-row min-[520px]:flex-wrap min-[520px]:items-center gap-1.5 min-[520px]:gap-x-4 min-[520px]:gap-y-1.5 text-xs sm:text-sm text-[#1E3A5F]">
-          <p className="font-semibold flex flex-wrap items-center gap-1.5">
-            <span className="text-[#2D4A73] font-semibold">Kode Referral:</span>
-            <span
-              data-no-translate="true"
-              className={
-                cleanReferral
-                  ? 'font-mono font-bold text-[#0B2249] bg-white/75 border border-[#BFDBFE] px-2 py-0.5 rounded-md tracking-wide'
-                  : 'font-semibold text-[#47678F]'
-              }
-            >
-              {referralLabel}
-            </span>
-          </p>
-
-          <div className="flex items-center gap-1.5 font-semibold">
-            <span className="text-[#2D4A73]">Status:</span>
-            <span
-              data-no-translate="true"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-xs font-bold lowercase tracking-wide ${activeStyle.badge}`}
-            >
-              <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${activeStyle.dot}`} />
-              <span>{displayStatus}</span>
-            </span>
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <h1
+                data-no-translate="true"
+                className="font-display text-base sm:text-lg lg:text-[19px] font-bold text-white tracking-tight leading-snug break-words"
+              >
+                {displayName}
+              </h1>
+              <p
+                data-no-translate="true"
+                className="text-xs sm:text-[13px] font-medium text-blue-100/95 leading-snug"
+              >
+                {memberSinceLabel}
+              </p>
+            </div>
           </div>
+
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            aria-label="Buka Pengaturan Akun Publisher"
+            title="Pengaturan Akun"
+            className="w-11 h-11 rounded-full bg-white/15 hover:bg-white/25 active:bg-white/30 text-white inline-flex items-center justify-center transition-colors duration-150 cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-white"
+          >
+            <Settings className="w-5 h-5" />
+          </button>
         </div>
       </div>
 

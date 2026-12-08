@@ -2134,8 +2134,10 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
             <div className="space-y-6">
               <PublisherWelcomeBanner
                 fullName={profile.fullName}
-                referralCode={profile.referralCode}
-                status={profile.status}
+                username={profile.username}
+                avatarUrl={profile.avatarUrl}
+                createdAt={profile.createdAt || firebaseUser.metadata?.creationTime || ''}
+                onOpenSettings={() => setTab('settings')}
               />
 
               {/* TOP SECTION: Two Separate Cards — Estimated Earnings (3-item Carousel) & Available Balance */}
