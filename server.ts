@@ -173,6 +173,13 @@ import {
   isRetiredEmailAssetUrl,
 } from './src/lib/emailTemplateMeta.ts';
 import {
+  clampNumber,
+  DEFAULT_REGISTRATION_VALIDATION_POLICY,
+  resolveRegistrationValidationPolicy,
+  validateRegistrationFields,
+  validateUsernameInput,
+} from './src/lib/registrationValidation.ts';
+import {
   SUPER_ADMIN_DEFAULT_UID,
 } from './src/lib/superAdminCampaignSeeds.ts';
 import {
@@ -2031,6 +2038,21 @@ function getEffectiveSettings(): Record<string, any> {
     authGoogleRegisterEnabled: true,
     authEmailLoginEnabled: true,
     authEmailRegisterEnabled: true,
+    regFullNameValidationEnabled: DEFAULT_REGISTRATION_VALIDATION_POLICY.fullNameValidationEnabled,
+    regFullNameMinLength: DEFAULT_REGISTRATION_VALIDATION_POLICY.fullNameMinLength,
+    regFullNameMaxLength: DEFAULT_REGISTRATION_VALIDATION_POLICY.fullNameMaxLength,
+    regUsernameValidationEnabled: DEFAULT_REGISTRATION_VALIDATION_POLICY.usernameValidationEnabled,
+    regUsernameMinLength: DEFAULT_REGISTRATION_VALIDATION_POLICY.usernameMinLength,
+    regUsernameMaxLength: DEFAULT_REGISTRATION_VALIDATION_POLICY.usernameMaxLength,
+    regEmailValidationEnabled: DEFAULT_REGISTRATION_VALIDATION_POLICY.emailValidationEnabled,
+    regPhoneRequired: DEFAULT_REGISTRATION_VALIDATION_POLICY.phoneRequired,
+    regPhoneValidationEnabled: DEFAULT_REGISTRATION_VALIDATION_POLICY.phoneValidationEnabled,
+    regErrFullNameTooShort: DEFAULT_REGISTRATION_VALIDATION_POLICY.errFullNameTooShort,
+    regErrFullNameTooLong: DEFAULT_REGISTRATION_VALIDATION_POLICY.errFullNameTooLong,
+    regErrUsernameTaken: DEFAULT_REGISTRATION_VALIDATION_POLICY.errUsernameTaken,
+    regErrUsernameInvalid: DEFAULT_REGISTRATION_VALIDATION_POLICY.errUsernameInvalid,
+    regErrEmailInvalid: DEFAULT_REGISTRATION_VALIDATION_POLICY.errEmailInvalid,
+    regErrPhoneInvalid: DEFAULT_REGISTRATION_VALIDATION_POLICY.errPhoneInvalid,
     ...(platformStore.settings || {}),
   };
 }
@@ -3413,7 +3435,21 @@ async function startServer() {
       }
     }
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    const reqPath = String(req.path || '/');
+    const isRestrictedApiOrRedirect = reqPath.startsWith('/api/');
+    if (isRestrictedApiOrRedirect) {
+      res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    } else {
+      res.removeHeader('X-Frame-Options');
+      const reqHostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '').toLowerCase();
+      const isAiStudioOrDevHost =
+        runtimeEnv !== 'production' ||
+        /ais-dev-|ais-pre-|localhost|127\.0\.0\.1|\.run\.app$/i.test(reqHostHeader);
+      const frameAncestorsPolicy = isAiStudioOrDevHost
+        ? "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com https://*.gstatic.com"
+        : "frame-ancestors 'self'";
+      res.setHeader('Content-Security-Policy', frameAncestorsPolicy);
+    }
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
 
     if (!pgInitDone) {
@@ -7919,25 +7955,28 @@ async function startServer() {
         });
       }
 
-      const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
-      const cleanUsername = String(req.body?.username || '').trim();
-      const cleanFullName = String(req.body?.fullName || '').trim();
-      const cleanPhone = String(req.body?.phone || '').trim();
-
-      if (cleanFullName.length < 2) {
-        return res.status(400).json({ ok: false, code: 'INVALID_FULLNAME', error: 'Nama lengkap minimal 2 karakter.', correlationId });
-      }
-      if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(cleanUsername)) {
+      const fieldCheck = validateRegistrationFields(
+        {
+          fullName: req.body?.fullName,
+          username: req.body?.username,
+          email: req.body?.email,
+          phone: req.body?.phone,
+          checkEmail: true,
+        },
+        liveSettings
+      );
+      if (!fieldCheck.ok) {
         return res.status(400).json({
           ok: false,
-          code: 'INVALID_USERNAME',
-          error: 'Username harus 3–32 karakter dan hanya boleh berisi huruf, angka, titik, garis bawah (_), atau tanda hubung (-).',
+          code: fieldCheck.code,
+          field: fieldCheck.field,
+          error: fieldCheck.error,
           correlationId,
         });
       }
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-        return res.status(400).json({ ok: false, code: 'INVALID_EMAIL', error: 'Format alamat email tidak valid.', correlationId });
-      }
+
+      const { cleanEmail, cleanUsername, policy } = fieldCheck;
+
       const requestedRole = req.body?.role ? String(req.body.role).trim().toLowerCase() : '';
       const allowedRoles = Array.isArray(liveSettings?.allowedRegistrationRoles) && liveSettings.allowedRegistrationRoles.length > 0
         ? liveSettings.allowedRegistrationRoles
@@ -7950,13 +7989,14 @@ async function startServer() {
           correlationId,
         });
       }
-      if (cleanPhone.replace(/\D/g, '').length < 8) {
-        return res.status(400).json({ ok: false, code: 'INVALID_PHONE', error: 'Nomor telepon minimal 8 digit angka yang valid.', correlationId });
-      }
 
       if (hasDatabaseUrl()) {
         await ensurePostgresSchemaReady();
-        const check = await pgCheckRegisterPrecheck({ email: cleanEmail, username: cleanUsername });
+        const check = await pgCheckRegisterPrecheck({
+          email: cleanEmail,
+          username: cleanUsername,
+          settings: liveSettings,
+        });
         if (!check.ok) {
           return res.status(409).json({
             ok: false,
@@ -7971,7 +8011,7 @@ async function startServer() {
           return res.status(409).json({
             ok: false,
             code: 'USERNAME_TAKEN',
-            error: 'Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.',
+            error: policy.errUsernameTaken,
             correlationId,
           });
         }
@@ -10344,12 +10384,23 @@ async function startServer() {
           const cleanProvidedUsername = String(opts.username || '').trim();
           const cleanPhone = String(opts.phone || '').trim();
           const rawName = String(opts.fullName || tokenUser.displayName || tokenUser.email.split('@')[0] || 'Pengguna Shortlinku').trim();
-          const hasFullReg = !isGoogleProvider && rawName.length >= 2 && cleanProvidedUsername.length >= 3 && cleanPhone.replace(/\D/g, '').length >= 8;
+          const hasFullReg =
+            !isGoogleProvider &&
+            validateRegistrationFields(
+              {
+                fullName: rawName,
+                username: cleanProvidedUsername,
+                email: tokenUser.email,
+                phone: cleanPhone,
+                checkEmail: false,
+              },
+              liveSettings
+            ).ok;
           profile = upsertPreviewUserInMemory(
             tokenUser.tokenUid,
             {
               username: isGoogleProvider ? '' : cleanProvidedUsername,
-              fullName: rawName.slice(0, 100),
+              fullName: rawName.slice(0, 200),
               role: requestedRole,
               status: !isSuperAdmin && liveSettings?.requireRegistrationApproval ? 'pending' : 'active',
               country: String(opts.country || 'Indonesia'),
@@ -10450,21 +10501,26 @@ async function startServer() {
 
   app.get('/api/user/username-available', async (req: Request, res: Response) => {
     try {
-      const tokenUser = await resolveVerifiedUserToken(req).catch(() => null);
+      const [tokenUser, liveSettings] = await Promise.all([
+        resolveVerifiedUserToken(req).catch(() => null),
+        getLivePlatformSettings().catch(() => getEffectiveSettings()),
+      ]);
+      const policy = resolveRegistrationValidationPolicy(liveSettings);
       const rawUsername = String(req.query?.username || '').trim();
-      if (rawUsername.length < 3 || !/^[a-zA-Z0-9_.-]{3,32}$/.test(rawUsername)) {
+      const usernameCheck = validateUsernameInput(rawUsername, policy);
+      if (!usernameCheck.valid) {
         return res.json({
           available: false,
           valid: false,
-          message: 'Username minimal 3–32 karakter (huruf, angka, titik, garis bawah, atau tanda hubung).',
+          message: usernameCheck.error || policy.errUsernameInvalid,
         });
       }
       let available = true;
       if (hasDatabaseUrl()) {
         await ensurePostgresSchemaReady();
-        available = await pgCheckUsernameAvailability(rawUsername, tokenUser?.uid);
+        available = await pgCheckUsernameAvailability(usernameCheck.value, tokenUser?.uid);
       } else {
-        const low = rawUsername.toLowerCase();
+        const low = usernameCheck.value.toLowerCase();
         available = !Object.values(platformStore.users || {}).some(
           (u: any) => String(u?.username || '').trim().toLowerCase() === low && u?.uid !== tokenUser?.uid
         );
@@ -10472,7 +10528,7 @@ async function startServer() {
       return res.json({
         available,
         valid: true,
-        message: available ? 'Username tersedia.' : 'Username sudah digunakan.',
+        message: available ? 'Username tersedia.' : policy.errUsernameTaken,
       });
     } catch (err: any) {
       return res.status(500).json({ available: false, error: err?.message || 'Gagal memeriksa username.' });
@@ -10493,28 +10549,32 @@ async function startServer() {
       resolvedUid = uid;
       stage = 'validate_input';
       const body = req.body || {};
-      const fullName = String(body.fullName || '').trim();
-      const username = String(body.username || '').trim();
-      const phone = String(body.phone || '').trim();
+      const liveCompletionSettings = await getLivePlatformSettings().catch(() => getEffectiveSettings());
+      const fieldCheck = validateRegistrationFields(
+        {
+          fullName: body.fullName,
+          username: body.username,
+          email: tokenUser.email,
+          phone: body.phone,
+          checkEmail: false,
+        },
+        liveCompletionSettings
+      );
+      if (!fieldCheck.ok) {
+        return res.status(400).json({
+          ok: false,
+          code: fieldCheck.code,
+          field: fieldCheck.field,
+          error: fieldCheck.error,
+          correlationId,
+        });
+      }
+      const { cleanFullName: fullName, cleanUsername: username, cleanPhone: phone, policy: completionPolicy } = fieldCheck;
       const country = String(body.country || 'Indonesia').trim();
       const roleRaw = String(body.role || 'publisher').trim().toLowerCase();
       const referredBy = body.referredBy ? String(body.referredBy).trim() : undefined;
       const termsAgreed = Boolean(body.termsAgreed);
 
-      if (fullName.length < 2 || fullName.length > 100) {
-        return res.status(400).json({ ok: false, code: 'INVALID_FULLNAME', error: 'Nama lengkap minimal 2 karakter.', correlationId });
-      }
-      if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(username)) {
-        return res.status(400).json({
-          ok: false,
-          code: 'INVALID_USERNAME',
-          error: 'Username harus 3–32 karakter dan hanya boleh berisi huruf, angka, titik, garis bawah (_), atau tanda hubung (-).',
-          correlationId,
-        });
-      }
-      if (phone.replace(/\D/g, '').length < 8) {
-        return res.status(400).json({ ok: false, code: 'INVALID_PHONE', error: 'Nomor telepon minimal 8 digit angka yang valid.', correlationId });
-      }
       if (!country) {
         return res.status(400).json({ ok: false, code: 'INVALID_COUNTRY', error: 'Negara wajib dipilih.', correlationId });
       }
@@ -10524,7 +10584,6 @@ async function startServer() {
       const isSuperAdminCompletion =
         tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() && Boolean(tokenUser.emailVerified);
       if (!isSuperAdminCompletion) {
-        const liveCompletionSettings = await getLivePlatformSettings().catch(() => platformStore.settings || {});
         const allowedRoles =
           Array.isArray(liveCompletionSettings?.allowedRegistrationRoles) &&
           liveCompletionSettings.allowedRegistrationRoles.length > 0
@@ -10575,6 +10634,7 @@ async function startServer() {
             (tokenUser.signInProvider === 'google.com' ? 'google' : 'password'),
           oauthProvider: tokenUser.oauthProvider,
           oauthSubjectId: tokenUser.oauthSubjectId,
+          settings: liveCompletionSettings,
         });
       } else {
         const dup = Object.values(platformStore.users || {}).some(
@@ -10584,14 +10644,14 @@ async function startServer() {
           return res.status(409).json({
             ok: false,
             code: 'USERNAME_TAKEN',
-            error: 'Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.',
+            error: completionPolicy.errUsernameTaken,
             correlationId,
           });
         }
         const now = new Date().toISOString();
         updatedProfile = {
           ...(existing || upsertPreviewUserInMemory(uid, {}, { email: tokenUser.email, emailVerified: tokenUser.emailVerified })),
-          fullName: fullName.slice(0, 100),
+          fullName: fullName.slice(0, 200),
           username,
           phone: phone.slice(0, 40),
           country: country.slice(0, 80),
@@ -15113,6 +15173,83 @@ Tugas evaluasi:
       }
       if (sanitizedPayload.authEmailRegisterEnabled !== undefined) {
         sanitizedPayload.authEmailRegisterEnabled = sanitizedPayload.authEmailRegisterEnabled !== false;
+      }
+      if (sanitizedPayload.regFullNameValidationEnabled !== undefined) {
+        sanitizedPayload.regFullNameValidationEnabled = sanitizedPayload.regFullNameValidationEnabled !== false;
+      }
+      if (sanitizedPayload.regFullNameMinLength !== undefined) {
+        sanitizedPayload.regFullNameMinLength = clampNumber(
+          sanitizedPayload.regFullNameMinLength,
+          1,
+          50,
+          DEFAULT_REGISTRATION_VALIDATION_POLICY.fullNameMinLength
+        );
+      }
+      if (sanitizedPayload.regFullNameMaxLength !== undefined) {
+        const minFn = Number(
+          sanitizedPayload.regFullNameMinLength ??
+            currentSettings.regFullNameMinLength ??
+            DEFAULT_REGISTRATION_VALIDATION_POLICY.fullNameMinLength
+        );
+        sanitizedPayload.regFullNameMaxLength = Math.max(
+          minFn,
+          clampNumber(
+            sanitizedPayload.regFullNameMaxLength,
+            2,
+            200,
+            DEFAULT_REGISTRATION_VALIDATION_POLICY.fullNameMaxLength
+          )
+        );
+      }
+      if (sanitizedPayload.regUsernameValidationEnabled !== undefined) {
+        sanitizedPayload.regUsernameValidationEnabled = sanitizedPayload.regUsernameValidationEnabled !== false;
+      }
+      if (sanitizedPayload.regUsernameMinLength !== undefined) {
+        sanitizedPayload.regUsernameMinLength = clampNumber(
+          sanitizedPayload.regUsernameMinLength,
+          2,
+          30,
+          DEFAULT_REGISTRATION_VALIDATION_POLICY.usernameMinLength
+        );
+      }
+      if (sanitizedPayload.regUsernameMaxLength !== undefined) {
+        const minUn = Number(
+          sanitizedPayload.regUsernameMinLength ??
+            currentSettings.regUsernameMinLength ??
+            DEFAULT_REGISTRATION_VALIDATION_POLICY.usernameMinLength
+        );
+        sanitizedPayload.regUsernameMaxLength = Math.max(
+          minUn,
+          clampNumber(
+            sanitizedPayload.regUsernameMaxLength,
+            3,
+            64,
+            DEFAULT_REGISTRATION_VALIDATION_POLICY.usernameMaxLength
+          )
+        );
+      }
+      if (sanitizedPayload.regEmailValidationEnabled !== undefined) {
+        sanitizedPayload.regEmailValidationEnabled = sanitizedPayload.regEmailValidationEnabled !== false;
+      }
+      if (sanitizedPayload.regPhoneRequired !== undefined) {
+        sanitizedPayload.regPhoneRequired = sanitizedPayload.regPhoneRequired !== false;
+      }
+      if (sanitizedPayload.regPhoneValidationEnabled !== undefined) {
+        sanitizedPayload.regPhoneValidationEnabled = sanitizedPayload.regPhoneValidationEnabled !== false;
+      }
+      const errMsgDefaults: Array<[keyof typeof sanitizedPayload, string]> = [
+        ['regErrFullNameTooShort', DEFAULT_REGISTRATION_VALIDATION_POLICY.errFullNameTooShort],
+        ['regErrFullNameTooLong', DEFAULT_REGISTRATION_VALIDATION_POLICY.errFullNameTooLong],
+        ['regErrUsernameTaken', DEFAULT_REGISTRATION_VALIDATION_POLICY.errUsernameTaken],
+        ['regErrUsernameInvalid', DEFAULT_REGISTRATION_VALIDATION_POLICY.errUsernameInvalid],
+        ['regErrEmailInvalid', DEFAULT_REGISTRATION_VALIDATION_POLICY.errEmailInvalid],
+        ['regErrPhoneInvalid', DEFAULT_REGISTRATION_VALIDATION_POLICY.errPhoneInvalid],
+      ];
+      for (const [k, fallback] of errMsgDefaults) {
+        if (sanitizedPayload[k] !== undefined) {
+          const cleanMsg = String(sanitizedPayload[k] ?? '').trim().slice(0, 240);
+          sanitizedPayload[k] = cleanMsg || fallback;
+        }
       }
       if (sanitizedPayload.kycRetentionDays !== undefined) {
         sanitizedPayload.kycRetentionDays = Math.max(7, Math.min(3650, Number(sanitizedPayload.kycRetentionDays) || 90));

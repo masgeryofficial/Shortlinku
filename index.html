@@ -52,8 +52,13 @@
       })();
     </script>
   </head>
-  <body class="bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 antialiased selection:bg-blue-600 selection:text-white transition-colors">
-    <div id="root"></div>
+  <body class="min-h-[100dvh] bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 antialiased selection:bg-blue-600 selection:text-white transition-colors">
+    <div id="root" class="min-h-[100dvh]"></div>
+    <noscript>
+      <div style="padding:24px;font-family:sans-serif;text-align:center;color:#0f172a;background:#f8fafc;">
+        Shortlinku memerlukan JavaScript aktif untuk dijalankan. Silakan aktifkan JavaScript pada browser Anda lalu muat ulang halaman.
+      </div>
+    </noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

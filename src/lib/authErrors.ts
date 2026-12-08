@@ -48,12 +48,15 @@ export function formatAuthErrorMessage(err: unknown, context: AuthErrorContext =
   const { code, message, status, correlationId, retryable } = extractAuthErrorMeta(err);
   const lowMsg = message.toLowerCase();
 
-  // Application conflict & validation codes
+  // Application conflict & validation codes (respect server custom Admin validation messages when returned)
   if (code === 'username_taken') {
-    return 'Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.';
+    return message || 'Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.';
   }
   if (code === 'invalid_username') {
-    return 'Username harus 3–32 karakter dan hanya boleh berisi huruf, angka, titik, garis bawah (_), atau tanda hubung (-).';
+    return message || 'Username harus 3–30 karakter dan hanya boleh berisi huruf, angka, titik, garis bawah (_), atau tanda hubung (-).';
+  }
+  if (code === 'invalid_fullname' || code === 'invalid_phone') {
+    return message || 'Periksa kembali kolom yang Anda isi dan pastikan sudah memenuhi persyaratan.';
   }
   if (code === 'email_already_registered') {
     return 'Email ini sudah terdaftar di Shortlinku. Silakan masuk menggunakan email tersebut atau klik Lupa Kata Sandi.';

@@ -1093,10 +1093,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       throw err;
     }
 
-    // 1. Validate username & email uniqueness in Neon PostgreSQL BEFORE creating Firebase Auth user
+    // 1. Validate fullName, phone, role, username & email uniqueness in Neon PostgreSQL BEFORE creating Firebase Auth user
     await precheckEmailRegistration({
       email: data.email,
       username: data.username,
+      fullName: data.fullName,
+      phone: data.phone,
+      role: data.role,
     });
 
     rotateDeviceSessionId();

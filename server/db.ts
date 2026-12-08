@@ -1,6 +1,11 @@
 import fs from 'fs';
 import crypto from 'crypto';
 import { Pool, type PoolClient, type QueryResultRow } from 'pg';
+import {
+  resolveRegistrationValidationPolicy,
+  validateRegistrationFields,
+  validateUsernameInput,
+} from '../src/lib/registrationValidation.ts';
 
 export interface DbHealthInfo {
   connected: boolean;
@@ -2364,9 +2369,11 @@ export async function pgCheckUsernameAvailability(username: string, excludeUid?:
 export async function pgCheckRegisterPrecheck(input: {
   email: string;
   username: string;
+  settings?: Record<string, any> | null;
 }): Promise<{ ok: true } | { ok: false; code: 'EMAIL_EXISTS' | 'USERNAME_TAKEN'; error: string }> {
   const cleanEmail = String(input.email || '').trim().toLowerCase();
   const cleanUsername = String(input.username || '').trim();
+  const policy = resolveRegistrationValidationPolicy(input.settings);
   if (!hasDatabaseUrl()) return { ok: true };
 
   if (cleanUsername) {
@@ -2382,7 +2389,7 @@ export async function pgCheckRegisterPrecheck(input: {
       return {
         ok: false,
         code: 'USERNAME_TAKEN',
-        error: 'Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.',
+        error: policy.errUsernameTaken,
       };
     }
   }
@@ -2695,19 +2702,19 @@ export async function pgSyncAuthenticatedUser(
       ? candidateRole
       : defaultAllowedRole;
 
+    const regPolicy = resolveRegistrationValidationPolicy(liveSettings);
     const cleanProvidedUsername = String(opts.username || '').trim();
     const cleanFullName = String(opts.fullName || input.displayName || cleanEmail.split('@')[0] || 'Pengguna Shortlinku')
       .trim()
-      .slice(0, 100);
+      .slice(0, 200);
     const cleanPhone = String(opts.phone || '').trim().slice(0, 40);
     const cleanCountry = String(opts.country || 'Indonesia').trim().slice(0, 80);
 
     let resolvedUsername = '';
     if (!isGoogleProvider && cleanProvidedUsername) {
-      if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(cleanProvidedUsername)) {
-        const err: any = new Error(
-          'Username harus 3–32 karakter dan hanya boleh berisi huruf, angka, titik, garis bawah (_), atau tanda hubung (-).'
-        );
+      const usernameCheck = validateUsernameInput(cleanProvidedUsername, regPolicy);
+      if (!usernameCheck.valid) {
+        const err: any = new Error(usernameCheck.error || regPolicy.errUsernameInvalid);
         err.code = 'INVALID_USERNAME';
         err.statusCode = 400;
         throw err;
@@ -2721,7 +2728,7 @@ export async function pgSyncAuthenticatedUser(
         [cleanProvidedUsername]
       );
       if (dupUsername.rows.length > 0) {
-        const err: any = new Error('Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.');
+        const err: any = new Error(regPolicy.errUsernameTaken);
         err.code = 'USERNAME_TAKEN';
         err.statusCode = 409;
         throw err;
@@ -2731,12 +2738,17 @@ export async function pgSyncAuthenticatedUser(
       resolvedUsername = 'superadmin';
     }
 
-    const hasFullRegistrationFields = Boolean(
-      !isGoogleProvider &&
-        cleanFullName.length >= 2 &&
-        resolvedUsername.length >= 3 &&
-        cleanPhone.replace(/\D/g, '').length >= 8
+    const regFieldsCheck = validateRegistrationFields(
+      {
+        fullName: cleanFullName,
+        username: resolvedUsername,
+        email: cleanEmail,
+        phone: cleanPhone,
+        checkEmail: false,
+      },
+      liveSettings
     );
+    const hasFullRegistrationFields = Boolean(!isGoogleProvider && regFieldsCheck.ok);
     const profileCompleted = Boolean(input.isSuperAdmin || hasFullRegistrationFields);
 
     const newUser: Record<string, any> = {
@@ -2781,7 +2793,7 @@ export async function pgSyncAuthenticatedUser(
       if (err?.code === '23505') {
         const detail = String(err?.detail || err?.message || '').toLowerCase();
         if (detail.includes('username')) {
-          const dupErr: any = new Error('Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.');
+          const dupErr: any = new Error(regPolicy.errUsernameTaken);
           dupErr.code = 'USERNAME_TAKEN';
           dupErr.statusCode = 409;
           throw dupErr;
@@ -2822,11 +2834,13 @@ export async function pgCompleteUserProfile(
     authProvider?: string;
     oauthProvider?: string;
     oauthSubjectId?: string;
+    settings?: Record<string, any> | null;
   }
 ): Promise<Record<string, any>> {
   return withTransaction(async (client) => {
+    const regPolicy = resolveRegistrationValidationPolicy(input.settings);
     const cleanUsername = String(input.username || '').trim();
-    const cleanFullName = String(input.fullName || '').trim().slice(0, 100);
+    const cleanFullName = String(input.fullName || '').trim().slice(0, 200);
     const cleanPhone = String(input.phone || '').trim().slice(0, 40);
     const cleanCountry = String(input.country || 'Indonesia').trim().slice(0, 80);
 
@@ -2853,7 +2867,7 @@ export async function pgCompleteUserProfile(
       [cleanUsername, authoritativeUid]
     );
     if (dupRes.rows.length > 0) {
-      const err: any = new Error('Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.');
+      const err: any = new Error(regPolicy.errUsernameTaken);
       err.code = 'USERNAME_TAKEN';
       err.statusCode = 409;
       throw err;
@@ -2921,7 +2935,7 @@ export async function pgCompleteUserProfile(
       await pgUpsertUser(nextUser, client);
     } catch (err: any) {
       if (err?.code === '23505' && String(err?.detail || err?.message || '').toLowerCase().includes('username')) {
-        const dupErr: any = new Error('Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.');
+        const dupErr: any = new Error(regPolicy.errUsernameTaken);
         dupErr.code = 'USERNAME_TAKEN';
         dupErr.statusCode = 409;
         throw dupErr;

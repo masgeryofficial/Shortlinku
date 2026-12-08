@@ -28,6 +28,15 @@ import { useCurrency } from '../context/CurrencyContext';
 import { useTheme } from '../context/ThemeContext';
 import { ALL_COUNTRIES } from '../lib/countries';
 import { formatAuthErrorMessage, isRetryableAuthSyncError } from '../lib/authErrors';
+import { checkUsernameAvailable } from '../lib/dbService';
+import {
+  resolveRegistrationValidationPolicy,
+  validateEmailInput,
+  validateFullNameInput,
+  validatePhoneInput,
+  validateRegistrationFields,
+  validateUsernameInput,
+} from '../lib/registrationValidation';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 interface AuthPagesProps {
@@ -103,6 +112,16 @@ export function AuthPages({
   const [termsAgreed, setTermsAgreed] = useState(false);
   const [refInput, setRefInput] = useState(referralCode || '');
   const [policyModal, setPolicyModal] = useState<'terms' | 'privacy' | 'antifraud' | null>(null);
+  const [regTouched, setRegTouched] = useState<{
+    fullName?: boolean;
+    username?: boolean;
+    email?: boolean;
+    phone?: boolean;
+  }>({});
+  const [usernameCheck, setUsernameCheck] = useState<{
+    state: 'idle' | 'checking' | 'available' | 'taken' | 'invalid';
+    message?: string;
+  }>({ state: 'idle' });
   const [smtpNoticeDismissed, setSmtpNoticeDismissed] = useState(false);
 
   const allowedRegistrationRoles = React.useMemo<Array<'publisher' | 'advertiser' | 'both'>>(() => {
@@ -213,6 +232,8 @@ export function AuthPages({
     if (!firebaseUser) clearProfileSyncError();
     setInfo(null);
     setNeedsEmailProviderHint(false);
+    setRegTouched({});
+    setUsernameCheck({ state: 'idle' });
     onNavigate(m);
   };
 
@@ -291,31 +312,83 @@ export function AuthPages({
     }
   };
 
+  const regPolicy = React.useMemo(
+    () => resolveRegistrationValidationPolicy(platformSettings),
+    [platformSettings]
+  );
+
+  const regFullNameValidation = React.useMemo(
+    () => validateFullNameInput(fullName, regPolicy),
+    [fullName, regPolicy]
+  );
+  const regUsernameValidation = React.useMemo(
+    () => validateUsernameInput(username, regPolicy),
+    [username, regPolicy]
+  );
+  const regEmailValidation = React.useMemo(
+    () => validateEmailInput(email, regPolicy),
+    [email, regPolicy]
+  );
+  const regPhoneValidation = React.useMemo(
+    () => validatePhoneInput(phone, regPolicy),
+    [phone, regPolicy]
+  );
+
+  React.useEffect(() => {
+    if (mode !== 'register') return;
+    const clean = username.trim();
+    if (!clean) {
+      setUsernameCheck({ state: 'idle' });
+      return;
+    }
+    if (!regUsernameValidation.valid) {
+      setUsernameCheck({
+        state: 'invalid',
+        message: regUsernameValidation.error,
+      });
+      return;
+    }
+    let active = true;
+    setUsernameCheck({ state: 'checking', message: 'Memeriksa ketersediaan username...' });
+    const timer = window.setTimeout(() => {
+      checkUsernameAvailable(clean)
+        .then((res) => {
+          if (!active) return;
+          if (!res.valid) {
+            setUsernameCheck({ state: 'invalid', message: res.message || regUsernameValidation.error });
+          } else if (res.available) {
+            setUsernameCheck({ state: 'available', message: res.message || 'Username tersedia.' });
+          } else {
+            setUsernameCheck({ state: 'taken', message: regPolicy.errUsernameTaken || res.message });
+          }
+        })
+        .catch(() => {
+          if (active) setUsernameCheck({ state: 'idle' });
+        });
+    }, 300);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [mode, username, regUsernameValidation, regPolicy.errUsernameTaken]);
+
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitLockRef.current || busy) return;
     setError(null);
     setNeedsEmailProviderHint(false);
+    setRegTouched({ fullName: true, username: true, email: true, phone: true });
 
-    const cleanFullName = fullName.trim();
-    const cleanUsername = username.trim();
-    const cleanEmail = email.trim();
-    const cleanPhone = phone.trim();
-
-    if (cleanFullName.length < 2) {
-      setError('Nama lengkap minimal 2 karakter.');
+    const validation = validateRegistrationFields(
+      { fullName, username, email, phone, checkEmail: true },
+      platformSettings
+    );
+    if (!validation.ok) {
+      setError(validation.error);
       return;
     }
-    if (cleanUsername.length < 3 || !/^[a-zA-Z0-9_.-]+$/.test(cleanUsername)) {
-      setError('Username minimal 3 karakter dan hanya boleh berisi huruf, angka, titik, garis bawah (_), atau tanda hubung (-).');
-      return;
-    }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      setError('Format alamat email tidak valid.');
-      return;
-    }
-    if (cleanPhone.replace(/\D/g, '').length < 8) {
-      setError('Nomor telepon minimal 8 digit angka yang valid.');
+    if (usernameCheck.state === 'taken') {
+      setError(regPolicy.errUsernameTaken);
       return;
     }
     if (password.length < minPasswordLen) {
@@ -349,11 +422,11 @@ export function AuthPages({
     setLastErrorRetryable(false);
     try {
       const res = await registerWithEmail({
-        fullName: cleanFullName,
-        username: cleanUsername,
-        email: cleanEmail,
+        fullName: validation.cleanFullName,
+        username: validation.cleanUsername,
+        email: validation.cleanEmail,
         password,
-        phone: cleanPhone,
+        phone: validation.cleanPhone,
         country,
         role,
         referredBy: refInput.trim() || undefined,
@@ -485,11 +558,12 @@ export function AuthPages({
     (!requirePasswordSymbol || /[^A-Za-z0-9]/.test(password));
 
   const isRegisterFormValid =
-    fullName.trim().length >= 2 &&
-    username.trim().length >= 3 &&
-    /^[a-zA-Z0-9_.-]+$/.test(username.trim()) &&
-    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) &&
-    phone.replace(/\D/g, '').length >= 8 &&
+    regFullNameValidation.valid &&
+    regUsernameValidation.valid &&
+    usernameCheck.state !== 'taken' &&
+    usernameCheck.state !== 'invalid' &&
+    regEmailValidation.valid &&
+    regPhoneValidation.valid &&
     isRegisterPasswordCompliant &&
     password === confirmPassword &&
     termsAgreed;
@@ -843,13 +917,22 @@ export function AuthPages({
                       data-sl-preserve-bg="true"
                       type="text"
                       autoComplete="name"
-                      required
+                      required={regPolicy.fullNameValidationEnabled}
                       value={fullName}
-                      onChange={(e) => setFullName(e.target.value)}
+                      onChange={(e) => {
+                        setFullName(e.target.value);
+                        if (!regTouched.fullName) setRegTouched((p) => ({ ...p, fullName: true }));
+                      }}
+                      onBlur={() => setRegTouched((p) => ({ ...p, fullName: true }))}
                       placeholder="Budi Santoso"
                       className={`${authInputClass} pl-9 pr-3`}
                     />
                   </div>
+                  {(regTouched.fullName || fullName.length > 0) && !regFullNameValidation.valid && (
+                    <p data-testid="register-fullname-error" className="text-[11px] mt-1 font-medium text-red-600 dark:text-red-400">
+                      {regFullNameValidation.error}
+                    </p>
+                  )}
                 </div>
                 <div>
                   <label htmlFor="register-username" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
@@ -862,10 +945,32 @@ export function AuthPages({
                     autoComplete="username"
                     required
                     value={username}
-                    onChange={(e) => setUsername(e.target.value)}
+                    onChange={(e) => {
+                      setUsername(e.target.value);
+                      if (!regTouched.username) setRegTouched((p) => ({ ...p, username: true }));
+                    }}
+                    onBlur={() => setRegTouched((p) => ({ ...p, username: true }))}
                     placeholder="budisantoso"
                     className={`${authInputClass} px-3.5`}
                   />
+                  {((regTouched.username || username.length > 0) && !regUsernameValidation.valid) ? (
+                    <p data-testid="register-username-error" className="text-[11px] mt-1 font-medium text-red-600 dark:text-red-400">
+                      {regUsernameValidation.error}
+                    </p>
+                  ) : usernameCheck.state !== 'idle' && (
+                    <p
+                      data-testid="register-username-status"
+                      className={`text-[11px] mt-1 font-medium ${
+                        usernameCheck.state === 'available'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : usernameCheck.state === 'checking'
+                          ? 'text-slate-500 dark:text-slate-400'
+                          : 'text-red-600 dark:text-red-400'
+                      }`}
+                    >
+                      {usernameCheck.message}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -882,17 +987,26 @@ export function AuthPages({
                     autoComplete="email"
                     required
                     value={email}
-                    onChange={(e) => setEmail(e.target.value)}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      if (!regTouched.email) setRegTouched((p) => ({ ...p, email: true }));
+                    }}
+                    onBlur={() => setRegTouched((p) => ({ ...p, email: true }))}
                     placeholder="nama@email.com"
                     className={`${authInputClass} pl-10 pr-3.5`}
                   />
                 </div>
+                {(regTouched.email || email.length > 0) && !regEmailValidation.valid && (
+                  <p data-testid="register-email-error" className="text-[11px] mt-1 font-medium text-red-600 dark:text-red-400">
+                    {regEmailValidation.error}
+                  </p>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="register-phone" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
-                    Nomor Telepon
+                    Nomor Telepon {!regPolicy.phoneRequired && <span className="text-slate-400 font-normal">(Opsional)</span>}
                   </label>
                   <div className="relative">
                     <Phone className="w-4 h-4 text-slate-400 dark:text-slate-300 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
@@ -901,13 +1015,22 @@ export function AuthPages({
                       data-sl-preserve-bg="true"
                       type="tel"
                       autoComplete="tel"
-                      required
+                      required={regPolicy.phoneRequired}
                       value={phone}
-                      onChange={(e) => setPhone(e.target.value)}
-                      placeholder="+62812..."
+                      onChange={(e) => {
+                        setPhone(e.target.value);
+                        if (!regTouched.phone) setRegTouched((p) => ({ ...p, phone: true }));
+                      }}
+                      onBlur={() => setRegTouched((p) => ({ ...p, phone: true }))}
+                      placeholder="+62812... atau 0812..."
                       className={`${authInputClass} pl-9 pr-3`}
                     />
                   </div>
+                  {(regTouched.phone || phone.length > 0) && !regPhoneValidation.valid && (
+                    <p data-testid="register-phone-error" className="text-[11px] mt-1 font-medium text-red-600 dark:text-red-400">
+                      {regPhoneValidation.error}
+                    </p>
+                  )}
                 </div>
                 <div>
                   <label htmlFor="register-country" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">

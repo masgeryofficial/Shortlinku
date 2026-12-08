@@ -22,6 +22,13 @@ import { useTheme } from '../context/ThemeContext';
 import { ALL_COUNTRIES } from '../lib/countries';
 import { formatAuthErrorMessage } from '../lib/authErrors';
 import { checkUsernameAvailable } from '../lib/dbService';
+import {
+  resolveRegistrationValidationPolicy,
+  validateFullNameInput,
+  validatePhoneInput,
+  validateRegistrationFields,
+  validateUsernameInput,
+} from '../lib/registrationValidation';
 
 interface ProfileCompletionPageProps {
   referralCode?: string;
@@ -36,9 +43,14 @@ export function ProfileCompletionPage({
   onNavigate,
   onNotify,
 }: ProfileCompletionPageProps) {
-  const { firebaseUser, profile, detectedGeo, completeProfile, logout } = useAuth();
+  const { firebaseUser, profile, detectedGeo, platformSettings, completeProfile, logout } = useAuth();
   const { currency, setCurrency, hasExplicitPreference } = useCurrency();
   const { theme, toggleTheme } = useTheme();
+  const regPolicy = React.useMemo(
+    () => resolveRegistrationValidationPolicy(platformSettings),
+    [platformSettings]
+  );
+  const [touched, setTouched] = useState<{ fullName?: boolean; username?: boolean; phone?: boolean }>({});
 
   const verifiedEmail = String(profile?.email || firebaseUser?.email || '').trim();
   const [fullName, setFullName] = useState(
@@ -75,16 +87,29 @@ export function ProfileCompletionPage({
     if (match) setCountry(match);
   }, [detectedGeo, countryTouched]);
 
+  const fullNameValidation = React.useMemo(
+    () => validateFullNameInput(fullName, regPolicy),
+    [fullName, regPolicy]
+  );
+  const usernameValidation = React.useMemo(
+    () => validateUsernameInput(username, regPolicy),
+    [username, regPolicy]
+  );
+  const phoneValidation = React.useMemo(
+    () => validatePhoneInput(phone, regPolicy),
+    [phone, regPolicy]
+  );
+
   useEffect(() => {
     const clean = username.trim();
     if (!clean) {
       setUsernameCheck({ state: 'idle' });
       return;
     }
-    if (clean.length < 3 || !/^[a-zA-Z0-9_.-]{3,32}$/.test(clean)) {
+    if (!usernameValidation.valid) {
       setUsernameCheck({
         state: 'invalid',
-        message: 'Minimal 3–32 karakter (huruf, angka, titik, _, atau -).',
+        message: usernameValidation.error,
       });
       return;
     }
@@ -95,11 +120,11 @@ export function ProfileCompletionPage({
         .then((res) => {
           if (!active) return;
           if (!res.valid) {
-            setUsernameCheck({ state: 'invalid', message: res.message });
+            setUsernameCheck({ state: 'invalid', message: res.message || usernameValidation.error });
           } else if (res.available) {
             setUsernameCheck({ state: 'available', message: res.message || 'Username tersedia.' });
           } else {
-            setUsernameCheck({ state: 'taken', message: res.message || 'Username sudah digunakan.' });
+            setUsernameCheck({ state: 'taken', message: regPolicy.errUsernameTaken || res.message });
           }
         })
         .catch(() => {
@@ -110,15 +135,14 @@ export function ProfileCompletionPage({
       active = false;
       window.clearTimeout(timer);
     };
-  }, [username, firebaseUser]);
+  }, [username, firebaseUser, usernameValidation, regPolicy.errUsernameTaken]);
 
   const isFormValid =
-    fullName.trim().length >= 2 &&
-    username.trim().length >= 3 &&
-    /^[a-zA-Z0-9_.-]{3,32}$/.test(username.trim()) &&
+    fullNameValidation.valid &&
+    usernameValidation.valid &&
     usernameCheck.state !== 'taken' &&
     usernameCheck.state !== 'invalid' &&
-    phone.replace(/\D/g, '').length >= 8 &&
+    phoneValidation.valid &&
     Boolean(country.trim()) &&
     termsAgreed;
 
@@ -126,21 +150,18 @@ export function ProfileCompletionPage({
     e.preventDefault();
     if (busy) return;
     setError(null);
+    setTouched({ fullName: true, username: true, phone: true });
 
-    const cleanFullName = fullName.trim();
-    const cleanUsername = username.trim();
-    const cleanPhone = phone.trim();
-
-    if (cleanFullName.length < 2) {
-      setError('Nama lengkap minimal 2 karakter.');
+    const validation = validateRegistrationFields(
+      { fullName, username, email: verifiedEmail, phone, checkEmail: false },
+      platformSettings
+    );
+    if (!validation.ok) {
+      setError(validation.error);
       return;
     }
-    if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(cleanUsername)) {
-      setError('Username harus 3–32 karakter dan hanya boleh berisi huruf, angka, titik, garis bawah (_), atau tanda hubung (-).');
-      return;
-    }
-    if (cleanPhone.replace(/\D/g, '').length < 8) {
-      setError('Nomor telepon minimal 8 digit angka yang valid.');
+    if (usernameCheck.state === 'taken') {
+      setError(regPolicy.errUsernameTaken);
       return;
     }
     if (!termsAgreed) {
@@ -151,9 +172,9 @@ export function ProfileCompletionPage({
     setBusy(true);
     try {
       const res = await completeProfile({
-        fullName: cleanFullName,
-        username: cleanUsername,
-        phone: cleanPhone,
+        fullName: validation.cleanFullName,
+        username: validation.cleanUsername,
+        phone: validation.cleanPhone,
         country,
         role,
         referredBy: refInput.trim() || undefined,
@@ -272,13 +293,22 @@ export function ProfileCompletionPage({
                     data-sl-preserve-bg="true"
                     type="text"
                     autoComplete="name"
-                    required
+                    required={regPolicy.fullNameValidationEnabled}
                     value={fullName}
-                    onChange={(e) => setFullName(e.target.value)}
+                    onChange={(e) => {
+                      setFullName(e.target.value);
+                      if (!touched.fullName) setTouched((p) => ({ ...p, fullName: true }));
+                    }}
+                    onBlur={() => setTouched((p) => ({ ...p, fullName: true }))}
                     placeholder="Nama lengkap Anda"
                     className={`${inputClass} pl-9 pr-3`}
                   />
                 </div>
+                {(touched.fullName || fullName.length > 0) && !fullNameValidation.valid && (
+                  <p className="text-[11px] mt-1 font-medium text-red-600 dark:text-red-400">
+                    {fullNameValidation.error}
+                  </p>
+                )}
               </div>
 
               <div>
@@ -292,7 +322,11 @@ export function ProfileCompletionPage({
                   autoComplete="username"
                   required
                   value={username}
-                  onChange={(e) => setUsername(e.target.value)}
+                  onChange={(e) => {
+                    setUsername(e.target.value);
+                    if (!touched.username) setTouched((p) => ({ ...p, username: true }));
+                  }}
+                  onBlur={() => setTouched((p) => ({ ...p, username: true }))}
                   placeholder="username_unik"
                   className={`${inputClass} px-3.5`}
                 />
@@ -315,7 +349,7 @@ export function ProfileCompletionPage({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label htmlFor="complete-phone" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
-                  Nomor Telepon
+                  Nomor Telepon {!regPolicy.phoneRequired && <span className="text-slate-400 font-normal">(Opsional)</span>}
                 </label>
                 <div className="relative">
                   <Phone className="w-4 h-4 text-slate-400 dark:text-slate-300 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
@@ -324,13 +358,22 @@ export function ProfileCompletionPage({
                     data-sl-preserve-bg="true"
                     type="tel"
                     autoComplete="tel"
-                    required
+                    required={regPolicy.phoneRequired}
                     value={phone}
-                    onChange={(e) => setPhone(e.target.value)}
-                    placeholder="+62812..."
+                    onChange={(e) => {
+                      setPhone(e.target.value);
+                      if (!touched.phone) setTouched((p) => ({ ...p, phone: true }));
+                    }}
+                    onBlur={() => setTouched((p) => ({ ...p, phone: true }))}
+                    placeholder="+62812... atau 0812..."
                     className={`${inputClass} pl-9 pr-3`}
                   />
                 </div>
+                {(touched.phone || phone.length > 0) && !phoneValidation.valid && (
+                  <p className="text-[11px] mt-1 font-medium text-red-600 dark:text-red-400">
+                    {phoneValidation.error}
+                  </p>
+                )}
               </div>
 
               <div>

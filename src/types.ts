@@ -1213,6 +1213,22 @@ export interface PlatformSettings {
   csrfProtectionEnabled?: boolean;
   apiRateLimitPerMin?: number;
   cookieSecureMode?: 'auto' | 'strict' | 'lax';
+  // Category 2b: User Registration Field Validation Policy
+  regFullNameValidationEnabled?: boolean;
+  regFullNameMinLength?: number;
+  regFullNameMaxLength?: number;
+  regUsernameValidationEnabled?: boolean;
+  regUsernameMinLength?: number;
+  regUsernameMaxLength?: number;
+  regEmailValidationEnabled?: boolean;
+  regPhoneRequired?: boolean;
+  regPhoneValidationEnabled?: boolean;
+  regErrFullNameTooShort?: string;
+  regErrFullNameTooLong?: string;
+  regErrUsernameTaken?: string;
+  regErrUsernameInvalid?: string;
+  regErrEmailInvalid?: string;
+  regErrPhoneInvalid?: string;
   // Category 3: Email & SMTP Extensions
   emailProviderType?: 'auto_relay' | 'custom_smtp' | 'api_fallback';
   emailFallbackEnabled?: boolean;

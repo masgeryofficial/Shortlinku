@@ -542,6 +542,9 @@ function buildDeletedTombstoneProfile(
 export async function precheckEmailRegistration(input: {
   email: string;
   username: string;
+  fullName?: string;
+  phone?: string;
+  role?: 'publisher' | 'advertiser' | 'both';
 }): Promise<{ ok: true; correlationId?: string }> {
   const { resp, data } = await fetchJsonWithTimeout(
     '/api/auth/register-precheck',
@@ -551,6 +554,9 @@ export async function precheckEmailRegistration(input: {
       body: JSON.stringify({
         email: String(input.email || '').trim(),
         username: String(input.username || '').trim(),
+        fullName: String(input.fullName ?? '').trim(),
+        phone: String(input.phone ?? '').trim(),
+        ...(input.role ? { role: input.role } : {}),
       }),
     },
     10000

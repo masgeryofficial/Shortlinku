@@ -20,6 +20,7 @@ import { VerifyEmailPage } from './components/VerifyEmailPage';
 import { ProfileCompletionPage } from './components/ProfileCompletionPage';
 import { TopProgressBar } from './components/TopProgressBar';
 import { ToastContainer, ToastMessage } from './components/ToastBar';
+import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { generateId } from './lib/defaults';
 import { requestAppealEmailLink, resolveEmailAppealToken } from './lib/dbService';
 
@@ -1196,7 +1197,9 @@ export default function App() {
       <LanguageProvider>
         <CurrencyProvider>
           <AuthProvider>
-            <AppRouter />
+            <AppErrorBoundary>
+              <AppRouter />
+            </AppErrorBoundary>
           </AuthProvider>
         </CurrencyProvider>
       </LanguageProvider>
