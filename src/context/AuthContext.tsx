@@ -2,11 +2,13 @@ import React, { createContext, useCallback, useContext, useEffect, useRef, useSt
 import {
   User,
   createUserWithEmailAndPassword,
+  getRedirectResult,
   onAuthStateChanged,
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
 } from 'firebase/auth';
@@ -746,6 +748,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setAdminSessionReady(true);
     }
 
+    void getRedirectResult(auth)
+      .then(async (redirectCred) => {
+        if (redirectCred?.user && !suppressAuthObserverRef.current) {
+          setFirebaseUser(redirectCred.user);
+          await loadAccountData(redirectCred.user, { forceNewSession: true, authMode: 'login' }).catch(() => {});
+        }
+      })
+      .catch((redirectErr) => {
+        const msg = formatAuthErrorMessage(redirectErr, 'google');
+        const meta = extractAuthErrorMeta(redirectErr);
+        setProfileSyncError({
+          message: msg,
+          code: meta.code ? meta.code.toUpperCase() : undefined,
+          correlationId: meta.correlationId,
+          retryable: meta.retryable,
+        });
+      });
+
     const unsub = onAuthStateChanged(auth, async (user) => {
       if (user) {
         writeStoredLocalAuthSession(null);
@@ -877,8 +897,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       authMode,
     };
     pendingAuthOptsRef.current = googleOpts;
+    lastSyncOptsRef.current = googleOpts;
     try {
-      const cred = await signInWithPopup(auth, googleAuthProvider);
+      let cred;
+      try {
+        cred = await signInWithPopup(auth, googleAuthProvider);
+      } catch (popupErr: any) {
+        const popupCode = String(popupErr?.code || '').toLowerCase();
+        if (popupCode.includes('popup-blocked')) {
+          await signInWithRedirect(auth, googleAuthProvider);
+          return { role: 'publisher', isAdmin: false, restricted: null };
+        }
+        throw popupErr;
+      }
       try {
         return await loadAccountData(cred.user, googleOpts);
       } catch (err: any) {
@@ -915,7 +946,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     rotateDeviceSessionId();
     forceNewSessionRef.current = true;
     suppressAuthObserverRef.current = true;
-    pendingAuthOptsRef.current = { forceNewSession: true, authMode: 'login' };
+    const loginOpts = { forceNewSession: true, authMode: 'login' as const };
+    pendingAuthOptsRef.current = loginOpts;
+    lastSyncOptsRef.current = loginOpts;
     try {
       const preRes = await fetch('/api/auth/login-precheck', {
         method: 'POST',
@@ -926,8 +959,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (preRes) {
         const preData = await preRes.json().catch(() => null);
         if (!preRes.ok) {
-          const err: any = new Error(preData?.error || 'Email atau kata sandi salah.');
+          const isServerOrSyncFailure = preRes.status >= 500 || Boolean(preData?.retryable);
+          const err: any = new Error(
+            preData?.error ||
+              (isServerOrSyncFailure
+                ? 'Gagal menyinkronkan profil pengguna dengan database.'
+                : 'Email atau kata sandi salah.')
+          );
           if (preData?.code) err.code = preData.code;
+          else if (isServerOrSyncFailure) err.code = 'PROFILE_SYNC_FAILED';
+          err.status = preRes.status;
+          err.retryable = isServerOrSyncFailure;
+          if (preData?.correlationId) err.correlationId = preData.correlationId;
           throw err;
         }
         if (preData?.mode === 'local_session' && preData?.token && preData?.user?.uid) {

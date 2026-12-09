@@ -124,24 +124,30 @@ export function getCachedPublicRuntimeConfig() {
 }
 
 export function getPublicSdkOrigin(explicitSdkBaseUrl?: string | null): string {
-  const override = String(explicitSdkBaseUrl ?? cachedPublicRuntimeConfig?.sdkBaseUrl ?? '')
-    .trim()
-    .replace(/\/+$/, '');
-  if (!override || !/^https:\/\//i.test(override)) return '';
-  try {
-    const host = new URL(override).hostname.toLowerCase();
-    if (
-      host.startsWith('ais-dev-') ||
-      host.startsWith('ais-pre-') ||
-      host === 'localhost' ||
-      host === '127.0.0.1'
-    ) {
-      return '';
+  const candidates = [
+    explicitSdkBaseUrl,
+    cachedPublicRuntimeConfig?.sdkBaseUrl,
+    typeof window !== 'undefined' ? window.location.origin : '',
+  ];
+  for (const raw of candidates) {
+    const clean = String(raw || '').trim().replace(/\/+$/, '');
+    if (!clean || !/^https:\/\//i.test(clean)) continue;
+    try {
+      const host = new URL(clean).hostname.toLowerCase();
+      if (
+        host.startsWith('ais-dev-') ||
+        host.startsWith('ais-pre-') ||
+        host === 'localhost' ||
+        host === '127.0.0.1'
+      ) {
+        continue;
+      }
+      return clean;
+    } catch {
+      continue;
     }
-    return override;
-  } catch {
-    return '';
   }
+  return '';
 }
 
 export function buildUniversalAdEmbedSnippet(

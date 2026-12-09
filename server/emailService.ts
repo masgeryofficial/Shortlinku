@@ -41,6 +41,7 @@ import {
   pgUpdateEmailQueue,
 } from './db.ts';
 import {
+  buildEmailAssetFileUrl,
   isLoopbackHostname,
   isPreviewProxyHostname,
   resolveEmailAssetBaseUrl,
@@ -364,7 +365,11 @@ export function normalizeEmailAssetUrl(
     return fallbackUrl ? normalizeEmailAssetUrl(fallbackUrl, cleanBase) : cleanBase;
   }
   if (/^\//.test(trimmed) && !trimmed.startsWith('//')) {
-    return cleanBase ? `${cleanBase}${trimmed}` : trimmed;
+    if (trimmed.startsWith('/email-assets/')) {
+      return buildEmailAssetFileUrl(cleanBase, trimmed);
+    }
+    const cleanOrigin = cleanBase.replace(/\/email-assets$/i, '');
+    return cleanOrigin ? `${cleanOrigin}${trimmed}` : trimmed;
   }
   try {
     const parsed = new URL(trimmed);
@@ -372,7 +377,7 @@ export function normalizeEmailAssetUrl(
       return fallbackUrl ? normalizeEmailAssetUrl(fallbackUrl, cleanBase) : cleanBase;
     }
     if (isPlaceholderOrLoopbackHost(parsed.hostname) && parsed.pathname.startsWith('/email-assets/')) {
-      return `${cleanBase}${parsed.pathname}${parsed.search}`;
+      return `${buildEmailAssetFileUrl(cleanBase, parsed.pathname)}${parsed.search}`;
     }
     if (parsed.hostname.toLowerCase().startsWith('ais-dev-')) {
       return rewriteAisDevToPre(parsed.toString());
@@ -388,7 +393,10 @@ export function normalizeEmailLinkUrl(
   activeBaseUrl: string,
   fallbackUrl?: string
 ): string {
-  const cleanBase = String(activeBaseUrl || 'https://shortlinku.app').replace(/\/+$/, '');
+  const cleanBase = String(activeBaseUrl || resolvePublicAppBaseUrl() || '')
+    .trim()
+    .replace(/\/email-assets$/i, '')
+    .replace(/\/+$/, '');
   const trimmed = String(rawUrl || '').trim();
   if (!trimmed) {
     return fallbackUrl ? normalizeEmailLinkUrl(fallbackUrl, cleanBase) : cleanBase;
@@ -1403,10 +1411,10 @@ export function createSystemEmailService(deps: {
         : cleanDesignBanner || safeGlobalBanner);
 
     const fallbackLogoUrl = assetBaseUrl
-      ? `${assetBaseUrl}/email-assets/${EMAIL_WELCOME_LOGO_FILE}`
+      ? buildEmailAssetFileUrl(assetBaseUrl, EMAIL_WELCOME_LOGO_FILE)
       : OFFICIAL_GLOBAL_EMAIL_LOGO_PATH;
     const fallbackBannerUrl = assetBaseUrl
-      ? `${assetBaseUrl}/email-assets/${EMAIL_GLOBAL_BANNER_FILE}`
+      ? buildEmailAssetFileUrl(assetBaseUrl, EMAIL_GLOBAL_BANNER_FILE)
       : OFFICIAL_GLOBAL_EMAIL_BANNER_PATH;
 
     const resolvedLogoUrl = normalizeEmailAssetUrl(rawLogoCandidate, assetBaseUrl, fallbackLogoUrl);

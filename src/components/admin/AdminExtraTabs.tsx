@@ -252,7 +252,7 @@ export function AdminExtraTabs({
   });
 
   const buildFallbackEmailTemplates = (): AdminEmailTemplatesConfig => {
-    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app';
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
     return EMAIL_TEMPLATE_META_LIST.reduce((acc, meta) => {
       acc[meta.key] = {
         subject: `${meta.label} — {{siteName}}`,
@@ -284,7 +284,7 @@ export function AdminExtraTabs({
   const [triggeringReport, setTriggeringReport] = useState(false);
   const [uploadingAsset, setUploadingAsset] = useState<'logo' | 'banner' | null>(null);
   const [activePublicBaseUrl, setActivePublicBaseUrl] = useState<string>(() =>
-    typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app'
+    typeof window !== 'undefined' ? window.location.origin : ''
   );
   const [serverPreview, setServerPreview] = useState<{
     key: EmailTemplateType;
@@ -1749,12 +1749,12 @@ export function AdminExtraTabs({
     if (typeof window !== 'undefined' && window.location?.origin) {
       return window.location.origin.replace(/\/+$/, '');
     }
-    return toPublicClientEmailOrigin(activePublicBaseUrl || 'https://shortlinku.app');
+    return toPublicClientEmailOrigin(activePublicBaseUrl || '');
   };
 
   const toPublicClientEmailOrigin = (rawUrl: string) => {
     const clean = String(rawUrl || '').trim().replace(/\/+$/, '');
-    if (!clean) return 'https://shortlinku.app';
+    if (!clean) return typeof window !== 'undefined' ? window.location.origin.replace(/\/+$/, '') : '';
     try {
       const parsed = new URL(clean);
       if (parsed.hostname.toLowerCase().startsWith('ais-dev-')) {
@@ -1816,7 +1816,7 @@ export function AdminExtraTabs({
     const meta = EMAIL_TEMPLATE_META_MAP[type];
     const tpl = emailTemplates[type] || defaultEmailTemplates[type] || FALLBACK_EMAIL_TEMPLATES[type];
     const origin = toPublicClientEmailOrigin(
-      activePublicBaseUrl || (typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app')
+      activePublicBaseUrl || (typeof window !== 'undefined' ? window.location.origin : '')
     );
     const sameOriginBase = getBrowserSameOriginBase();
     const baseVars = buildSampleTemplateVariables(

@@ -32,7 +32,7 @@ export function Cat06AdvertisingSection({
   const [health, setHealth] = useState<any | null>(null);
   const [healthLoading, setHealthLoading] = useState(false);
 
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app';
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
 
   const loadAdUnits = async () => {
     setUnitsLoading(true);
@@ -153,7 +153,15 @@ export function Cat06AdvertisingSection({
               checked={Boolean(formSettings.popupAdsEnabled)}
               onChange={(e) => setFormSettings({ ...formSettings, popupAdsEnabled: e.target.checked })}
             />
-            <span>Izinkan Pop-up Ads</span>
+            <span>Izinkan Pop-up Ads (Dengan Batas Jeda)</span>
+          </label>
+          <label className="flex items-center gap-2 p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={formSettings.interstitialAdsEnabled !== false}
+              onChange={(e) => setFormSettings({ ...formSettings, interstitialAdsEnabled: e.target.checked })}
+            />
+            <span>Izinkan Interstitial Ads (Dengan Batas Jeda)</span>
           </label>
         </div>
 
@@ -299,7 +307,7 @@ export function Cat06AdvertisingSection({
                 type="text"
                 value={formSettings.fallbackAdUrl ?? ''}
                 onChange={(e) => setFormSettings({ ...formSettings, fallbackAdUrl: e.target.value })}
-                placeholder="https://shortlinku.app"
+                placeholder="https://domain-anda.com"
                 className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono"
               />
               <input
@@ -553,6 +561,39 @@ export function Cat06AdvertisingSection({
             type="number"
             value={formSettings.maxAdsPerVisitorHour ?? 6}
             onChange={(e) => setFormSettings({ ...formSettings, maxAdsPerVisitorHour: Number(e.target.value) })}
+            className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono"
+          />
+        </div>
+        <div>
+          <label className="block text-xs font-medium mb-1">Jeda Trigger Pop-up (detik)</label>
+          <input
+            type="number"
+            min={1}
+            max={90}
+            value={formSettings.popupTriggerDelaySeconds ?? 7}
+            onChange={(e) => setFormSettings({ ...formSettings, popupTriggerDelaySeconds: Math.max(1, Math.min(90, Number(e.target.value) || 7)) })}
+            className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono"
+          />
+        </div>
+        <div>
+          <label className="block text-xs font-medium mb-1">Jeda Trigger Interstitial (detik)</label>
+          <input
+            type="number"
+            min={0}
+            max={60}
+            value={formSettings.interstitialTriggerDelaySeconds ?? 4}
+            onChange={(e) => setFormSettings({ ...formSettings, interstitialTriggerDelaySeconds: Math.max(0, Math.min(60, Number(e.target.value) || 0)) })}
+            className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono"
+          />
+        </div>
+        <div>
+          <label className="block text-xs font-medium mb-1">Max Pop-up / Sesi</label>
+          <input
+            type="number"
+            min={1}
+            max={10}
+            value={formSettings.popupFreqCapPerSession ?? 1}
+            onChange={(e) => setFormSettings({ ...formSettings, popupFreqCapPerSession: Math.max(1, Math.min(10, Number(e.target.value) || 1)) })}
             className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono"
           />
         </div>

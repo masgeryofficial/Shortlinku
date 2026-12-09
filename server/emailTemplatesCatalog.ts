@@ -1680,7 +1680,7 @@ export function getTemplateDefaultDesign(
   globalBranding?: { logoUrl?: string; bannerUrl?: string; footerText?: string; applyGlobally?: boolean }
 ): Required<EmailTemplateDesignConfig> {
   const meta = EMAIL_TEMPLATE_META_MAP[key];
-  const cleanBase = cleanEmailBaseUrl(baseUrl);
+  const cleanBase = cleanEmailBaseUrl(baseUrl).replace(/\/email-assets$/i, '');
   const useGlobal = globalBranding?.applyGlobally !== false;
   return {
     logoUrl:

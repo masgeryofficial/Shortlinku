@@ -488,17 +488,47 @@ async function fetchJsonWithTimeout(
       ...init,
       signal: controller.signal,
     });
-    const data = await resp.json().catch(() => ({}));
+    const contentType = String(resp.headers.get('content-type') || '').toLowerCase();
+    const rawText = await resp.text();
+    let data: any = {};
+    if (rawText) {
+      const looksLikeHtml = /^\s*</.test(rawText) || contentType.includes('text/html');
+      if (looksLikeHtml) {
+        throw createDbSyncError(
+          'Gagal menyinkronkan profil pengguna dengan database.',
+          {
+            code: 'PROFILE_SYNC_NON_JSON_RESPONSE',
+            status: resp.status || 502,
+            retryable: true,
+          }
+        );
+      }
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        throw createDbSyncError(
+          'Gagal menyinkronkan profil pengguna dengan database.',
+          {
+            code: 'PROFILE_SYNC_NON_JSON_RESPONSE',
+            status: resp.status || 502,
+            retryable: true,
+          }
+        );
+      }
+    }
     return { resp, data };
   } catch (err: any) {
+    if (err?.code === 'PROFILE_SYNC_NON_JSON_RESPONSE') {
+      throw err;
+    }
     if (err?.name === 'AbortError') {
       throw createDbSyncError(
-        'Waktu koneksi ke server sinkronisasi habis. Silakan coba lagi.',
+        'Gagal menyinkronkan profil pengguna dengan database.',
         { code: 'PROFILE_SYNC_TIMEOUT', status: 504, retryable: true }
       );
     }
     throw createDbSyncError(
-      'Koneksi jaringan ke server sinkronisasi terganggu sementara. Silakan coba lagi.',
+      'Gagal menyinkronkan profil pengguna dengan database.',
       { code: 'NETWORK_ERROR', status: 0, retryable: true }
     );
   } finally {

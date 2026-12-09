@@ -315,7 +315,7 @@ export function Cat01SeoRedirectsSection({
   const effectiveCanonicalBase = (
     formSettings.canonicalUrl ||
     formSettings.siteUrl ||
-    (typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app')
+    (typeof window !== 'undefined' ? window.location.origin : '')
   )
     .trim()
     .replace(/\/+$/, '');
@@ -325,9 +325,9 @@ export function Cat01SeoRedirectsSection({
   const previewOgDesc = (formSettings.ogDescription || formSettings.seoDescription || '').trim();
   const previewHost = (() => {
     try {
-      return new URL(effectiveCanonicalBase || 'https://shortlinku.app').host;
+      return effectiveCanonicalBase ? new URL(effectiveCanonicalBase).host : (typeof window !== 'undefined' ? window.location.host : '');
     } catch {
-      return effectiveCanonicalBase.replace(/^https?:\/\//, '') || 'shortlinku.app';
+      return effectiveCanonicalBase.replace(/^https?:\/\//, '');
     }
   })();
 

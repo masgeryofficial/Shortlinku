@@ -8,6 +8,7 @@ import bcrypt from 'bcryptjs';
 import { UAParser } from 'ua-parser-js';
 import path from 'path';
 import fs from 'fs';
+import os from 'os';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI, Type } from '@google/genai';
@@ -101,6 +102,7 @@ import {
   query as pgQuery,
   queryCanonicalPublicStats,
   resolveActiveDatabaseConfig,
+  resolveDeploymentMode,
   resolveRuntimeEnvironment,
   runPostgresMigrations,
   testPostgresConnection,
@@ -202,15 +204,18 @@ import {
   type ServerWebsiteTheme,
 } from './server/themeDefaults.ts';
 import {
+  buildEmailAssetFileUrl,
   buildPublicUrlConfigSnapshot,
   isLoopbackHostname,
   isPreviewProxyHostname,
+  isTemporaryVercelHostname,
   probePublicAssetAnonymous,
   resolveConfiguredProductionEmailAssetBaseUrl,
   resolveConfiguredProductionSdkBaseUrl,
   resolveEmailAssetBaseUrl,
   resolvePublicAppBaseUrl,
   resolveSdkBaseUrl,
+  resolveVercelDeploymentOrigin,
 } from './server/publicUrlConfig.ts';
 import { runNeonDeepAudit } from './server/neonDeepAudit.ts';
 
@@ -219,21 +224,39 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+const IS_VERCEL_RUNTIME =
+  process.env.VERCEL === '1' ||
+  String(process.env.VERCEL || '').toLowerCase() === 'true' ||
+  Boolean(String(process.env.VERCEL_ENV || '').trim());
+const IS_SERVERLESS_RUNTIME = IS_VERCEL_RUNTIME || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
+
+function ensureDirSafe(dirPath: string) {
+  try {
+    fs.mkdirSync(dirPath, { recursive: true });
+  } catch {
+    // Ignore read-only filesystem errors in serverless containers
+  }
+}
+
+const RUNTIME_WRITABLE_ROOT = IS_SERVERLESS_RUNTIME ? path.join(os.tmpdir(), 'shortlinku') : __dirname;
 const PORT = Number(process.env.PORT || 3000);
-const API_KEY = firebaseConfig.apiKey;
-const AVATAR_UPLOAD_DIR = path.resolve(__dirname, 'uploads', 'avatars');
-fs.mkdirSync(AVATAR_UPLOAD_DIR, { recursive: true });
-const CREATIVE_UPLOAD_DIR = path.resolve(__dirname, 'uploads', 'creatives');
-fs.mkdirSync(CREATIVE_UPLOAD_DIR, { recursive: true });
-const KYC_UPLOAD_DIR = path.resolve(__dirname, 'uploads', 'kyc');
-fs.mkdirSync(KYC_UPLOAD_DIR, { recursive: true });
-const THEME_UPLOAD_DIR = path.resolve(__dirname, 'uploads', 'themes');
-fs.mkdirSync(THEME_UPLOAD_DIR, { recursive: true });
-const APPEAL_EVIDENCE_UPLOAD_DIR = path.resolve(__dirname, 'uploads', 'appeals');
-fs.mkdirSync(APPEAL_EVIDENCE_UPLOAD_DIR, { recursive: true });
+const API_KEY = String(process.env.FIREBASE_WEB_API_KEY || firebaseConfig.apiKey || '').trim();
+const AVATAR_UPLOAD_DIR = path.resolve(RUNTIME_WRITABLE_ROOT, 'uploads', 'avatars');
+ensureDirSafe(AVATAR_UPLOAD_DIR);
+const CREATIVE_UPLOAD_DIR = path.resolve(RUNTIME_WRITABLE_ROOT, 'uploads', 'creatives');
+ensureDirSafe(CREATIVE_UPLOAD_DIR);
+const KYC_UPLOAD_DIR = path.resolve(RUNTIME_WRITABLE_ROOT, 'uploads', 'kyc');
+ensureDirSafe(KYC_UPLOAD_DIR);
+const THEME_UPLOAD_DIR = path.resolve(RUNTIME_WRITABLE_ROOT, 'uploads', 'themes');
+ensureDirSafe(THEME_UPLOAD_DIR);
+const APPEAL_EVIDENCE_UPLOAD_DIR = path.resolve(RUNTIME_WRITABLE_ROOT, 'uploads', 'appeals');
+ensureDirSafe(APPEAL_EVIDENCE_UPLOAD_DIR);
 const MAX_APPEAL_EVIDENCE_BYTES = 5 * 1024 * 1024;
-const EMAIL_ASSETS_DIR = path.resolve(__dirname, 'public', 'email-assets');
-fs.mkdirSync(EMAIL_ASSETS_DIR, { recursive: true });
+const BUNDLED_EMAIL_ASSETS_DIR = path.resolve(__dirname, 'public', 'email-assets');
+const EMAIL_ASSETS_DIR = IS_SERVERLESS_RUNTIME
+  ? path.resolve(RUNTIME_WRITABLE_ROOT, 'email-assets')
+  : BUNDLED_EMAIL_ASSETS_DIR;
+ensureDirSafe(EMAIL_ASSETS_DIR);
 const MAX_AVATAR_BYTES = 130 * 1024 * 1024; // Mendukung upload foto profil hingga 100 MB+ (batas aman 130 MB)
 const MAX_CREATIVE_BYTES = 80 * 1024 * 1024; // Mendukung upload kreatif video & gambar iklan hingga 80 MB
 const MAX_KYC_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -366,11 +389,11 @@ function parseBase64Image(input: string): { mimeType: string; data: string; ext:
   return { mimeType, data: match[3], ext };
 }
 
-const DATA_STORE_DIR = path.resolve(__dirname, 'data');
-fs.mkdirSync(DATA_STORE_DIR, { recursive: true });
+const DATA_STORE_DIR = path.resolve(RUNTIME_WRITABLE_ROOT, 'data');
+ensureDirSafe(DATA_STORE_DIR);
 const KYC_VAULT_DIR = path.join(DATA_STORE_DIR, 'kyc_vault');
-fs.mkdirSync(KYC_VAULT_DIR, { recursive: true });
-const PLATFORM_STORE_FILE = path.join(DATA_STORE_DIR, 'platform_store.json');
+ensureDirSafe(KYC_VAULT_DIR);
+const PLATFORM_STORE_FILE = path.join(__dirname, 'data', 'platform_store.json');
 
 interface AdminPanelProfile {
   username: string;
@@ -1484,6 +1507,14 @@ function classifyDbOrSyncError(err: any): {
   };
 }
 
+function sanitizeLogMessage(raw: unknown): string {
+  return String(raw || '')
+    .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[REDACTED_DB_URL]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED_TOKEN]')
+    .replace(/(password|secret|token|apiKey)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]')
+    .slice(0, 300);
+}
+
 function logAuthSyncFailure(params: {
   correlationId: string;
   stage: string;
@@ -1505,7 +1536,7 @@ function logAuthSyncFailure(params: {
       dbConnected: hasDatabaseUrl(),
       schemaReady: isSchemaReady(),
       uid: params.uid || '',
-      message: String(params.message || '').slice(0, 300),
+      message: sanitizeLogMessage(params.message),
       at: new Date().toISOString(),
     })
   );
@@ -3142,11 +3173,101 @@ const RESERVED_PREFIXES = new Set([
 ]);
 
 let lastPgMigrationReport: any = null;
+let cachedExpressServerPromise: Promise<{ app: express.Express; httpServer: http.Server }> | null = null;
 
-async function startServer() {
+function isAllowedApiCorsOrigin(originHeader: string, req: Request): boolean {
+  if (!originHeader) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const originNorm = parsed.origin.toLowerCase();
+  const originHost = parsed.host.toLowerCase();
+  const originHostname = parsed.hostname.toLowerCase();
+
+  const reqHost = String(req.headers['x-forwarded-host'] || req.headers['host'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (reqHost && originHost === reqHost) return true;
+
+  if (isLoopbackHostname(originHostname) || isPreviewProxyHostname(originHostname)) {
+    return true;
+  }
+
+  if (IS_VERCEL_RUNTIME && isTemporaryVercelHostname(originHostname)) {
+    const allowedVercelHosts = new Set(
+      [
+        process.env.VERCEL_URL,
+        process.env.VERCEL_BRANCH_URL,
+        process.env.VERCEL_PROJECT_PRODUCTION_URL,
+      ]
+        .map((v) => String(v || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    if (allowedVercelHosts.has(originHostname) || originHostname === reqHost.split(':')[0]) {
+      return true;
+    }
+  }
+
+  const configuredOrigins = [
+    process.env.PUBLIC_APP_URL,
+    process.env.SITE_URL,
+    process.env.SDK_BASE_URL,
+    process.env.EMAIL_ASSET_BASE_URL,
+    process.env.APP_URL,
+    resolveVercelDeploymentOrigin(),
+    ...(String(process.env.ALLOWED_ORIGINS || '').split(',')),
+  ];
+  for (const raw of configuredOrigins) {
+    const clean = String(raw || '').trim();
+    if (!clean || clean === 'MY_APP_URL') continue;
+    try {
+      const candidate = new URL(/^https?:\/\//i.test(clean) ? clean : `https://${clean}`);
+      if (candidate.origin.toLowerCase() === originNorm) return true;
+    } catch {
+      // ignore invalid configured origin
+    }
+  }
+  return false;
+}
+
+export async function createExpressServer(): Promise<{ app: express.Express; httpServer: http.Server }> {
+  if (!cachedExpressServerPromise) {
+    cachedExpressServerPromise = buildExpressServer().catch((err) => {
+      cachedExpressServerPromise = null;
+      throw err;
+    });
+  }
+  return cachedExpressServerPromise;
+}
+
+async function buildExpressServer(): Promise<{ app: express.Express; httpServer: http.Server }> {
   const app = express();
   const httpServer = http.createServer(app);
   app.set('trust proxy', 1);
+
+  // Dynamic CORS for /api/* supporting Vercel temporary & custom production domains (never '*' with credentials)
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    const reqOrigin = String(req.headers['origin'] || '').trim();
+    if (reqOrigin && isAllowedApiCorsOrigin(reqOrigin, req)) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-admin-token, x-requested-with');
+      if (req.method === 'OPTIONS') {
+        return res.status(204).end();
+      }
+    } else if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
+    return next();
+  });
+
   app.use(express.json({ limit: '4mb' }));
   app.use(['/api/ad-unit', '/api/sdk'], express.text({ type: 'text/plain', limit: '256kb' }));
 
@@ -3442,12 +3563,16 @@ async function startServer() {
       }
     }
     const dbHealthy = dbConfigured && pgInitDone && select1 && isSchemaReady();
+    const deploymentMode = resolveDeploymentMode();
 
     if (runtimeEnv === 'production') {
       return {
         ok: true,
         status: dbHealthy ? 'healthy' : dbConfigured ? 'initializing' : 'degraded',
         runtimeEnvironment: 'production',
+        deploymentMode,
+        dbSourceVar: activeDb.envVarUsed,
+        isolatedFromProduction: activeDb.isolatedFromProduction,
         dbReady: pgInitDone,
         schemaReady: isSchemaReady(),
         usersSyncSchemaOk,
@@ -3457,6 +3582,7 @@ async function startServer() {
         production: {
           configured: dbConfigured,
           healthy: dbHealthy,
+          envVarUsed: activeDb.envVarUsed,
           dbReady: pgInitDone,
           schemaReady: isSchemaReady(),
           select1,
@@ -3475,6 +3601,10 @@ async function startServer() {
         ? 'initializing'
         : 'isolated_waiting_for_development_db',
       runtimeEnvironment: runtimeEnv,
+      deploymentMode,
+      vercelTestingMode: deploymentMode === 'vercel-preview',
+      dbSourceVar: activeDb.envVarUsed,
+      isolatedFromProduction: activeDb.isolatedFromProduction,
       dbReady: pgInitDone,
       schemaReady: isSchemaReady(),
       startupInitError: pgStartupInitError || null,
@@ -3532,6 +3662,7 @@ async function startServer() {
       res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     } else {
       res.removeHeader('X-Frame-Options');
+      res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
       const reqHostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '').toLowerCase();
       const isAiStudioOrDevHost =
         runtimeEnv !== 'production' ||
@@ -3582,6 +3713,11 @@ async function startServer() {
       res.setHeader('Content-Type', contentType);
       res.setHeader('Cache-Control', 'public, max-age=300, must-revalidate');
     };
+    const bundledPath = path.resolve(BUNDLED_EMAIL_ASSETS_DIR, safeName);
+    if (bundledPath.startsWith(BUNDLED_EMAIL_ASSETS_DIR + path.sep) && fs.existsSync(bundledPath)) {
+      setAssetHeaders(mime);
+      return res.sendFile(bundledPath);
+    }
     const targetPath = path.resolve(EMAIL_ASSETS_DIR, safeName);
     if (targetPath.startsWith(EMAIL_ASSETS_DIR + path.sep) && fs.existsSync(targetPath)) {
       setAssetHeaders(mime);
@@ -7103,11 +7239,11 @@ async function startServer() {
       const clean = String(raw || '').trim();
       if (!clean || isRetiredEmailAssetUrl(clean) || isLegacyFirebaseStorageEmailAssetUrl(clean)) {
         const base = configuredEmailBase || activePublicBaseUrl;
-        return base ? `${base}${fallbackPath}` : '';
+        return base ? buildEmailAssetFileUrl(base, fallbackPath) : '';
       }
       if (clean.startsWith('/')) {
         const base = configuredEmailBase || activePublicBaseUrl;
-        return base ? `${base}${clean}` : '';
+        return base ? buildEmailAssetFileUrl(base, clean) : '';
       }
       try {
         const p = new URL(clean);
@@ -7118,7 +7254,7 @@ async function startServer() {
           p.hostname === '127.0.0.1'
         ) {
           const base = configuredEmailBase || activePublicBaseUrl;
-          return base ? `${base}${p.pathname}${p.search}` : '';
+          return base ? `${buildEmailAssetFileUrl(base, p.pathname)}${p.search}` : '';
         }
         return toPublicEmailBaseUrl(p.toString());
       } catch {
@@ -18572,7 +18708,7 @@ Tugas evaluasi:
           const tokenJson: any = await tokenResp.json();
           if (tokenResp.ok && tokenJson.access_token) {
             const usdValue = Math.max(1, Number(amountUsd || numIdr / 16000)).toFixed(2);
-            const appBase = String(process.env.APP_URL || liveSettings?.siteUrl || 'https://shortlinku.app').replace(/\/+$/, '');
+            const appBase = resolveAppBaseUrl(req);
             const orderResp = await fetch(`${paypalBase}/v2/checkout/orders`, {
               method: 'POST',
               headers: {
@@ -20044,12 +20180,22 @@ Tugas evaluasi:
     if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
     const liveSettings = await getLivePlatformSettings().catch(() => platformStore.settings || {});
     const origin = resolveAppBaseUrl(req);
+    let currentHostname = '';
+    try {
+      currentHostname = origin ? new URL(origin).hostname.toLowerCase() : '';
+    } catch {
+      currentHostname = '';
+    }
+    const isTempVercel = isTemporaryVercelHostname(currentHostname);
     return res.json({
       configured: Boolean(firebaseConfig?.projectId && firebaseConfig?.authDomain && firebaseConfig?.apiKey),
       projectId: String(firebaseConfig?.projectId || ''),
       authDomain: String(firebaseConfig?.authDomain || ''),
       callbackUrl: `https://${String(firebaseConfig?.authDomain || 'auth.shortlinku.app')}/__/auth/handler`,
       appOrigin: origin,
+      currentHostname,
+      isTemporaryVercelDomain: isTempVercel,
+      firebaseAuthorizedDomainRequired: Boolean(currentHostname && currentHostname !== String(firebaseConfig?.authDomain || '').toLowerCase()),
       authGoogleLoginEnabled: liveSettings?.authGoogleLoginEnabled !== false,
       authGoogleRegisterEnabled: liveSettings?.authGoogleRegisterEnabled !== false,
     });
@@ -20431,7 +20577,8 @@ Tugas evaluasi:
   app.get('/sdk/shortlinku.js', (req: Request, res: Response) => {
     const xfProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
     const xfHost = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
-    const host = `${xfProto}://${xfHost}`;
+    const reqOrigin = xfHost ? `${xfProto}://${xfHost}` : '';
+    const host = resolveSdkBaseUrl({ reqUrl: reqOrigin }) || reqOrigin;
     res.removeHeader('X-Frame-Options');
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
@@ -20441,11 +20588,12 @@ Tugas evaluasi:
   var s = document.currentScript;
   var siteId = s && s.getAttribute('data-site') || 'unknown';
   var mode = s && s.getAttribute('data-mode') || 'direct';
+  var hostOrigin = ${JSON.stringify(host)};
   window.ShortlinkuSDK = {
     siteId: siteId,
-    origin: '${host}',
+    origin: hostOrigin,
     wrapUrl: function(targetUrl) {
-      return '${host}/?url=' + encodeURIComponent(targetUrl) + '&site=' + encodeURIComponent(siteId) + '&mode=' + encodeURIComponent(mode);
+      return hostOrigin + '/?url=' + encodeURIComponent(targetUrl) + '&site=' + encodeURIComponent(siteId) + '&mode=' + encodeURIComponent(mode);
     }
   };
 })();`);
@@ -20660,6 +20808,11 @@ Tugas evaluasi:
     }
   });
 
+  // Ensure unmatched /api/* routes return clean JSON 404 instead of SPA HTML
+  app.use('/api', (_req: Request, res: Response) => {
+    return res.status(404).json({ ok: false, code: 'API_NOT_FOUND', error: 'Endpoint API tidak ditemukan.' });
+  });
+
   // Global Express error middleware so API errors return clean JSON instead of hanging
   app.use((err: any, req: Request, res: Response, _next: NextFunction) => {
     const status = Number(err?.status || err?.statusCode || 500);
@@ -20673,7 +20826,7 @@ Tugas evaluasi:
   });
 
   // Vite / Static SPA Middleware
-  if (process.env.NODE_ENV !== 'production') {
+  if (!IS_SERVERLESS_RUNTIME && process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -20682,9 +20835,15 @@ Tugas evaluasi:
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    const distIndexPath = path.join(distPath, 'index.html');
+    if (fs.existsSync(distPath)) {
+      app.use(express.static(distPath));
+    }
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      if (fs.existsSync(distIndexPath)) {
+        return res.sendFile(distIndexPath);
+      }
+      return res.status(404).send('Not Found');
     });
   }
 
@@ -20700,7 +20859,7 @@ Tugas evaluasi:
     postHydrateInitFn();
   }
 
-  if (backgroundJobsEnabled && runtimeEnv === 'production') {
+  if (!IS_SERVERLESS_RUNTIME && backgroundJobsEnabled && runtimeEnv === 'production') {
     const deletionSweepTimer = setInterval(() => {
       if (!pgInitDone) return;
       void sweepExpiredAccountDeletions().catch(() => {});
@@ -20727,16 +20886,23 @@ Tugas evaluasi:
     scheduledReportsTimer.unref?.();
   }
 
+  return { app, httpServer };
+}
+
+async function startServer() {
+  const { httpServer } = await createExpressServer();
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Shortlinku server running on http://0.0.0.0:${PORT}`);
   });
 }
 
 process.on('unhandledRejection', (err) => {
-  console.error('[server] Unhandled promise rejection:', err);
+  console.error('[server] Unhandled promise rejection:', sanitizeLogMessage((err as any)?.message || err));
 });
 
-startServer().catch((err) => {
-  console.error('Failed to start Shortlinku server:', err);
-  process.exit(1);
-});
+if (!IS_SERVERLESS_RUNTIME) {
+  startServer().catch((err) => {
+    console.error('Failed to start Shortlinku server:', sanitizeLogMessage(err?.message || err));
+    process.exit(1);
+  });
+}

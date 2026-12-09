@@ -363,6 +363,7 @@ export type PublisherAdFormat =
   | 'anchor'
   | 'multiplex'
   | 'interstitial'
+  | 'popup'
   | 'video'
   | 'mobile';
 
@@ -1141,6 +1142,10 @@ export interface PlatformSettings {
   directModeEnabled: boolean;
   monetizedModeEnabled: boolean;
   popupAdsEnabled: boolean;
+  interstitialAdsEnabled?: boolean;
+  popupTriggerDelaySeconds?: number;
+  interstitialTriggerDelaySeconds?: number;
+  popupFreqCapPerSession?: number;
   adsenseGlobalEnabled: boolean;
   adSourcePriority?: 'shortlinku_first' | 'google_first' | 'shortlinku_only' | 'google_only';
   googleAdSensePublisherId?: string;

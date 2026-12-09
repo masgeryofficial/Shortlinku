@@ -54,8 +54,10 @@ export function useRealtimeSocket(
     let ws: WebSocket | null = null;
     let closed = false;
     let reconnectTimer: number | null = null;
+    let consecutiveFailures = 0;
 
     const connect = async () => {
+      if (closed || consecutiveFailures >= 2) return;
       try {
         const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const token =
@@ -81,7 +83,10 @@ export function useRealtimeSocket(
         ws = new WebSocket(url);
         wsRef.current = ws;
 
+        let openedOnce = false;
         ws.onopen = () => {
+          openedOnce = true;
+          consecutiveFailures = 0;
           if (!closed) setConnected(true);
         };
         ws.onmessage = (msg) => {
@@ -99,15 +104,19 @@ export function useRealtimeSocket(
           if (wsRef.current === ws) wsRef.current = null;
           if (!closed) {
             setConnected(false);
-            reconnectTimer = window.setTimeout(connect, 4000);
+            if (!openedOnce) consecutiveFailures += 1;
+            if (consecutiveFailures < 2) {
+              reconnectTimer = window.setTimeout(connect, openedOnce ? 4000 : 6000);
+            }
           }
         };
         ws.onerror = () => {
           ws?.close();
         };
       } catch {
-        if (!closed) {
-          reconnectTimer = window.setTimeout(connect, 5000);
+        consecutiveFailures += 1;
+        if (!closed && consecutiveFailures < 2) {
+          reconnectTimer = window.setTimeout(connect, 6000);
         }
       }
     };

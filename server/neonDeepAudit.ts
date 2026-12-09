@@ -12,6 +12,7 @@ import {
   normalizeEmailAssetUrl,
 } from './emailService.ts';
 import {
+  buildEmailAssetFileUrl,
   buildPublicUrlConfigSnapshot,
   isLoopbackHostname,
   isPreviewProxyHostname,
@@ -348,16 +349,16 @@ export async function runNeonDeepAudit(params: {
       const resolveAuditAssetUrl = (rawVal: string, fallbackPath: string): string => {
         const clean = /firebasestorage\.googleapis\.com/i.test(rawVal) ? fallbackPath : rawVal || fallbackPath;
         if (clean.startsWith('/')) {
-          return emailAssetBase ? `${emailAssetBase}${clean}` : `NOT CONFIGURED (${clean})`;
+          return emailAssetBase ? buildEmailAssetFileUrl(emailAssetBase, clean) : `NOT CONFIGURED (${clean})`;
         }
         try {
           const parsed = new URL(clean);
           if (isPreviewProxyHostname(parsed.hostname) || isLoopbackHostname(parsed.hostname)) {
-            return emailAssetBase ? `${emailAssetBase}${parsed.pathname}` : `NOT CONFIGURED (${parsed.pathname})`;
+            return emailAssetBase ? buildEmailAssetFileUrl(emailAssetBase, parsed.pathname) : `NOT CONFIGURED (${parsed.pathname})`;
           }
           return normalizeEmailAssetUrl(clean, emailAssetBase || clean);
         } catch {
-          return emailAssetBase ? `${emailAssetBase}${fallbackPath}` : `NOT CONFIGURED (${fallbackPath})`;
+          return emailAssetBase ? buildEmailAssetFileUrl(emailAssetBase, fallbackPath) : `NOT CONFIGURED (${fallbackPath})`;
         }
       };
 

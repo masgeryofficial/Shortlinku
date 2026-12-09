@@ -14,6 +14,7 @@ const RETRYABLE_SYNC_CODES = new Set([
   'auth_verification_unavailable',
   'profile_sync_timeout',
   'profile_sync_failed',
+  'profile_sync_non_json_response',
   'network_error',
 ]);
 
@@ -100,6 +101,10 @@ export function formatAuthErrorMessage(err: unknown, context: AuthErrorContext =
   if (code.includes('popup-blocked')) {
     return 'Jendela login Google diblokir oleh browser Anda. Izinkan popup untuk situs ini atau masuk menggunakan email.';
   }
+  if (code.includes('unauthorized-domain')) {
+    const activeHost = typeof window !== 'undefined' ? window.location.hostname : 'domain ini';
+    return `Domain ${activeHost} belum terdaftar pada Authorized Domains Firebase Authentication. Tambahkan domain tersebut di Firebase Console lalu coba kembali.`;
+  }
   if (code.includes('account-exists-with-different-credential')) {
     return 'Email ini sudah terdaftar menggunakan metode masuk lain. Silakan masuk menggunakan email & kata sandi Anda.';
   }
@@ -130,10 +135,7 @@ export function formatAuthErrorMessage(err: unknown, context: AuthErrorContext =
     lowMsg.includes('failed to fetch') ||
     lowMsg.includes('networkerror')
   ) {
-    const baseMsg =
-      message && !message.startsWith('{') && message.length <= 240 && !lowMsg.includes('failed to fetch')
-        ? message
-        : 'Autentikasi berhasil, tetapi sinkronisasi profil ke database mengalami gangguan sementara. Silakan tekan tombol "Coba Lagi".';
+    const baseMsg = 'Gagal menyinkronkan profil pengguna dengan database.';
     return correlationId ? `${baseMsg} (Kode: ${correlationId})` : baseMsg;
   }
 

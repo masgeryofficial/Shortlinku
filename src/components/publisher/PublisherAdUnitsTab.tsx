@@ -55,11 +55,12 @@ interface UnitLiveStatus {
 const AD_FORMATS: Array<{ value: PublisherAdFormat; label: string }> = [
   { value: 'display_banner', label: 'Display Ads / Banner Ads' },
   { value: 'responsive_banner', label: 'Responsive Ads (Otomatis)' },
-  { value: 'video', label: 'Video Ads (Fullscreen Portrait 9:16)' },
-  { value: 'interstitial', label: 'Interstitial Ads (Fullscreen Overlay)' },
-  { value: 'native', label: 'Native Ads (Editorial / Fullscreen)' },
+  { value: 'native', label: 'Native Ads (Editorial / Kartu Sponsor)' },
   { value: 'in_article', label: 'In-Article Ads' },
   { value: 'in_feed', label: 'In-Feed Ads' },
+  { value: 'interstitial', label: 'Interstitial Ads (Fullscreen Overlay)' },
+  { value: 'popup', label: 'Pop-up Ads (Terkontrol & Izin Admin)' },
+  { value: 'video', label: 'Video Ads (Fullscreen Portrait 9:16)' },
   { value: 'sticky', label: 'Sticky Ads' },
   { value: 'anchor', label: 'Anchor Ads' },
   { value: 'multiplex', label: 'Multiplex Ads' },
@@ -1214,8 +1215,8 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
               </div>
             </div>
 
-            {/* Interactive Visual Format Preview (9:16 Portrait Video, Interstitial, Native, Display) */}
-            {(previewUnit.format === 'video' || previewUnit.format === 'interstitial' || previewUnit.format === 'native') && (
+            {/* Interactive Visual Format Preview (9:16 Portrait Video, Interstitial, Pop-up, Native) */}
+            {(previewUnit.format === 'video' || previewUnit.format === 'interstitial' || previewUnit.format === 'popup' || previewUnit.format === 'native') && (
               <div className="p-4 bg-slate-950 rounded-xl border border-slate-800 text-white space-y-3">
                 <div className="flex items-center justify-between text-[11px] font-mono text-slate-300">
                   <span>
@@ -1224,7 +1225,9 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
                       ? 'Fullscreen Portrait Video (9:16)'
                       : previewUnit.format === 'interstitial'
                       ? 'Fullscreen Interstitial Overlay'
-                      : 'Fullscreen Native Editorial'}
+                      : previewUnit.format === 'popup'
+                      ? 'Pop-up Modal Terjadwal (Kebijakan Admin)'
+                      : 'Native Editorial Card'}
                   </span>
                   <span>{previewSimMode === 'mobile' ? 'Mobile Viewport' : 'Desktop Viewport'}</span>
                 </div>

@@ -46,7 +46,7 @@ export function Cat04PaymentGatewaySection({
   const [webhookLoading, setWebhookLoading] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
 
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://shortlinku.app';
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
 
   const loadWebhookLogs = async () => {
     setWebhookLoading(true);

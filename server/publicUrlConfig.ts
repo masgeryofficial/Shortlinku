@@ -10,6 +10,7 @@ export interface PublicUrlResolverInput {
 export type ProductionUrlHostType =
   | 'cloud_run'
   | 'custom_domain'
+  | 'vercel_testing'
   | 'firebase_storage'
   | 'preview_rejected'
   | 'loopback_rejected'
@@ -90,6 +91,26 @@ export function isPreviewProxyHostname(hostname: string): boolean {
   return h.startsWith('ais-dev-') || h.startsWith('ais-pre-');
 }
 
+export function isTemporaryVercelHostname(hostname: string): boolean {
+  const h = String(hostname || '').trim().toLowerCase();
+  return Boolean(h && (h === 'vercel.app' || h.endsWith('.vercel.app')));
+}
+
+export function resolveVercelDeploymentOrigin(): string {
+  const vercelEnv = String(process.env.VERCEL_ENV || '').trim().toLowerCase();
+  const candidates =
+    vercelEnv === 'production'
+      ? [process.env.VERCEL_PROJECT_PRODUCTION_URL, process.env.VERCEL_URL]
+      : [process.env.VERCEL_BRANCH_URL, process.env.VERCEL_URL, process.env.VERCEL_PROJECT_PRODUCTION_URL];
+  for (const raw of candidates) {
+    const clean = String(raw || '').trim();
+    if (!clean) continue;
+    const normalized = normalizeUrlOrigin(/^https?:\/\//i.test(clean) ? clean : `https://${clean}`);
+    if (normalized) return normalized;
+  }
+  return '';
+}
+
 export function normalizeUrlOrigin(rawUrl: string): string {
   const clean = String(rawUrl || '').trim().replace(/\/+$/, '');
   if (!clean || isPlaceholderOrInvalidUrl(clean)) return '';
@@ -121,6 +142,9 @@ function classifyProductionHostType(hostname: string): ProductionUrlHostType {
   const h = String(hostname || '').trim().toLowerCase();
   if (h === 'firebasestorage.googleapis.com' || h === 'storage.googleapis.com' || h.endsWith('.storage.googleapis.com')) {
     return 'firebase_storage';
+  }
+  if (isTemporaryVercelHostname(h)) {
+    return 'vercel_testing';
   }
   if (h.endsWith('.a.run.app') || h.endsWith('.run.app')) {
     return 'cloud_run';
@@ -188,9 +212,10 @@ export function inspectProductionUrlVar(
   }
 
   const hostType = classifyProductionHostType(hostname);
+  const cleanPathname = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname.replace(/\/+$/, '') : '';
   const normalizedValue =
-    hostType === 'firebase_storage' && parsed.pathname && parsed.pathname !== '/'
-      ? `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '')
+    (hostType === 'firebase_storage' || envName === 'EMAIL_ASSET_BASE_URL') && cleanPathname
+      ? `${parsed.origin}${cleanPathname}`.replace(/\/+$/, '')
       : parsed.origin.replace(/\/+$/, '');
 
   return {
@@ -200,6 +225,22 @@ export function inspectProductionUrlVar(
     hostType,
     reason: null,
   };
+}
+
+export function buildEmailAssetFileUrl(baseUrl: string, assetPathOrFilename: string): string {
+  const cleanAsset = String(assetPathOrFilename || '').trim();
+  if (!cleanAsset) return '';
+  const relPath = cleanAsset.startsWith('/email-assets/')
+    ? cleanAsset
+    : cleanAsset.startsWith('/')
+    ? `/email-assets/${cleanAsset.replace(/^\/+/, '')}`
+    : `/email-assets/${cleanAsset}`;
+  const rawBase = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!rawBase) return relPath;
+  if (rawBase.toLowerCase().endsWith('/email-assets')) {
+    return `${rawBase.slice(0, -'/email-assets'.length)}${relPath}`;
+  }
+  return `${rawBase}${relPath}`;
 }
 
 function pickFirstConfiguredProductionOrigin(
@@ -282,11 +323,12 @@ export function resolvePublicAppBaseUrl(input: PublicUrlResolverInput = {}): str
     process.env.APP_URL,
     input.settingsSiteUrl,
     input.reqUrl,
+    resolveVercelDeploymentOrigin(),
   ]);
   if (nonPreview) return nonPreview;
 
   // For local/Preview internal handlers only when reqUrl or APP_URL exists (never fabricate a fake domain)
-  const runtimeLocal = pickFirstNonLoopbackOrigin([input.reqUrl, process.env.APP_URL]);
+  const runtimeLocal = pickFirstNonLoopbackOrigin([input.reqUrl, process.env.APP_URL, resolveVercelDeploymentOrigin()]);
   if (runtimeLocal) return runtimeLocal;
 
   const rawReqOrigin = normalizeUrlOrigin(String(input.reqUrl || ''));
@@ -307,11 +349,12 @@ export function resolveSdkBaseUrl(input: PublicUrlResolverInput = {}): string {
     process.env.APP_URL,
     input.settingsSiteUrl,
     input.reqUrl,
+    resolveVercelDeploymentOrigin(),
   ]);
   if (nonPreview) return nonPreview;
 
   // Same-origin runtime fallback ONLY for active HTTP request handling inside Preview
-  const reqFallback = pickFirstNonLoopbackOrigin([input.reqUrl, process.env.APP_URL]);
+  const reqFallback = pickFirstNonLoopbackOrigin([input.reqUrl, process.env.APP_URL, resolveVercelDeploymentOrigin()]);
   if (reqFallback) return reqFallback;
 
   const rawReqOrigin = normalizeUrlOrigin(String(input.reqUrl || ''));

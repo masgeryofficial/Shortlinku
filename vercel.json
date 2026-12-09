@@ -1,0 +1,75 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "functions": {
+    "api/index.ts": {
+      "maxDuration": 30,
+      "includeFiles": "{dist/index.html,public/**,firebase-applet-config.json}"
+    }
+  },
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        { "key": "Cross-Origin-Opener-Policy", "value": "same-origin-allow-popups" },
+        { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" }
+      ]
+    }
+  ],
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/index?__orig=/api/$1" },
+    { "source": "/sdk/(.*)", "destination": "/api/index?__orig=/sdk/$1" },
+    { "source": "/email-assets/(.*)", "destination": "/api/index?__orig=/email-assets/$1" },
+    { "source": "/direct/(.*)", "destination": "/api/index?__orig=/direct/$1" },
+    { "source": "/ads.js", "destination": "/api/index?__orig=/ads.js" },
+    { "source": "/robots.txt", "destination": "/api/index?__orig=/robots.txt" },
+    { "source": "/sitemap.xml", "destination": "/api/index?__orig=/sitemap.xml" },
+    { "source": "/healthz", "destination": "/api/index?__orig=/healthz" },
+    { "source": "/login", "destination": "/index.html" },
+    { "source": "/register", "destination": "/index.html" },
+    { "source": "/forgot", "destination": "/index.html" },
+    { "source": "/reset-password", "destination": "/index.html" },
+    { "source": "/reset-password/(.*)", "destination": "/index.html" },
+    { "source": "/reset-password-success", "destination": "/index.html" },
+    { "source": "/verify-email", "destination": "/index.html" },
+    { "source": "/complete-profile", "destination": "/index.html" },
+    { "source": "/lengkapi-profil", "destination": "/index.html" },
+    { "source": "/appeal", "destination": "/index.html" },
+    { "source": "/publisher", "destination": "/index.html" },
+    { "source": "/publisher/(.*)", "destination": "/index.html" },
+    { "source": "/dashboard", "destination": "/index.html" },
+    { "source": "/dashboard/(.*)", "destination": "/index.html" },
+    { "source": "/advertiser", "destination": "/index.html" },
+    { "source": "/advertiser/(.*)", "destination": "/index.html" },
+    { "source": "/admin", "destination": "/index.html" },
+    { "source": "/admin/(.*)", "destination": "/index.html" },
+    { "source": "/go/(.*)", "destination": "/index.html" },
+    { "source": "/direct-go/(.*)", "destination": "/index.html" },
+    { "source": "/about", "destination": "/index.html" },
+    { "source": "/for-publishers", "destination": "/index.html" },
+    { "source": "/for-publisher", "destination": "/index.html" },
+    { "source": "/pricing", "destination": "/index.html" },
+    { "source": "/how-it-works", "destination": "/index.html" },
+    { "source": "/features", "destination": "/index.html" },
+    { "source": "/docs", "destination": "/index.html" },
+    { "source": "/documentation", "destination": "/index.html" },
+    { "source": "/contact", "destination": "/index.html" },
+    { "source": "/terms", "destination": "/index.html" },
+    { "source": "/privacy", "destination": "/index.html" },
+    { "source": "/cookies", "destination": "/index.html" },
+    { "source": "/artikel", "destination": "/index.html" },
+    { "source": "/artikel/(.*)", "destination": "/index.html" },
+    { "source": "/pusat-bantuan", "destination": "/index.html" },
+    { "source": "/pusat-bantuan/(.*)", "destination": "/index.html" },
+    { "source": "/help", "destination": "/index.html" },
+    { "source": "/help/(.*)", "destination": "/index.html" },
+    { "source": "/bukti-pembayaran", "destination": "/index.html" },
+    { "source": "/payment-proofs", "destination": "/index.html" },
+    { "source": "/whythisad", "destination": "/index.html" },
+    { "source": "/whythisad/(.*)", "destination": "/index.html" },
+    { "source": "/:slug([^./]+)", "destination": "/api/index?__orig=/:slug" },
+    { "source": "/(.*)", "destination": "/index.html" }
+  ]
+}

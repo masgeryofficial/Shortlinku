@@ -18,13 +18,29 @@ let pool: Pool | null = null;
 let schemaInitialized = false;
 
 export type AppRuntimeEnvironment = 'production' | 'preview' | 'local' | 'ambiguous';
+export type ShortlinkuDeploymentMode = 'vercel-preview' | 'production' | 'local' | 'auto';
 
 export interface ActiveDbResolution {
+  deploymentMode: ShortlinkuDeploymentMode;
   runtimeEnv: AppRuntimeEnvironment;
   envVarUsed: 'DATABASE_URL' | 'DATABASE_URL_DEVELOPMENT' | 'DATABASE_URL_PREVIEW' | 'DEV_DATABASE_URL' | 'none';
   connectionString: string;
   isolatedFromProduction: boolean;
   blockedReason: string | null;
+}
+
+export function resolveDeploymentMode(): ShortlinkuDeploymentMode {
+  const raw = String(process.env.SHORTLINKU_DEPLOYMENT_MODE || '').trim().toLowerCase();
+  if (raw === 'vercel-preview' || raw === 'vercel_preview' || raw === 'preview') {
+    return 'vercel-preview';
+  }
+  if (raw === 'production' || raw === 'prod') {
+    return 'production';
+  }
+  if (raw === 'local' || raw === 'development' || raw === 'dev') {
+    return 'local';
+  }
+  return 'auto';
 }
 
 function isPreviewHostnameUrl(rawUrl: string): boolean {
@@ -56,9 +72,23 @@ function normalizeNeonHost(hostname: string): string {
     .replace(/-pooler(?=\.)/, '');
 }
 
+function isVercelRuntime(): boolean {
+  return (
+    process.env.VERCEL === '1' ||
+    String(process.env.VERCEL || '').toLowerCase() === 'true' ||
+    Boolean(String(process.env.VERCEL_ENV || '').trim())
+  );
+}
+
+function isServerlessRuntime(): boolean {
+  return isVercelRuntime() || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
+}
+
 export function resolveRuntimeEnvironment(): AppRuntimeEnvironment {
+  const deploymentMode = resolveDeploymentMode();
   const explicit = String(process.env.APP_RUNTIME_ENV || '').trim().toLowerCase();
   const nodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
+  const vercelEnv = String(process.env.VERCEL_ENV || '').trim().toLowerCase();
   const candidateUrls = [
     process.env.APP_URL || '',
     process.env.PUBLIC_APP_URL || '',
@@ -66,14 +96,50 @@ export function resolveRuntimeEnvironment(): AppRuntimeEnvironment {
   ];
   const isPreviewUrl = candidateUrls.some((u) => isPreviewHostnameUrl(u));
   const hasPlaceholderAppUrl = isPlaceholderUrl(process.env.APP_URL || '');
+  const onVercel = isVercelRuntime();
 
-  // 1. Explicit preview marker or Preview URL (ais-pre- / ais-dev-) ALWAYS takes priority over NODE_ENV
+  // 0. Explicit SHORTLINKU_DEPLOYMENT_MODE=vercel-preview forces isolated preview testing (even when Vercel sets VERCEL_ENV=production on *.vercel.app)
+  if (deploymentMode === 'vercel-preview') {
+    if (explicit === 'production') {
+      return 'ambiguous';
+    }
+    return 'preview';
+  }
+  if (deploymentMode === 'local') {
+    if (explicit === 'production') {
+      return 'ambiguous';
+    }
+    return 'local';
+  }
+
+  // 1. Explicit AI Studio preview URL (ais-pre- / ais-dev-) ALWAYS takes priority over NODE_ENV
   if (isPreviewUrl) {
     if (explicit === 'production') {
       return 'ambiguous';
     }
     return 'preview';
   }
+
+  // 2. Vercel platform environment classification (Production vs Preview vs Development)
+  if (vercelEnv === 'preview') {
+    if (explicit === 'production') {
+      return 'ambiguous';
+    }
+    return 'preview';
+  }
+  if (vercelEnv === 'development') {
+    if (explicit === 'production') {
+      return 'ambiguous';
+    }
+    return 'local';
+  }
+  if (vercelEnv === 'production') {
+    if ((explicit && explicit !== 'production') || (nodeEnv && nodeEnv !== 'production')) {
+      return 'ambiguous';
+    }
+    return 'production';
+  }
+
   if (explicit === 'preview') {
     return 'preview';
   }
@@ -81,7 +147,7 @@ export function resolveRuntimeEnvironment(): AppRuntimeEnvironment {
     return 'local';
   }
   if (explicit === 'production') {
-    if ((nodeEnv && nodeEnv !== 'production') || hasPlaceholderAppUrl) {
+    if ((nodeEnv && nodeEnv !== 'production') || (!onVercel && hasPlaceholderAppUrl)) {
       return 'ambiguous';
     }
     return 'production';
@@ -90,9 +156,9 @@ export function resolveRuntimeEnvironment(): AppRuntimeEnvironment {
     return 'ambiguous';
   }
 
-  // 2. Fallback classification based on NODE_ENV (never using K_SERVICE alone to mark Preview)
+  // 3. Fallback classification based on NODE_ENV (never using K_SERVICE alone to mark Preview)
   if (nodeEnv === 'production') {
-    if (hasPlaceholderAppUrl) {
+    if (!onVercel && hasPlaceholderAppUrl) {
       return 'ambiguous';
     }
     return 'production';
@@ -101,16 +167,19 @@ export function resolveRuntimeEnvironment(): AppRuntimeEnvironment {
     return 'local';
   }
 
-  // 3. Ambiguous / unmarked runtime (neither APP_RUNTIME_ENV, preview URL, nor standard NODE_ENV)
+  // 4. Ambiguous / unmarked runtime (neither APP_RUNTIME_ENV, Vercel env, preview URL, nor standard NODE_ENV)
   return 'ambiguous';
 }
 
 export function resolveActiveDatabaseConfig(): ActiveDbResolution {
+  const deploymentMode = resolveDeploymentMode();
   const runtimeEnv = resolveRuntimeEnvironment();
   const prodUrl = String(process.env.DATABASE_URL || '').trim();
+  const vercelEnv = String(process.env.VERCEL_ENV || '').trim().toLowerCase();
 
   if (runtimeEnv === 'ambiguous') {
     return {
+      deploymentMode,
       runtimeEnv,
       envVarUsed: 'none',
       connectionString: '',
@@ -120,8 +189,61 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
     };
   }
 
+  // Strict vercel-preview deployment mode: ONLY DATABASE_URL_PREVIEW is allowed, never fallback to DATABASE_URL Production
+  if (deploymentMode === 'vercel-preview') {
+    const previewUrl = String(process.env.DATABASE_URL_PREVIEW || '').trim();
+    if (!previewUrl) {
+      return {
+        deploymentMode,
+        runtimeEnv,
+        envVarUsed: 'none',
+        connectionString: '',
+        isolatedFromProduction: true,
+        blockedReason:
+          'SHORTLINKU_DEPLOYMENT_MODE=vercel-preview aktif, tetapi DATABASE_URL_PREVIEW belum diisi pada Vercel Environment Variables. Koneksi ke DATABASE_URL Production diblokir otomatis.',
+      };
+    }
+    if (prodUrl) {
+      let sameTarget = previewUrl === prodUrl;
+      if (!sameTarget) {
+        try {
+          const uDev = new URL(previewUrl);
+          const uProd = new URL(prodUrl);
+          if (
+            normalizeNeonHost(uDev.hostname) === normalizeNeonHost(uProd.hostname) &&
+            uDev.pathname.replace(/^\/+/, '').toLowerCase() === uProd.pathname.replace(/^\/+/, '').toLowerCase()
+          ) {
+            sameTarget = true;
+          }
+        } catch {
+          // ignore URL parse error
+        }
+      }
+      if (sameTarget) {
+        return {
+          deploymentMode,
+          runtimeEnv,
+          envVarUsed: 'none',
+          connectionString: '',
+          isolatedFromProduction: false,
+          blockedReason:
+            'DIBLOKIR OLEH ENVIRONMENT GUARD: DATABASE_URL_PREVIEW tidak boleh menunjuk ke endpoint/database Production yang sama dengan DATABASE_URL.',
+        };
+      }
+    }
+    return {
+      deploymentMode,
+      runtimeEnv,
+      envVarUsed: 'DATABASE_URL_PREVIEW',
+      connectionString: previewUrl,
+      isolatedFromProduction: true,
+      blockedReason: null,
+    };
+  }
+
   if (runtimeEnv === 'production') {
     return {
+      deploymentMode,
       runtimeEnv,
       envVarUsed: prodUrl ? 'DATABASE_URL' : 'none',
       connectionString: prodUrl,
@@ -133,21 +255,31 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
   const devCandidates: Array<{
     key: 'DATABASE_URL_DEVELOPMENT' | 'DATABASE_URL_PREVIEW' | 'DEV_DATABASE_URL';
     val: string;
-  }> = [
-    { key: 'DATABASE_URL_DEVELOPMENT', val: String(process.env.DATABASE_URL_DEVELOPMENT || '').trim() },
-    { key: 'DATABASE_URL_PREVIEW', val: String(process.env.DATABASE_URL_PREVIEW || '').trim() },
-    { key: 'DEV_DATABASE_URL', val: String(process.env.DEV_DATABASE_URL || '').trim() },
-  ];
+  }> =
+    vercelEnv === 'preview'
+      ? [
+          { key: 'DATABASE_URL_PREVIEW', val: String(process.env.DATABASE_URL_PREVIEW || '').trim() },
+          { key: 'DATABASE_URL_DEVELOPMENT', val: String(process.env.DATABASE_URL_DEVELOPMENT || '').trim() },
+          { key: 'DEV_DATABASE_URL', val: String(process.env.DEV_DATABASE_URL || '').trim() },
+        ]
+      : [
+          { key: 'DATABASE_URL_DEVELOPMENT', val: String(process.env.DATABASE_URL_DEVELOPMENT || '').trim() },
+          { key: 'DATABASE_URL_PREVIEW', val: String(process.env.DATABASE_URL_PREVIEW || '').trim() },
+          { key: 'DEV_DATABASE_URL', val: String(process.env.DEV_DATABASE_URL || '').trim() },
+        ];
   const chosen = devCandidates.find((c) => Boolean(c.val));
 
   if (!chosen) {
     return {
+      deploymentMode,
       runtimeEnv,
       envVarUsed: 'none',
       connectionString: '',
       isolatedFromProduction: true,
       blockedReason:
-        'DATABASE_URL_DEVELOPMENT belum dikonfigurasi untuk AI Studio Preview. Koneksi ke DATABASE_URL Production diblokir otomatis.',
+        vercelEnv === 'preview'
+          ? 'DATABASE_URL_PREVIEW atau DATABASE_URL_DEVELOPMENT belum dikonfigurasi untuk Vercel Preview. Koneksi ke DATABASE_URL Production diblokir otomatis.'
+          : 'DATABASE_URL_DEVELOPMENT belum dikonfigurasi untuk AI Studio Preview / Local. Koneksi ke DATABASE_URL Production diblokir otomatis.',
     };
   }
 
@@ -169,6 +301,7 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
     }
     if (sameTarget) {
       return {
+        deploymentMode,
         runtimeEnv,
         envVarUsed: 'none',
         connectionString: '',
@@ -179,6 +312,7 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
   }
 
   return {
+    deploymentMode,
     runtimeEnv,
     envVarUsed: chosen.key,
     connectionString: chosen.val,
@@ -188,6 +322,9 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
 }
 
 export function isBackgroundJobsEnabled(): boolean {
+  if (isServerlessRuntime()) {
+    return false;
+  }
   const runtimeEnv = resolveRuntimeEnvironment();
   if (runtimeEnv !== 'production') {
     return false;
@@ -205,13 +342,15 @@ function buildPoolConfig() {
     connectionString.includes('localhost') ||
     connectionString.includes('127.0.0.1') ||
     connectionString.includes('sslmode=disable');
+  const serverless = isServerlessRuntime();
 
   return {
     connectionString,
     ssl: isLocalHost ? undefined : { rejectUnauthorized: true },
-    max: 15,
-    idleTimeoutMillis: 30_000,
+    max: serverless ? 5 : 15,
+    idleTimeoutMillis: serverless ? 10_000 : 30_000,
     connectionTimeoutMillis: 15_000,
+    allowExitOnIdle: serverless,
   };
 }
 
@@ -1109,13 +1248,16 @@ const MIGRATION_STATEMENTS: string[] = [
     advertiser_cost NUMERIC(18, 6) NOT NULL DEFAULT 0,
     pub_share NUMERIC(18, 6) NOT NULL DEFAULT 0,
     platform_profit NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    hourly_dedup_key TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `ALTER TABLE ad_impressions ADD COLUMN IF NOT EXISTS hourly_dedup_key TEXT`,
   `CREATE INDEX IF NOT EXISTS idx_ad_impressions_campaign_id ON ad_impressions (campaign_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_ad_impressions_advertiser_id ON ad_impressions (advertiser_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_ad_impressions_publisher_id ON ad_impressions (publisher_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_ad_impressions_website_domain ON ad_impressions (LOWER(website_domain))`,
   `CREATE INDEX IF NOT EXISTS idx_ad_impressions_unit_id ON ad_impressions (unit_id, created_at DESC)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_ad_impressions_hourly_dedup ON ad_impressions (hourly_dedup_key) WHERE hourly_dedup_key IS NOT NULL AND hourly_dedup_key <> ''`,
 
   // 16. ad_clicks (Immutable verified click ledger with idempotency_key)
   `CREATE TABLE IF NOT EXISTS ad_clicks (
@@ -1139,12 +1281,15 @@ const MIGRATION_STATEMENTS: string[] = [
     advertiser_cost NUMERIC(18, 6) NOT NULL DEFAULT 0,
     pub_share NUMERIC(18, 6) NOT NULL DEFAULT 0,
     platform_profit NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    hourly_dedup_key TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `ALTER TABLE ad_clicks ADD COLUMN IF NOT EXISTS hourly_dedup_key TEXT`,
   `CREATE INDEX IF NOT EXISTS idx_ad_clicks_campaign_id ON ad_clicks (campaign_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_ad_clicks_advertiser_id ON ad_clicks (advertiser_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_ad_clicks_publisher_id ON ad_clicks (publisher_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_ad_clicks_website_domain ON ad_clicks (LOWER(website_domain))`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_ad_clicks_hourly_dedup ON ad_clicks (hourly_dedup_key) WHERE hourly_dedup_key IS NOT NULL AND hourly_dedup_key <> ''`,
 
   // 17. direct_link_sessions (Cryptographic gate sessions binding resolve -> ad events -> complete redirect)
   `CREATE TABLE IF NOT EXISTS direct_link_sessions (
@@ -4144,6 +4289,7 @@ export async function txProcessAdExchangeSettlement(params: {
   pubShare: number;
   platformProfit: number;
   idempotencyKey?: string;
+  hourlyDedupKey?: string;
   websiteId?: string;
   websiteDomain?: string;
   sessionId?: string;
@@ -4175,24 +4321,38 @@ export async function txProcessAdExchangeSettlement(params: {
     const ledgerEntries: Record<string, any>[] = [];
     const targetTable = params.eventType === 'impression' ? 'ad_impressions' : 'ad_clicks';
     const idemKey = String(params.idempotencyKey || `${params.eventType}:${params.unitId}:${params.campaignId}:${genId('ev')}`);
+    const hourlyKey = params.isValid && params.hourlyDedupKey ? String(params.hourlyDedupKey).trim().slice(0, 200) : null;
 
-    // Idempotency guard BEFORE any balance/counter mutation
-    const existingEvt = await client.query(
-      `SELECT id FROM ${targetTable} WHERE idempotency_key = $1 LIMIT 1`,
-      [idemKey]
-    );
+    // Idempotency & persistent hourly visitor deduplication guard BEFORE any balance/counter mutation
+    const existingEvt = hourlyKey
+      ? await client.query(
+          `SELECT id FROM ${targetTable} WHERE idempotency_key = $1 OR hourly_dedup_key = $2 LIMIT 1`,
+          [idemKey, hourlyKey]
+        )
+      : await client.query(
+          `SELECT id FROM ${targetTable} WHERE idempotency_key = $1 LIMIT 1`,
+          [idemKey]
+        );
     if (existingEvt.rows.length > 0) {
       return { unit, campaign, ledgerEntries: [], deduplicated: true };
     }
 
-    const recordAuditEvent = async (validFlag: boolean, costUsd: number, shareUsd: number, profitUsd: number, reasonText: string) => {
-      await client.query(
+    const recordAuditEvent = async (
+      validFlag: boolean,
+      costUsd: number,
+      shareUsd: number,
+      profitUsd: number,
+      reasonText: string,
+      dedupKeyOrNull: string | null = null
+    ): Promise<boolean> => {
+      const insRes = await client.query(
         `INSERT INTO ${targetTable} (
           id, idempotency_key, source_type, slot_position, unit_id, website_id, website_domain,
           publisher_id, campaign_id, advertiser_id, session_id, ip_hash, country, device,
-          view_ms, is_valid, fraud_reason, pricing_model, advertiser_cost, pub_share, platform_profit, created_at
-        ) VALUES ($1,$2,'publisher_slot',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
-        ON CONFLICT (idempotency_key) DO NOTHING`,
+          view_ms, is_valid, fraud_reason, pricing_model, advertiser_cost, pub_share, platform_profit, hourly_dedup_key, created_at
+        ) VALUES ($1,$2,'publisher_slot',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+        ON CONFLICT DO NOTHING
+        RETURNING id`,
         [
           genId(params.eventType === 'impression' ? 'aimp' : 'aclk'),
           idemKey,
@@ -4214,13 +4374,18 @@ export async function txProcessAdExchangeSettlement(params: {
           roundMoney(costUsd),
           roundMoney(shareUsd),
           roundMoney(profitUsd),
+          dedupKeyOrNull,
           now,
         ]
       );
+      return insRes.rows.length > 0;
     };
 
     if (!params.isValid) {
-      await recordAuditEvent(false, 0, 0, 0, params.fraudReason || 'invalid_traffic');
+      const inserted = await recordAuditEvent(false, 0, 0, 0, params.fraudReason || 'invalid_traffic', null);
+      if (!inserted) {
+        return { unit, campaign, ledgerEntries: [], deduplicated: true };
+      }
       const updUnitRes = await client.query(
         `UPDATE ad_units SET
            impressions = impressions + $2,
@@ -4270,7 +4435,7 @@ export async function txProcessAdExchangeSettlement(params: {
         `UPDATE ad_campaigns SET status = 'completed', updated_at = $2 WHERE id = $1 RETURNING *`,
         [params.campaignId, now]
       );
-      await recordAuditEvent(false, 0, 0, 0, 'total_budget_exhausted');
+      await recordAuditEvent(false, 0, 0, 0, 'total_budget_exhausted', null);
       return { unit: nextUnit, campaign: mapCampaignRow(completedRes.rows[0]), advUser: nextAdv, pubUser: nextPub, ledgerEntries, blockedReason: 'total_budget_exhausted' };
     }
 
@@ -4285,7 +4450,7 @@ export async function txProcessAdExchangeSettlement(params: {
       );
       const spentToday = toNum(todaySpendRes.rows[0]?.spent_today, 0);
       if (spentToday + advCost > dailyBudget + 1e-6) {
-        await recordAuditEvent(false, 0, 0, 0, 'daily_budget_reached');
+        await recordAuditEvent(false, 0, 0, 0, 'daily_budget_reached', null);
         return { unit: nextUnit, campaign: nextCmp, advUser: nextAdv, pubUser: nextPub, ledgerEntries, blockedReason: 'daily_budget_reached' };
       }
     }
@@ -4295,7 +4460,7 @@ export async function txProcessAdExchangeSettlement(params: {
         ? roundMoney(toNum(nextAdv.promoCreditBalance, 0) + toNum(nextAdv.advertiserBalance, 0))
         : 0;
       if (!nextAdv || totalAdvFunds + 1e-9 < advCost) {
-        await recordAuditEvent(false, 0, 0, 0, 'insufficient_advertiser_balance');
+        await recordAuditEvent(false, 0, 0, 0, 'insufficient_advertiser_balance', null);
         const pausedRes = await client.query(
           `UPDATE ad_campaigns SET status = 'paused', updated_at = $2 WHERE id = $1 RETURNING *`,
           [params.campaignId, now]
@@ -4311,7 +4476,10 @@ export async function txProcessAdExchangeSettlement(params: {
       }
     }
 
-    await recordAuditEvent(true, advCost, pubShare, platformProfit, '');
+    const insertedValid = await recordAuditEvent(true, advCost, pubShare, platformProfit, '', hourlyKey);
+    if (!insertedValid) {
+      return { unit: nextUnit, campaign: nextCmp, advUser: nextAdv, pubUser: nextPub, ledgerEntries: [], deduplicated: true };
+    }
 
     const uUpd = await client.query(
       `UPDATE ad_units SET
