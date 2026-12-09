@@ -18,6 +18,7 @@ export type AdminTab =
   | 'rbac_premium'
   | 'analytics'
   | 'notifications'
+  | 'events'
   | 'articles'
   | 'help_center'
   | 'website_settings'
@@ -46,6 +47,7 @@ export const ADMIN_TAB_SUBPATHS: Record<AdminTab, string> = {
   rbac_premium: 'paket-premium',
   analytics: 'analytics-reports',
   notifications: 'notification',
+  events: 'event',
   articles: 'artikel-management',
   help_center: 'help-center',
   website_settings: 'settings',
@@ -93,6 +95,8 @@ const SUBPATH_TO_ADMIN_TAB: Record<string, AdminTab> = {
   analytics: 'analytics',
   notification: 'notifications',
   notifications: 'notifications',
+  event: 'events',
+  events: 'events',
   'artikel-management': 'articles',
   articles: 'articles',
   'help-center': 'help_center',

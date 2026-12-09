@@ -45,6 +45,7 @@ import {
   Pause,
   Play,
   Scale,
+  CalendarDays,
 } from 'lucide-react';
 import {
   Area,
@@ -115,6 +116,7 @@ import { AdminUserEditPage } from './admin/AdminUserEditPage';
 import { AdminUserBadgePage } from './admin/AdminUserBadgePage';
 import { AdminUserSanctionPage } from './admin/AdminUserSanctionPage';
 import { AccountAppealsTab } from './admin/AccountAppealsTab';
+import { AdminEventsTab } from './admin/AdminEventsTab';
 import { QuickHelpWidget } from './QuickHelpWidget';
 import {
   AdminLoginLogItem,
@@ -142,6 +144,7 @@ const ADMIN_MENU: { id: AdminTab; label: string; icon: React.ComponentType<{ cla
   { id: 'rbac_premium', label: 'RBAC & Paket Premium', icon: UserCog },
   { id: 'analytics', label: 'Analytics & Reports', icon: BarChart3 },
   { id: 'notifications', label: 'Notifications', icon: Bell },
+  { id: 'events', label: 'Event', icon: CalendarDays },
   { id: 'articles', label: 'Artikel', icon: FileText },
   { id: 'help_center', label: 'Pusat Bantuan', icon: BookOpen },
   { id: 'website_settings', label: 'Settings', icon: Sliders },
@@ -3314,6 +3317,15 @@ export function AdminPanel({
           {tab === 'direct_link_ads' && (
             <DirectLinkAdSlotsTab
               adminToken={adminPanelSession?.token}
+              onNotify={onNotify}
+            />
+          )}
+
+          {/* PUBLISHER EVENTS MANAGEMENT */}
+          {tab === 'events' && (
+            <AdminEventsTab
+              adminToken={adminPanelSession?.token}
+              users={users}
               onNotify={onNotify}
             />
           )}

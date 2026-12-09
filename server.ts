@@ -61,6 +61,14 @@ import {
   pgUpsertIdentityVerification,
   pgUpsertKv,
   pgUpsertNotification,
+  pgDeleteNotification,
+  pgListAdminNotifications,
+  pgGetNotificationReadCounts,
+  mapPublisherEventRow,
+  pgListPublisherEvents,
+  pgGetPublisherEventById,
+  pgUpsertPublisherEvent,
+  pgDeletePublisherEvent,
   pgUpsertSettings,
   pgUpsertShortLink,
   pgUpsertUser,
@@ -593,7 +601,9 @@ interface PlatformMirrorStore {
   publicAdvertisers?: Record<string, Record<string, any>>;
   advertiserWebhooks?: Record<string, Record<string, any>>;
   monetizedAdEvents?: any[];
+  walletTransactions?: any[];
   notifications?: Record<string, Record<string, any>>;
+  publisherEvents?: Record<string, Record<string, any>>;
   userNotificationReads?: Record<string, Record<string, boolean>>;
   userNotificationReadAt?: Record<string, Record<string, string>>;
   userNotificationReadRoles?: Record<
@@ -703,6 +713,7 @@ const emptyStore = (): PlatformMirrorStore => ({
   advertiserWebhooks: {},
   monetizedAdEvents: [],
   notifications: {},
+  publisherEvents: {},
   userNotificationReads: {},
   userNotificationReadAt: {},
   userNotificationReadRoles: {},
@@ -1094,6 +1105,53 @@ function markNotificationReadInStore(
   };
 }
 
+function isUserEligibleForTarget(
+  user: Record<string, any> | null | undefined,
+  targetType?: string,
+  targetUids?: unknown
+): boolean {
+  const mode = String(targetType || 'all').trim().toLowerCase();
+  if (!mode || mode === 'all') return true;
+  if (!user || !user.uid) return false;
+  if (mode === 'kyc_verified') {
+    return Boolean(user.identityVerified || user.identityVerificationStatus === 'approved');
+  }
+  if (mode === 'premium') {
+    const planId = String(user.premiumPlanId || '').trim();
+    if (!planId || planId === 'free') return false;
+    if (!user.premiumExpiresAt) return true;
+    const exp = new Date(user.premiumExpiresAt).getTime();
+    return Number.isFinite(exp) && exp > Date.now();
+  }
+  if (mode === 'specific_uids') {
+    const uidList = Array.isArray(targetUids) ? targetUids.map((x) => String(x || '').trim()).filter(Boolean) : [];
+    return uidList.includes(String(user.uid));
+  }
+  return true;
+}
+
+function computeEventEffectiveStatus(ev: Record<string, any>, nowMs = Date.now()): 'upcoming' | 'ongoing' | 'ended' {
+  if (String(ev?.status || '') === 'ended') return 'ended';
+  const startMs = new Date(String(ev?.startAt || '')).getTime();
+  const endMs = new Date(String(ev?.endAt || '')).getTime();
+  if (Number.isFinite(endMs) && nowMs > endMs) return 'ended';
+  if (Number.isFinite(startMs) && nowMs < startMs) return 'upcoming';
+  return 'ongoing';
+}
+
+function sanitizeEventBannerUrl(raw: unknown): string {
+  const str = String(raw || '').trim();
+  if (!str) return '';
+  if (str.startsWith('/assets/') || str.startsWith('/email-assets/')) return str;
+  try {
+    const u = new URL(str);
+    if (u.protocol === 'https:' || u.protocol === 'http:') return u.toString();
+  } catch {
+    return '';
+  }
+  return '';
+}
+
 function upsertPlatformNotification(input: {
   id: string;
   userId: string;
@@ -1103,10 +1161,16 @@ function upsertPlatformNotification(input: {
   isRead?: boolean;
   readAt?: string;
   createdAt?: string;
+  updatedAt?: string;
   roleContext?: 'publisher' | 'advertiser' | 'both' | 'admin';
   category?: string;
   targetTab?: string;
   relatedId?: string;
+  targetGroup?: 'all' | 'kyc_verified' | 'premium' | 'specific_uids';
+  targetUids?: string[];
+  eventId?: string;
+  eventTitle?: string;
+  status?: 'active' | 'draft' | 'archived';
   emitRealtime?: boolean;
 }) {
   const id = String(input.id || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
@@ -1145,15 +1209,25 @@ function upsertPlatformNotification(input: {
     isRead,
     ...(readAt ? { readAt } : {}),
     createdAt,
+    ...(input.updatedAt ? { updatedAt: input.updatedAt } : {}),
     ...(input.roleContext ? { roleContext: input.roleContext } : {}),
     ...(input.category ? { category: input.category } : {}),
-    ...(input.targetTab ? { targetTab: input.targetTab } : {}),
-    ...(input.relatedId ? { relatedId: input.relatedId } : {}),
+    ...(input.targetTab !== undefined ? { targetTab: input.targetTab } : {}),
+    ...(input.relatedId !== undefined ? { relatedId: input.relatedId } : {}),
+    ...(input.targetGroup ? { targetGroup: input.targetGroup } : {}),
+    ...(Array.isArray(input.targetUids) ? { targetUids: input.targetUids } : {}),
+    ...(input.eventId !== undefined ? { eventId: input.eventId } : {}),
+    ...(input.eventTitle !== undefined ? { eventTitle: input.eventTitle } : {}),
+    ...(input.status ? { status: input.status } : {}),
   };
 
   const isBrandNew = !existing;
   const contentChanged =
-    existing && (existing.title !== title || existing.message !== message || existing.type !== input.type);
+    existing &&
+    (existing.title !== title ||
+      existing.message !== message ||
+      existing.type !== input.type ||
+      existing.targetGroup !== input.targetGroup);
 
   platformStore.notifications[id] = record;
   void pgUpsertNotification(record).catch((err) => {
@@ -1175,7 +1249,7 @@ function upsertPlatformNotification(input: {
 
   scheduleSaveStore();
 
-  if (input.emitRealtime !== false && (isBrandNew || contentChanged)) {
+  if (input.emitRealtime !== false && (isBrandNew || contentChanged) && record.status !== 'draft') {
     const target = userId === 'all' ? 'all' : (`user:${userId}` as `user:${string}`);
     realtimeBroadcaster?.(target, 'notification:created', record);
   }
@@ -1188,6 +1262,24 @@ async function getResolvedNotificationsForUser(
   roleContext?: 'publisher' | 'advertiser'
 ): Promise<Record<string, any>[]> {
   const merged = new Map<string, Record<string, any>>();
+  let targetUserRecord: Record<string, any> | null = platformStore.users?.[uid] || null;
+  if (!targetUserRecord && hasDatabaseUrl()) {
+    try {
+      targetUserRecord = await pgGetUserByUid(uid);
+    } catch {
+      targetUserRecord = null;
+    }
+  }
+
+  const isItemTargetedToUser = (item: Record<string, any>): boolean => {
+    if (item.status === 'draft' || item.status === 'archived') return false;
+    if (item.userId === uid) return true;
+    if (item.userId !== 'all') return false;
+    if (item.targetGroup && item.targetGroup !== 'all') {
+      return isUserEligibleForTarget(targetUserRecord, item.targetGroup, item.targetUids);
+    }
+    return true;
+  };
 
   if (hasDatabaseUrl()) {
     try {
@@ -1202,7 +1294,7 @@ async function getResolvedNotificationsForUser(
         const mapped = mapNotificationRow(row);
         platformStore.notifications = platformStore.notifications || {};
         platformStore.notifications[mapped.id] = { ...(platformStore.notifications[mapped.id] || {}), ...mapped };
-        if (isNotifVisibleToRole(mapped, roleContext)) {
+        if (isNotifVisibleToRole(mapped, roleContext) && isItemTargetedToUser(mapped)) {
           merged.set(mapped.id, mapped);
         }
       }
@@ -1231,8 +1323,7 @@ async function getResolvedNotificationsForUser(
 
   for (const item of Object.values(platformStore.notifications || {}) as Record<string, any>[]) {
     if (!item?.id) continue;
-    if (item.userId !== uid && item.userId !== 'all') continue;
-    if (!isNotifVisibleToRole(item, roleContext)) continue;
+    if (!isNotifVisibleToRole(item, roleContext) || !isItemTargetedToUser(item)) continue;
     if (!merged.has(String(item.id))) {
       merged.set(String(item.id), { ...item });
     }
@@ -12527,6 +12618,762 @@ async function startServer() {
     return res.json({ ok: true, markedCount: markedIds.length, markedIds, readAt: now });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Gagal menandai seluruh notifikasi telah dibaca.' });
+    }
+  });
+
+  // 0b0b. Publisher Events & Overview Summary + Admin Event & Notification Management APIs
+  function appendPlatformAuditLog(
+    actorId: string,
+    actorRole: string,
+    action: string,
+    targetType: string,
+    targetId: string,
+    details: string
+  ) {
+    const audId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    const entry = {
+      id: audId,
+      actorId,
+      actorRole,
+      action,
+      targetType,
+      targetId,
+      details,
+      createdAt: new Date().toISOString(),
+    };
+    platformStore.auditLogs[audId] = entry;
+    void pgInsertAuditLog(entry).catch(() => {});
+  }
+
+  async function loadAllPlatformEvents(): Promise<Record<string, any>[]> {
+    const byId = new Map<string, Record<string, any>>();
+    if (hasDatabaseUrl()) {
+      try {
+        const rows = await pgListPublisherEvents();
+        platformStore.publisherEvents = platformStore.publisherEvents || {};
+        for (const ev of rows) {
+          platformStore.publisherEvents[ev.id] = ev;
+          byId.set(ev.id, ev);
+        }
+      } catch (err: any) {
+        console.error('[pg] loadAllPlatformEvents fallback:', err?.message || err);
+      }
+    }
+    for (const ev of Object.values(platformStore.publisherEvents || {}) as Record<string, any>[]) {
+      if (ev?.id && !byId.has(String(ev.id))) {
+        byId.set(String(ev.id), ev);
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) =>
+      String(b.startAt || b.createdAt || '').localeCompare(String(a.startAt || a.createdAt || ''))
+    );
+  }
+
+  function sanitizeRankPrizesInput(raw: unknown): Array<{ rank: string; prize: string; minRequirement?: string }> {
+    if (!Array.isArray(raw)) return [];
+    const cleaned: Array<{ rank: string; prize: string; minRequirement?: string }> = [];
+    for (const row of raw.slice(0, 25)) {
+      if (!row || typeof row !== 'object') continue;
+      const rank = String((row as any).rank || '').trim().slice(0, 60);
+      const prize = String((row as any).prize || '').trim().slice(0, 140);
+      const minRequirement = String((row as any).minRequirement || '').trim().slice(0, 140);
+      if (!rank && !prize) continue;
+      cleaned.push({
+        rank: rank || `#${cleaned.length + 1}`,
+        prize,
+        ...(minRequirement ? { minRequirement } : {}),
+      });
+    }
+    return cleaned;
+  }
+
+  function buildEventPublishNotification(
+    ev: Record<string, any>,
+    customTitle?: string,
+    customMessage?: string
+  ): Record<string, any> | null {
+    const notifId = `evt_ntf_${String(ev.id).replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+    const existingNotif = platformStore.notifications?.[notifId];
+    if (existingNotif || ev.notificationSent) {
+      return existingNotif || null;
+    }
+    const startLabel = new Date(ev.startAt).toLocaleDateString('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+    const endLabel = new Date(ev.endAt).toLocaleDateString('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+    const defaultTitle = `Event Baru: ${ev.title}`;
+    const defaultMsg = `${ev.rewardSummary ? `${ev.rewardSummary}. ` : ''}Periode ${startLabel} – ${endLabel}. Cek detail resmi di halaman Event Publisher.`;
+    return upsertPlatformNotification({
+      id: notifId,
+      userId: 'all',
+      type: 'announcement',
+      title: String(customTitle || '').trim().slice(0, 160) || defaultTitle,
+      message: String(customMessage || '').trim().slice(0, 2000) || defaultMsg,
+      createdAt: new Date().toISOString(),
+      roleContext: 'publisher',
+      category: 'event',
+      targetTab: 'events',
+      relatedId: String(ev.id),
+      eventId: String(ev.id),
+      eventTitle: String(ev.title),
+      targetGroup: (ev.targetType as any) || 'all',
+      targetUids: Array.isArray(ev.targetUids) ? ev.targetUids : [],
+      status: 'active',
+      emitRealtime: true,
+    });
+  }
+
+  app.get('/api/publisher/events', async (req: Request, res: Response) => {
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const [authUser, settings, allEvents] = await Promise.all([
+        resolveAuthoritativeUserRecord(uid),
+        getLivePlatformSettings(),
+        loadAllPlatformEvents(),
+      ]);
+
+      const visibleEvents = allEvents
+        .filter((ev) => ['published', 'active', 'ended'].includes(String(ev.status || '')))
+        .filter((ev) => isUserEligibleForTarget(authUser, ev.targetType, ev.targetUids))
+        .map((ev) => {
+          const effectiveStatus = computeEventEffectiveStatus(ev);
+          const safeCopy: Record<string, any> = {
+            ...ev,
+            effectiveStatus,
+          };
+          // Never expose private target UID lists of other publishers
+          if (safeCopy.targetType === 'specific_uids') {
+            safeCopy.targetUids = [uid];
+          }
+          return safeCopy;
+        });
+
+      const refCode = String(authUser?.referralCode || '').trim().toUpperCase();
+      let referredCount = 0;
+      let referralEarningsUsd = 0;
+
+      if (hasDatabaseUrl()) {
+        try {
+          const [cntRes, earnRes] = await Promise.all([
+            pgQuery<{ cnt: string }>(
+              `SELECT COUNT(*)::text AS cnt FROM users WHERE (referred_by IS NOT NULL AND UPPER(referred_by) = $1) OR referred_by = $2`,
+              [refCode || '__NONE__', uid]
+            ),
+            pgQuery<{ total: string }>(
+              `SELECT COALESCE(SUM(amount_usd), 0)::text AS total FROM wallet_ledger WHERE user_id = $1 AND tx_type = 'referral_commission'`,
+              [uid]
+            ),
+          ]);
+          referredCount = Number(cntRes.rows[0]?.cnt || 0);
+          referralEarningsUsd = Number(earnRes.rows[0]?.total || 0);
+        } catch {
+          referredCount = 0;
+          referralEarningsUsd = 0;
+        }
+      } else {
+        const allUsers = Object.values(platformStore.users || {}) as Record<string, any>[];
+        referredCount = allUsers.filter(
+          (u) =>
+            u &&
+            ((refCode && String(u.referredBy || '').trim().toUpperCase() === refCode) ||
+              String(u.referredBy || '').trim() === uid)
+        ).length;
+        const ledger = Array.isArray(platformStore.walletTransactions) ? platformStore.walletTransactions : [];
+        referralEarningsUsd = ledger
+          .filter((tx: any) => tx?.userId === uid && tx?.txType === 'referral_commission')
+          .reduce((sum: number, tx: any) => sum + Number(tx?.amountUsd || 0), 0);
+      }
+
+      return res.json({
+        ok: true,
+        events: visibleEvents,
+        referralSummary: {
+          referralCode: String(authUser?.referralCode || ''),
+          commissionPct: Number(settings?.referralCommissionPct ?? 10),
+          referredCount,
+          referralEarningsUsd: Number(referralEarningsUsd.toFixed(4)),
+        },
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat daftar event Publisher.' });
+    }
+  });
+
+  app.get('/api/admin/events', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses Admin diperlukan.' });
+    try {
+      const allEvents = await loadAllPlatformEvents();
+      const enriched = allEvents.map((ev) => ({
+        ...ev,
+        effectiveStatus: computeEventEffectiveStatus(ev),
+      }));
+      return res.json({ ok: true, events: enriched });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat daftar event admin.' });
+    }
+  });
+
+  app.post('/api/admin/events', express.json({ limit: '256kb' }), async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses Admin diperlukan.' });
+    try {
+      const body = req.body || {};
+      const title = String(body.title || '').trim().slice(0, 160);
+      const description = String(body.description || '').trim().slice(0, 3000);
+      if (!title) {
+        return res.status(400).json({ error: 'Nama event wajib diisi.' });
+      }
+      const startAt = body.startAt ? new Date(body.startAt).toISOString() : '';
+      const endAt = body.endAt ? new Date(body.endAt).toISOString() : '';
+      if (!startAt || !endAt || Number.isNaN(new Date(startAt).getTime()) || Number.isNaN(new Date(endAt).getTime())) {
+        return res.status(400).json({ error: 'Tanggal mulai dan tanggal berakhir event wajib valid.' });
+      }
+      if (new Date(endAt).getTime() <= new Date(startAt).getTime()) {
+        return res.status(400).json({ error: 'Tanggal berakhir event harus lebih besar dari tanggal mulai.' });
+      }
+
+      const allowedTypes = ['rank_prize', 'cpm_booster', 'general'];
+      const eventType = allowedTypes.includes(String(body.eventType)) ? String(body.eventType) : 'general';
+      const allowedTargets = ['all', 'kyc_verified', 'premium', 'specific_uids'];
+      const targetType = allowedTargets.includes(String(body.targetType)) ? String(body.targetType) : 'all';
+      const allowedStatuses = ['draft', 'published', 'active', 'inactive', 'ended'];
+      const status = allowedStatuses.includes(String(body.status)) ? String(body.status) : 'draft';
+      const targetUids = Array.isArray(body.targetUids)
+        ? Array.from(new Set(body.targetUids.map((u: any) => String(u || '').trim()).filter(Boolean)))
+        : typeof body.targetUids === 'string'
+        ? Array.from(new Set(body.targetUids.split(/[\s,;]+/).map((u: string) => u.trim()).filter(Boolean)))
+        : [];
+      if (targetType === 'specific_uids' && targetUids.length === 0) {
+        return res.status(400).json({ error: 'Masukkan minimal satu UID Publisher untuk target UID spesifik.' });
+      }
+
+      const bannerUrl = sanitizeEventBannerUrl(body.bannerUrl);
+      if (body.bannerUrl && String(body.bannerUrl).trim() && !bannerUrl) {
+        return res.status(400).json({ error: 'URL banner event harus menggunakan http:// atau https:// yang valid.' });
+      }
+
+      const now = new Date().toISOString();
+      const id = `evt_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const record: Record<string, any> = {
+        id,
+        title,
+        description,
+        bannerUrl,
+        eventType,
+        rewardSummary: String(body.rewardSummary || '').trim().slice(0, 500),
+        cpmBoosterValue: String(body.cpmBoosterValue || '').trim().slice(0, 120),
+        cpmBoosterRules: String(body.cpmBoosterRules || '').trim().slice(0, 1000),
+        rankPrizes: sanitizeRankPrizesInput(body.rankPrizes),
+        startAt,
+        endAt,
+        status,
+        targetType,
+        targetUids,
+        terms: String(body.terms || '').trim().slice(0, 3000),
+        additionalInfo: String(body.additionalInfo || '').trim().slice(0, 2000),
+        notificationSent: false,
+        notificationId: '',
+        createdBy: actor.username || actor.uid,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const isPublishing = status === 'published' || status === 'active';
+      if (isPublishing && body.sendNotification === true) {
+        const sentNotif = buildEventPublishNotification(
+          record,
+          body.notificationTitle,
+          body.notificationMessage
+        );
+        if (sentNotif) {
+          record.notificationSent = true;
+          record.notificationId = sentNotif.id;
+          record.notificationSentAt = now;
+        }
+      }
+
+      const saved = await pgUpsertPublisherEvent(record);
+      platformStore.publisherEvents = platformStore.publisherEvents || {};
+      platformStore.publisherEvents[id] = saved;
+      saveStoreNow();
+      appendPlatformAuditLog(
+        actor.uid,
+        actor.actorRole,
+        'PUBLISHER_EVENT_CREATED',
+        'publisher_event',
+        id,
+        `title=${title} status=${status} target=${targetType} notify=${record.notificationSent}`
+      );
+      realtimeBroadcaster?.('all', 'event:updated', {
+        ...saved,
+        effectiveStatus: computeEventEffectiveStatus(saved),
+      });
+
+      return res.json({
+        ok: true,
+        event: { ...saved, effectiveStatus: computeEventEffectiveStatus(saved) },
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal membuat event baru.' });
+    }
+  });
+
+  app.patch('/api/admin/events/:id', express.json({ limit: '256kb' }), async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses Admin diperlukan.' });
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!id) return res.status(400).json({ error: 'ID event tidak valid.' });
+      const existing =
+        (hasDatabaseUrl() ? await pgGetPublisherEventById(id) : null) ||
+        platformStore.publisherEvents?.[id] ||
+        null;
+      if (!existing) {
+        return res.status(404).json({ error: 'Event tidak ditemukan.' });
+      }
+
+      const body = req.body || {};
+      const title = body.title !== undefined ? String(body.title).trim().slice(0, 160) : existing.title;
+      if (!title) return res.status(400).json({ error: 'Nama event wajib diisi.' });
+
+      const startAt = body.startAt !== undefined ? new Date(body.startAt).toISOString() : existing.startAt;
+      const endAt = body.endAt !== undefined ? new Date(body.endAt).toISOString() : existing.endAt;
+      if (!startAt || !endAt || Number.isNaN(new Date(startAt).getTime()) || Number.isNaN(new Date(endAt).getTime())) {
+        return res.status(400).json({ error: 'Periode tanggal event tidak valid.' });
+      }
+      if (new Date(endAt).getTime() <= new Date(startAt).getTime()) {
+        return res.status(400).json({ error: 'Tanggal berakhir event harus setelah tanggal mulai.' });
+      }
+
+      const allowedTypes = ['rank_prize', 'cpm_booster', 'general'];
+      const eventType =
+        body.eventType !== undefined && allowedTypes.includes(String(body.eventType))
+          ? String(body.eventType)
+          : existing.eventType;
+      const allowedTargets = ['all', 'kyc_verified', 'premium', 'specific_uids'];
+      const targetType =
+        body.targetType !== undefined && allowedTargets.includes(String(body.targetType))
+          ? String(body.targetType)
+          : existing.targetType;
+      const allowedStatuses = ['draft', 'published', 'active', 'inactive', 'ended'];
+      const status =
+        body.status !== undefined && allowedStatuses.includes(String(body.status))
+          ? String(body.status)
+          : existing.status;
+
+      const targetUids =
+        body.targetUids !== undefined
+          ? Array.isArray(body.targetUids)
+            ? Array.from(new Set(body.targetUids.map((u: any) => String(u || '').trim()).filter(Boolean)))
+            : typeof body.targetUids === 'string'
+            ? Array.from(new Set(body.targetUids.split(/[\s,;]+/).map((u: string) => u.trim()).filter(Boolean)))
+            : []
+          : existing.targetUids || [];
+      if (targetType === 'specific_uids' && targetUids.length === 0) {
+        return res.status(400).json({ error: 'Masukkan minimal satu UID Publisher untuk target UID spesifik.' });
+      }
+
+      let bannerUrl = existing.bannerUrl || '';
+      if (body.bannerUrl !== undefined) {
+        if (String(body.bannerUrl || '').trim() === '') {
+          bannerUrl = '';
+        } else {
+          const cleanBanner = sanitizeEventBannerUrl(body.bannerUrl);
+          if (!cleanBanner) {
+            return res.status(400).json({ error: 'URL banner event harus menggunakan http:// atau https:// yang valid.' });
+          }
+          bannerUrl = cleanBanner;
+        }
+      }
+
+      const now = new Date().toISOString();
+      const updatedRecord: Record<string, any> = {
+        ...existing,
+        title,
+        description: body.description !== undefined ? String(body.description).trim().slice(0, 3000) : existing.description,
+        bannerUrl,
+        eventType,
+        rewardSummary: body.rewardSummary !== undefined ? String(body.rewardSummary).trim().slice(0, 500) : existing.rewardSummary,
+        cpmBoosterValue: body.cpmBoosterValue !== undefined ? String(body.cpmBoosterValue).trim().slice(0, 120) : existing.cpmBoosterValue,
+        cpmBoosterRules: body.cpmBoosterRules !== undefined ? String(body.cpmBoosterRules).trim().slice(0, 1000) : existing.cpmBoosterRules,
+        rankPrizes: body.rankPrizes !== undefined ? sanitizeRankPrizesInput(body.rankPrizes) : existing.rankPrizes || [],
+        startAt,
+        endAt,
+        status,
+        targetType,
+        targetUids,
+        terms: body.terms !== undefined ? String(body.terms).trim().slice(0, 3000) : existing.terms,
+        additionalInfo: body.additionalInfo !== undefined ? String(body.additionalInfo).trim().slice(0, 2000) : existing.additionalInfo,
+        updatedAt: now,
+      };
+
+      // Send notification ONLY when Admin explicitly checks sendNotification AND transitioning to published/active AND never sent before (prevents duplicates on edits!)
+      const wasPublished = existing.status === 'published' || existing.status === 'active';
+      const nowPublished = status === 'published' || status === 'active';
+      if (nowPublished && body.sendNotification === true && !existing.notificationSent && !wasPublished) {
+        const sentNotif = buildEventPublishNotification(
+          updatedRecord,
+          body.notificationTitle,
+          body.notificationMessage
+        );
+        if (sentNotif) {
+          updatedRecord.notificationSent = true;
+          updatedRecord.notificationId = sentNotif.id;
+          updatedRecord.notificationSentAt = now;
+        }
+      } else if (nowPublished && body.sendNotification === true && !existing.notificationSent) {
+        // Admin explicitly toggled sendNotification on a published event that has never notified yet
+        const sentNotif = buildEventPublishNotification(
+          updatedRecord,
+          body.notificationTitle,
+          body.notificationMessage
+        );
+        if (sentNotif) {
+          updatedRecord.notificationSent = true;
+          updatedRecord.notificationId = sentNotif.id;
+          updatedRecord.notificationSentAt = now;
+        }
+      }
+
+      const saved = await pgUpsertPublisherEvent(updatedRecord);
+      platformStore.publisherEvents = platformStore.publisherEvents || {};
+      platformStore.publisherEvents[id] = saved;
+      saveStoreNow();
+      appendPlatformAuditLog(
+        actor.uid,
+        actor.actorRole,
+        'PUBLISHER_EVENT_UPDATED',
+        'publisher_event',
+        id,
+        `status=${status} title=${title}`
+      );
+      realtimeBroadcaster?.('all', 'event:updated', {
+        ...saved,
+        effectiveStatus: computeEventEffectiveStatus(saved),
+      });
+
+      return res.json({
+        ok: true,
+        event: { ...saved, effectiveStatus: computeEventEffectiveStatus(saved) },
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memperbarui event.' });
+    }
+  });
+
+  app.delete('/api/admin/events/:id', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses Admin diperlukan.' });
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!id) return res.status(400).json({ error: 'ID event tidak valid.' });
+      if (hasDatabaseUrl()) {
+        await pgDeletePublisherEvent(id);
+      }
+      if (platformStore.publisherEvents && platformStore.publisherEvents[id]) {
+        delete platformStore.publisherEvents[id];
+      }
+      saveStoreNow();
+      appendPlatformAuditLog(
+        actor.uid,
+        actor.actorRole,
+        'PUBLISHER_EVENT_DELETED',
+        'publisher_event',
+        id,
+        `deleted by=${actor.username || actor.uid}`
+      );
+      realtimeBroadcaster?.('all', 'event:deleted', { id });
+      return res.json({ ok: true, deletedId: id });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menghapus event.' });
+    }
+  });
+
+  app.get('/api/admin/notifications', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses Admin diperlukan.' });
+    try {
+      const [dbNotifs, events] = await Promise.all([
+        hasDatabaseUrl() ? pgListAdminNotifications(250) : Promise.resolve([]),
+        loadAllPlatformEvents(),
+      ]);
+      const byId = new Map<string, Record<string, any>>();
+      for (const n of dbNotifs) {
+        if (n?.id) {
+          platformStore.notifications = platformStore.notifications || {};
+          platformStore.notifications[n.id] = { ...(platformStore.notifications[n.id] || {}), ...n };
+          byId.set(String(n.id), n);
+        }
+      }
+      for (const n of Object.values(platformStore.notifications || {}) as Record<string, any>[]) {
+        if (n?.id && !byId.has(String(n.id))) {
+          byId.set(String(n.id), n);
+        }
+      }
+
+      const items = Array.from(byId.values()).sort((a, b) =>
+        String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+      );
+      const readCounts = hasDatabaseUrl()
+        ? await pgGetNotificationReadCounts(items.map((n) => String(n.id)))
+        : {};
+      const eventTitleById = new Map<string, string>(events.map((e) => [String(e.id), String(e.title)]));
+      const allUsers = Object.values(platformStore.users || {}) as Record<string, any>[];
+      const activePublishers = allUsers.filter((u) => u && u.status === 'active');
+
+      const enriched = items.map((n) => {
+        const nid = String(n.id);
+        let readCount = Number(readCounts[nid] || 0);
+        if (!hasDatabaseUrl()) {
+          // Compute from in-memory store in preview mode
+          let cnt = 0;
+          for (const [uid, roleBucket] of Object.entries(platformStore.userNotificationReadRoles || {})) {
+            if (roleBucket?.publisher?.[nid] || roleBucket?.advertiser?.[nid] || platformStore.userNotificationReads?.[uid]?.[nid]) {
+              cnt += 1;
+            }
+          }
+          readCount = cnt;
+        }
+        const targetGroup = String(n.targetGroup || (n.userId === 'all' ? 'all' : 'specific_uids'));
+        const targetUids: string[] = Array.isArray(n.targetUids)
+          ? n.targetUids
+          : n.userId && n.userId !== 'all'
+          ? [String(n.userId)]
+          : [];
+        const totalTargetCount =
+          n.userId !== 'all'
+            ? 1
+            : activePublishers.filter((u) => isUserEligibleForTarget(u, targetGroup, targetUids)).length;
+        const unreadCount = Math.max(0, totalTargetCount - readCount);
+        const linkedEventId = String(n.eventId || (n.category === 'event' ? n.relatedId : '') || '');
+        return {
+          ...n,
+          targetGroup,
+          targetUids,
+          eventId: linkedEventId || undefined,
+          eventTitle: n.eventTitle || (linkedEventId ? eventTitleById.get(linkedEventId) : undefined),
+          readCount,
+          unreadCount,
+          totalTargetCount,
+        };
+      });
+
+      return res.json({ ok: true, notifications: enriched });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat daftar notifikasi admin.' });
+    }
+  });
+
+  app.post('/api/admin/notifications', express.json({ limit: '128kb' }), async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses Admin diperlukan.' });
+    try {
+      const body = req.body || {};
+      const title = String(body.title || '').trim().slice(0, 160);
+      const message = String(body.message || '').trim().slice(0, 2000);
+      if (!title || !message) {
+        return res.status(400).json({ error: 'Judul dan isi notifikasi wajib diisi.' });
+      }
+      const allowedTypes = ['announcement', 'maintenance', 'payment', 'withdrawal', 'campaign', 'warning', 'system'] as const;
+      const type = allowedTypes.includes(body.type) ? body.type : 'announcement';
+      const allowedTargets = ['all', 'kyc_verified', 'premium', 'specific_uids'] as const;
+      const targetGroup = allowedTargets.includes(body.targetGroup) ? body.targetGroup : 'all';
+      const rawTargetUid = String(body.userId || '').trim();
+      const targetUids: string[] = Array.isArray(body.targetUids)
+        ? Array.from(new Set(body.targetUids.map((u: any) => String(u || '').trim()).filter(Boolean)))
+        : rawTargetUid && rawTargetUid !== 'all'
+        ? Array.from(new Set(rawTargetUid.split(/[\s,;]+/).map((u) => u.trim()).filter(Boolean)))
+        : [];
+      if (targetGroup === 'specific_uids' && targetUids.length === 0) {
+        return res.status(400).json({ error: 'Masukkan minimal satu UID penerima untuk target UID spesifik.' });
+      }
+
+      const eventId = String(body.eventId || '').trim();
+      let eventTitle = '';
+      if (eventId) {
+        const ev =
+          (hasDatabaseUrl() ? await pgGetPublisherEventById(eventId) : null) ||
+          platformStore.publisherEvents?.[eventId];
+        if (ev) eventTitle = String(ev.title || '');
+      }
+
+      const roleContext =
+        body.roleContext === 'publisher' || body.roleContext === 'advertiser' || body.roleContext === 'both'
+          ? body.roleContext
+          : eventId
+          ? 'publisher'
+          : 'both';
+      const id = `ntf_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const userIdField = targetGroup === 'specific_uids' && targetUids.length === 1 ? targetUids[0] : 'all';
+      const status = body.status === 'draft' ? 'draft' : 'active';
+      const now = new Date().toISOString();
+
+      const item = upsertPlatformNotification({
+        id,
+        userId: userIdField,
+        type,
+        title,
+        message,
+        createdAt: now,
+        updatedAt: now,
+        roleContext,
+        category: eventId ? 'event' : type,
+        targetTab: body.targetTab || (eventId ? 'events' : ''),
+        relatedId: eventId || String(body.relatedId || ''),
+        eventId: eventId || undefined,
+        eventTitle: eventTitle || undefined,
+        targetGroup,
+        targetUids,
+        status,
+        emitRealtime: status === 'active',
+      });
+
+      if (item && hasDatabaseUrl()) {
+        await pgUpsertNotification(item);
+      }
+      saveStoreNow();
+      appendPlatformAuditLog(
+        actor.uid,
+        actor.actorRole,
+        'ADMIN_NOTIFICATION_CREATED',
+        'notification',
+        id,
+        `type=${type} target=${targetGroup} event=${eventId || '-'}`
+      );
+      return res.json({ ok: true, notification: item });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal membuat notifikasi.' });
+    }
+  });
+
+  app.patch('/api/admin/notifications/:id', express.json({ limit: '128kb' }), async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses Admin diperlukan.' });
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!id) return res.status(400).json({ error: 'ID notifikasi tidak valid.' });
+      let existing = platformStore.notifications?.[id];
+      if (!existing && hasDatabaseUrl()) {
+        const resPg = await pgQuery(`SELECT * FROM notifications WHERE id = $1 LIMIT 1`, [id]);
+        if (resPg.rows.length > 0) existing = mapNotificationRow(resPg.rows[0]);
+      }
+      if (!existing) {
+        return res.status(404).json({ error: 'Notifikasi tidak ditemukan.' });
+      }
+
+      const body = req.body || {};
+      const title = body.title !== undefined ? String(body.title).trim().slice(0, 160) : existing.title;
+      const message = body.message !== undefined ? String(body.message).trim().slice(0, 2000) : existing.message;
+      if (!title || !message) {
+        return res.status(400).json({ error: 'Judul dan isi notifikasi wajib diisi.' });
+      }
+      const allowedTypes = ['announcement', 'maintenance', 'payment', 'withdrawal', 'campaign', 'warning', 'system'] as const;
+      const type = body.type !== undefined && allowedTypes.includes(body.type) ? body.type : existing.type || 'announcement';
+      const allowedTargets = ['all', 'kyc_verified', 'premium', 'specific_uids'] as const;
+      const targetGroup =
+        body.targetGroup !== undefined && allowedTargets.includes(body.targetGroup)
+          ? body.targetGroup
+          : existing.targetGroup || 'all';
+      const targetUids: string[] =
+        body.targetUids !== undefined
+          ? Array.isArray(body.targetUids)
+            ? Array.from(new Set(body.targetUids.map((u: any) => String(u || '').trim()).filter(Boolean)))
+            : []
+          : existing.targetUids || [];
+      if (targetGroup === 'specific_uids' && targetUids.length === 0) {
+        return res.status(400).json({ error: 'Masukkan minimal satu UID penerima untuk target UID spesifik.' });
+      }
+
+      const eventId = body.eventId !== undefined ? String(body.eventId || '').trim() : String(existing.eventId || '');
+      let eventTitle = existing.eventTitle || '';
+      if (eventId) {
+        const ev =
+          (hasDatabaseUrl() ? await pgGetPublisherEventById(eventId) : null) ||
+          platformStore.publisherEvents?.[eventId];
+        eventTitle = ev ? String(ev.title || '') : '';
+      } else {
+        eventTitle = '';
+      }
+
+      const userIdField = targetGroup === 'specific_uids' && targetUids.length === 1 ? targetUids[0] : 'all';
+      const status = body.status === 'draft' || body.status === 'archived' ? body.status : body.status === 'active' ? 'active' : existing.status || 'active';
+      const now = new Date().toISOString();
+
+      const updated = upsertPlatformNotification({
+        id,
+        userId: userIdField,
+        type,
+        title,
+        message,
+        createdAt: existing.createdAt,
+        updatedAt: now,
+        roleContext:
+          body.roleContext === 'publisher' || body.roleContext === 'advertiser' || body.roleContext === 'both'
+            ? body.roleContext
+            : existing.roleContext || 'both',
+        category: eventId ? 'event' : type,
+        targetTab: body.targetTab !== undefined ? String(body.targetTab) : eventId ? 'events' : existing.targetTab || '',
+        relatedId: eventId || (body.relatedId !== undefined ? String(body.relatedId) : existing.relatedId || ''),
+        eventId,
+        eventTitle,
+        targetGroup,
+        targetUids,
+        status,
+        emitRealtime: status === 'active',
+      });
+
+      if (updated && hasDatabaseUrl()) {
+        await pgUpsertNotification(updated);
+      }
+      saveStoreNow();
+      appendPlatformAuditLog(
+        actor.uid,
+        actor.actorRole,
+        'ADMIN_NOTIFICATION_UPDATED',
+        'notification',
+        id,
+        `title=${title} target=${targetGroup}`
+      );
+      return res.json({ ok: true, notification: updated });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memperbarui notifikasi.' });
+    }
+  });
+
+  app.delete('/api/admin/notifications/:id', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses Admin diperlukan.' });
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!id) return res.status(400).json({ error: 'ID notifikasi tidak valid.' });
+      if (hasDatabaseUrl()) {
+        await pgDeleteNotification(id);
+      }
+      if (platformStore.notifications && platformStore.notifications[id]) {
+        delete platformStore.notifications[id];
+      }
+      saveStoreNow();
+      appendPlatformAuditLog(
+        actor.uid,
+        actor.actorRole,
+        'ADMIN_NOTIFICATION_DELETED',
+        'notification',
+        id,
+        `deleted by=${actor.username || actor.uid}`
+      );
+      realtimeBroadcaster?.('all', 'notification:deleted', { id });
+      return res.json({ ok: true, deletedId: id });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menghapus notifikasi.' });
     }
   });
 

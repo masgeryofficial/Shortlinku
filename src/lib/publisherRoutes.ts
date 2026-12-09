@@ -1,5 +1,7 @@
 export type PubTab =
   | 'dashboard'
+  | 'overview'
+  | 'events'
   | 'create_link'
   | 'direct_links'
   | 'my_links'
@@ -24,6 +26,8 @@ export type PubTab =
 
 export const PUBLISHER_TAB_SUBPATHS: Record<PubTab, string> = {
   dashboard: '',
+  overview: 'overview',
+  events: 'events',
   create_link: 'create-short-link/create',
   direct_links: 'create-short-link/direct-link',
   my_links: 'create-short-link/my-links',
@@ -50,6 +54,10 @@ export const PUBLISHER_TAB_SUBPATHS: Record<PubTab, string> = {
 const SUBPATH_TO_TAB: Record<string, PubTab> = {
   '': 'dashboard',
   // Exact canonical /publisher/... hierarchy
+  overview: 'overview',
+  ringkasan: 'overview',
+  events: 'events',
+  event: 'events',
   'create-short-link': 'my_links',
   'create-short-link/create': 'create_link',
   'create-short-link/direct-link': 'direct_links',

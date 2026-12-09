@@ -54,6 +54,8 @@ import {
   ArrowLeftRight,
   UserPlus,
   Plus,
+  PanelsTopLeft,
+  CalendarDays,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -113,11 +115,16 @@ import {
   LinkClick,
   NotificationItem,
   PublisherAdUnit,
+  PublisherEvent,
   ShortLink,
   SupportTicket,
   Website,
   Withdrawal,
 } from '../types';
+import {
+  fetchPublisherEventsAndReferral,
+  type PublisherReferralSummary,
+} from '../lib/eventsService';
 import { BrandMark } from './BrandMark';
 import { LanguageMenu } from './LanguageMenu';
 import { CurrencyMenu } from './CurrencyMenu';
@@ -128,7 +135,8 @@ import { PublisherReportsTab } from './publisher/PublisherReportsTab';
 import { PublisherFraudAppealsTab } from './publisher/PublisherFraudAppealsTab';
 import { PublisherPremiumTab } from './publisher/PublisherPremiumTab';
 import { IdentityVerificationTab } from './publisher/IdentityVerificationTab';
-import { PublisherWelcomeBanner } from './publisher/PublisherWelcomeBanner';
+import { PublisherOverviewTab } from './publisher/PublisherOverviewTab';
+import { PublisherEventsTab } from './publisher/PublisherEventsTab';
 import { PublisherSummaryCards } from './publisher/PublisherSummaryCards';
 import { TrafficSourcesWidget } from './publisher/TrafficSourcesWidget';
 import { BulkShortenerTool, SeoAuditTool } from './publisher/BulkShortenerAndSeoTools';
@@ -162,6 +170,7 @@ interface SidebarNavGroup {
 
 const PUBLISHER_SIDEBAR_NAV: SidebarNavGroup[] = [
   { key: 'dashboard', id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { key: 'overview', id: 'overview', label: 'Ringkasan', icon: PanelsTopLeft },
   {
     key: 'create_short_link_group',
     label: 'Create Short Link',
@@ -233,6 +242,8 @@ const PUBLISHER_SIDEBAR_NAV: SidebarNavGroup[] = [
 
 const MENU_ITEMS: { id: PubTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { id: 'overview', label: 'Ringkasan', icon: PanelsTopLeft },
+  { id: 'events', label: 'Event Publisher', icon: CalendarDays },
   { id: 'create_link', label: 'Create Short Link', icon: Link2 },
   { id: 'direct_links', label: 'Direct Link', icon: Zap },
   { id: 'my_links', label: 'My Links', icon: ListChecks },
@@ -398,6 +409,9 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
   }, [firebaseUser?.uid]);
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [cpmRates, setCpmRates] = useState<CountryCpmRate[]>([]);
+  const [publisherEvents, setPublisherEvents] = useState<PublisherEvent[]>([]);
+  const [eventsLoading, setEventsLoading] = useState(false);
+  const [referralSummary, setReferralSummary] = useState<PublisherReferralSummary | null>(null);
 
   // Create Short Link form
   const [originalUrl, setOriginalUrl] = useState('');
@@ -459,7 +473,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
         await syncPublisherClicksAndEarnings(firebaseUser.uid);
       }
       const idToken = await firebaseUser.getIdToken().catch(() => '');
-      const [sl, dl, ws, as, cl, wd, ak, nf, tk, rates, unitsResp] = await Promise.all([
+      const [sl, dl, ws, as, cl, wd, ak, nf, tk, rates, unitsResp, eventsPayload] = await Promise.all([
         fetchUserShortLinks(firebaseUser.uid),
         fetchUserDirectLinks(firebaseUser.uid),
         fetchUserWebsites(firebaseUser.uid),
@@ -475,6 +489,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
               .then((r) => (r.ok ? r.json() : { items: [] }))
               .catch(() => ({ items: [] }))
           : Promise.resolve({ items: [] }),
+        fetchPublisherEventsAndReferral().catch(() => ({ events: [], referralSummary: null })),
       ]);
       setShortLinks(sl);
       setDirectLinks(dl);
@@ -500,6 +515,8 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
       setTickets(tk);
       setCpmRates(rates);
       setAdUnits(Array.isArray(unitsResp?.items) ? unitsResp.items : []);
+      setPublisherEvents(Array.isArray(eventsPayload?.events) ? eventsPayload.events : []);
+      setReferralSummary(eventsPayload?.referralSummary || null);
       if (ws.length > 0 && !selectedGuideSiteId) setSelectedGuideSiteId(ws[0].id);
       const firstVerified = ws.find((w) => w.verificationStatus === 'verified');
       if (firstVerified && !asWebsiteId) setAsWebsiteId(firstVerified.id);
@@ -602,11 +619,33 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
       }
       return;
     }
+    if (evt.type === 'notification:deleted' && evt.data?.id) {
+      const deletedId = String(evt.data.id);
+      setNotifications((prev) => prev.filter((n) => n.id !== deletedId));
+      return;
+    }
+    if (evt.type === 'event:updated' || evt.type === 'event:deleted') {
+      void reloadPublisherEvents();
+      return;
+    }
     if (evt.type === 'ad:impression' || evt.type === 'ad:click' || evt.type === 'wallet:updated' || evt.type === 'fraud:alert') {
       void refreshAccount({ keepInDashboard: true });
       void loadAll();
     }
   });
+
+  const reloadPublisherEvents = useCallback(async () => {
+    setEventsLoading(true);
+    try {
+      const res = await fetchPublisherEventsAndReferral();
+      setPublisherEvents(res.events);
+      if (res.referralSummary) setReferralSummary(res.referralSummary);
+    } catch {
+      // ignore transient reload error
+    } finally {
+      setEventsLoading(false);
+    }
+  }, []);
 
   // Deterministic Publisher Earnings & Traffic Milestone Notifications
   useEffect(() => {
@@ -1204,6 +1243,8 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
   const handleSelectPublisherNotification = (item: NotificationItem) => {
     const allowedTabs: PubTab[] = [
       'dashboard',
+      'overview',
+      'events',
       'my_links',
       'my_websites',
       'identity_verification',
@@ -1221,7 +1262,14 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
       return;
     }
     const hay = `${item.category || ''} ${item.title || ''} ${item.message || ''}`.toLowerCase();
-    if (hay.includes('kyc') || hay.includes('verifikasi identitas') || hay.includes('ktp')) {
+    if (
+      item.category === 'event' ||
+      Boolean(item.eventId) ||
+      String(item.relatedId || '').startsWith('evt_') ||
+      hay.includes('event')
+    ) {
+      setTab('events');
+    } else if (hay.includes('kyc') || hay.includes('verifikasi identitas') || hay.includes('ktp')) {
       setTab('identity_verification');
     } else if (item.type === 'withdrawal' || hay.includes('penarikan') || hay.includes('payout')) {
       setTab('withdrawals');
@@ -2129,17 +2177,31 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
             </div>
           )}
 
+          {/* TAB 0: RINGKASAN PUBLISHER (/publisher/overview) */}
+          {tab === 'overview' && (
+            <PublisherOverviewTab
+              profile={profile}
+              platformSettings={platformSettings}
+              events={publisherEvents}
+              eventsLoading={eventsLoading || loadingData}
+              referralSummary={referralSummary}
+              onOpenTab={setTab}
+              onNotify={onNotify}
+            />
+          )}
+
+          {/* TAB 0B: DAFTAR EVENT PUBLISHER (/publisher/events) */}
+          {tab === 'events' && (
+            <PublisherEventsTab
+              events={publisherEvents}
+              loading={eventsLoading || loadingData}
+              onRefresh={() => void reloadPublisherEvents()}
+            />
+          )}
+
           {/* TAB 1: DASHBOARD (13 Metrics + Chart + Recent Links) */}
           {tab === 'dashboard' && (
             <div className="space-y-6">
-              <PublisherWelcomeBanner
-                fullName={profile.fullName}
-                username={profile.username}
-                avatarUrl={profile.avatarUrl}
-                createdAt={profile.createdAt || firebaseUser.metadata?.creationTime || ''}
-                onOpenSettings={() => setTab('settings')}
-              />
-
               {/* TOP SECTION: Two Separate Cards — Estimated Earnings (3-item Carousel) & Available Balance */}
               <PublisherSummaryCards
                 todaysEarnings={todaysEarnings}

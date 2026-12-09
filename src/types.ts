@@ -882,6 +882,8 @@ export interface ApiKey {
 
 export type NotificationRoleContext = 'publisher' | 'advertiser' | 'both' | 'admin';
 
+export type NotificationTargetGroup = 'all' | 'kyc_verified' | 'premium' | 'specific_uids';
+
 export interface NotificationItem {
   id: string;
   userId: string;
@@ -891,10 +893,19 @@ export interface NotificationItem {
   isRead: boolean;
   readAt?: string;
   createdAt: string;
+  updatedAt?: string;
   roleContext?: NotificationRoleContext;
   category?: string;
   targetTab?: string;
   relatedId?: string;
+  targetGroup?: NotificationTargetGroup;
+  targetUids?: string[];
+  eventId?: string;
+  eventTitle?: string;
+  status?: 'active' | 'draft' | 'archived';
+  readCount?: number;
+  unreadCount?: number;
+  totalTargetCount?: number;
 }
 
 export type SupportTicketStatus =
@@ -1537,3 +1548,41 @@ export interface AdvertiserActivityLog {
   actor?: 'user' | 'admin' | 'system';
   createdAt: string;
 }
+
+export type EventType = 'rank_prize' | 'cpm_booster' | 'general';
+export type EventTargetType = 'all' | 'kyc_verified' | 'premium' | 'specific_uids';
+export type EventAdminStatus = 'draft' | 'published' | 'active' | 'inactive' | 'ended';
+export type EventEffectiveStatus = 'upcoming' | 'ongoing' | 'ended';
+
+export interface EventRankPrize {
+  rank: string;
+  prize: string;
+  minRequirement?: string;
+}
+
+export interface PublisherEvent {
+  id: string;
+  title: string;
+  description: string;
+  bannerUrl?: string;
+  eventType: EventType;
+  rewardSummary: string;
+  cpmBoosterValue?: string;
+  cpmBoosterRules?: string;
+  rankPrizes?: EventRankPrize[];
+  startAt: string;
+  endAt: string;
+  status: EventAdminStatus;
+  effectiveStatus: EventEffectiveStatus;
+  targetType: EventTargetType;
+  targetUids?: string[];
+  terms?: string;
+  additionalInfo?: string;
+  notificationSent?: boolean;
+  notificationId?: string;
+  notificationSentAt?: string;
+  createdBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+

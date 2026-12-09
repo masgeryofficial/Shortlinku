@@ -3,26 +3,21 @@ import React from 'react';
 export function PublisherDashboardSkeleton() {
   return (
     <div className="space-y-6 animate-pulse" aria-busy="true" aria-label="Memuat dashboard publisher">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="space-y-2">
-          <div className="h-6 w-56 rounded-lg bg-slate-200 dark:bg-slate-800" />
-          <div className="h-4 w-80 max-w-full rounded bg-slate-100 dark:bg-slate-800/70" />
-        </div>
-        <div className="h-9 w-40 rounded-lg bg-slate-200 dark:bg-slate-800" />
-      </div>
-
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {[1, 2, 3, 4].map((idx) => (
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-5">
+        {[1, 2].map((idx) => (
           <div
             key={idx}
-            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3"
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4"
           >
             <div className="flex items-center justify-between">
-              <div className="h-3.5 w-28 rounded bg-slate-200 dark:bg-slate-800" />
-              <div className="h-8 w-8 rounded-lg bg-slate-100 dark:bg-slate-800" />
+              <div className="h-4 w-36 rounded bg-slate-200 dark:bg-slate-800" />
+              <div className="h-7 w-7 rounded-full bg-slate-100 dark:bg-slate-800" />
             </div>
-            <div className="h-7 w-32 rounded bg-slate-200 dark:bg-slate-800" />
-            <div className="h-3 w-24 rounded bg-slate-100 dark:bg-slate-800/70" />
+            <div className="h-16 w-full rounded-xl bg-slate-100 dark:bg-slate-800/70" />
+            <div className="flex items-center justify-between">
+              <div className="h-3 w-24 rounded bg-slate-200 dark:bg-slate-800" />
+              <div className="h-6 w-16 rounded-lg bg-slate-100 dark:bg-slate-800" />
+            </div>
           </div>
         ))}
       </div>

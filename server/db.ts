@@ -1438,6 +1438,35 @@ const MIGRATION_STATEMENTS: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_payment_webhook_logs_created ON payment_webhook_logs (created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_payment_webhook_logs_order ON payment_webhook_logs (order_id, created_at DESC)`,
+
+  // 42. Publisher Events (Admin-managed events synced to Publisher Ringkasan & Events pages)
+  `CREATE TABLE IF NOT EXISTS publisher_events (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    banner_url TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL DEFAULT 'general',
+    reward_summary TEXT NOT NULL DEFAULT '',
+    cpm_booster_value TEXT NOT NULL DEFAULT '',
+    cpm_booster_rules TEXT NOT NULL DEFAULT '',
+    rank_prizes JSONB NOT NULL DEFAULT '[]'::jsonb,
+    start_at TIMESTAMPTZ NOT NULL,
+    end_at TIMESTAMPTZ NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft',
+    target_type TEXT NOT NULL DEFAULT 'all',
+    target_uids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    terms TEXT NOT NULL DEFAULT '',
+    additional_info TEXT NOT NULL DEFAULT '',
+    notification_sent BOOLEAN NOT NULL DEFAULT false,
+    notification_id TEXT NOT NULL DEFAULT '',
+    notification_sent_at TIMESTAMPTZ NULL,
+    created_by TEXT NOT NULL DEFAULT 'admin',
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_publisher_events_status ON publisher_events (status, start_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_publisher_events_dates ON publisher_events (start_at, end_at)`,
 ];
 
 export async function runPostgresMigrations(): Promise<void> {
@@ -1952,6 +1981,35 @@ export function mapNotificationRow(row: QueryResultRow): Record<string, any> {
     targetTab: String(row.target_tab || ''),
     relatedId: String(row.related_id || ''),
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+  });
+}
+
+export function mapPublisherEventRow(row: QueryResultRow): Record<string, any> {
+  const rankPrizesRaw = Array.isArray(row.rank_prizes) ? row.rank_prizes : [];
+  const targetUidsRaw = Array.isArray(row.target_uids) ? row.target_uids : [];
+  return mergeExtra(row, {
+    id: String(row.id),
+    title: String(row.title || ''),
+    description: String(row.description || ''),
+    bannerUrl: String(row.banner_url || ''),
+    eventType: String(row.event_type || 'general'),
+    rewardSummary: String(row.reward_summary || ''),
+    cpmBoosterValue: String(row.cpm_booster_value || ''),
+    cpmBoosterRules: String(row.cpm_booster_rules || ''),
+    rankPrizes: rankPrizesRaw,
+    startAt: row.start_at ? new Date(row.start_at).toISOString() : new Date().toISOString(),
+    endAt: row.end_at ? new Date(row.end_at).toISOString() : new Date().toISOString(),
+    status: String(row.status || 'draft'),
+    targetType: String(row.target_type || 'all'),
+    targetUids: targetUidsRaw.map((u: any) => String(u)).filter(Boolean),
+    terms: String(row.terms || ''),
+    additionalInfo: String(row.additional_info || ''),
+    notificationSent: Boolean(row.notification_sent),
+    notificationId: String(row.notification_id || ''),
+    ...(row.notification_sent_at ? { notificationSentAt: new Date(row.notification_sent_at).toISOString() } : {}),
+    createdBy: String(row.created_by || 'admin'),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
   });
 }
 
@@ -3296,6 +3354,7 @@ export async function pgUpsertNotification(item: Record<string, any>, runner?: S
       id, user_id, type, title, message, role_context, category, target_tab, related_id, extra_data, created_at
     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11)
     ON CONFLICT (id) DO UPDATE SET
+      user_id = EXCLUDED.user_id,
       title = EXCLUDED.title,
       message = EXCLUDED.message,
       type = EXCLUDED.type,
@@ -3303,7 +3362,7 @@ export async function pgUpsertNotification(item: Record<string, any>, runner?: S
       category = EXCLUDED.category,
       target_tab = EXCLUDED.target_tab,
       related_id = EXCLUDED.related_id,
-      extra_data = notifications.extra_data || EXCLUDED.extra_data`,
+      extra_data = COALESCE(notifications.extra_data, '{}'::jsonb) || EXCLUDED.extra_data`,
     [
       String(item.id),
       String(item.userId || 'all'),
@@ -4654,7 +4713,7 @@ export async function hydratePlatformStoreFromPostgres(targetStore: Record<strin
     withdrawalsRes, topupsRes, ledgerRes, kycRes, notifsRes, auditRes, settingsRes,
     adsenseRes, cpmRes, ticketsRes, chatRes, articlesRes, helpArticlesRes, themesRes,
     guestRes, blockedAdsRes, adReportsRes, fraudAlertsRes, appealsRes, blacklistRes,
-    sessionsRes, emailActRes, emailLogsRes, notifReadsRes, kvRes,
+    sessionsRes, emailActRes, emailLogsRes, notifReadsRes, kvRes, eventsRes,
   ] = await Promise.all([
     query('SELECT * FROM users'),
     query('SELECT * FROM short_links'),
@@ -4688,6 +4747,7 @@ export async function hydratePlatformStoreFromPostgres(targetStore: Record<strin
     query('SELECT * FROM email_logs ORDER BY timestamp DESC LIMIT 1000'),
     query('SELECT * FROM notification_reads'),
     query('SELECT key, value FROM platform_state_kv'),
+    query('SELECT * FROM publisher_events ORDER BY start_at DESC, created_at DESC').catch(() => ({ rows: [] })),
   ]);
 
   targetStore.users = {};
@@ -4724,6 +4784,12 @@ export async function hydratePlatformStoreFromPostgres(targetStore: Record<strin
 
   targetStore.notifications = {};
   for (const r of notifsRes.rows) { const n = mapNotificationRow(r); targetStore.notifications[n.id] = n; }
+
+  targetStore.publisherEvents = {};
+  for (const r of (eventsRes?.rows || [])) {
+    const ev = mapPublisherEventRow(r);
+    targetStore.publisherEvents[ev.id] = ev;
+  }
 
   targetStore.auditLogs = {};
   for (const r of auditRes.rows) { const a = mapAuditLogRow(r); targetStore.auditLogs[a.id] = a; }
@@ -8147,6 +8213,167 @@ export async function pgPurgeExpiredKycRecords(retentionDays: number): Promise<{
     };
   });
 }
+
+// --- Publisher Events & Admin Notification Management Helpers ---
+
+export async function pgListPublisherEvents(): Promise<Record<string, any>[]> {
+  if (!hasDatabaseUrl()) return [];
+  const res = await query(
+    `SELECT * FROM publisher_events ORDER BY start_at DESC, created_at DESC LIMIT 300`
+  );
+  return res.rows.map(mapPublisherEventRow);
+}
+
+export async function pgGetPublisherEventById(id: string): Promise<Record<string, any> | null> {
+  if (!hasDatabaseUrl() || !id) return null;
+  const res = await query(`SELECT * FROM publisher_events WHERE id = $1 LIMIT 1`, [id]);
+  if (res.rows.length === 0) return null;
+  return mapPublisherEventRow(res.rows[0]);
+}
+
+export async function pgUpsertPublisherEvent(ev: Record<string, any>, runner?: SqlRunner): Promise<Record<string, any>> {
+  const sqlRunner = runner || (hasDatabaseUrl() ? getPool() : null);
+  const now = new Date().toISOString();
+  const normalized = {
+    id: String(ev.id),
+    title: String(ev.title || '').trim(),
+    description: String(ev.description || '').trim(),
+    bannerUrl: String(ev.bannerUrl || '').trim(),
+    eventType: String(ev.eventType || 'general'),
+    rewardSummary: String(ev.rewardSummary || '').trim(),
+    cpmBoosterValue: String(ev.cpmBoosterValue || '').trim(),
+    cpmBoosterRules: String(ev.cpmBoosterRules || '').trim(),
+    rankPrizes: Array.isArray(ev.rankPrizes) ? ev.rankPrizes : [],
+    startAt: toTimestampOrNull(ev.startAt) || now,
+    endAt: toTimestampOrNull(ev.endAt) || now,
+    status: String(ev.status || 'draft'),
+    targetType: String(ev.targetType || 'all'),
+    targetUids: Array.isArray(ev.targetUids) ? ev.targetUids.map((u: any) => String(u).trim()).filter(Boolean) : [],
+    terms: String(ev.terms || '').trim(),
+    additionalInfo: String(ev.additionalInfo || '').trim(),
+    notificationSent: Boolean(ev.notificationSent),
+    notificationId: String(ev.notificationId || ''),
+    notificationSentAt: toTimestampOrNull(ev.notificationSentAt),
+    createdBy: String(ev.createdBy || 'admin'),
+    createdAt: toTimestampOrNull(ev.createdAt) || now,
+    updatedAt: toTimestampOrNull(ev.updatedAt) || now,
+  };
+  if (!sqlRunner) {
+    return normalized;
+  }
+  const extra = extractExtra(ev, [
+    'id', 'title', 'description', 'bannerUrl', 'eventType', 'rewardSummary',
+    'cpmBoosterValue', 'cpmBoosterRules', 'rankPrizes', 'startAt', 'endAt',
+    'status', 'targetType', 'targetUids', 'terms', 'additionalInfo',
+    'notificationSent', 'notificationId', 'notificationSentAt', 'createdBy',
+    'createdAt', 'updatedAt', 'effectiveStatus',
+  ]);
+  const res = await sqlRunner.query(
+    `INSERT INTO publisher_events (
+      id, title, description, banner_url, event_type, reward_summary,
+      cpm_booster_value, cpm_booster_rules, rank_prizes, start_at, end_at,
+      status, target_type, target_uids, terms, additional_info,
+      notification_sent, notification_id, notification_sent_at, created_by,
+      extra_data, created_at, updated_at
+    ) VALUES (
+      $1,$2,$3,$4,$5,$6,
+      $7,$8,$9::jsonb,$10,$11,
+      $12,$13,$14::jsonb,$15,$16,
+      $17,$18,$19,$20,
+      $21::jsonb,$22,$23
+    )
+    ON CONFLICT (id) DO UPDATE SET
+      title = EXCLUDED.title,
+      description = EXCLUDED.description,
+      banner_url = EXCLUDED.banner_url,
+      event_type = EXCLUDED.event_type,
+      reward_summary = EXCLUDED.reward_summary,
+      cpm_booster_value = EXCLUDED.cpm_booster_value,
+      cpm_booster_rules = EXCLUDED.cpm_booster_rules,
+      rank_prizes = EXCLUDED.rank_prizes,
+      start_at = EXCLUDED.start_at,
+      end_at = EXCLUDED.end_at,
+      status = EXCLUDED.status,
+      target_type = EXCLUDED.target_type,
+      target_uids = EXCLUDED.target_uids,
+      terms = EXCLUDED.terms,
+      additional_info = EXCLUDED.additional_info,
+      notification_sent = EXCLUDED.notification_sent,
+      notification_id = EXCLUDED.notification_id,
+      notification_sent_at = COALESCE(EXCLUDED.notification_sent_at, publisher_events.notification_sent_at),
+      extra_data = COALESCE(publisher_events.extra_data, '{}'::jsonb) || EXCLUDED.extra_data,
+      updated_at = EXCLUDED.updated_at
+    RETURNING *`,
+    [
+      normalized.id,
+      normalized.title,
+      normalized.description,
+      normalized.bannerUrl,
+      normalized.eventType,
+      normalized.rewardSummary,
+      normalized.cpmBoosterValue,
+      normalized.cpmBoosterRules,
+      JSON.stringify(normalized.rankPrizes),
+      normalized.startAt,
+      normalized.endAt,
+      normalized.status,
+      normalized.targetType,
+      JSON.stringify(normalized.targetUids),
+      normalized.terms,
+      normalized.additionalInfo,
+      normalized.notificationSent,
+      normalized.notificationId,
+      normalized.notificationSentAt,
+      normalized.createdBy,
+      JSON.stringify(extra),
+      normalized.createdAt,
+      normalized.updatedAt,
+    ]
+  );
+  return res.rows.length > 0 ? mapPublisherEventRow(res.rows[0]) : normalized;
+}
+
+export async function pgDeletePublisherEvent(id: string): Promise<boolean> {
+  if (!hasDatabaseUrl() || !id) return false;
+  const res = await query(`DELETE FROM publisher_events WHERE id = $1`, [id]);
+  return Number(res.rowCount || 0) > 0;
+}
+
+export async function pgListAdminNotifications(limit = 250): Promise<Record<string, any>[]> {
+  if (!hasDatabaseUrl()) return [];
+  const safeLimit = Math.max(10, Math.min(500, Number(limit) || 250));
+  const res = await query(
+    `SELECT * FROM notifications ORDER BY created_at DESC LIMIT $1`,
+    [safeLimit]
+  );
+  return res.rows.map(mapNotificationRow);
+}
+
+export async function pgGetNotificationReadCounts(notificationIds: string[]): Promise<Record<string, number>> {
+  if (!hasDatabaseUrl() || notificationIds.length === 0) return {};
+  const res = await query<{ notification_id: string; cnt: string }>(
+    `SELECT notification_id, COUNT(DISTINCT user_id)::text AS cnt
+     FROM notification_reads
+     WHERE notification_id = ANY($1::text[])
+     GROUP BY notification_id`,
+    [notificationIds]
+  );
+  const out: Record<string, number> = {};
+  for (const row of res.rows) {
+    out[String(row.notification_id)] = Number(row.cnt || 0);
+  }
+  return out;
+}
+
+export async function pgDeleteNotification(id: string): Promise<boolean> {
+  if (!hasDatabaseUrl() || !id) return false;
+  return withTransaction(async (client) => {
+    await client.query(`DELETE FROM notification_reads WHERE notification_id = $1`, [id]);
+    const res = await client.query(`DELETE FROM notifications WHERE id = $1`, [id]);
+    return Number(res.rowCount || 0) > 0;
+  });
+}
+
 
 
 

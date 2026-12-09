@@ -56,6 +56,7 @@ import {
 } from '../../lib/emailTemplateMeta';
 import { VerificationBadge } from '../VerificationBadge';
 import { AdminSupportWorkspaces } from './AdminSupportWorkspaces';
+import { AdminNotificationsTab } from './AdminNotificationsTab';
 import {
   AdCampaign,
   AdvertiserTopup,
@@ -63,7 +64,6 @@ import {
   BankTransferAccount,
   CountryCpmRate,
   LinkClick,
-  NotificationItem,
   PlatformSettings,
   SupportTicket,
   UserProfile,
@@ -162,12 +162,6 @@ export function AdminExtraTabs({
   const [wdActionModal, setWdActionModal] = useState<{ wd: Withdrawal; action: 'paid' | 'rejected' | 'refunded' } | null>(null);
   const [receiptUrl, setReceiptUrl] = useState('');
   const [adminNote, setAdminNote] = useState('');
-
-  // Notification broadcast state
-  const [notifTarget, setNotifTarget] = useState('all');
-  const [notifType, setNotifType] = useState<NotificationItem['type']>('announcement');
-  const [notifTitle, setNotifTitle] = useState('');
-  const [notifMessage, setNotifMessage] = useState('');
 
   // Support ticket reply & metadata state
   const [replyText, setReplyText] = useState<Record<string, string>>({});
@@ -1394,76 +1388,11 @@ export function AdminExtraTabs({
   // --- K. NOTIFICATION MANAGEMENT ---
   if (tab === 'notifications') {
     return (
-      <div className="space-y-6 max-w-2xl">
-        <div>
-          <h2 className="text-xl font-bold text-slate-900 dark:text-white">Notification Management</h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">Kirim pengumuman global, maintenance notice, atau peringatan akun spesifik.</p>
-        </div>
-
-        <form
-          onSubmit={async (e) => {
-            e.preventDefault();
-            try {
-              const id = generateId('ntf');
-              const targetUid = notifTarget.trim() || 'all';
-              const createdAt = new Date().toISOString();
-              const cleanTitle = notifTitle.trim();
-              const cleanMessage = notifMessage.trim();
-
-              const serverOk = await onRunServerAction?.('send_notification', {
-                id,
-                userId: targetUid,
-                type: notifType,
-                title: cleanTitle,
-                message: cleanMessage,
-                createdAt,
-              });
-
-              if (!serverOk) {
-                requireFirebaseAdmin();
-                return;
-              }
-
-              setNotifTitle('');
-              setNotifMessage('');
-              onNotify('success', 'Notifikasi berhasil dikirim secara real-time.');
-            } catch (err: any) {
-              onNotify('error', err?.message || 'Gagal mengirim notifikasi.');
-            }
-          }}
-          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4"
-        >
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Target Penerima (all atau UID)</label>
-              <input type="text" value={notifTarget} onChange={(e) => setNotifTarget(e.target.value)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono" />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Jenis Notifikasi</label>
-              <select value={notifType} onChange={(e) => setNotifType(e.target.value as any)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100">
-                <option value="announcement">Announcement</option>
-                <option value="maintenance">Maintenance Notice</option>
-                <option value="payment">Payment Notification</option>
-                <option value="withdrawal">Withdrawal Notification</option>
-                <option value="campaign">Campaign Notification</option>
-                <option value="warning">Account Warning</option>
-              </select>
-            </div>
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Judul</label>
-            <input type="text" required value={notifTitle} onChange={(e) => setNotifTitle(e.target.value)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm" />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Isi Pesan</label>
-            <textarea rows={3} required value={notifMessage} onChange={(e) => setNotifMessage(e.target.value)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm" />
-          </div>
-          <button type="submit" className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-blue-700 text-white text-xs font-semibold rounded-lg cursor-pointer">
-            <Send className="w-3.5 h-3.5" />
-            <span>Kirim Notifikasi</span>
-          </button>
-        </form>
-      </div>
+      <AdminNotificationsTab
+        adminToken={adminToken}
+        users={users}
+        onNotify={onNotify}
+      />
     );
   }
 
