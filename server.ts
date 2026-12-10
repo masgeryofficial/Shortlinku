@@ -3725,6 +3725,10 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         p === '/' ||
         p === '/healthz' ||
         p === '/api/healthz' ||
+        p === '/api/public/runtime-config' ||
+        p === '/ads.js' ||
+        p.startsWith('/sdk/') ||
+        p === '/robots.txt' ||
         p.startsWith('/assets/') ||
         p.startsWith('/email-assets/') ||
         p.startsWith('/favicon') ||
@@ -7793,10 +7797,12 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       platformStore.users[uid] = userRecord;
 
       // Persist authoritatively to Neon PostgreSQL BEFORE sending email so multi-worker / restarts can verify immediately
-      await Promise.all([
-        pgUpsertEmailActivation(activationRecord),
-        pgUpsertUser(userRecord),
-      ]);
+      if (hasDatabaseUrl()) {
+        await Promise.all([
+          pgUpsertEmailActivation(activationRecord),
+          pgUpsertUser(userRecord),
+        ]);
+      }
       saveStoreNow();
 
       const baseUrl = resolveAppBaseUrl(req);

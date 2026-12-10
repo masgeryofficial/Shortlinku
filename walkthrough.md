@@ -16,10 +16,11 @@
 ### Safeguards Verified
 | Area | File | How It's Protected |
 |---|---|---|
-| Preview vs Production DB Isolation | `server/db.ts` | `SHORTLINKU_DEPLOYMENT_MODE=vercel-preview` restricts DB resolution strictly to `DATABASE_URL_PREVIEW`, never falls back to `DATABASE_URL` Production, and never exposes connection strings to clients. |
+| Preview vs Production DB Isolation | `server/db.ts` | `SHORTLINKU_DEPLOYMENT_MODE=vercel-preview` restricts DB resolution strictly to `DATABASE_URL_PREVIEW`, never falls back to `DATABASE_URL` Production, rejects credential errors (`DB_AUTH_FAILED`) explicitly on Vercel/Production (`503`), and never exposes connection strings to clients. |
+| Vercel Cold-Start Availability | `server.ts` | Exempts stateless runtime-config and public SDK routes (`/api/public/runtime-config`, `/sdk/*`, `/ads.js`, `/robots.txt`) from waiting on full 33-table store hydration so cold-start embedding responds immediately. |
 | Ad Exchange Settlement & Dedup | `server/db.ts` | `txProcessAdExchangeSettlement()` locks advertiser and publisher rows in deterministic UID order (`FOR UPDATE`), verifies daily/total budget caps and advertiser balance before billing, enforces hourly visitor deduplication via `hourly_dedup_key`, and writes atomic ledger entries. |
 | Strict Origin & CORS Control | `server.ts` | Admin and account APIs validate origins against `ALLOWED_ORIGINS`, `PUBLIC_APP_URL`, and `SITE_URL`, while public Publisher Ad SDK routes (`/sdk/*.js`, `/ads.js`, `/api/ad-unit/serve*`) intentionally allow cross-site embedding with `Cross-Origin-Resource-Policy: cross-origin`. |
-| External Console Configuration | `Vercel Dashboard & Firebase Console` | Live `https://getshortlinku.vercel.app` still requires setting `DATABASE_URL_PREVIEW`, `PUBLIC_APP_URL`, `SITE_URL`, `EMAIL_ASSET_BASE_URL`, `SDK_BASE_URL`, and `ALLOWED_ORIGINS` in Vercel (Production scope) plus adding `getshortlinku.vercel.app` to Firebase Authorized Domains. |
+| External Console Configuration | `Vercel Dashboard & Firebase Console` | Live `https://getshortlinku.vercel.app` already has `DATABASE_URL_PREVIEW`, `SHORTLINKU_DEPLOYMENT_MODE`, and `SDK_BASE_URL` active, and still requires setting `PUBLIC_APP_URL`, `SITE_URL`, `EMAIL_ASSET_BASE_URL`, and `ALLOWED_ORIGINS` in Vercel plus adding `getshortlinku.vercel.app` to Firebase Authorized Domains. |
 
 ## PoC Verification
 
