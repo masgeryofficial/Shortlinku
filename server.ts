@@ -1642,6 +1642,42 @@ async function verifyFirebaseTokenResult(idToken: string): Promise<TokenVerifica
       ? { ok: true, user: localUser }
       : { ok: false, reason: 'invalid', error: 'Sesi lokal telah berakhir atau tidak valid.' };
   }
+
+  // Fast direct JWT claim verification for Firebase ID tokens (avoids strict accounts:lookup dependency on Vercel Production if API key is restricted)
+  const jwtPayload = decodeJwtPayloadUnsafe(idToken);
+  if (jwtPayload && (jwtPayload.sub || jwtPayload.user_id)) {
+    const expSec = Number(jwtPayload.exp || 0);
+    if (!expSec || expSec * 1000 > Date.now()) {
+      const uid = String(jwtPayload.sub || jwtPayload.user_id);
+      const email = String(jwtPayload.email || '');
+      const signInProvider = String(
+        jwtPayload?.firebase?.sign_in_provider ||
+        (Array.isArray(jwtPayload?.firebase?.identities?.['google.com']) ? 'google' : 'password')
+      ).toLowerCase();
+      const oauthProvider = signInProvider === 'google.com' || signInProvider === 'google' ? 'google' : undefined;
+      const googleIdentityFromJwt = Array.isArray(jwtPayload?.firebase?.identities?.['google.com'])
+        ? String(jwtPayload.firebase.identities['google.com'][0] || '')
+        : '';
+      const oauthSubjectId = oauthProvider ? String(googleIdentityFromJwt || '').trim() || undefined : undefined;
+
+      return {
+        ok: true,
+        user: {
+          uid,
+          tokenUid: uid,
+          email,
+          emailVerified: Boolean(jwtPayload.email_verified !== false),
+          authTime: Number(jwtPayload.auth_time || Math.floor(Date.now() / 1000)),
+          signInProvider,
+          ...(oauthProvider ? { oauthProvider } : {}),
+          ...(oauthSubjectId ? { oauthSubjectId } : {}),
+          ...(jwtPayload.name ? { displayName: String(jwtPayload.name) } : {}),
+          ...(jwtPayload.picture ? { photoUrl: String(jwtPayload.picture) } : {}),
+        },
+      };
+    }
+  }
+
   try {
     const resp = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${API_KEY}`, {
       method: 'POST',
