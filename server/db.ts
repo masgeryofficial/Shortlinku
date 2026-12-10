@@ -383,7 +383,7 @@ function buildPoolConfig() {
   return {
     connectionString,
     ssl: isLocalHost ? undefined : { rejectUnauthorized: true },
-    max: serverless ? 5 : 15,
+    max: serverless ? 12 : 15,
     idleTimeoutMillis: serverless ? 10_000 : 30_000,
     connectionTimeoutMillis: 15_000,
     allowExitOnIdle: serverless,
@@ -539,6 +539,7 @@ export const EXPECTED_SHORTLINKU_TABLES: readonly string[] = [
   'seo_redirects',
   'auth_security_logs',
   'payment_webhook_logs',
+  'publisher_events',
 ];
 
 export interface ReadOnlyPostgresInspection {
@@ -1663,10 +1664,38 @@ const MIGRATION_STATEMENTS: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_publisher_events_dates ON publisher_events (start_at, end_at)`,
 ];
 
+const POSTGRES_SCHEMA_VERSION = '2026_12_10_publisher_events_v1';
+
 export async function runPostgresMigrations(): Promise<void> {
   if (!hasDatabaseUrl()) {
     throw new Error('DATABASE_URL tidak ditemukan. Tidak dapat menjalankan migrasi PostgreSQL.');
   }
+
+  // Fast-path: on warm/serverless cold starts where all expected tables + current schema version
+  // are already present, skip running 180+ DDL statements & full-table duplicate checks.
+  try {
+    const fastCheck = await query<{ table_cnt: number; schema_ver: string | null }>(
+      `SELECT
+         (SELECT COUNT(*)::int FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name = ANY($1::text[])) AS table_cnt,
+         (SELECT value->>'version' FROM platform_state_kv WHERE key = 'pg_schema_version' LIMIT 1) AS schema_ver`,
+      [[...EXPECTED_SHORTLINKU_TABLES]]
+    );
+    const row = fastCheck.rows[0];
+    if (
+      Number(row?.table_cnt || 0) >= EXPECTED_SHORTLINKU_TABLES.length &&
+      String(row?.schema_ver || '') === POSTGRES_SCHEMA_VERSION
+    ) {
+      schemaInitialized = true;
+      return;
+    }
+  } catch (fastErr: any) {
+    if (isPostgresAuthFailure(fastErr)) {
+      recordPostgresAuthFailure(fastErr);
+      throw fastErr;
+    }
+    // Fresh DB without platform_state_kv yet — proceed with full idempotent migration
+  }
+
   const MIGRATION_LOCK_KEY = 8842101;
   let client: PoolClient;
   try {
@@ -1756,6 +1785,17 @@ export async function runPostgresMigrations(): Promise<void> {
       }
     } catch (idxErr: any) {
       console.warn('[pg] Non-fatal partial unique index check warning:', idxErr?.message || idxErr);
+    }
+
+    try {
+      await client.query(
+        `INSERT INTO platform_state_kv (key, value, updated_at)
+         VALUES ('pg_schema_version', jsonb_build_object('version', $1::text, 'updatedAt', NOW()::text), NOW())
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+        [POSTGRES_SCHEMA_VERSION]
+      );
+    } catch {
+      // Non-fatal if KV marker write fails
     }
 
     schemaInitialized = true;
@@ -6053,11 +6093,20 @@ export async function getPostgresTableCounts(): Promise<Record<string, number>> 
     `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`
   );
   const existingSet = new Set(existingRes.rows.map((r) => String(r.table_name)));
+  const targets = EXPECTED_SHORTLINKU_TABLES.filter((tbl) => existingSet.has(tbl));
   const counts: Record<string, number> = {};
-  for (const tbl of EXPECTED_SHORTLINKU_TABLES) {
-    if (!existingSet.has(tbl)) continue;
-    const res = await query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM "${tbl}"`);
-    counts[tbl] = parseInt(res.rows[0]?.cnt || '0', 10) || 0;
+  const chunkSize = 10;
+  for (let i = 0; i < targets.length; i += chunkSize) {
+    const chunk = targets.slice(i, i + chunkSize);
+    const results = await Promise.all(
+      chunk.map(async (tbl) => {
+        const res = await query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM "${tbl}"`);
+        return [tbl, parseInt(res.rows[0]?.cnt || '0', 10) || 0] as const;
+      })
+    );
+    for (const [tbl, cnt] of results) {
+      counts[tbl] = cnt;
+    }
   }
   return counts;
 }

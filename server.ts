@@ -3396,7 +3396,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
               alreadyMigrated: true,
               sourceFile: PLATFORM_STORE_FILE,
               beforeJsonCounts: {},
-              afterPgCounts: await getPostgresTableCounts(),
+              afterPgCounts: {},
               skippedOrOrphanNotes: [`Legacy JSON import dilewati otomatis pada runtime ${runtimeEnv}.`],
             };
         lastPgMigrationReport = { health, ...migrationReport };
@@ -3582,41 +3582,82 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
 
   async function buildHealthStatusPayload() {
     const activeDb = resolveActiveDatabaseConfig();
-    const pgAuthFail = getPostgresAuthFailure();
-    const dbConfigured = Boolean(activeDb.connectionString) && !isNonVercelPreviewWithFailedAuth();
+    let pgAuthFail = getPostgresAuthFailure();
+    let dbConfigured = Boolean(activeDb.connectionString) && !isNonVercelPreviewWithFailedAuth();
+
+    // On serverless cold starts, wait briefly for pgInitPromise so /api/healthz finishes
+    // fast initialization & returns true live DB readiness instead of freezing mid-init.
+    if (dbConfigured && !pgInitDone && !pgAuthFail) {
+      await Promise.race([
+        pgInitPromise.catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, 6000)),
+      ]);
+      pgAuthFail = getPostgresAuthFailure();
+      dbConfigured = Boolean(activeDb.connectionString) && !isNonVercelPreviewWithFailedAuth();
+    }
+
     let select1 = false;
     let sslEnabled = false;
     let usersSyncSchemaOk = false;
     let usersMissingColumns: string[] = [];
-    if (dbConfigured && pgInitDone && !pgAuthFail) {
+    let select1Error = '';
+
+    if (dbConfigured && !pgAuthFail) {
       try {
-        const probe = await pgQuery<{ ok: number }>('SELECT 1 AS ok');
+        const probe = await Promise.race([
+          pgQuery<{ ok: number }>('SELECT 1 AS ok'),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('PostgreSQL SELECT 1 probe timeout (4000ms)')), 4000)
+          ),
+        ]);
         select1 = Number(probe.rows[0]?.ok) === 1;
         const connStr = activeDb.connectionString;
         sslEnabled = !(connStr.includes('localhost') || connStr.includes('127.0.0.1') || connStr.includes('sslmode=disable'));
-        const uSchema = await getUsersSyncSchemaStatus().catch(() => ({ ok: false, missingColumns: ['QUERY_ERR'], indexes: [] }));
-        usersSyncSchemaOk = uSchema.ok;
-        usersMissingColumns = uSchema.missingColumns;
-      } catch {
+        if (select1) {
+          const uSchema = await Promise.race([
+            getUsersSyncSchemaStatus().catch(() => ({ ok: false, missingColumns: ['QUERY_ERR'], indexes: [] })),
+            new Promise<{ ok: boolean; missingColumns: string[]; indexes: string[] }>((resolve) =>
+              setTimeout(() => resolve({ ok: false, missingColumns: ['TIMEOUT'], indexes: [] }), 3000)
+            ),
+          ]);
+          usersSyncSchemaOk = uSchema.ok;
+          usersMissingColumns = uSchema.missingColumns;
+        }
+      } catch (err: any) {
         select1 = false;
+        select1Error = String(err?.message || err || 'SELECT 1 failed');
+        pgAuthFail = getPostgresAuthFailure();
+        dbConfigured = Boolean(activeDb.connectionString) && !isNonVercelPreviewWithFailedAuth();
       }
     }
+
     const dbHealthy = dbConfigured && pgInitDone && select1 && isSchemaReady();
+    const dbReady = Boolean(pgInitDone && select1);
     const deploymentMode = resolveDeploymentMode();
     const authBlockedReason = pgAuthFail
       ? `Kredensial ${pgAuthFail.envVarUsed} ditolak server PostgreSQL (${pgAuthFail.code}: ${pgAuthFail.message}). Perbarui password / connection string yang valid.`
       : null;
+    const effectiveInitError = pgStartupInitError || select1Error || null;
 
     if (runtimeEnv === 'production') {
       return {
         ok: true,
-        status: dbHealthy ? 'healthy' : pgAuthFail ? 'db_auth_failed' : dbConfigured ? 'initializing' : 'degraded',
+        status: dbHealthy
+          ? 'healthy'
+          : pgAuthFail
+          ? 'db_auth_failed'
+          : pgInitDone && dbConfigured && effectiveInitError
+          ? 'db_connection_failed'
+          : dbConfigured
+          ? 'initializing'
+          : 'degraded',
         runtimeEnvironment: 'production',
         deploymentMode,
         dbSourceVar: activeDb.envVarUsed,
         isolatedFromProduction: activeDb.isolatedFromProduction,
-        dbReady: pgInitDone,
+        dbReady,
         schemaReady: isSchemaReady(),
+        ...(effectiveInitError ? { startupInitError: effectiveInitError } : {}),
         usersSyncSchemaOk,
         usersMissingColumns,
         select1,
@@ -3625,7 +3666,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
           configured: dbConfigured,
           healthy: dbHealthy,
           envVarUsed: activeDb.envVarUsed,
-          dbReady: pgInitDone,
+          dbReady,
           schemaReady: isSchemaReady(),
           select1,
           sslEnabled,
@@ -3642,6 +3683,8 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         ? 'db_auth_failed'
         : runtimeEnv === 'ambiguous'
         ? 'blocked_ambiguous_runtime'
+        : pgInitDone && dbConfigured && effectiveInitError
+        ? 'db_connection_failed'
         : dbConfigured
         ? 'initializing'
         : 'isolated_waiting_for_development_db',
@@ -3650,9 +3693,9 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       vercelTestingMode: deploymentMode === 'vercel-preview',
       dbSourceVar: activeDb.envVarUsed,
       isolatedFromProduction: activeDb.isolatedFromProduction,
-      dbReady: pgInitDone,
+      dbReady,
       schemaReady: isSchemaReady(),
-      startupInitError: pgStartupInitError || null,
+      startupInitError: effectiveInitError,
       usersSyncSchemaOk,
       usersMissingColumns,
       select1,
