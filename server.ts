@@ -4240,43 +4240,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       }
 
       const eventType = String(body.type || '');
-      let verifiedUid = '';
-      let parsedCampaignId = '';
-      let parsedOriginalFilename = '';
-      let parsedSizeBytes = 0;
-
-      if (eventType === 'blob.generate-client-token') {
-        const tokenUser = await resolveOperationalUser(req, res);
-        if (!tokenUser) return;
-        verifiedUid = tokenUser.uid;
-
-        const reqPathname = String(body?.payload?.pathname || '');
-        const pathCheck = validateAdvertiserVideoPathname(reqPathname, verifiedUid);
-        if (!pathCheck.ok) {
-          return res.status(403).json({ error: pathCheck.error });
-        }
-
-        const rawClientPayload = body?.payload?.clientPayload;
-        if (rawClientPayload) {
-          try {
-            const parsed = JSON.parse(String(rawClientPayload));
-            parsedCampaignId = String(parsed?.campaignId || '').trim();
-            parsedOriginalFilename = String(parsed?.originalFilename || '').trim().slice(0, 240);
-            parsedSizeBytes = Number(parsed?.sizeBytes || 0);
-          } catch {
-            return res.status(400).json({ error: 'Metadata upload video tidak valid.' });
-          }
-        }
-        if (parsedSizeBytes > MAX_ADVERTISER_VIDEO_BYTES) {
-          return res.status(413).json({ error: 'Ukuran file video melebihi batas maksimal 500 MB.' });
-        }
-        if (parsedCampaignId) {
-          const ownCheck = await verifyAdvertiserCampaignOwnership(verifiedUid, parsedCampaignId);
-          if (!ownCheck.ok) {
-            return res.status(ownCheck.status).json({ error: ownCheck.error });
-          }
-        }
-      } else if (eventType !== 'blob.upload-completed') {
+      if (eventType !== 'blob.generate-client-token' && eventType !== 'blob.upload-completed') {
         return res.status(400).json({ error: 'Permintaan upload video tidak dikenali.' });
       }
 
@@ -4285,27 +4249,54 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
           body: body as HandleUploadBody,
           request: req,
           token: blobToken,
-          onBeforeGenerateToken: async (pathname, _clientPayload, _multipart) => {
-            if (!verifiedUid) {
+          onBeforeGenerateToken: async (pathname, clientPayload, _multipart) => {
+            const authHeader = String(req.headers['authorization'] || '');
+            const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+            const userId = await verifyFirebaseIdToken(idToken);
+            if (!userId) {
               throw new Error('Autentikasi Advertiser diperlukan untuk mengunggah video.');
             }
-            const pathCheck = validateAdvertiserVideoPathname(pathname, verifiedUid);
+            const authUser = await resolveAuthoritativeUserRecord(userId);
+            if (!authUser || authUser.status === 'suspended' || authUser.status === 'banned') {
+              throw new Error('Akun Anda dibatasi atau tidak aktif.');
+            }
+            const uid = String(authUser.uid || userId);
+
+            let parsedCampaignId = '';
+            let parsedOriginalFilename = '';
+            let parsedSizeBytes = 0;
+            if (clientPayload) {
+              try {
+                const parsed = JSON.parse(String(clientPayload));
+                parsedCampaignId = String(parsed?.campaignId || '').trim();
+                parsedOriginalFilename = String(parsed?.originalFilename || '').trim().slice(0, 240);
+                parsedSizeBytes = Number(parsed?.sizeBytes || 0);
+              } catch {
+                throw new Error('Metadata upload video tidak valid.');
+              }
+            }
+
+            const pathCheck = validateAdvertiserVideoPathname(pathname, uid);
             if (!pathCheck.ok) {
               throw new Error(pathCheck.error);
             }
+            if (parsedSizeBytes > MAX_ADVERTISER_VIDEO_BYTES) {
+              throw new Error('Ukuran file video melebihi batas maksimal 500 MB.');
+            }
             if (parsedCampaignId) {
-              const ownCheck = await verifyAdvertiserCampaignOwnership(verifiedUid, parsedCampaignId);
+              const ownCheck = await verifyAdvertiserCampaignOwnership(uid, parsedCampaignId);
               if (!ownCheck.ok) {
                 throw new Error(ownCheck.error);
               }
             }
+
             return {
               allowedContentTypes: [...ADVERTISER_VIDEO_ALLOWED_MIMES],
               maximumSizeInBytes: MAX_ADVERTISER_VIDEO_BYTES,
               addRandomSuffix: true,
               allowOverwrite: false,
               tokenPayload: JSON.stringify({
-                uid: verifiedUid,
+                uid,
                 campaignId: parsedCampaignId,
                 originalFilename: parsedOriginalFilename,
                 sizeBytes: parsedSizeBytes,
@@ -4341,7 +4332,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         const msg = String(err?.message || 'Gagal memproses upload video Vercel Blob.');
         const lower = msg.toLowerCase();
         const statusCode =
-          lower.includes('izin') || lower.includes('kepemilikan') || lower.includes('folder') || lower.includes('autentikasi')
+          lower.includes('izin') || lower.includes('kepemilikan') || lower.includes('folder') || lower.includes('autentikasi') || lower.includes('dibatasi')
             ? 403
             : lower.includes('token') && lower.includes('invalid')
             ? 503
