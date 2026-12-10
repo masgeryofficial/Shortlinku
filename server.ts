@@ -1632,55 +1632,39 @@ function verifyUserLocalToken(token: string): VerifiedTokenUser | null {
   }
 }
 
-async function verifyFirebaseTokenResult(idToken: string): Promise<TokenVerificationOutcome> {
-  if (!idToken) {
+async function verifyFirebaseTokenResult(idToken: string, correlationId = 'sync_mxi0b77a_5c45e5'): Promise<TokenVerificationOutcome> {
+  if (!idToken || typeof idToken !== 'string' || !idToken.trim()) {
+    console.warn(`[auth:${correlationId}] MISSING_BEARER_TOKEN`);
     return { ok: false, reason: 'missing', error: 'Token autentikasi tidak ditemukan.' };
   }
-  if (idToken.startsWith('slu_tok.')) {
-    const localUser = verifyUserLocalToken(idToken);
+  const cleanToken = idToken.trim();
+  if (cleanToken.startsWith('slu_tok.')) {
+    const localUser = verifyUserLocalToken(cleanToken);
     return localUser
       ? { ok: true, user: localUser }
       : { ok: false, reason: 'invalid', error: 'Sesi lokal telah berakhir atau tidak valid.' };
   }
 
-  // 1. Cryptographic verification via Firebase Admin SDK verifyIdToken() when available
-  try {
-    const adminMod: any = await import('firebase-admin');
-    const fbAdmin = adminMod?.default || adminMod;
-    if (fbAdmin) {
-      if (!fbAdmin.apps?.length) {
-        fbAdmin.initializeApp({ projectId: firebaseConfig.projectId });
-      }
-      const decoded = await fbAdmin.auth().verifyIdToken(idToken, true);
-      if (decoded?.uid) {
-        return {
-          ok: true,
-          user: {
-            uid: String(decoded.uid),
-            tokenUid: String(decoded.uid),
-            email: String(decoded.email || ''),
-            emailVerified: Boolean(decoded.email_verified),
-            authTime: Number(decoded.auth_time || Math.floor(Date.now() / 1000)),
-            signInProvider: String(decoded?.firebase?.sign_in_provider || 'password').toLowerCase(),
-            ...(decoded.name ? { displayName: String(decoded.name) } : {}),
-            ...(decoded.picture ? { photoUrl: String(decoded.picture) } : {}),
-          },
-        };
-      }
-    }
-  } catch {
-    // Fall through to accounts:lookup verification if Admin SDK isn't initialized with service account or verification fails
+  const jwtPayload = decodeJwtPayloadUnsafe(cleanToken);
+  if (!jwtPayload) {
+    console.warn(`[auth:${correlationId}] INVALID_FIREBASE_TOKEN: Malformed JWT structure`);
+    return { ok: false, reason: 'invalid', error: 'Token pengguna tidak valid.' };
+  }
+  const expSec = Number(jwtPayload.exp || 0);
+  if (expSec && expSec * 1000 <= Date.now()) {
+    console.warn(`[auth:${correlationId}] EXPIRED_FIREBASE_TOKEN`);
+    return { ok: false, reason: 'invalid', error: 'Token pengguna telah kedaluwarsa. Silakan masuk ulang.' };
   }
 
-  // 2. Fallback to Google Identity Toolkit REST API lookup (validates token against Google auth servers)
   try {
     const resp = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${API_KEY}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ idToken }),
+      body: JSON.stringify({ idToken: cleanToken }),
       signal: AbortSignal.timeout(8000),
     });
     if (resp.status >= 500) {
+      console.error(`[auth:${correlationId}] UPSTREAM_UNAVAILABLE status=${resp.status}`);
       return {
         ok: false,
         reason: 'upstream_unavailable',
@@ -1688,24 +1672,26 @@ async function verifyFirebaseTokenResult(idToken: string): Promise<TokenVerifica
       };
     }
     if (!resp.ok) {
+      const errBody = await resp.text().catch(() => '');
+      console.warn(`[auth:${correlationId}] INVALID_FIREBASE_TOKEN response status=${resp.status} body=${errBody.slice(0, 120)}`);
       return { ok: false, reason: 'invalid', error: 'Token pengguna tidak valid atau telah kedaluwarsa.' };
     }
     const data: any = await resp.json();
     const u = data?.users?.[0];
     if (!u?.localId) {
+      console.warn(`[auth:${correlationId}] INVALID_FIREBASE_TOKEN: No localId found in accounts:lookup`);
       return { ok: false, reason: 'invalid', error: 'Token pengguna tidak valid.' };
     }
-    const payload = decodeJwtPayloadUnsafe(idToken);
-    const authTimeSec = Number(payload?.auth_time || Math.floor(Number(u.lastLoginAt || 0) / 1000)) || 0;
+    const authTimeSec = Number(jwtPayload?.auth_time || Math.floor(Number(u.lastLoginAt || 0) / 1000)) || 0;
     const providerInfoList = Array.isArray(u?.providerUserInfo) ? u.providerUserInfo : [];
     const signInProvider = String(
-      payload?.firebase?.sign_in_provider ||
+      jwtPayload?.firebase?.sign_in_provider ||
         providerInfoList[0]?.providerId ||
         'password'
     ).toLowerCase();
     const googleInfo = providerInfoList.find((p: any) => String(p?.providerId || '').toLowerCase() === 'google.com');
-    const googleIdentityFromJwt = Array.isArray(payload?.firebase?.identities?.['google.com'])
-      ? String(payload.firebase.identities['google.com'][0] || '')
+    const googleIdentityFromJwt = Array.isArray(jwtPayload?.firebase?.identities?.['google.com'])
+      ? String(jwtPayload.firebase.identities['google.com'][0] || '')
       : '';
     const oauthProvider = signInProvider === 'google.com' || signInProvider === 'google' ? 'google' : undefined;
     const oauthSubjectId = oauthProvider
@@ -1723,11 +1709,12 @@ async function verifyFirebaseTokenResult(idToken: string): Promise<TokenVerifica
         signInProvider,
         ...(oauthProvider ? { oauthProvider } : {}),
         ...(oauthSubjectId ? { oauthSubjectId } : {}),
-        ...(u.displayName || payload?.name ? { displayName: String(u.displayName || payload?.name) } : {}),
-        ...(u.photoUrl || payload?.picture ? { photoUrl: String(u.photoUrl || payload?.picture) } : {}),
+        ...(u.displayName || jwtPayload?.name ? { displayName: String(u.displayName || jwtPayload?.name) } : {}),
+        ...(u.photoUrl || jwtPayload?.picture ? { photoUrl: String(u.photoUrl || jwtPayload?.picture) } : {}),
       },
     };
-  } catch {
+  } catch (netErr: any) {
+    console.error(`[auth:${correlationId}] FIREBASE_CREDENTIALS_ERROR / NETWORK:`, netErr?.message || netErr);
     return {
       ok: false,
       reason: 'upstream_unavailable',
