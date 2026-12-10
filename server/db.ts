@@ -540,6 +540,7 @@ export const EXPECTED_SHORTLINKU_TABLES: readonly string[] = [
   'auth_security_logs',
   'payment_webhook_logs',
   'publisher_events',
+  'advertiser_video_assets',
 ];
 
 export interface ReadOnlyPostgresInspection {
@@ -1662,9 +1663,28 @@ const MIGRATION_STATEMENTS: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_publisher_events_status ON publisher_events (status, start_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_publisher_events_dates ON publisher_events (start_at, end_at)`,
+
+  // 55. advertiser_video_assets (Vercel Blob video metadata per Advertiser)
+  `CREATE TABLE IF NOT EXISTS advertiser_video_assets (
+    id TEXT PRIMARY KEY,
+    advertiser_uid TEXT NOT NULL,
+    campaign_id TEXT NOT NULL DEFAULT '',
+    blob_url TEXT NOT NULL,
+    pathname TEXT NOT NULL DEFAULT '',
+    original_filename TEXT NOT NULL DEFAULT '',
+    content_type TEXT NOT NULL DEFAULT 'video/mp4',
+    size_bytes BIGINT NOT NULL DEFAULT 0,
+    storage_provider TEXT NOT NULL DEFAULT 'vercel_blob',
+    status TEXT NOT NULL DEFAULT 'ready',
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_advertiser_video_assets_blob_url ON advertiser_video_assets (blob_url)`,
+  `CREATE INDEX IF NOT EXISTS idx_advertiser_video_assets_uid ON advertiser_video_assets (advertiser_uid, created_at DESC)`,
 ];
 
-const POSTGRES_SCHEMA_VERSION = '2026_12_10_publisher_events_v1';
+const POSTGRES_SCHEMA_VERSION = '2026_12_10_advertiser_video_assets_v1';
 
 export async function runPostgresMigrations(): Promise<void> {
   if (!hasDatabaseUrl()) {
@@ -8657,6 +8677,170 @@ export async function pgDeleteNotification(id: string): Promise<boolean> {
     return Number(res.rowCount || 0) > 0;
   });
 }
+
+export interface AdvertiserVideoAssetRecord {
+  id: string;
+  advertiserUid: string;
+  campaignId: string;
+  blobUrl: string;
+  pathname: string;
+  originalFilename: string;
+  contentType: string;
+  sizeBytes: number;
+  storageProvider: string;
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function mapAdvertiserVideoAssetRow(row: any): AdvertiserVideoAssetRecord {
+  return {
+    id: String(row.id || ''),
+    advertiserUid: String(row.advertiser_uid || ''),
+    campaignId: String(row.campaign_id || ''),
+    blobUrl: String(row.blob_url || ''),
+    pathname: String(row.pathname || ''),
+    originalFilename: String(row.original_filename || ''),
+    contentType: String(row.content_type || 'video/mp4'),
+    sizeBytes: Number(row.size_bytes || 0),
+    storageProvider: String(row.storage_provider || 'vercel_blob'),
+    status: String(row.status || 'ready'),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  };
+}
+
+export async function pgUpsertAdvertiserVideoAsset(input: {
+  id?: string;
+  advertiserUid: string;
+  campaignId?: string;
+  blobUrl: string;
+  pathname?: string;
+  originalFilename?: string;
+  contentType?: string;
+  sizeBytes?: number;
+  storageProvider?: string;
+  status?: string;
+  extraData?: Record<string, any>;
+}): Promise<AdvertiserVideoAssetRecord | null> {
+  if (!hasDatabaseUrl()) return null;
+  const uid = String(input.advertiserUid || '').trim();
+  const blobUrl = String(input.blobUrl || '').trim();
+  if (!uid || !blobUrl) return null;
+  const id =
+    String(input.id || '').trim() ||
+    `vid_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const now = new Date().toISOString();
+  const res = await query(
+    `INSERT INTO advertiser_video_assets (
+      id, advertiser_uid, campaign_id, blob_url, pathname,
+      original_filename, content_type, size_bytes, storage_provider, status,
+      extra_data, created_at, updated_at
+    ) VALUES (
+      $1,$2,$3,$4,$5,
+      $6,$7,$8,$9,$10,
+      $11::jsonb,$12,$13
+    )
+    ON CONFLICT (blob_url) DO UPDATE SET
+      campaign_id = CASE
+        WHEN EXCLUDED.campaign_id <> '' THEN EXCLUDED.campaign_id
+        ELSE advertiser_video_assets.campaign_id
+      END,
+      pathname = CASE
+        WHEN EXCLUDED.pathname <> '' THEN EXCLUDED.pathname
+        ELSE advertiser_video_assets.pathname
+      END,
+      original_filename = CASE
+        WHEN EXCLUDED.original_filename <> '' THEN EXCLUDED.original_filename
+        ELSE advertiser_video_assets.original_filename
+      END,
+      content_type = CASE
+        WHEN EXCLUDED.content_type <> '' THEN EXCLUDED.content_type
+        ELSE advertiser_video_assets.content_type
+      END,
+      size_bytes = CASE
+        WHEN EXCLUDED.size_bytes > 0 THEN EXCLUDED.size_bytes
+        ELSE advertiser_video_assets.size_bytes
+      END,
+      status = EXCLUDED.status,
+      extra_data = COALESCE(advertiser_video_assets.extra_data, '{}'::jsonb) || EXCLUDED.extra_data,
+      updated_at = EXCLUDED.updated_at
+    RETURNING *`,
+    [
+      id,
+      uid,
+      String(input.campaignId || '').trim(),
+      blobUrl,
+      String(input.pathname || '').trim(),
+      String(input.originalFilename || '').trim(),
+      String(input.contentType || 'video/mp4').trim() || 'video/mp4',
+      Math.max(0, Math.round(Number(input.sizeBytes || 0) || 0)),
+      String(input.storageProvider || 'vercel_blob').trim() || 'vercel_blob',
+      String(input.status || 'ready').trim() || 'ready',
+      JSON.stringify(input.extraData || {}),
+      now,
+      now,
+    ]
+  );
+  return res.rows.length > 0 ? mapAdvertiserVideoAssetRow(res.rows[0]) : null;
+}
+
+export async function pgListAdvertiserVideoAssets(advertiserUid: string, limit = 30): Promise<AdvertiserVideoAssetRecord[]> {
+  if (!hasDatabaseUrl() || !advertiserUid) return [];
+  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 30));
+  const res = await query(
+    `SELECT * FROM advertiser_video_assets
+     WHERE advertiser_uid = $1 AND COALESCE(status, 'ready') <> 'deleted'
+     ORDER BY created_at DESC
+     LIMIT $2`,
+    [String(advertiserUid).trim(), safeLimit]
+  );
+  return res.rows.map(mapAdvertiserVideoAssetRow);
+}
+
+export async function pgLinkAdvertiserVideoAssetToCampaign(
+  advertiserUid: string,
+  blobUrl: string,
+  campaignId: string
+): Promise<void> {
+  if (!hasDatabaseUrl() || !advertiserUid || !blobUrl || !campaignId) return;
+  await query(
+    `UPDATE advertiser_video_assets
+     SET campaign_id = $3, updated_at = NOW()
+     WHERE advertiser_uid = $1 AND blob_url = $2`,
+    [String(advertiserUid).trim(), String(blobUrl).trim(), String(campaignId).trim()]
+  );
+}
+
+export async function pgDeleteAdvertiserVideoAssetByUrl(advertiserUid: string, blobUrl: string): Promise<boolean> {
+  if (!hasDatabaseUrl() || !advertiserUid || !blobUrl) return false;
+  const res = await query(
+    `DELETE FROM advertiser_video_assets
+     WHERE advertiser_uid = $1 AND blob_url = $2`,
+    [String(advertiserUid).trim(), String(blobUrl).trim()]
+  );
+  return Number(res.rowCount || 0) > 0;
+}
+
+export async function pgCountCampaignsUsingVideoUrl(
+  advertiserUid: string,
+  videoUrl: string,
+  excludeCampaignId?: string
+): Promise<number> {
+  if (!hasDatabaseUrl() || !videoUrl) return 0;
+  const cleanUrl = String(videoUrl).trim();
+  if (!cleanUrl) return 0;
+  const res = await query<{ cnt: string }>(
+    `SELECT COUNT(*)::text AS cnt
+     FROM ad_campaigns
+     WHERE advertiser_id = $1
+       AND video_url = $2
+       AND ($3 = '' OR id <> $3)`,
+    [String(advertiserUid).trim(), cleanUrl, String(excludeCampaignId || '').trim()]
+  );
+  return Number(res.rows[0]?.cnt || 0);
+}
+
 
 
 

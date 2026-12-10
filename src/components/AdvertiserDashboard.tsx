@@ -56,7 +56,11 @@ import {
   Headphones,
   Paperclip,
   FileText,
+  RefreshCw,
+  Film,
+  XCircle,
 } from 'lucide-react';
+import { upload } from '@vercel/blob/client';
 import { QRCodeSVG } from 'qrcode.react';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
@@ -355,6 +359,36 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
   const [closeAfterSeconds, setCloseAfterSeconds] = useState('5');
   const [displayDurationSeconds, setDisplayDurationSeconds] = useState('8');
   const [uploadingCreative, setUploadingCreative] = useState<'image' | 'video' | null>(null);
+  const [uploadedVideos, setUploadedVideos] = useState<
+    Array<{
+      id: string;
+      blobUrl: string;
+      pathname: string;
+      originalFilename: string;
+      contentType: string;
+      sizeBytes: number;
+      campaignId?: string;
+      createdAt: string;
+    }>
+  >([]);
+  const [videoUploadState, setVideoUploadState] = useState<{
+    status: 'idle' | 'uploading' | 'done' | 'canceled' | 'error';
+    progress: number;
+    filename: string;
+    sizeBytes: number;
+    error: string;
+    previewUrl: string;
+  }>({
+    status: 'idle',
+    progress: 0,
+    filename: '',
+    sizeBytes: 0,
+    error: '',
+    previewUrl: '',
+  });
+  const videoUploadAbortRef = useRef<AbortController | null>(null);
+  const lastVideoFileRef = useRef<File | null>(null);
+  const videoObjectUrlRef = useRef<string | null>(null);
   const [pricingModel, setPricingModel] = useState<PricingModel>('cpm');
   const [biddingStrategy, setBiddingStrategy] = useState<BiddingStrategy>('manual_cpc');
   const [bidRate, setBidRate] = useState('2.50');
@@ -382,7 +416,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     if (!opts?.silent) setLoading(true);
     try {
       const idToken = await auth.currentUser?.getIdToken().catch(() => '');
-      const [list, topupList, ticketList, notifList, ledgerResp, deliveryResp] = await Promise.all([
+      const [list, topupList, ticketList, notifList, ledgerResp, deliveryResp, uploadedVideosResp] = await Promise.all([
         fetchUserCampaigns(firebaseUser.uid),
         fetchUserTopups(firebaseUser.uid),
         fetchUserTickets(firebaseUser.uid).catch(() => []),
@@ -401,9 +435,20 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
               .then((r) => (r.ok ? r.json() : null))
               .catch(() => null)
           : Promise.resolve(null),
+        idToken
+          ? fetch('/api/advertiser/upload-creative', {
+              headers: { Authorization: `Bearer ${idToken}` },
+              cache: 'no-store',
+            })
+              .then((r) => (r.ok ? r.json() : null))
+              .catch(() => null)
+          : Promise.resolve(null),
       ]);
       if (Array.isArray(deliveryResp?.websites)) {
         setDeliveryBreakdown(deliveryResp.websites);
+      }
+      if (Array.isArray(uploadedVideosResp?.items)) {
+        setUploadedVideos(uploadedVideosResp.items);
       }
       setCampaigns((prev) => {
         if (!prev || prev.length === 0) return list;
@@ -1340,42 +1385,272 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     reader.readAsDataURL(file);
   };
 
+  useEffect(() => {
+    return () => {
+      if (videoObjectUrlRef.current) {
+        URL.revokeObjectURL(videoObjectUrlRef.current);
+        videoObjectUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  const MAX_ADVERTISER_VIDEO_BYTES = 500 * 1024 * 1024; // 500 MB
+
+  const formatVideoFileSize = (bytes: number): string => {
+    const val = Number(bytes || 0);
+    if (!Number.isFinite(val) || val <= 0) return '0 MB';
+    if (val < 1024 * 1024) return `${(val / 1024).toFixed(1)} KB`;
+    return `${(val / (1024 * 1024)).toFixed(2)} MB`;
+  };
+
+  const resolveVideoMimeType = (file: File): 'video/mp4' | 'video/webm' | 'video/quicktime' | null => {
+    const typeLower = String(file.type || '').toLowerCase().trim();
+    if (typeLower === 'video/mp4') return 'video/mp4';
+    if (typeLower === 'video/webm') return 'video/webm';
+    if (typeLower === 'video/quicktime') return 'video/quicktime';
+    const extMatch = file.name.toLowerCase().match(/\.(mp4|webm|mov)$/);
+    if (extMatch?.[1] === 'mp4') return 'video/mp4';
+    if (extMatch?.[1] === 'webm') return 'video/webm';
+    if (extMatch?.[1] === 'mov') return 'video/quicktime';
+    return null;
+  };
+
+  const uploadVideoToVercelBlob = async (file: File) => {
+    if (!auth.currentUser) {
+      onNotify('error', 'Sesi login tidak ditemukan. Silakan login kembali.');
+      return;
+    }
+    const resolvedMime = resolveVideoMimeType(file);
+    if (!resolvedMime) {
+      const msg = 'Format video tidak didukung. Gunakan file MP4, WebM, atau MOV.';
+      setVideoUploadState((prev) => ({
+        ...prev,
+        status: 'error',
+        filename: file.name,
+        sizeBytes: file.size,
+        progress: 0,
+        error: msg,
+      }));
+      onNotify('error', msg);
+      return;
+    }
+    if (file.size <= 0) {
+      const msg = 'File video kosong dan tidak dapat diunggah.';
+      setVideoUploadState((prev) => ({
+        ...prev,
+        status: 'error',
+        filename: file.name,
+        sizeBytes: file.size,
+        progress: 0,
+        error: msg,
+      }));
+      onNotify('error', msg);
+      return;
+    }
+    if (file.size > MAX_ADVERTISER_VIDEO_BYTES) {
+      const msg = `Ukuran video (${formatVideoFileSize(file.size)}) melebihi batas maksimal 500 MB.`;
+      setVideoUploadState((prev) => ({
+        ...prev,
+        status: 'error',
+        filename: file.name,
+        sizeBytes: file.size,
+        progress: 0,
+        error: msg,
+      }));
+      onNotify('error', msg);
+      return;
+    }
+
+    lastVideoFileRef.current = file;
+    if (videoUploadAbortRef.current) {
+      videoUploadAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    videoUploadAbortRef.current = controller;
+
+    if (videoObjectUrlRef.current) {
+      URL.revokeObjectURL(videoObjectUrlRef.current);
+      videoObjectUrlRef.current = null;
+    }
+    const localPreview = URL.createObjectURL(file);
+    videoObjectUrlRef.current = localPreview;
+
+    setUploadingCreative('video');
+    setVideoUploadState({
+      status: 'uploading',
+      progress: 0,
+      filename: file.name,
+      sizeBytes: file.size,
+      error: '',
+      previewUrl: localPreview,
+    });
+
+    try {
+      const idToken = await auth.currentUser.getIdToken();
+      const safeUid = String(profile?.uid || auth.currentUser.uid || '')
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+        .slice(0, 128);
+      const sanitizedFileName =
+        file.name.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '') || 'video-9x16.mp4';
+      const targetPathname = `advertisers/${safeUid}/videos/${sanitizedFileName}`;
+
+      const blob = await upload(targetPathname, file, {
+        access: 'public',
+        handleUploadUrl: '/api/advertiser/upload-creative',
+        multipart: true,
+        contentType: resolvedMime,
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+        },
+        clientPayload: JSON.stringify({
+          campaignId: editingCampaignId || '',
+          originalFilename: file.name,
+          sizeBytes: file.size,
+          contentType: resolvedMime,
+        }),
+        abortSignal: controller.signal,
+        onUploadProgress: (progressEvt) => {
+          const pct = Math.max(0, Math.min(100, Math.round(progressEvt.percentage || 0)));
+          setVideoUploadState((prev) =>
+            prev.status === 'uploading'
+              ? {
+                  ...prev,
+                  progress: pct,
+                }
+              : prev
+          );
+        },
+      });
+
+      const confirmResp = await fetch('/api/advertiser/upload-creative', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          action: 'confirm_video',
+          url: blob.url,
+          pathname: blob.pathname,
+          originalFilename: file.name,
+          contentType: resolvedMime,
+          sizeBytes: file.size,
+          campaignId: editingCampaignId || '',
+        }),
+      });
+      const confirmData = await confirmResp.json().catch(() => ({}));
+      if (!confirmResp.ok) {
+        throw new Error(confirmData?.error || 'Gagal menyimpan metadata video ke database.');
+      }
+
+      const savedAsset = confirmData?.asset || {
+        id: `vid_${Date.now().toString(36)}`,
+        blobUrl: blob.url,
+        pathname: blob.pathname,
+        originalFilename: file.name,
+        contentType: resolvedMime,
+        sizeBytes: file.size,
+        campaignId: editingCampaignId || '',
+        createdAt: new Date().toISOString(),
+      };
+
+      setVideoUrl(blob.url);
+      setUploadedVideos((prev) => [
+        savedAsset,
+        ...prev.filter((item) => item.blobUrl !== blob.url),
+      ]);
+      setVideoUploadState({
+        status: 'done',
+        progress: 100,
+        filename: file.name,
+        sizeBytes: file.size,
+        error: '',
+        previewUrl: blob.url,
+      });
+      onNotify('success', 'Video berhasil diunggah ke Vercel Blob dan URL otomatis terpasang.');
+    } catch (err: any) {
+      const isAborted =
+        controller.signal.aborted ||
+        err?.name === 'AbortError' ||
+        err?.name === 'BlobRequestAbortedError' ||
+        String(err?.message || '').toLowerCase().includes('abort');
+      if (isAborted) {
+        setVideoUploadState((prev) => ({
+          ...prev,
+          status: 'canceled',
+          error: 'Upload video dibatalkan. Video kampanye sebelumnya tetap aman.',
+        }));
+        onNotify('info', 'Upload video dibatalkan.');
+      } else {
+        const rawMessage = String(err?.message || '');
+        let friendlyError = rawMessage || 'Gagal mengunggah video ke Vercel Blob.';
+        if (rawMessage.toLowerCase().includes('failed to fetch') || rawMessage.toLowerCase().includes('network')) {
+          friendlyError = 'Koneksi internet terganggu saat mengunggah video. Silakan coba lagi.';
+        } else if (rawMessage.toLowerCase().includes('token')) {
+          friendlyError = rawMessage;
+        }
+        setVideoUploadState((prev) => ({
+          ...prev,
+          status: 'error',
+          error: friendlyError,
+        }));
+        onNotify('error', friendlyError);
+      }
+    } finally {
+      if (videoUploadAbortRef.current === controller) {
+        videoUploadAbortRef.current = null;
+      }
+      setUploadingCreative((curr) => (curr === 'video' ? null : curr));
+    }
+  };
+
+  const handleCancelVideoUpload = () => {
+    if (videoUploadAbortRef.current) {
+      videoUploadAbortRef.current.abort();
+    }
+  };
+
+  const handleRetryVideoUpload = () => {
+    if (lastVideoFileRef.current) {
+      void uploadVideoToVercelBlob(lastVideoFileRef.current);
+    }
+  };
+
   const handleCreativeFileUpload = async (file: File, kind: 'image' | 'video') => {
+    if (kind === 'video') {
+      await uploadVideoToVercelBlob(file);
+      return;
+    }
     if (!auth.currentUser) {
       onNotify('error', 'Sesi login tidak ditemukan.');
       return;
     }
     if (file.size > 80 * 1024 * 1024) {
-      onNotify('error', 'Ukuran file maksimal 80MB.');
+      onNotify('error', 'Ukuran file gambar maksimal 80MB.');
       return;
     }
-    setUploadingCreative(kind);
+    setUploadingCreative('image');
     try {
       const idToken = await auth.currentUser.getIdToken();
       const resp = await fetch('/api/advertiser/upload-creative', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${idToken}`,
-          'Content-Type': file.type || (kind === 'video' ? 'video/mp4' : 'image/png'),
+          'Content-Type': file.type || 'image/png',
           'x-file-name': encodeURIComponent(file.name),
         },
         body: file,
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok || !data?.url) {
-        throw new Error(data?.error || 'Gagal mengunggah file kreatif.');
+        throw new Error(data?.error || 'Gagal mengunggah file gambar kreatif.');
       }
       const absoluteUrl =
         String(data.url).startsWith('http')
           ? String(data.url)
           : `${window.location.origin}${data.url}`;
-      if (kind === 'video') {
-        setVideoUrl(absoluteUrl);
-        onNotify('success', 'Video kreatif berhasil diunggah ke server Shortlinku.');
-      } else {
-        setImageUrl(absoluteUrl);
-        onNotify('success', 'Gambar kreatif berhasil diunggah ke server Shortlinku.');
-      }
+      setImageUrl(absoluteUrl);
+      onNotify('success', 'Gambar kreatif berhasil diunggah ke server Shortlinku.');
     } catch (err: any) {
       onNotify('error', err?.message || 'Gagal mengunggah media kreatif.');
     } finally {
@@ -1425,6 +1700,15 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     setTargetCategoriesText('');
     setAudienceSegmentsText('');
     setAdSchedule('24/7');
+    setVideoUploadState({
+      status: 'idle',
+      progress: 0,
+      filename: '',
+      sizeBytes: 0,
+      error: '',
+      previewUrl: '',
+    });
+    lastVideoFileRef.current = null;
   };
 
   const populateCampaignFormFrom = (
@@ -1452,6 +1736,15 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     setDestinationUrl(cmp.destinationUrl || '');
     setImageUrl(cmp.imageUrl || '');
     setVideoUrl(cmp.videoUrl || '');
+    setVideoUploadState({
+      status: 'idle',
+      progress: 0,
+      filename: '',
+      sizeBytes: 0,
+      error: '',
+      previewUrl: cmp.videoUrl || '',
+    });
+    lastVideoFileRef.current = null;
     setSkipAfterSeconds(String(cmp.skipAfterSeconds ?? 5));
     setCloseAfterSeconds(String(cmp.closeAfterSeconds ?? 5));
     setDisplayDurationSeconds(String(cmp.displayDurationSeconds ?? 8));
@@ -4052,33 +4345,177 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                     className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm"
                   />
                 </div>
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    URL Video Portrait 9:16 (MP4/WebM/MOV)
-                  </label>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      URL Video Portrait 9:16 (MP4/WebM/MOV)
+                    </label>
+                    <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      Maks. 500 MB
+                    </span>
+                  </div>
                   <div className="flex items-center gap-2">
                     <input
                       type="text"
                       value={videoUrl}
                       onChange={(e) => setVideoUrl(e.target.value)}
-                      placeholder="https://cdn.domain.com/video-9x16.mp4"
+                      placeholder="https://...blob.vercel-storage.com/video-9x16.mp4"
                       className="flex-1 min-w-0 px-3.5 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm"
                     />
-                    <label className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap shrink-0">
+                    <label
+                      className={`inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 ${
+                        uploadingCreative !== null ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+                      }`}
+                    >
                       <Upload className="w-3.5 h-3.5" />
-                      <span>{uploadingCreative === 'video' ? 'Mengunggah...' : 'Upload Video'}</span>
+                      <span>
+                        {uploadingCreative === 'video'
+                          ? `Mengunggah ${videoUploadState.progress}%`
+                          : 'Upload Video'}
+                      </span>
                       <input
                         type="file"
-                        accept="video/mp4,video/webm,video/quicktime"
+                        accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov"
                         disabled={uploadingCreative !== null}
                         onChange={(e) => {
                           const f = e.target.files?.[0];
+                          e.currentTarget.value = '';
                           if (f) void handleCreativeFileUpload(f, 'video');
                         }}
                         className="hidden"
                       />
                     </label>
                   </div>
+
+                  {videoUploadState.status !== 'idle' && (
+                    <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex items-start gap-2">
+                          <Film className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+                              {videoUploadState.filename || 'Video Iklan'}
+                            </p>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {formatVideoFileSize(videoUploadState.sizeBytes)} •{' '}
+                              {videoUploadState.status === 'uploading' && (
+                                <span className="text-blue-600 dark:text-blue-400 font-semibold">
+                                  Mengunggah ({videoUploadState.progress}%)
+                                </span>
+                              )}
+                              {videoUploadState.status === 'done' && (
+                                <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                                  Selesai (100%)
+                                </span>
+                              )}
+                              {videoUploadState.status === 'canceled' && (
+                                <span className="text-amber-600 dark:text-amber-400 font-semibold">
+                                  Dibatalkan
+                                </span>
+                              )}
+                              {videoUploadState.status === 'error' && (
+                                <span className="text-rose-600 dark:text-rose-400 font-semibold">
+                                  Gagal
+                                </span>
+                              )}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {videoUploadState.status === 'uploading' && (
+                            <button
+                              type="button"
+                              onClick={handleCancelVideoUpload}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-300 dark:border-rose-700 text-[11px] font-semibold text-rose-600 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50"
+                            >
+                              <XCircle className="w-3.5 h-3.5" />
+                              Batalkan
+                            </button>
+                          )}
+                          {(videoUploadState.status === 'error' || videoUploadState.status === 'canceled') &&
+                            lastVideoFileRef.current && (
+                              <button
+                                type="button"
+                                onClick={handleRetryVideoUpload}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1769FF] text-white text-[11px] font-semibold hover:bg-blue-700"
+                              >
+                                <RefreshCw className="w-3.5 h-3.5" />
+                                Coba Lagi
+                              </button>
+                            )}
+                        </div>
+                      </div>
+
+                      {(videoUploadState.status === 'uploading' || videoUploadState.status === 'done') && (
+                        <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                          <div
+                            className={`h-full transition-all duration-200 ${
+                              videoUploadState.status === 'done' ? 'bg-emerald-500' : 'bg-[#1769FF]'
+                            }`}
+                            style={{ width: `${Math.max(2, videoUploadState.progress)}%` }}
+                          />
+                        </div>
+                      )}
+
+                      {videoUploadState.error && (
+                        <p className="text-xs text-rose-600 dark:text-rose-400 font-medium">
+                          {videoUploadState.error}
+                        </p>
+                      )}
+
+                      {(videoUploadState.previewUrl || videoUrl.trim()) && (
+                        <div className="pt-1">
+                          <video
+                            src={videoUploadState.previewUrl || videoUrl.trim()}
+                            controls
+                            muted
+                            playsInline
+                            className="w-full max-h-44 rounded-lg bg-black object-contain border border-slate-200 dark:border-slate-700"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {uploadedVideos.length > 0 && (
+                    <div className="pt-1">
+                      <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                        Pilih dari Video Terunggah ({uploadedVideos.length})
+                      </label>
+                      <select
+                        value={
+                          uploadedVideos.some((v) => v.blobUrl === videoUrl.trim())
+                            ? videoUrl.trim()
+                            : ''
+                        }
+                        onChange={(e) => {
+                          const selectedUrl = e.target.value;
+                          if (!selectedUrl) return;
+                          const matched = uploadedVideos.find((v) => v.blobUrl === selectedUrl);
+                          setVideoUrl(selectedUrl);
+                          if (matched) {
+                            setVideoUploadState({
+                              status: 'done',
+                              progress: 100,
+                              filename: matched.originalFilename || matched.pathname.split('/').pop() || 'Video Terunggah',
+                              sizeBytes: matched.sizeBytes,
+                              error: '',
+                              previewUrl: matched.blobUrl,
+                            });
+                          }
+                        }}
+                        className="w-full px-3 py-1.5 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-xs"
+                      >
+                        <option value="">-- Pilih video yang pernah diunggah --</option>
+                        {uploadedVideos.map((vid) => (
+                          <option key={vid.id || vid.blobUrl} value={vid.blobUrl}>
+                            {vid.originalFilename || vid.pathname.split('/').pop() || vid.blobUrl} ({formatVideoFileSize(vid.sizeBytes)})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
                 </div>
               </div>
 

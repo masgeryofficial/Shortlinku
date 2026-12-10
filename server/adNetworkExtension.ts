@@ -916,7 +916,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       if (
         parsed.hostname.toLowerCase() === 'firebasestorage.googleapis.com' ||
         parsed.hostname.toLowerCase().endsWith('.storage.googleapis.com') ||
-        parsed.hostname.toLowerCase() === 'storage.googleapis.com'
+        parsed.hostname.toLowerCase() === 'storage.googleapis.com' ||
+        parsed.hostname.toLowerCase().endsWith('.blob.vercel-storage.com')
       ) {
         return parsed.toString();
       }

@@ -12,6 +12,8 @@ import os from 'os';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI, Type } from '@google/genai';
+import { del } from '@vercel/blob';
+import { handleUpload, type HandleUploadBody } from '@vercel/blob/client';
 import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
 import {
   attachAdNetworkExtension,
@@ -144,6 +146,12 @@ import {
   pgListPaymentWebhookLogs,
   pgGetPaymentWebhookLogById,
   pgPurgeExpiredKycRecords,
+  pgUpsertAdvertiserVideoAsset,
+  pgListAdvertiserVideoAssets,
+  pgLinkAdvertiserVideoAssetToCampaign,
+  pgDeleteAdvertiserVideoAssetByUrl,
+  pgCountCampaignsUsingVideoUrl,
+  type AdvertiserVideoAssetRecord,
 } from './server/db.ts';
 import {
   createSystemEmailService,
@@ -261,7 +269,9 @@ const EMAIL_ASSETS_DIR = IS_SERVERLESS_RUNTIME
   : BUNDLED_EMAIL_ASSETS_DIR;
 ensureDirSafe(EMAIL_ASSETS_DIR);
 const MAX_AVATAR_BYTES = 130 * 1024 * 1024; // Mendukung upload foto profil hingga 100 MB+ (batas aman 130 MB)
-const MAX_CREATIVE_BYTES = 80 * 1024 * 1024; // Mendukung upload kreatif video & gambar iklan hingga 80 MB
+const MAX_CREATIVE_BYTES = 80 * 1024 * 1024; // Mendukung upload kreatif gambar iklan lokal hingga 80 MB
+const MAX_ADVERTISER_VIDEO_BYTES = 500 * 1024 * 1024; // Mendukung upload video Vercel Blob hingga 500 MB
+const ADVERTISER_VIDEO_ALLOWED_MIMES = ['video/mp4', 'video/webm', 'video/quicktime'] as const;
 const MAX_KYC_IMAGE_BYTES = 10 * 1024 * 1024;
 const KYC_RETENTION_DAYS = 365;
 const KYC_ENC_MAGIC = Buffer.from('SLKYC1', 'ascii');
@@ -2699,6 +2709,20 @@ async function getActiveAdsList(
       const resolveGateCreativeUrl = (rawMedia: unknown): string => {
         const clean = String(rawMedia || '').trim();
         if (!clean) return '';
+        try {
+          const parsed = new URL(clean);
+          const hostLower = parsed.hostname.toLowerCase();
+          if (
+            hostLower.endsWith('.blob.vercel-storage.com') ||
+            hostLower === 'firebasestorage.googleapis.com' ||
+            hostLower.endsWith('.storage.googleapis.com') ||
+            hostLower === 'storage.googleapis.com'
+          ) {
+            return parsed.toString();
+          }
+        } catch {
+          // continue relative/domain checks
+        }
         const sdkBase = resolveConfiguredProductionSdkBaseUrl();
         if (clean.startsWith('/api/creatives/') || clean.startsWith('/uploads/')) {
           return sdkBase ? `${sdkBase}${clean}` : clean;
@@ -3498,6 +3522,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     'XENDIT_WEBHOOK_TOKEN',
     'PAYPAL_CLIENT_ID',
     'PAYPAL_CLIENT_SECRET',
+    'BLOB_READ_WRITE_TOKEN',
   ] as const;
 
   async function buildServerRuntimeAudit(verifySmtp = false) {
@@ -4007,7 +4032,324 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     return res.sendFile(filePath);
   });
 
+  const memoryAdvertiserVideoAssets = new Map<string, AdvertiserVideoAssetRecord[]>();
+
+  function toSafeAdvertiserFolderUid(uid: string): string {
+    return String(uid || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  }
+
+  function isVercelBlobVideoUrl(rawUrl: string): boolean {
+    const clean = String(rawUrl || '').trim();
+    if (!clean) return false;
+    try {
+      const parsed = new URL(clean);
+      return parsed.protocol === 'https:' && parsed.hostname.toLowerCase().endsWith('.blob.vercel-storage.com');
+    } catch {
+      return false;
+    }
+  }
+
+  function isOwnedVercelBlobVideoUrl(rawUrl: string, uid: string): boolean {
+    if (!isVercelBlobVideoUrl(rawUrl)) return false;
+    const safeUid = toSafeAdvertiserFolderUid(uid);
+    if (!safeUid) return false;
+    try {
+      const parsed = new URL(rawUrl);
+      const normalizedPath = decodeURIComponent(parsed.pathname).replace(/^\/+/, '');
+      return (
+        normalizedPath.startsWith(`advertisers/${safeUid}/videos/`) ||
+        normalizedPath.startsWith(`advertisers/${uid}/videos/`)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function validateAdvertiserVideoPathname(rawPathname: string, uid: string): { ok: true; pathname: string } | { ok: false; error: string } {
+    const safeUid = toSafeAdvertiserFolderUid(uid);
+    const cleaned = String(rawPathname || '').trim().replace(/^\/+/, '');
+    if (!safeUid || !cleaned || cleaned.includes('..') || cleaned.includes('\\')) {
+      return { ok: false, error: 'Folder penyimpanan video tidak valid.' };
+    }
+    const expectedPrefix = `advertisers/${safeUid}/videos/`;
+    if (!cleaned.startsWith(expectedPrefix)) {
+      return { ok: false, error: 'Folder penyimpanan video harus berada di direktori akun Advertiser Anda.' };
+    }
+    const filePart = cleaned.slice(expectedPrefix.length);
+    if (!filePart || filePart.includes('/') || !/\.(mp4|webm|mov)$/i.test(filePart)) {
+      return { ok: false, error: 'Format file video tidak didukung. Gunakan MP4, WebM, atau MOV.' };
+    }
+    return { ok: true, pathname: cleaned };
+  }
+
+  async function verifyAdvertiserCampaignOwnership(
+    uid: string,
+    campaignId: string
+  ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+    const cleanId = String(campaignId || '').trim();
+    if (!cleanId) return { ok: true };
+    let ownerId: string | null = null;
+    if (hasDatabaseUrl()) {
+      const res = await pgQuery<{ advertiser_id: string }>(
+        'SELECT advertiser_id FROM ad_campaigns WHERE id = $1 LIMIT 1',
+        [cleanId]
+      );
+      if (res.rows.length > 0) {
+        ownerId = String(res.rows[0].advertiser_id || '');
+      }
+    } else if (platformStore.campaigns?.[cleanId]) {
+      ownerId = String(platformStore.campaigns[cleanId].advertiserId || '');
+    }
+    if (ownerId === null) {
+      return { ok: false, status: 404, error: 'Kampanye tidak ditemukan untuk pengunggahan video ini.' };
+    }
+    if (ownerId !== uid) {
+      return { ok: false, status: 403, error: 'Anda tidak memiliki izin mengunggah video ke kampanye ini.' };
+    }
+    return { ok: true };
+  }
+
+  async function saveAdvertiserVideoMetadata(input: {
+    advertiserUid: string;
+    campaignId?: string;
+    blobUrl: string;
+    pathname?: string;
+    originalFilename?: string;
+    contentType?: string;
+    sizeBytes?: number;
+  }): Promise<AdvertiserVideoAssetRecord> {
+    if (hasDatabaseUrl()) {
+      const saved = await pgUpsertAdvertiserVideoAsset({
+        advertiserUid: input.advertiserUid,
+        campaignId: input.campaignId,
+        blobUrl: input.blobUrl,
+        pathname: input.pathname,
+        originalFilename: input.originalFilename,
+        contentType: input.contentType,
+        sizeBytes: input.sizeBytes,
+        storageProvider: 'vercel_blob',
+        status: 'ready',
+      });
+      if (saved) return saved;
+    }
+    const now = new Date().toISOString();
+    const list = memoryAdvertiserVideoAssets.get(input.advertiserUid) || [];
+    const existingIdx = list.findIndex((x) => x.blobUrl === input.blobUrl);
+    const record: AdvertiserVideoAssetRecord = {
+      id: existingIdx >= 0 ? list[existingIdx].id : `vid_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+      advertiserUid: input.advertiserUid,
+      campaignId: String(input.campaignId || (existingIdx >= 0 ? list[existingIdx].campaignId : '') || ''),
+      blobUrl: input.blobUrl,
+      pathname: String(input.pathname || (existingIdx >= 0 ? list[existingIdx].pathname : '') || ''),
+      originalFilename: String(input.originalFilename || (existingIdx >= 0 ? list[existingIdx].originalFilename : '') || ''),
+      contentType: String(input.contentType || 'video/mp4'),
+      sizeBytes: Math.max(0, Number(input.sizeBytes || (existingIdx >= 0 ? list[existingIdx].sizeBytes : 0)) || 0),
+      storageProvider: 'vercel_blob',
+      status: 'ready',
+      createdAt: existingIdx >= 0 ? list[existingIdx].createdAt : now,
+      updatedAt: now,
+    };
+    const nextList = [record, ...list.filter((x) => x.blobUrl !== input.blobUrl)].slice(0, 30);
+    memoryAdvertiserVideoAssets.set(input.advertiserUid, nextList);
+    return record;
+  }
+
+  app.get('/api/advertiser/upload-creative', async (req: Request, res: Response) => {
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const items = hasDatabaseUrl()
+        ? await pgListAdvertiserVideoAssets(uid, 30)
+        : memoryAdvertiserVideoAssets.get(uid) || [];
+      return res.json({
+        ok: true,
+        items,
+        maxVideoBytes: MAX_ADVERTISER_VIDEO_BYTES,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat daftar video terunggah.' });
+    }
+  });
+
   app.post('/api/advertiser/upload-creative', async (req: Request, res: Response) => {
+    const contentTypeHeader = String(req.headers['content-type'] || '').toLowerCase();
+    const isJsonPayload =
+      contentTypeHeader.includes('application/json') ||
+      (req.body && typeof req.body === 'object' && ('type' in req.body || 'action' in req.body));
+
+    if (isJsonPayload) {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
+
+      // 1. Authenticated metadata confirmation after direct client upload completes
+      if (body.action === 'confirm_video') {
+        try {
+          const tokenUser = await resolveOperationalUser(req, res);
+          if (!tokenUser) return;
+          const uid = tokenUser.uid;
+          const blobUrl = String(body.url || '').trim();
+          const pathname = String(body.pathname || '').trim();
+          const originalFilename = String(body.originalFilename || '').trim().slice(0, 240);
+          const contentType = String(body.contentType || 'video/mp4').trim().toLowerCase();
+          const sizeBytes = Number(body.sizeBytes || 0);
+          const campaignId = String(body.campaignId || '').trim();
+
+          if (!isOwnedVercelBlobVideoUrl(blobUrl, uid)) {
+            return res.status(403).json({ error: 'URL video Blob tidak valid atau bukan milik akun Advertiser Anda.' });
+          }
+          if (pathname) {
+            const pathCheck = validateAdvertiserVideoPathname(pathname, uid);
+            if (!pathCheck.ok) {
+              return res.status(403).json({ error: pathCheck.error });
+            }
+          }
+          if (!ADVERTISER_VIDEO_ALLOWED_MIMES.includes(contentType as any)) {
+            return res.status(400).json({ error: 'Format video tidak didukung. Gunakan MP4, WebM, atau MOV.' });
+          }
+          if (!Number.isFinite(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_ADVERTISER_VIDEO_BYTES) {
+            return res.status(400).json({ error: 'Ukuran video harus antara 1 byte hingga 500 MB.' });
+          }
+          if (campaignId) {
+            const ownCheck = await verifyAdvertiserCampaignOwnership(uid, campaignId);
+            if (!ownCheck.ok) {
+              return res.status(ownCheck.status).json({ error: ownCheck.error });
+            }
+          }
+
+          const asset = await saveAdvertiserVideoMetadata({
+            advertiserUid: uid,
+            campaignId,
+            blobUrl,
+            pathname,
+            originalFilename,
+            contentType,
+            sizeBytes,
+          });
+          return res.json({ ok: true, asset });
+        } catch (err: any) {
+          return res.status(500).json({ error: err?.message || 'Gagal menyimpan metadata video ke database.' });
+        }
+      }
+
+      // 2. Vercel Blob handleUpload() flow (token issuance + signed completion callback)
+      const blobToken = String(process.env.BLOB_READ_WRITE_TOKEN || '').trim();
+      if (!blobToken) {
+        return res.status(503).json({
+          error: 'Konfigurasi penyimpanan video Vercel Blob (BLOB_READ_WRITE_TOKEN) belum tersedia di server.',
+        });
+      }
+
+      const eventType = String(body.type || '');
+      let verifiedUid = '';
+      let parsedCampaignId = '';
+      let parsedOriginalFilename = '';
+      let parsedSizeBytes = 0;
+
+      if (eventType === 'blob.generate-client-token') {
+        const tokenUser = await resolveOperationalUser(req, res);
+        if (!tokenUser) return;
+        verifiedUid = tokenUser.uid;
+
+        const reqPathname = String(body?.payload?.pathname || '');
+        const pathCheck = validateAdvertiserVideoPathname(reqPathname, verifiedUid);
+        if (!pathCheck.ok) {
+          return res.status(403).json({ error: pathCheck.error });
+        }
+
+        const rawClientPayload = body?.payload?.clientPayload;
+        if (rawClientPayload) {
+          try {
+            const parsed = JSON.parse(String(rawClientPayload));
+            parsedCampaignId = String(parsed?.campaignId || '').trim();
+            parsedOriginalFilename = String(parsed?.originalFilename || '').trim().slice(0, 240);
+            parsedSizeBytes = Number(parsed?.sizeBytes || 0);
+          } catch {
+            return res.status(400).json({ error: 'Metadata upload video tidak valid.' });
+          }
+        }
+        if (parsedSizeBytes > MAX_ADVERTISER_VIDEO_BYTES) {
+          return res.status(413).json({ error: 'Ukuran file video melebihi batas maksimal 500 MB.' });
+        }
+        if (parsedCampaignId) {
+          const ownCheck = await verifyAdvertiserCampaignOwnership(verifiedUid, parsedCampaignId);
+          if (!ownCheck.ok) {
+            return res.status(ownCheck.status).json({ error: ownCheck.error });
+          }
+        }
+      } else if (eventType !== 'blob.upload-completed') {
+        return res.status(400).json({ error: 'Permintaan upload video tidak dikenali.' });
+      }
+
+      try {
+        const jsonResponse = await handleUpload({
+          body: body as HandleUploadBody,
+          request: req,
+          token: blobToken,
+          onBeforeGenerateToken: async (pathname, _clientPayload, _multipart) => {
+            if (!verifiedUid) {
+              throw new Error('Autentikasi Advertiser diperlukan untuk mengunggah video.');
+            }
+            const pathCheck = validateAdvertiserVideoPathname(pathname, verifiedUid);
+            if (!pathCheck.ok) {
+              throw new Error(pathCheck.error);
+            }
+            if (parsedCampaignId) {
+              const ownCheck = await verifyAdvertiserCampaignOwnership(verifiedUid, parsedCampaignId);
+              if (!ownCheck.ok) {
+                throw new Error(ownCheck.error);
+              }
+            }
+            return {
+              allowedContentTypes: [...ADVERTISER_VIDEO_ALLOWED_MIMES],
+              maximumSizeInBytes: MAX_ADVERTISER_VIDEO_BYTES,
+              addRandomSuffix: true,
+              allowOverwrite: false,
+              tokenPayload: JSON.stringify({
+                uid: verifiedUid,
+                campaignId: parsedCampaignId,
+                originalFilename: parsedOriginalFilename,
+                sizeBytes: parsedSizeBytes,
+              }),
+            };
+          },
+          onUploadCompleted: async ({ blob, tokenPayload }) => {
+            let meta: Record<string, any> = {};
+            if (tokenPayload) {
+              try {
+                meta = JSON.parse(tokenPayload);
+              } catch {
+                meta = {};
+              }
+            }
+            const ownerUid = String(meta.uid || '').trim();
+            if (!ownerUid || !isOwnedVercelBlobVideoUrl(blob.url, ownerUid)) {
+              throw new Error('Kepemilikan video upload tidak valid.');
+            }
+            await saveAdvertiserVideoMetadata({
+              advertiserUid: ownerUid,
+              campaignId: String(meta.campaignId || ''),
+              blobUrl: blob.url,
+              pathname: blob.pathname,
+              originalFilename: String(meta.originalFilename || ''),
+              contentType: blob.contentType || 'video/mp4',
+              sizeBytes: Number(meta.sizeBytes || 0),
+            });
+          },
+        });
+        return res.json(jsonResponse);
+      } catch (err: any) {
+        const msg = String(err?.message || 'Gagal memproses upload video Vercel Blob.');
+        const lower = msg.toLowerCase();
+        const statusCode =
+          lower.includes('izin') || lower.includes('kepemilikan') || lower.includes('folder') || lower.includes('autentikasi')
+            ? 403
+            : lower.includes('token') && lower.includes('invalid')
+            ? 503
+            : 400;
+        return res.status(statusCode).json({ error: msg });
+      }
+    }
+
     const tokenUser = await resolveOperationalUser(req, res);
     if (!tokenUser) return;
     const firebaseUid = tokenUser.uid;
@@ -4017,7 +4359,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       return res.status(413).json({ error: 'Ukuran file materi iklan melebihi batas 80 MB.' });
     }
 
-    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    const contentType = contentTypeHeader;
     if (contentType.includes('svg')) {
       return res.status(400).json({ error: 'Format SVG tidak diizinkan untuk materi iklan.' });
     }
@@ -12021,6 +12363,9 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     await pgUpsertCampaign(campaign);
     platformStore.campaigns[id] = campaign;
     cachedFsCampaignsEntry = null;
+    if (campaign.videoUrl && isOwnedVercelBlobVideoUrl(campaign.videoUrl, uid)) {
+      void pgLinkAdvertiserVideoAssetToCampaign(uid, campaign.videoUrl, id).catch(() => {});
+    }
     appendAdvertiserActivityLog(uid, {
       type: 'campaign_status',
       title: `Kampanye Dibuat: ${campaign.name}`,
@@ -12154,9 +12499,40 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       delete updated.maxBidCap;
     }
 
+    const previousVideoUrl = String(existing.videoUrl || '').trim();
     await pgUpsertCampaign(updated);
     platformStore.campaigns[id] = updated;
     cachedFsCampaignsEntry = null;
+    const nextVideoUrl = String(updated.videoUrl || '').trim();
+    if (nextVideoUrl && isOwnedVercelBlobVideoUrl(nextVideoUrl, uid)) {
+      void pgLinkAdvertiserVideoAssetToCampaign(uid, nextVideoUrl, id).catch(() => {});
+    }
+    if (previousVideoUrl && previousVideoUrl !== nextVideoUrl && isOwnedVercelBlobVideoUrl(previousVideoUrl, uid)) {
+      try {
+        const refCount = hasDatabaseUrl()
+          ? await pgCountCampaignsUsingVideoUrl(uid, previousVideoUrl, id)
+          : Object.values(platformStore.campaigns || {}).filter(
+              (c: any) => c && c.id !== id && c.advertiserId === uid && String(c.videoUrl || '').trim() === previousVideoUrl
+            ).length;
+        if (refCount === 0) {
+          const blobToken = String(process.env.BLOB_READ_WRITE_TOKEN || '').trim();
+          if (blobToken) {
+            await del(previousVideoUrl, { token: blobToken });
+          }
+          if (hasDatabaseUrl()) {
+            await pgDeleteAdvertiserVideoAssetByUrl(uid, previousVideoUrl);
+          } else {
+            const memList = memoryAdvertiserVideoAssets.get(uid) || [];
+            memoryAdvertiserVideoAssets.set(
+              uid,
+              memList.filter((x) => x.blobUrl !== previousVideoUrl)
+            );
+          }
+        }
+      } catch (cleanupErr: any) {
+        console.warn('[vercel-blob] Non-fatal old video cleanup warning:', cleanupErr?.message || cleanupErr);
+      }
+    }
     evaluateCampaignBudgetAlertsForUser(uid);
     saveStoreNow();
     if (existing.status !== nextStatus) {
