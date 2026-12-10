@@ -56,6 +56,7 @@ import {
   Plus,
   PanelsTopLeft,
   CalendarDays,
+  Trophy,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -171,6 +172,7 @@ interface SidebarNavGroup {
 const PUBLISHER_SIDEBAR_NAV: SidebarNavGroup[] = [
   { key: 'dashboard', id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { key: 'overview', id: 'overview', label: 'Ringkasan', icon: PanelsTopLeft },
+  { key: 'events', id: 'events', label: 'Event', icon: Trophy },
   {
     key: 'create_short_link_group',
     label: 'Create Short Link',
@@ -243,7 +245,7 @@ const PUBLISHER_SIDEBAR_NAV: SidebarNavGroup[] = [
 const MENU_ITEMS: { id: PubTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'overview', label: 'Ringkasan', icon: PanelsTopLeft },
-  { id: 'events', label: 'Event Publisher', icon: CalendarDays },
+  { id: 'events', label: 'Event', icon: Trophy },
   { id: 'create_link', label: 'Create Short Link', icon: Link2 },
   { id: 'direct_links', label: 'Direct Link', icon: Zap },
   { id: 'my_links', label: 'My Links', icon: ListChecks },

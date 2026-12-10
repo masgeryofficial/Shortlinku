@@ -80,6 +80,9 @@ import {
   pgSyncAuthenticatedUser,
   pgResolveAuthoritativeUserIdentity,
   ensurePostgresSchemaReady,
+  getPostgresAuthFailure,
+  isNonVercelPreviewWithFailedAuth,
+  isPostgresAuthFailure,
   getUsersSyncSchemaStatus,
   isSchemaReady,
   pgUpsertWebsite,
@@ -1455,6 +1458,17 @@ function classifyDbOrSyncError(err: any): {
     };
   }
 
+  if (pgCode === '28P01' || pgCode === '28000' || rawMsg.includes('password authentication failed')) {
+    const activeDb = resolveActiveDatabaseConfig();
+    return {
+      statusCode: 503,
+      code: 'DB_AUTH_FAILED',
+      message: `Autentikasi database (${activeDb.envVarUsed !== 'none' ? activeDb.envVarUsed : 'PostgreSQL'}) gagal: password ditolak oleh server Neon. Perbarui connection string pada Environment Variables / Secrets.`,
+      pgCode: pgCode || '28P01',
+      retryable: false,
+    };
+  }
+
   if (pgCode === '42703' || pgCode === '42P01') {
     return {
       statusCode: 503,
@@ -1540,6 +1554,45 @@ function logAuthSyncFailure(params: {
       at: new Date().toISOString(),
     })
   );
+}
+
+function requireDatabaseForAuthSyncOrReply(
+  res: Response,
+  correlationId: string,
+  stage: string,
+  operation: string,
+  uid?: string
+): boolean {
+  if (hasDatabaseUrl() || isNonVercelPreviewWithFailedAuth()) {
+    return true;
+  }
+  const activeDb = resolveActiveDatabaseConfig();
+  const mode = resolveDeploymentMode();
+  const mustRequireDb = IS_VERCEL_RUNTIME || mode === 'vercel-preview' || mode === 'production';
+  if (!mustRequireDb) {
+    return true;
+  }
+  const msg =
+    activeDb.blockedReason ||
+    'Database belum dikonfigurasi. Sinkronisasi profil pengguna ditolak agar data akun tidak hilang pada runtime serverless.';
+  logAuthSyncFailure({
+    correlationId,
+    stage,
+    operation,
+    uid,
+    pgCode: 'DB_CONFIG_MISSING',
+    statusCode: 503,
+    message: msg,
+  });
+  res.status(503).json({
+    ok: false,
+    code: 'DB_PREVIEW_NOT_CONFIGURED',
+    error: msg,
+    deploymentMode: mode,
+    correlationId,
+    retryable: true,
+  });
+  return false;
 }
 
 function verifyUserLocalToken(token: string): VerifiedTokenUser | null {
@@ -1958,7 +2011,7 @@ async function getCachedCountryCpmRates(): Promise<Record<string, any>[]> {
   if (cachedCountryRatesEntry && now < cachedCountryRatesEntry.expiresAt) {
     return cachedCountryRatesEntry.value;
   }
-  if (hasDatabaseUrl()) {
+  if (hasDatabaseUrl() && !getPostgresAuthFailure()) {
     try {
       const res = await pgQuery(`SELECT * FROM country_cpm_rates ORDER BY cpm_rate DESC`);
       if (res.rows.length > 0) {
@@ -1978,7 +2031,11 @@ async function getCachedCountryCpmRates(): Promise<Record<string, any>[]> {
         return list;
       }
     } catch (err: any) {
-      console.error('[pg] getCachedCountryCpmRates error:', err?.message || err);
+      if (isPostgresAuthFailure(err)) {
+        console.warn('[pg] getCachedCountryCpmRates menggunakan default karena autentikasi PostgreSQL gagal.');
+      } else {
+        console.error('[pg] getCachedCountryCpmRates error:', err?.message || err);
+      }
     }
   }
   if (Object.keys(platformStore.cpmRates || {}).length === 0) {
@@ -2265,7 +2322,7 @@ async function getLivePlatformSettings(): Promise<Record<string, any>> {
     return cachedLiveSettingsEntry.value;
   }
   let pgSettings: Record<string, any> | null = null;
-  if (hasDatabaseUrl()) {
+  if (hasDatabaseUrl() && !getPostgresAuthFailure()) {
     try {
       const res = await pgQuery(`SELECT data FROM settings WHERE id = 'public' LIMIT 1`);
       if (res.rows.length > 0 && res.rows[0].data) {
@@ -2273,7 +2330,11 @@ async function getLivePlatformSettings(): Promise<Record<string, any>> {
         platformStore.settings = pgSettings;
       }
     } catch (err: any) {
-      console.error('[pg] getLivePlatformSettings error:', err?.message || err);
+      if (isPostgresAuthFailure(err)) {
+        console.warn('[pg] getLivePlatformSettings menggunakan default karena autentikasi PostgreSQL gagal.');
+      } else {
+        console.error('[pg] getLivePlatformSettings error:', err?.message || err);
+      }
     }
   }
   const resolved = { ...getEffectiveSettings(), ...(pgSettings || platformStore.settings || {}) };
@@ -3281,6 +3342,45 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   const backgroundJobsEnabled = isBackgroundJobsEnabled();
 
   const pgInitPromise = (async () => {
+    const seedInMemoryDefaults = () => {
+      let seeded = false;
+      if (!platformStore.settings) {
+        platformStore.settings = {
+          id: 'public',
+          siteName: 'SHORTLINKU',
+          maintenanceMode: false,
+          publisherRevenueSharePct: 70,
+          minWithdrawalIdr: 50000,
+          usdToIdrRate: 16000,
+          directModeEnabled: true,
+          monetizedModeEnabled: true,
+          updatedAt: new Date().toISOString(),
+        };
+        seeded = true;
+      }
+      if (Object.keys(platformStore.cpmRates || {}).length === 0) {
+        const nowIso = new Date().toISOString();
+        const names: Record<string, string> = {
+          US: 'United States',
+          SG: 'Singapore',
+          GB: 'United Kingdom',
+          MY: 'Malaysia',
+          ID: 'Indonesia',
+          OTHER: 'Lainnya (Global)',
+        };
+        for (const [code, vals] of Object.entries(DEFAULT_RATES)) {
+          platformStore.cpmRates[code] = {
+            countryCode: code,
+            countryName: names[code] || code,
+            ...vals,
+            updatedAt: nowIso,
+          };
+        }
+        seeded = true;
+      }
+      return seeded;
+    };
+
     const activeDb = resolveActiveDatabaseConfig();
     if (activeDb.connectionString) {
       try {
@@ -3304,44 +3404,6 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         for (const [slug, gl] of Object.entries(platformStore.guestLinks || {})) {
           if (gl?.slug) guestLinks.set(slug, gl as GuestLink);
         }
-        const seedInMemoryDefaults = () => {
-          let seeded = false;
-          if (!platformStore.settings) {
-            platformStore.settings = {
-              id: 'public',
-              siteName: 'SHORTLINKU',
-              maintenanceMode: false,
-              publisherRevenueSharePct: 70,
-              minWithdrawalIdr: 50000,
-              usdToIdrRate: 16000,
-              directModeEnabled: true,
-              monetizedModeEnabled: true,
-              updatedAt: new Date().toISOString(),
-            };
-            seeded = true;
-          }
-          if (Object.keys(platformStore.cpmRates || {}).length === 0) {
-            const nowIso = new Date().toISOString();
-            const names: Record<string, string> = {
-              US: 'United States',
-              SG: 'Singapore',
-              GB: 'United Kingdom',
-              MY: 'Malaysia',
-              ID: 'Indonesia',
-              OTHER: 'Lainnya (Global)',
-            };
-            for (const [code, vals] of Object.entries(DEFAULT_RATES)) {
-              platformStore.cpmRates[code] = {
-                countryCode: code,
-                countryName: names[code] || code,
-                ...vals,
-                updatedAt: nowIso,
-              };
-            }
-            seeded = true;
-          }
-          return seeded;
-        };
         const hadNoSettingsBefore = !platformStore.settings;
         const hadNoRatesBefore = Object.keys(platformStore.cpmRates || {}).length === 0;
         seedInMemoryDefaults();
@@ -3371,48 +3433,24 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         );
       } catch (err: any) {
         pgStartupInitError = String(err?.message || err || 'PostgreSQL startup error');
-        logAuthSyncFailure({
-          correlationId: createAuthCorrelationId(),
-          stage: 'startup_db_init',
-          operation: 'pgInitPromise',
-          pgCode: String(err?.code || ''),
-          statusCode: 503,
-          message: pgStartupInitError,
-        });
-      }
-    } else {
-      if (!platformStore.settings) {
-        platformStore.settings = {
-          id: 'public',
-          siteName: 'SHORTLINKU',
-          maintenanceMode: false,
-          publisherRevenueSharePct: 70,
-          minWithdrawalIdr: 50000,
-          usdToIdrRate: 16000,
-          directModeEnabled: true,
-          monetizedModeEnabled: true,
-          updatedAt: new Date().toISOString(),
-        };
-      }
-      if (Object.keys(platformStore.cpmRates || {}).length === 0) {
-        const nowIso = new Date().toISOString();
-        const names: Record<string, string> = {
-          US: 'United States',
-          SG: 'Singapore',
-          GB: 'United Kingdom',
-          MY: 'Malaysia',
-          ID: 'Indonesia',
-          OTHER: 'Lainnya (Global)',
-        };
-        for (const [code, vals] of Object.entries(DEFAULT_RATES)) {
-          platformStore.cpmRates[code] = {
-            countryCode: code,
-            countryName: names[code] || code,
-            ...vals,
-            updatedAt: nowIso,
-          };
+        seedInMemoryDefaults();
+        if (isPostgresAuthFailure(err) && isNonVercelPreviewWithFailedAuth()) {
+          console.warn(
+            `[pg] Kredensial ${activeDb.envVarUsed} ditolak Neon (${err?.code || '28P01'}). AI Studio Preview berjalan sementara pada mode memori terisolasi hingga password database di Secrets diperbarui.`
+          );
+        } else {
+          logAuthSyncFailure({
+            correlationId: createAuthCorrelationId(),
+            stage: 'startup_db_init',
+            operation: 'pgInitPromise',
+            pgCode: String(err?.code || ''),
+            statusCode: 503,
+            message: pgStartupInitError,
+          });
         }
       }
+    } else {
+      seedInMemoryDefaults();
       console.warn(`[pg] ${activeDb.blockedReason || 'Database connection disabled for this runtime.'}`);
     }
     pgInitDone = true;
@@ -3544,12 +3582,13 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
 
   async function buildHealthStatusPayload() {
     const activeDb = resolveActiveDatabaseConfig();
-    const dbConfigured = Boolean(activeDb.connectionString);
+    const pgAuthFail = getPostgresAuthFailure();
+    const dbConfigured = Boolean(activeDb.connectionString) && !isNonVercelPreviewWithFailedAuth();
     let select1 = false;
     let sslEnabled = false;
     let usersSyncSchemaOk = false;
     let usersMissingColumns: string[] = [];
-    if (dbConfigured && pgInitDone) {
+    if (dbConfigured && pgInitDone && !pgAuthFail) {
       try {
         const probe = await pgQuery<{ ok: number }>('SELECT 1 AS ok');
         select1 = Number(probe.rows[0]?.ok) === 1;
@@ -3564,11 +3603,14 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     }
     const dbHealthy = dbConfigured && pgInitDone && select1 && isSchemaReady();
     const deploymentMode = resolveDeploymentMode();
+    const authBlockedReason = pgAuthFail
+      ? `Kredensial ${pgAuthFail.envVarUsed} ditolak server PostgreSQL (${pgAuthFail.code}: ${pgAuthFail.message}). Perbarui password / connection string yang valid.`
+      : null;
 
     if (runtimeEnv === 'production') {
       return {
         ok: true,
-        status: dbHealthy ? 'healthy' : dbConfigured ? 'initializing' : 'degraded',
+        status: dbHealthy ? 'healthy' : pgAuthFail ? 'db_auth_failed' : dbConfigured ? 'initializing' : 'degraded',
         runtimeEnvironment: 'production',
         deploymentMode,
         dbSourceVar: activeDb.envVarUsed,
@@ -3587,6 +3629,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
           schemaReady: isSchemaReady(),
           select1,
           sslEnabled,
+          ...(authBlockedReason ? { blockedReason: authBlockedReason } : {}),
         },
       };
     }
@@ -3595,6 +3638,8 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       ok: true,
       status: dbHealthy
         ? 'healthy'
+        : pgAuthFail
+        ? 'db_auth_failed'
         : runtimeEnv === 'ambiguous'
         ? 'blocked_ambiguous_runtime'
         : dbConfigured
@@ -3618,7 +3663,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         envVarUsed: activeDb.envVarUsed,
         isolatedFromProduction: activeDb.isolatedFromProduction,
         backgroundJobsEnabled,
-        blockedReason: activeDb.blockedReason,
+        blockedReason: activeDb.blockedReason || authBlockedReason,
       },
     };
   }
@@ -3825,37 +3870,53 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     return res.sendFile(filePath);
   });
 
-  app.get('/api/themes/thumbnails/:filename', (req: Request, res: Response) => {
-    const filename = String(req.params.filename || '');
+  app.get('/api/themes/thumbnails/:filename', async (req: Request, res: Response) => {
+    const filename = path.basename(String(req.params.filename || '').trim());
     if (!/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp)$/i.test(filename)) {
       return res.status(400).json({ error: 'Nama file thumbnail tema tidak valid.' });
     }
-    const filePath = path.join(THEME_UPLOAD_DIR, filename);
+    const filePath = path.resolve(THEME_UPLOAD_DIR, filename);
     const ext = path.extname(filename).slice(1).toLowerCase();
-    if (!fs.existsSync(filePath)) {
-      const themes = Object.values(platformStore.themeState?.themes || {});
-      const matched = themes.find(
-        (t) => t?.thumbnailUrl?.endsWith(`/${filename}`) && typeof t?.thumbnailDataUrl === 'string' && t.thumbnailDataUrl.startsWith('data:image/')
-      );
-      if (matched?.thumbnailDataUrl) {
-        const m = matched.thumbnailDataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/i);
-        if (m) {
-          const buf = Buffer.from(m[2], 'base64');
-          try {
-            fs.writeFileSync(filePath, buf);
-          } catch {
-            // ignore restore write failure
-          }
-          res.setHeader('Content-Type', m[1]);
-          res.setHeader('Cache-Control', 'public, max-age=86400');
-          return res.send(buf);
-        }
-      }
-      return res.status(404).json({ error: 'Thumbnail tema tidak ditemukan.' });
+    const defaultMime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+    if (filePath.startsWith(THEME_UPLOAD_DIR + path.sep) && fs.existsSync(filePath)) {
+      res.setHeader('Content-Type', defaultMime);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.sendFile(filePath);
     }
-    res.setHeader('Content-Type', ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg');
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    return res.sendFile(filePath);
+    if (hasDatabaseUrl()) {
+      const pgAsset = await pgGetEmailAsset(filename).catch(() => null);
+      if (pgAsset && pgAsset.buffer.length > 0) {
+        try {
+          ensureDirSafe(THEME_UPLOAD_DIR);
+          fs.writeFileSync(filePath, pgAsset.buffer);
+        } catch {
+          // ignore cache write failure on serverless FS
+        }
+        res.setHeader('Content-Type', pgAsset.mimeType || defaultMime);
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        return res.send(pgAsset.buffer);
+      }
+    }
+    const themes = Object.values(platformStore.themeState?.themes || {});
+    const matched = themes.find(
+      (t) => t?.thumbnailUrl?.endsWith(`/${filename}`) && typeof t?.thumbnailDataUrl === 'string' && t.thumbnailDataUrl.startsWith('data:image/')
+    );
+    if (matched?.thumbnailDataUrl) {
+      const m = matched.thumbnailDataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/i);
+      if (m) {
+        const buf = Buffer.from(m[2], 'base64');
+        try {
+          ensureDirSafe(THEME_UPLOAD_DIR);
+          fs.writeFileSync(filePath, buf);
+        } catch {
+          // ignore restore write failure
+        }
+        res.setHeader('Content-Type', m[1]);
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        return res.send(buf);
+      }
+    }
+    return res.status(404).json({ error: 'Thumbnail tema tidak ditemukan.' });
   });
 
   const CREATIVE_MIME_MAP: Record<string, string> = {
@@ -8217,8 +8278,14 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         });
       }
 
+      if (!requireDatabaseForAuthSyncOrReply(res, correlationId, 'register_precheck_db_guard', '/api/auth/register-precheck')) {
+        return;
+      }
+
       if (hasDatabaseUrl()) {
         await ensurePostgresSchemaReady();
+      }
+      if (hasDatabaseUrl()) {
         const check = await pgCheckRegisterPrecheck({
           email: cleanEmail,
           username: cleanUsername,
@@ -8310,10 +8377,16 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
           return res.status(400).json({ error: 'Kata sandi wajib mengandung minimal 1 simbol khusus.' });
         }
       }
+      if (!requireDatabaseForAuthSyncOrReply(res, correlationId, 'register_credentials_db_guard', '/api/auth/register-credentials', tokenUser.uid)) {
+        return;
+      }
+
       const passwordHash = bcrypt.hashSync(password, 10);
       let updatedRow = false;
       if (hasDatabaseUrl()) {
         await ensurePostgresSchemaReady();
+      }
+      if (hasDatabaseUrl()) {
         updatedRow = await pgUpdateUserPasswordCredentials({
           uid: tokenUser.uid,
           passwordHash,
@@ -8369,6 +8442,9 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       }
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || !password) {
         return res.status(400).json({ error: 'Email dan kata sandi wajib diisi.' });
+      }
+      if (!requireDatabaseForAuthSyncOrReply(res, correlationId, 'login_precheck_db_guard', '/api/auth/login-precheck')) {
+        return;
       }
       if (hasDatabaseUrl()) {
         await ensurePostgresSchemaReady();
@@ -10398,10 +10474,15 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       });
       if (!tokenUser) return;
       uid = tokenUser.uid;
+      if (!requireDatabaseForAuthSyncOrReply(res, correlationId, 'get_profile_db_guard', '/api/user/profile', uid)) {
+        return;
+      }
       let profile: Record<string, any> | null = null;
       let pgAct: Record<string, any> | null = null;
       if (hasDatabaseUrl()) {
         await ensurePostgresSchemaReady();
+      }
+      if (hasDatabaseUrl()) {
         const [uRes, actRes] = await Promise.all([
           pgGetUserByUid(uid),
           pgGetEmailActivation(uid).catch(() => null),
@@ -10480,9 +10561,12 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       resolvedUid = tokenUser.tokenUid;
 
       stage = 'db_readiness';
+      if (!requireDatabaseForAuthSyncOrReply(res, correlationId, 'ensure_db_guard', '/api/user/ensure', resolvedUid)) {
+        return;
+      }
       if (hasDatabaseUrl()) {
         const schemaOk = await ensurePostgresSchemaReady();
-        if (!schemaOk) {
+        if (!schemaOk && hasDatabaseUrl()) {
           throw Object.assign(new Error('Database belum siap untuk sinkronisasi profil.'), {
             code: 'DB_SCHEMA_NOT_READY',
             statusCode: 503,
@@ -10774,6 +10858,9 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       if (!tokenUser) return;
       const uid = tokenUser.uid;
       resolvedUid = uid;
+      if (!requireDatabaseForAuthSyncOrReply(res, correlationId, 'complete_profile_db_guard', '/api/user/complete-profile', uid)) {
+        return;
+      }
       stage = 'validate_input';
       const body = req.body || {};
       const liveCompletionSettings = await getLivePlatformSettings().catch(() => getEffectiveSettings());
@@ -10932,6 +11019,9 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       });
       if (!tokenUser) return;
       const uid = tokenUser.uid;
+      if (!requireDatabaseForAuthSyncOrReply(res, correlationId, 'update_profile_db_guard', '/api/user/profile', uid)) {
+        return;
+      }
       if (hasDatabaseUrl()) {
         await ensurePostgresSchemaReady();
       }
@@ -15083,7 +15173,22 @@ Tugas evaluasi:
     if (!destPath.startsWith(APPEAL_EVIDENCE_UPLOAD_DIR + path.sep)) {
       return res.status(400).json({ error: 'Nama file bukti tidak valid.' });
     }
-    fs.writeFileSync(destPath, buffer);
+    if (hasDatabaseUrl()) {
+      await pgUpsertEmailAsset({
+        filename,
+        mimeType: mime,
+        dataBase64: buffer.toString('base64'),
+        assetType: 'appeal_evidence',
+      });
+    }
+    try {
+      ensureDirSafe(APPEAL_EVIDENCE_UPLOAD_DIR);
+      fs.writeFileSync(destPath, buffer);
+    } catch {
+      if (!hasDatabaseUrl()) {
+        return res.status(500).json({ error: 'Gagal menyimpan file bukti banding.' });
+      }
+    }
     const cleanDisplayName = path
       .basename(String(fileName || `bukti.${ext}`))
       .replace(/[^a-zA-Z0-9._ -]/g, '_')
@@ -15113,18 +15218,31 @@ Tugas evaluasi:
         return res.status(403).json({ error: 'Akses file bukti ditolak.' });
       }
     }
-    const targetPath = path.resolve(APPEAL_EVIDENCE_UPLOAD_DIR, filename);
-    if (!targetPath.startsWith(APPEAL_EVIDENCE_UPLOAD_DIR + path.sep) || !fs.existsSync(targetPath)) {
-      return res.status(404).json({ error: 'File bukti tidak ditemukan.' });
-    }
     const ext = path.extname(filename).slice(1).toLowerCase();
-    res.setHeader(
-      'Content-Type',
-      ext === 'pdf' ? 'application/pdf' : ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg'
-    );
+    const defaultMime =
+      ext === 'pdf' ? 'application/pdf' : ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
     res.setHeader('Content-Security-Policy', 'sandbox');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    return res.sendFile(targetPath);
+
+    const targetPath = path.resolve(APPEAL_EVIDENCE_UPLOAD_DIR, filename);
+    if (targetPath.startsWith(APPEAL_EVIDENCE_UPLOAD_DIR + path.sep) && fs.existsSync(targetPath)) {
+      res.setHeader('Content-Type', defaultMime);
+      return res.sendFile(targetPath);
+    }
+    if (hasDatabaseUrl()) {
+      const pgAsset = await pgGetEmailAsset(filename).catch(() => null);
+      if (pgAsset && pgAsset.buffer.length > 0) {
+        try {
+          ensureDirSafe(APPEAL_EVIDENCE_UPLOAD_DIR);
+          fs.writeFileSync(targetPath, pgAsset.buffer);
+        } catch {
+          // ignore serverless cache write failure
+        }
+        res.setHeader('Content-Type', pgAsset.mimeType || defaultMime);
+        return res.send(pgAsset.buffer);
+      }
+    }
+    return res.status(404).json({ error: 'File bukti tidak ditemukan.' });
   });
 
   app.post('/api/account-appeals', async (req: Request, res: Response) => {
@@ -19493,8 +19611,25 @@ Tugas evaluasi:
       return res.status(413).json({ error: 'Ukuran thumbnail terlalu besar. Maksimal 1.5 MB.' });
     }
     const filename = `theme_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${parsed.ext}`;
-    const filePath = path.join(THEME_UPLOAD_DIR, filename);
-    fs.writeFileSync(filePath, buf);
+    const filePath = path.resolve(THEME_UPLOAD_DIR, filename);
+    if (hasDatabaseUrl()) {
+      await pgUpsertEmailAsset({
+        filename,
+        mimeType: parsed.mimeType,
+        dataBase64: buf.toString('base64'),
+        assetType: 'theme_thumbnail',
+      });
+    }
+    try {
+      ensureDirSafe(THEME_UPLOAD_DIR);
+      if (filePath.startsWith(THEME_UPLOAD_DIR + path.sep)) {
+        fs.writeFileSync(filePath, buf);
+      }
+    } catch {
+      if (!hasDatabaseUrl()) {
+        return res.status(500).json({ error: 'Gagal menyimpan thumbnail tema.' });
+      }
+    }
     const thumbnailUrl = `/api/themes/thumbnails/${filename}`;
     return res.json({
       ok: true,

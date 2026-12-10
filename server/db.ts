@@ -16,6 +16,42 @@ export interface DbHealthInfo {
 
 let pool: Pool | null = null;
 let schemaInitialized = false;
+let pgAuthFailureInfo: { code: string; message: string; envVarUsed: string } | null = null;
+
+export function isPostgresAuthFailure(err: any): boolean {
+  const code = String(err?.code || '').trim();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === '28P01' ||
+    code === '28000' ||
+    msg.includes('password authentication failed')
+  );
+}
+
+export function getPostgresAuthFailure(): { code: string; message: string; envVarUsed: string } | null {
+  return pgAuthFailureInfo;
+}
+
+export function recordPostgresAuthFailure(err: any): void {
+  if (!isPostgresAuthFailure(err)) return;
+  const resolved = resolveActiveDatabaseConfig();
+  const rawMsg = String(err?.message || 'password authentication failed')
+    .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[REDACTED_DB_URL]')
+    .slice(0, 240);
+  pgAuthFailureInfo = {
+    code: String(err?.code || '28P01'),
+    message: rawMsg,
+    envVarUsed: resolved.envVarUsed,
+  };
+}
+
+export function isNonVercelPreviewWithFailedAuth(): boolean {
+  return Boolean(
+    pgAuthFailureInfo &&
+      !isVercelRuntime() &&
+      resolveRuntimeEnvironment() === 'preview'
+  );
+}
 
 export type AppRuntimeEnvironment = 'production' | 'preview' | 'local' | 'ambiguous';
 export type ShortlinkuDeploymentMode = 'vercel-preview' | 'production' | 'local' | 'auto';
@@ -365,6 +401,9 @@ export function getPool(): Pool {
 }
 
 export function hasDatabaseUrl(): boolean {
+  if (isNonVercelPreviewWithFailedAuth()) {
+    return false;
+  }
   return Boolean(resolveActiveDatabaseConfig().connectionString);
 }
 
@@ -372,8 +411,15 @@ export async function query<T extends QueryResultRow = any>(
   sql: string,
   params: unknown[] = []
 ): Promise<{ rows: T[]; rowCount: number }> {
-  const res = await getPool().query<T>(sql, params);
-  return { rows: res.rows, rowCount: res.rowCount || 0 };
+  try {
+    const res = await getPool().query<T>(sql, params);
+    return { rows: res.rows, rowCount: res.rowCount || 0 };
+  } catch (err: any) {
+    if (isPostgresAuthFailure(err)) {
+      recordPostgresAuthFailure(err);
+    }
+    throw err;
+  }
 }
 
 export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>, maxRetries = 4): Promise<T> {
@@ -388,6 +434,9 @@ export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>,
       await client.query('COMMIT');
       return result;
     } catch (err: any) {
+      if (isPostgresAuthFailure(err)) {
+        recordPostgresAuthFailure(err);
+      }
       if (client) {
         try {
           await client.query('ROLLBACK');
@@ -1619,7 +1668,15 @@ export async function runPostgresMigrations(): Promise<void> {
     throw new Error('DATABASE_URL tidak ditemukan. Tidak dapat menjalankan migrasi PostgreSQL.');
   }
   const MIGRATION_LOCK_KEY = 8842101;
-  const client = await getPool().connect();
+  let client: PoolClient;
+  try {
+    client = await getPool().connect();
+  } catch (err: any) {
+    if (isPostgresAuthFailure(err)) {
+      recordPostgresAuthFailure(err);
+    }
+    throw err;
+  }
   let lockAcquired = false;
   try {
     try {
@@ -1723,7 +1780,17 @@ export async function ensurePostgresSchemaReady(): Promise<boolean> {
       inFlightSchemaReadyPromise = null;
     });
   }
-  await inFlightSchemaReadyPromise;
+  try {
+    await inFlightSchemaReadyPromise;
+  } catch (err: any) {
+    if (isPostgresAuthFailure(err)) {
+      recordPostgresAuthFailure(err);
+      if (isNonVercelPreviewWithFailedAuth()) {
+        return false;
+      }
+    }
+    throw err;
+  }
   return schemaInitialized;
 }
 

@@ -343,7 +343,7 @@ export function AdminExtraTabs({
     let idToken = await auth.currentUser?.getIdToken().catch(() => '');
     if (!idToken && typeof window !== 'undefined') {
       try {
-        const raw = window.localStorage.getItem('shortlinku_local_auth_session');
+        const raw = window.sessionStorage.getItem('shortlinku_local_auth_session');
         if (raw) {
           const parsed = JSON.parse(raw);
           if (parsed?.token) idToken = String(parsed.token);

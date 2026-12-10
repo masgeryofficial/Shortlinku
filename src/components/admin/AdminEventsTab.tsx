@@ -472,7 +472,7 @@ export function AdminEventsTab({ adminToken, users, onNotify }: AdminEventsTabPr
                     </span>
                     {isPublished && (
                       <span
-                        className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${getEventStatusTone(
+                        className={`inline-flex items-center px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 text-[11px] font-semibold ${getEventStatusTone(
                           ev.effectiveStatus
                         )}`}
                       >

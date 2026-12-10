@@ -748,14 +748,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setAdminSessionReady(true);
     }
 
+    let redirectAuthErrorCaptured = false;
+
     void getRedirectResult(auth)
       .then(async (redirectCred) => {
         if (redirectCred?.user && !suppressAuthObserverRef.current) {
+          redirectAuthErrorCaptured = false;
           setFirebaseUser(redirectCred.user);
           await loadAccountData(redirectCred.user, { forceNewSession: true, authMode: 'login' }).catch(() => {});
         }
       })
       .catch((redirectErr) => {
+        redirectAuthErrorCaptured = true;
         const msg = formatAuthErrorMessage(redirectErr, 'google');
         const meta = extractAuthErrorMeta(redirectErr);
         setProfileSyncError({
@@ -768,6 +772,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     const unsub = onAuthStateChanged(auth, async (user) => {
       if (user) {
+        redirectAuthErrorCaptured = false;
         writeStoredLocalAuthSession(null);
         setFirebaseUser(user);
         if (!suppressAuthObserverRef.current) {
@@ -796,7 +801,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setEmailVerificationDelivery(null);
           setUserSyncDiagnostics(null);
           setVerificationSyncError(null);
-          setProfileSyncError(null);
+          if (!redirectAuthErrorCaptured) {
+            setProfileSyncError(null);
+          }
         }
       }
       setAuthReady(true);

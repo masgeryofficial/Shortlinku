@@ -126,6 +126,18 @@ export function formatAuthErrorMessage(err: unknown, context: AuthErrorContext =
     return 'Demi keamanan, silakan masuk ulang terlebih dahulu sebelum melanjutkan.';
   }
 
+  // Explicit preview/database configuration & authentication errors (never mask behind generic sync copy)
+  if (code === 'db_preview_not_configured' || code === 'db_auth_failed') {
+    const baseMsg =
+      message ||
+      (code === 'db_auth_failed'
+        ? 'Autentikasi database Neon PostgreSQL gagal. Perbarui password / connection string pada Environment Variables.'
+        : 'Database pengujian (DATABASE_URL_PREVIEW) belum dikonfigurasi pada server Vercel.');
+    return correlationId && !baseMsg.includes(correlationId)
+      ? `${baseMsg} (Kode: ${correlationId})`
+      : baseMsg;
+  }
+
   // Transient DB / Sync / Network outages
   if (
     RETRYABLE_SYNC_CODES.has(code) ||
@@ -135,8 +147,20 @@ export function formatAuthErrorMessage(err: unknown, context: AuthErrorContext =
     lowMsg.includes('failed to fetch') ||
     lowMsg.includes('networkerror')
   ) {
-    const baseMsg = 'Gagal menyinkronkan profil pengguna dengan database.';
-    return correlationId ? `${baseMsg} (Kode: ${correlationId})` : baseMsg;
+    const hasSpecificActionableMessage =
+      Boolean(message) &&
+      !message.startsWith('{') &&
+      !lowMsg.includes('gagal menyinkronkan profil pengguna dengan database') &&
+      !lowMsg.includes('internal server error') &&
+      !lowMsg.includes('failed to fetch') &&
+      !lowMsg.includes('networkerror') &&
+      message.length <= 320;
+    const baseMsg = hasSpecificActionableMessage
+      ? message
+      : 'Gagal menyinkronkan profil pengguna dengan database.';
+    return correlationId && !baseMsg.includes(correlationId)
+      ? `${baseMsg} (Kode: ${correlationId})`
+      : baseMsg;
   }
 
   if (
