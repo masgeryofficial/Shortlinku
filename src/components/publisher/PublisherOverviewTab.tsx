@@ -13,7 +13,6 @@ import {
   ListChecks,
   PlusCircle,
   Settings,
-  ShieldCheck,
   Trophy,
   Users,
   Zap,
@@ -41,6 +40,47 @@ interface PublisherOverviewTabProps {
   onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
 }
 
+function ReferralGiftIcon() {
+  return (
+    <div
+      aria-hidden="true"
+      className="w-12 h-12 rounded-xl bg-blue-50 dark:bg-blue-950/50 border border-blue-100 dark:border-blue-900/60 flex items-center justify-center shrink-0"
+    >
+      <svg
+        width="30"
+        height="30"
+        viewBox="0 0 36 36"
+        fill="none"
+        className="w-7.5 h-7.5 block shrink-0"
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        {/* Yellow Ribbon Bow */}
+        <path
+          d="M17.8 10.5C15.6 10.5 11.2 9.9 10.6 7.5C10.1 5.6 11.8 4.2 13.7 4.7C15.9 5.3 17.3 8.1 17.8 10.5Z"
+          fill="#FACC15"
+          stroke="#EAB308"
+          strokeWidth="1.2"
+        />
+        <path
+          d="M18.2 10.5C20.4 10.5 24.8 9.9 25.4 7.5C25.9 5.6 24.2 4.2 22.3 4.7C20.1 5.3 18.7 8.1 18.2 10.5Z"
+          fill="#FACC15"
+          stroke="#EAB308"
+          strokeWidth="1.2"
+        />
+        {/* Blue Box Body */}
+        <rect x="6" y="16" width="24" height="15" rx="3" fill="#2563EB" />
+        {/* Blue Box Lid */}
+        <rect x="4.5" y="10.5" width="27" height="6" rx="2" fill="#1D4ED8" />
+        {/* Yellow Vertical Ribbon */}
+        <rect x="15.5" y="10.5" width="5" height="20.5" rx="0.8" fill="#FACC15" />
+        {/* Yellow Horizontal Ribbon Highlight */}
+        <rect x="6" y="21.5" width="24" height="3.2" fill="#FDE047" opacity="0.92" />
+        <rect x="15.5" y="10.5" width="5" height="6" fill="#F59E0B" />
+      </svg>
+    </div>
+  );
+}
+
 export function PublisherOverviewTab({
   profile,
   platformSettings,
@@ -52,17 +92,16 @@ export function PublisherOverviewTab({
 }: PublisherOverviewTabProps) {
   const { formatMoney } = useCurrency();
   const [copiedRef, setCopiedRef] = useState(false);
-  const [copiedUid, setCopiedUid] = useState(false);
   const [selectedEvent, setSelectedEvent] = useState<PublisherEvent | null>(null);
   const [brokenBanners, setBrokenBanners] = useState<Record<string, boolean>>({});
   const [avatarFailed, setAvatarFailed] = useState(false);
 
-  // Section 1: Event (currently running or upcoming published events for this Publisher)
+  // Event berlangsung & mendatang untuk akun Publisher saat ini
   const highlightedEvents = events.filter(
     (e) => e.effectiveStatus === 'ongoing' || e.effectiveStatus === 'upcoming'
   );
 
-  // Section 5: Riwayat Event (all integrated events ordered latest first, including Booster CPM, Hadiah Peringkat, & ended)
+  // Riwayat Event (urutan bawah setelah Aksi Cepat)
   const historyEvents = events;
 
   const referralCode = String(profile.referralCode || referralSummary?.referralCode || '').trim();
@@ -86,13 +125,11 @@ export function PublisherOverviewTab({
   const joinedAtText = profile.createdAt
     ? formatUserDateTime(profile.createdAt, datePrefs, { dateOnly: true })
     : '-';
-  const isKycVerified = Boolean(
-    profile.identityVerified || profile.identityVerificationStatus === 'approved'
-  );
-  const isPremiumMember = Boolean(
-    (profile.premiumPlanId || profile.premiumPlanName) &&
-      (!profile.premiumExpiresAt || new Date(profile.premiumExpiresAt).getTime() > Date.now())
-  );
+
+  const displayUsername = profile.username
+    ? `@${profile.username}`
+    : profile.fullName || 'Publisher Shortlinku';
+  const avatarInitial = (profile.username || profile.fullName || 'P').charAt(0).toUpperCase();
 
   const handleCopyRefLink = async () => {
     try {
@@ -102,17 +139,6 @@ export function PublisherOverviewTab({
       window.setTimeout(() => setCopiedRef(false), 2000);
     } catch {
       onNotify('error', 'Gagal menyalin link referral. Silakan salin manual.');
-    }
-  };
-
-  const handleCopyUid = async () => {
-    try {
-      await navigator.clipboard.writeText(String(profile.uid || ''));
-      setCopiedUid(true);
-      onNotify('success', 'UID Publisher berhasil disalin.');
-      window.setTimeout(() => setCopiedUid(false), 2000);
-    } catch {
-      onNotify('error', 'Gagal menyalin UID Publisher.');
     }
   };
 
@@ -155,28 +181,82 @@ export function PublisherOverviewTab({
 
   return (
     <div className="space-y-6 max-w-6xl">
-      {/* Page Title */}
-      <div>
-        <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
-          Ringkasan Publisher
-        </h1>
-        <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
-          Pusat informasi event aktif, ringkasan akun Publisher, akses cepat fitur utama, program referral, dan riwayat event.
-        </p>
-      </div>
+      {/* 1. PROFIL PUBLISHER (Bar profil ringkas horizontal paling atas sebelum judul Event) */}
+      <section
+        aria-label="Profil Publisher"
+        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-3 sm:px-5 sm:py-3.5"
+      >
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0 flex-1">
+            {profile.avatarUrl && !avatarFailed ? (
+              <img
+                src={profile.avatarUrl}
+                alt={profile.username || profile.fullName || 'Publisher'}
+                referrerPolicy="no-referrer"
+                onError={() => setAvatarFailed(true)}
+                className="w-11 h-11 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0 bg-slate-100 dark:bg-slate-800"
+              />
+            ) : (
+              <div
+                data-sl-preserve-bg="true"
+                className="w-11 h-11 rounded-full bg-[#1967D2] text-white text-base font-bold flex items-center justify-center shrink-0"
+              >
+                {avatarInitial}
+              </div>
+            )}
 
-      {/* 1. SECTION EVENT (Tepat di atas komponen informasi profil akun Publisher) */}
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2 min-w-0">
+                <p
+                  data-no-translate="true"
+                  className="text-sm sm:text-base font-bold text-slate-900 dark:text-white truncate"
+                >
+                  {displayUsername}
+                </p>
+                {profile.username && profile.fullName && (
+                  <span
+                    data-no-translate="true"
+                    className="hidden sm:inline text-xs text-slate-500 dark:text-slate-400 truncate"
+                  >
+                    · {profile.fullName}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums truncate mt-0.5">
+                Bergabung {joinedAtText}
+              </p>
+            </div>
+          </div>
+
+          <a
+            href={getPublisherTabFullPath('settings')}
+            onClick={(e) => {
+              if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                e.preventDefault();
+                onOpenTab('settings');
+              }
+            }}
+            aria-label="Pengaturan Akun"
+            title="Pengaturan Akun"
+            className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center shrink-0 transition-colors"
+          >
+            <Settings className="w-5 h-5" />
+          </a>
+        </div>
+      </section>
+
+      {/* 2 & 3. EVENT DAN DESKRIPSINYA + DAFTAR EVENT ATAU EMPTY STATE */}
       <section aria-labelledby="ringkasan-event-heading" className="space-y-3.5">
         <div className="flex items-center justify-between gap-3">
-          <div>
-            <h2
+          <div className="min-w-0">
+            <h1
               id="ringkasan-event-heading"
-              className="text-base sm:text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2"
+              className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white flex items-center gap-2"
             >
-              <Trophy className="w-4 h-4 text-[#1967D2] dark:text-blue-400" />
+              <Trophy className="w-5 h-5 text-[#1967D2] dark:text-blue-400 shrink-0" />
               <span>Event</span>
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
+            </h1>
+            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-0.5">
               Event berlangsung dan mendatang yang tersedia untuk akun Anda.
             </p>
           </div>
@@ -188,7 +268,7 @@ export function PublisherOverviewTab({
                 onOpenTab('events');
               }
             }}
-            className="inline-flex items-center gap-1 px-3.5 py-2 min-h-[40px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-[#1967D2] dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 shrink-0 whitespace-nowrap"
+            className="inline-flex items-center gap-1 px-3.5 py-2 min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-[#1967D2] dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 shrink-0 whitespace-nowrap"
           >
             <span>Lihat Semua</span>
             <ChevronRight className="w-3.5 h-3.5" />
@@ -256,9 +336,9 @@ export function PublisherOverviewTab({
                         </span>
                       </div>
 
-                      <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white leading-snug">
+                      <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white leading-snug">
                         {ev.title}
-                      </h3>
+                      </h2>
 
                       {ev.description && (
                         <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2 leading-relaxed">
@@ -311,119 +391,131 @@ export function PublisherOverviewTab({
         )}
       </section>
 
-      {/* 2. RINGKASAN INFORMASI PROFIL AKUN PUBLISHER (Tepat di bawah Event) */}
+      {/* 4. BANNER REFERRAL (Ikon kado biru-kuning, statistik komisi 10%, tautan referral, Facebook, Bagikan X putih, WhatsApp) */}
       <section
-        aria-labelledby="ringkasan-profil-akun-heading"
-        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6"
+        aria-labelledby="ringkasan-referral-heading"
+        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-4"
       >
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="flex items-start sm:items-center gap-4 min-w-0">
-            {profile.avatarUrl && !avatarFailed ? (
-              <img
-                src={profile.avatarUrl}
-                alt={profile.fullName || profile.username || 'Publisher'}
-                referrerPolicy="no-referrer"
-                onError={() => setAvatarFailed(true)}
-                className="w-12 h-12 sm:w-14 sm:h-14 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0 bg-slate-100 dark:bg-slate-800"
-              />
-            ) : (
-              <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-[#1967D2] text-white text-base sm:text-lg font-bold flex items-center justify-center shrink-0">
-                {(profile.fullName || profile.username || 'P').charAt(0).toUpperCase()}
-              </div>
-            )}
-
-            <div className="min-w-0 space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2
-                  id="ringkasan-profil-akun-heading"
-                  data-no-translate="true"
-                  className="text-base sm:text-lg font-bold text-slate-900 dark:text-white truncate"
-                >
-                  {profile.fullName || 'Publisher Shortlinku'}
-                </h2>
-                {profile.username && (
-                  <span
-                    data-no-translate="true"
-                    className="text-xs font-mono text-slate-500 dark:text-slate-400"
-                  >
-                    @{profile.username}
-                  </span>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
-                {profile.email && (
-                  <>
-                    <span className="truncate max-w-xs">{profile.email}</span>
-                    <span aria-hidden="true" className="text-slate-400">·</span>
-                  </>
-                )}
-                <span className={isKycVerified ? 'font-semibold text-emerald-700 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'}>
-                  {isKycVerified ? 'Terverifikasi KYC' : 'KYC Belum Verifikasi'}
-                </span>
-                <span aria-hidden="true" className="text-slate-400">·</span>
-                <span className={isPremiumMember ? 'font-semibold text-[#1967D2] dark:text-blue-400' : 'text-slate-500 dark:text-slate-400'}>
-                  {isPremiumMember ? 'Akun Premium' : 'Akun Standar'}
-                </span>
-                <span aria-hidden="true" className="text-slate-400">·</span>
-                <span className="tabular-nums text-slate-500 dark:text-slate-400">
-                  Bergabung {joinedAtText}
-                </span>
-              </div>
+          <div className="flex items-start gap-3.5 min-w-0">
+            <ReferralGiftIcon />
+            <div className="space-y-1 min-w-0">
+              <h2
+                id="ringkasan-referral-heading"
+                className="text-base sm:text-lg font-bold text-slate-900 dark:text-white leading-snug"
+              >
+                Hasilkan Lebih Banyak dengan Referral!
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300">
+                Dapatkan komisi {commissionPct}% dari pendapatan teman Anda.
+              </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-5 text-xs sm:text-sm tabular-nums bg-slate-50 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/70 rounded-xl px-4 py-2.5 shrink-0 self-start lg:self-auto">
+            <div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">Teman Bergabung</p>
+              <p className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5 mt-0.5">
+                <Users className="w-3.5 h-3.5 text-[#1967D2] dark:text-blue-400 shrink-0" />
+                <span>{referredCount}</span>
+              </p>
+            </div>
+            <div className="h-7 w-px bg-slate-200 dark:bg-slate-700" />
+            <div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">Komisi Referral</p>
+              <p className="font-bold text-emerald-700 dark:text-emerald-400 mt-0.5">
+                {formatMoney(referralEarningsUsd)}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-col md:flex-row md:items-center gap-3">
+          <div className="flex-1 flex flex-col sm:flex-row gap-2 min-w-0">
+            <div className="relative flex-1 min-w-0">
+              <Link2 className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                readOnly
+                aria-label="Link Referral Publisher"
+                value={refLink}
+                className="w-full pl-9 pr-3 py-2.5 min-h-[44px] bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-mono text-slate-800 dark:text-slate-100 focus:outline-none truncate"
+              />
+            </div>
             <button
               type="button"
-              onClick={handleCopyUid}
-              title="Salin UID Publisher"
-              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-xs font-mono tabular-nums text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              onClick={handleCopyRefLink}
+              data-sl-preserve-bg="true"
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] bg-[#1967D2] hover:bg-[#1557B0] text-white text-xs font-semibold rounded-xl cursor-pointer shrink-0 whitespace-nowrap transition-colors"
             >
-              {copiedUid ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5 text-slate-400" />}
-              <span>UID: {String(profile.uid || '').slice(0, 14)}</span>
+              {copiedRef ? <Check className="w-4 h-4 shrink-0" /> : <Copy className="w-4 h-4 shrink-0" />}
+              <span>{copiedRef ? 'Tersalin' : 'Salin Link'}</span>
             </button>
+          </div>
 
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <a
-              href={getPublisherTabFullPath('settings')}
-              onClick={(e) => {
-                if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
-                  e.preventDefault();
-                  onOpenTab('settings');
-                }
-              }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+              href={facebookShareUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="Bagikan ke Facebook"
+              title="Bagikan ke Facebook"
+              data-sl-preserve-bg="true"
+              className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl bg-[#1877F2] hover:opacity-90 text-white flex items-center justify-center transition-opacity shrink-0"
             >
-              <Settings className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
-              <span>Pengaturan Akun</span>
+              <svg width="20" height="20" className="w-5 h-5 block shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="#FFFFFF"
+                  d="M13.5 9H16V6h-2.5C11.57 6 10 7.57 10 9.5V11H8v3h2v7h3v-7h2.35l.4-3H13V9.5c0-.28.22-.5.5-.5Z"
+                />
+              </svg>
             </a>
 
-            {!isKycVerified && (
-              <a
-                href={getPublisherTabFullPath('identity_verification')}
-                onClick={(e) => {
-                  if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
-                    e.preventDefault();
-                    onOpenTab('identity_verification');
-                  }
-                }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-lg bg-[#1967D2] hover:bg-[#1557B0] text-white text-xs font-semibold whitespace-nowrap"
-              >
-                <ShieldCheck className="w-3.5 h-3.5" />
-                <span>Verifikasi KYC</span>
-              </a>
-            )}
+            <a
+              href={xShareUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="Bagikan ke X"
+              title="Bagikan X"
+              data-sl-preserve-bg="true"
+              className="inline-flex items-center justify-center gap-2 h-11 min-h-[44px] px-4 rounded-xl bg-[#0F172A] hover:bg-black border border-slate-900 dark:border-slate-700 text-white text-xs font-semibold transition-colors shrink-0 whitespace-nowrap overflow-visible"
+            >
+              <svg width="16" height="16" className="w-4 h-4 block shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="#FFFFFF"
+                  d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"
+                />
+              </svg>
+              <span className="text-white leading-none">Bagikan X</span>
+            </a>
+
+            <a
+              href={whatsappShareUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="Bagikan ke WhatsApp"
+              title="Bagikan ke WhatsApp"
+              data-sl-preserve-bg="true"
+              className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl bg-[#25D366] hover:opacity-90 text-white flex items-center justify-center transition-opacity shrink-0"
+            >
+              <svg width="20" height="20" className="w-5 h-5 block shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="#FFFFFF"
+                  d="M12.04 2a9.92 9.92 0 0 0-8.57 14.9L2 22l5.26-1.38A9.93 9.93 0 1 0 12.04 2Zm5.78 14.08c-.24.68-1.42 1.3-1.96 1.38-.5.07-1.15.1-1.86-.12-.43-.14-.98-.32-1.69-.62-2.97-1.28-4.91-4.29-5.06-4.49-.15-.2-1.21-1.61-1.21-3.07 0-1.46.77-2.18 1.04-2.48.27-.3.59-.38.79-.38h.57c.18 0 .43-.07.67.51.24.59.84 2.04.91 2.19.07.15.12.32.02.52-.1.2-.15.32-.3.5-.15.17-.31.39-.44.52-.15.15-.3.31-.13.61.17.3.77 1.27 1.65 2.05 1.14 1.01 2.09 1.33 2.39 1.48.3.15.47.12.64-.08.17-.2.74-.86.94-1.16.2-.3.4-.25.67-.15.27.1 1.73.82 2.03.97.3.15.5.22.57.34.08.12.08.7-.16 1.38Z"
+                />
+              </svg>
+            </a>
           </div>
         </div>
       </section>
 
-      {/* 3. AKSI CEPAT */}
+      {/* 5. AKSI CEPAT */}
       <section aria-labelledby="ringkasan-aksi-cepat-heading" className="space-y-3.5">
         <h2
           id="ringkasan-aksi-cepat-heading"
           className="text-base sm:text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2"
         >
-          <Zap className="w-4 h-4 text-[#1967D2] dark:text-blue-400" />
+          <Zap className="w-4 h-4 text-[#1967D2] dark:text-blue-400 shrink-0" />
           <span>Aksi Cepat</span>
         </h2>
 
@@ -463,116 +555,15 @@ export function PublisherOverviewTab({
         </div>
       </section>
 
-      {/* 4. REFERRAL */}
-      <section
-        aria-labelledby="ringkasan-referral-heading"
-        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-4"
-      >
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <h2
-              id="ringkasan-referral-heading"
-              className="text-base sm:text-lg font-bold text-slate-900 dark:text-white"
-            >
-              Hasilkan Lebih Banyak dengan Referral!
-            </h2>
-            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300">
-              Dapatkan komisi {commissionPct}% dari pendapatan teman Anda.
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-4 text-xs sm:text-sm tabular-nums bg-slate-50 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/70 rounded-xl px-4 py-2.5 shrink-0">
-            <div>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400">Teman Bergabung</p>
-              <p className="font-bold text-slate-900 dark:text-white flex items-center gap-1 mt-0.5">
-                <Users className="w-3.5 h-3.5 text-[#1967D2] dark:text-blue-400" />
-                <span>{referredCount}</span>
-              </p>
-            </div>
-            <div className="h-7 w-px bg-slate-200 dark:bg-slate-700" />
-            <div>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400">Komisi Referral</p>
-              <p className="font-bold text-emerald-700 dark:text-emerald-400 mt-0.5">
-                {formatMoney(referralEarningsUsd)}
-              </p>
-            </div>
-          </div>
-        </div>
-
-        <div className="flex flex-col md:flex-row md:items-center gap-3">
-          <div className="flex-1 flex flex-col sm:flex-row gap-2">
-            <div className="relative flex-1">
-              <Link2 className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                readOnly
-                aria-label="Link Referral Publisher"
-                value={refLink}
-                className="w-full pl-9 pr-3 py-2.5 min-h-[44px] bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-mono text-slate-800 dark:text-slate-100 focus:outline-none"
-              />
-            </div>
-            <button
-              type="button"
-              onClick={handleCopyRefLink}
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] bg-[#1967D2] hover:bg-[#1557B0] text-white text-xs font-semibold rounded-xl cursor-pointer shrink-0 transition-colors"
-            >
-              {copiedRef ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-              <span>{copiedRef ? 'Tersalin' : 'Salin Link'}</span>
-            </button>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <a
-              href={facebookShareUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              aria-label="Bagikan ke Facebook"
-              title="Bagikan ke Facebook"
-              className="w-11 h-11 rounded-full bg-[#1877F2] hover:opacity-90 text-white flex items-center justify-center transition-opacity shrink-0"
-            >
-              <svg className="w-5 h-5 fill-current" viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M13.5 9H16V6h-2.5C11.57 6 10 7.57 10 9.5V11H8v3h2v7h3v-7h2.35l.4-3H13V9.5c0-.28.22-.5.5-.5Z" />
-              </svg>
-            </a>
-
-            <a
-              href={xShareUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              aria-label="Bagikan ke X"
-              title="Bagikan ke X"
-              className="w-11 h-11 rounded-full bg-slate-900 dark:bg-slate-800 border border-slate-800 dark:border-slate-700 hover:opacity-90 text-white flex items-center justify-center transition-opacity shrink-0"
-            >
-              <svg className="w-4 h-4 fill-current" viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" />
-              </svg>
-            </a>
-
-            <a
-              href={whatsappShareUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              aria-label="Bagikan ke WhatsApp"
-              title="Bagikan ke WhatsApp"
-              className="w-11 h-11 rounded-full bg-[#25D366] hover:opacity-90 text-white flex items-center justify-center transition-opacity shrink-0"
-            >
-              <svg className="w-5 h-5 fill-current" viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M12.04 2a9.92 9.92 0 0 0-8.57 14.9L2 22l5.26-1.38A9.93 9.93 0 1 0 12.04 2Zm5.78 14.08c-.24.68-1.42 1.3-1.96 1.38-.5.07-1.15.1-1.86-.12-.43-.14-.98-.32-1.69-.62-2.97-1.28-4.91-4.29-5.06-4.49-.15-.2-1.21-1.61-1.21-3.07 0-1.46.77-2.18 1.04-2.48.27-.3.59-.38.79-.38h.57c.18 0 .43-.07.67.51.24.59.84 2.04.91 2.19.07.15.12.32.02.52-.1.2-.15.32-.3.5-.15.17-.31.39-.44.52-.15.15-.3.31-.13.61.17.3.77 1.27 1.65 2.05 1.14 1.01 2.09 1.33 2.39 1.48.3.15.47.12.64-.08.17-.2.74-.86.94-1.16.2-.3.4-.25.67-.15.27.1 1.73.82 2.03.97.3.15.5.22.57.34.08.12.08.7-.16 1.38Z" />
-              </svg>
-            </a>
-          </div>
-        </div>
-      </section>
-
-      {/* 5. RIWAYAT EVENT */}
+      {/* 6. KOMPONEN RINGKASAN LAINNYA (RIWAYAT EVENT) */}
       <section aria-labelledby="ringkasan-riwayat-event-heading" className="space-y-3.5">
         <div className="flex items-center justify-between gap-3">
-          <div>
+          <div className="min-w-0">
             <h2
               id="ringkasan-riwayat-event-heading"
               className="text-base sm:text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2"
             >
-              <History className="w-4 h-4 text-[#1967D2] dark:text-blue-400" />
+              <History className="w-4 h-4 text-[#1967D2] dark:text-blue-400 shrink-0" />
               <span>Riwayat Event</span>
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -583,7 +574,7 @@ export function PublisherOverviewTab({
             <button
               type="button"
               onClick={() => onOpenTab('events')}
-              className="text-xs font-semibold text-[#1967D2] dark:text-blue-400 hover:underline cursor-pointer shrink-0"
+              className="text-xs font-semibold text-[#1967D2] dark:text-blue-400 hover:underline cursor-pointer shrink-0 whitespace-nowrap"
             >
               Buka Semua ({historyEvents.length})
             </button>
