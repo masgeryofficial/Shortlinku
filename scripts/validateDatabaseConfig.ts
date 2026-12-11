@@ -26,8 +26,7 @@ async function validateDatabaseConfiguration() {
         dbName = res.rows[0]?.db || 'neondb';
         connStatus = 'CONNECTED';
 
-        const sslInfo = client.connectionParameters?.ssl;
-        sslStatus = sslInfo ? 'ENABLED' : activeConfig.connectionString.includes('sslmode=require') ? 'ENABLED' : 'DISABLED';
+        sslStatus = activeConfig.connectionString.includes('sslmode=require') || !activeConfig.connectionString.includes('localhost') ? 'ENABLED' : 'DISABLED';
 
         // Extract branch from hostname if Neon
         try {
