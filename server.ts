@@ -220,6 +220,7 @@ import {
   isLoopbackHostname,
   isPreviewProxyHostname,
   isTemporaryVercelHostname,
+  normalizeUrlOrigin,
   probePublicAssetAnonymous,
   resolveConfiguredProductionEmailAssetBaseUrl,
   resolveConfiguredProductionSdkBaseUrl,
@@ -13474,6 +13475,277 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Gagal memuat daftar event Publisher.' });
+    }
+  });
+
+  app.get('/api/publisher/referrals', async (req: Request, res: Response) => {
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const page = Math.max(1, Number.parseInt(String(req.query.page || '1'), 10) || 1);
+      const pageSize = Math.min(50, Math.max(1, Number.parseInt(String(req.query.pageSize || req.query.limit || '10'), 10) || 10));
+
+      const [authUser, settings] = await Promise.all([
+        resolveAuthoritativeUserRecord(uid),
+        getLivePlatformSettings(),
+      ]);
+
+      const referralCode = String(authUser?.referralCode || uid.slice(0, 8).toUpperCase()).trim();
+      const refCodeUpper = referralCode.toUpperCase();
+      const commissionPct = Number(settings?.referralCommissionPct ?? 10);
+
+      const pickOfficialHttpsOrigin = (raw?: string): string => {
+        const origin = normalizeUrlOrigin(String(raw || ''));
+        if (!origin) return '';
+        try {
+          const parsed = new URL(origin);
+          if (parsed.protocol !== 'https:') return '';
+          if (isLoopbackHostname(parsed.hostname) || isPreviewProxyHostname(parsed.hostname)) return '';
+          return origin;
+        } catch {
+          return '';
+        }
+      };
+
+      const officialOrigin =
+        pickOfficialHttpsOrigin(String(settings?.siteUrl || '')) ||
+        pickOfficialHttpsOrigin(String(settings?.canonicalUrl || '')) ||
+        resolvePublicAppBaseUrl({
+          reqUrl: resolveAppBaseUrl(req),
+          settingsSiteUrl: String(settings?.siteUrl || platformStore.settings?.siteUrl || ''),
+        }) ||
+        resolveAppBaseUrl(req) ||
+        '';
+
+      const cleanOrigin = officialOrigin.replace(/\/+$/, '');
+      const referralLink =
+        referralCode && cleanOrigin
+          ? `${cleanOrigin}/?ref=${encodeURIComponent(referralCode)}`
+          : cleanOrigin;
+
+      type ReferredUserRaw = {
+        uid: string;
+        username: string;
+        fullName: string;
+        status: string;
+        accountStatus: string;
+        deletionStatus: string;
+        emailVerified: boolean;
+        suspendedUntilMs: number;
+        banType: string;
+        createdAt: string;
+      };
+
+      const referredUsersMap = new Map<string, ReferredUserRaw>();
+      const ledgerBonusByUser = new Map<string, number>();
+      let totalBonusUsd = 0;
+
+      if (hasDatabaseUrl()) {
+        try {
+          const [usersRes, ledgerRes] = await Promise.all([
+            pgQuery<{
+              uid: string;
+              username: string;
+              full_name: string;
+              status: string;
+              email_verified: boolean;
+              deletion_status: string;
+              suspended_until_ms: string | number;
+              ban_type: string;
+              extra_data: Record<string, any> | null;
+              created_at: string;
+            }>(
+              `SELECT uid, username, full_name, status, email_verified, deletion_status,
+                      suspended_until_ms, ban_type, extra_data, created_at
+               FROM users
+               WHERE uid <> $3
+                 AND COALESCE(deletion_status, 'none') <> 'deleted'
+                 AND (
+                   (referred_by IS NOT NULL AND UPPER(TRIM(referred_by)) = $1)
+                   OR TRIM(COALESCE(referred_by, '')) = $2
+                 )
+               ORDER BY created_at DESC`,
+              [refCodeUpper || '__NONE__', uid, uid]
+            ),
+            pgQuery<{
+              amount_usd: string | number;
+              reference_id: string | null;
+              description: string | null;
+              status: string | null;
+              extra_data: Record<string, any> | null;
+            }>(
+              `SELECT amount_usd, reference_id, description, status, extra_data
+               FROM wallet_ledger
+               WHERE user_id = $1
+                 AND type = 'referral_commission'
+                 AND COALESCE(status, 'completed') <> 'reversed'`,
+              [uid]
+            ),
+          ]);
+
+          for (const row of usersRes.rows) {
+            const extra = row.extra_data && typeof row.extra_data === 'object' ? row.extra_data : {};
+            const rUid = String(row.uid || '');
+            if (!rUid || rUid === uid) continue;
+            referredUsersMap.set(rUid, {
+              uid: rUid,
+              username: String(row.username || '').trim(),
+              fullName: String(row.full_name || '').trim(),
+              status: String(row.status || 'active').toLowerCase(),
+              accountStatus: String(extra.accountStatus || 'active').toLowerCase(),
+              deletionStatus: String(row.deletion_status || 'none').toLowerCase(),
+              emailVerified: Boolean(row.email_verified),
+              suspendedUntilMs: Number(row.suspended_until_ms || 0),
+              banType: String(row.ban_type || '').toLowerCase(),
+              createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+            });
+          }
+
+          for (const tx of ledgerRes.rows) {
+            const amt = Number(tx.amount_usd || 0);
+            if (!Number.isFinite(amt) || amt <= 0) continue;
+            totalBonusUsd += amt;
+            const extra = tx.extra_data && typeof tx.extra_data === 'object' ? tx.extra_data : {};
+            const targetUid = String(
+              extra.referredUserId ||
+                extra.referredUid ||
+                extra.sourceUserId ||
+                extra.fromUserId ||
+                tx.reference_id ||
+                ''
+            ).trim();
+            if (targetUid && referredUsersMap.has(targetUid)) {
+              ledgerBonusByUser.set(targetUid, (ledgerBonusByUser.get(targetUid) || 0) + amt);
+            } else if (tx.description) {
+              const descLower = String(tx.description).toLowerCase();
+              for (const [rUid, rUser] of referredUsersMap.entries()) {
+                const uname = rUser.username.toLowerCase();
+                if (
+                  descLower.includes(rUid.toLowerCase()) ||
+                  (uname && uname.length >= 3 && descLower.includes(uname))
+                ) {
+                  ledgerBonusByUser.set(rUid, (ledgerBonusByUser.get(rUid) || 0) + amt);
+                  break;
+                }
+              }
+            }
+          }
+        } catch (pgErr: any) {
+          console.warn('[referrals] pg read fallback:', pgErr?.message || pgErr);
+        }
+      }
+
+      // Merge any non-persisted in-memory records when store-only mode or newly synced
+      if (!hasDatabaseUrl() || referredUsersMap.size === 0) {
+        const allMemUsers = Object.values(platformStore.users || {}) as Record<string, any>[];
+        for (const u of allMemUsers) {
+          const rUid = String(u?.uid || u?.id || '').trim();
+          if (!rUid || rUid === uid) continue;
+          if (String(u?.deletionStatus || 'none').toLowerCase() === 'deleted') continue;
+          const refVal = String(u?.referredBy || '').trim();
+          if (!refVal) continue;
+          if (
+            (refCodeUpper && refVal.toUpperCase() === refCodeUpper) ||
+            refVal === uid
+          ) {
+            if (!referredUsersMap.has(rUid)) {
+              referredUsersMap.set(rUid, {
+                uid: rUid,
+                username: String(u?.username || '').trim(),
+                fullName: String(u?.fullName || '').trim(),
+                status: String(u?.status || 'active').toLowerCase(),
+                accountStatus: String(u?.accountStatus || 'active').toLowerCase(),
+                deletionStatus: String(u?.deletionStatus || 'none').toLowerCase(),
+                emailVerified: Boolean(u?.emailVerified),
+                suspendedUntilMs: Number(u?.suspendedUntilMs || 0),
+                banType: String(u?.banType || '').toLowerCase(),
+                createdAt: String(u?.createdAt || new Date().toISOString()),
+              });
+            }
+          }
+        }
+        if (!hasDatabaseUrl()) {
+          const ledger = Array.isArray(platformStore.walletTransactions) ? platformStore.walletTransactions : [];
+          for (const tx of ledger) {
+            if (
+              tx?.userId === uid &&
+              (tx?.type === 'referral_commission' || tx?.txType === 'referral_commission') &&
+              tx?.status !== 'reversed'
+            ) {
+              const amt = Number(tx?.amountUsd || 0);
+              if (!Number.isFinite(amt) || amt <= 0) continue;
+              totalBonusUsd += amt;
+              const targetUid = String(
+                tx?.referredUserId || tx?.referredUid || tx?.sourceUserId || tx?.referenceId || ''
+              ).trim();
+              if (targetUid && referredUsersMap.has(targetUid)) {
+                ledgerBonusByUser.set(targetUid, (ledgerBonusByUser.get(targetUid) || 0) + amt);
+              }
+            }
+          }
+        }
+      }
+
+      const nowMs = Date.now();
+      const sortedUsers = Array.from(referredUsersMap.values()).sort((a, b) => {
+        const ta = new Date(a.createdAt || 0).getTime();
+        const tb = new Date(b.createdAt || 0).getTime();
+        return tb - ta;
+      });
+
+      const totalCount = sortedUsers.length;
+      const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+      const safePage = Math.min(page, totalPages);
+      const startIndex = (safePage - 1) * pageSize;
+      const pageSlice = sortedUsers.slice(startIndex, startIndex + pageSize);
+
+      const items = pageSlice.map((u, idx) => {
+        let normalizedStatus: 'active' | 'pending' | 'suspended' | 'banned' | 'inactive' = 'active';
+        if (u.deletionStatus === 'deactivated' || u.deletionStatus === 'deletion_pending' || u.accountStatus === 'deactivated') {
+          normalizedStatus = 'inactive';
+        } else if (u.status === 'banned' || u.banType === 'permanent') {
+          normalizedStatus = 'banned';
+        } else if (u.status === 'suspended' || (u.suspendedUntilMs > 0 && u.suspendedUntilMs > nowMs)) {
+          normalizedStatus = 'suspended';
+        } else if (u.status === 'pending' || !u.emailVerified) {
+          normalizedStatus = 'pending';
+        }
+
+        const displayUsername = u.username
+          ? u.username
+          : u.fullName || 'Pengguna Shortlinku';
+
+        return {
+          no: startIndex + idx + 1,
+          uid: u.uid,
+          username: displayUsername,
+          joinedAt: u.createdAt,
+          status: normalizedStatus,
+          bonusUsd: Number((ledgerBonusByUser.get(u.uid) || 0).toFixed(4)),
+        };
+      });
+
+      return res.json({
+        ok: true,
+        summary: {
+          referralCode,
+          commissionPct,
+          officialOrigin: cleanOrigin,
+          referralLink,
+          totalReferrals: totalCount,
+          totalBonusUsd: Number(totalBonusUsd.toFixed(4)),
+        },
+        pagination: {
+          page: safePage,
+          pageSize,
+          totalCount,
+          totalPages,
+        },
+        items,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat data Program Referral.' });
     }
   });
 

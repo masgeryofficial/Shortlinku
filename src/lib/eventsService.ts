@@ -16,6 +16,36 @@ export interface PublisherReferralSummary {
   referralEarningsUsd: number;
 }
 
+export type ReferredUserStatus = 'active' | 'pending' | 'suspended' | 'banned' | 'inactive';
+
+export interface ReferredUserListItem {
+  no: number;
+  uid: string;
+  username: string;
+  joinedAt: string;
+  status: ReferredUserStatus;
+  bonusUsd: number;
+}
+
+export interface PublisherReferralsResponse {
+  ok: boolean;
+  summary: {
+    referralCode: string;
+    commissionPct: number;
+    officialOrigin: string;
+    referralLink: string;
+    totalReferrals: number;
+    totalBonusUsd: number;
+  };
+  pagination: {
+    page: number;
+    pageSize: number;
+    totalCount: number;
+    totalPages: number;
+  };
+  items: ReferredUserListItem[];
+}
+
 export interface SaveAdminEventPayload {
   title: string;
   description: string;
@@ -87,6 +117,29 @@ export async function fetchPublisherEventsAndReferral(): Promise<{
     events: Array.isArray(data?.events) ? (data.events as PublisherEvent[]) : [],
     referralSummary: data?.referralSummary || null,
   };
+}
+
+export async function fetchPublisherReferrals(
+  page = 1,
+  pageSize = 10
+): Promise<PublisherReferralsResponse> {
+  const headers = await buildAuthHeaders();
+  if (!headers.Authorization) {
+    throw new Error('Sesi autentikasi Publisher tidak ditemukan.');
+  }
+  const params = new URLSearchParams({
+    page: String(Math.max(1, page)),
+    pageSize: String(Math.min(50, Math.max(1, pageSize))),
+  });
+  const resp = await fetch(`/api/publisher/referrals?${params.toString()}`, {
+    headers,
+    cache: 'no-store',
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.error || 'Gagal memuat data Program Referral.');
+  }
+  return data as PublisherReferralsResponse;
 }
 
 export async function fetchAdminEvents(adminToken?: string): Promise<PublisherEvent[]> {

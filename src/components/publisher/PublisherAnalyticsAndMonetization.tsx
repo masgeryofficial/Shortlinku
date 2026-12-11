@@ -59,7 +59,7 @@ import { PublisherAccountSettingsTab } from './PublisherAccountSettingsTab';
 import { PublisherReportsTab } from './PublisherReportsTab';
 import { WorldClickHeatmap } from './WorldClickHeatmap';
 import { PayoutHistorySection } from './PayoutHistorySection';
-import { TopReferrersCard } from './TopReferrersCard';
+import { PublisherReferralProgramTab } from './PublisherReferralProgramTab';
 import { SupportLiveChatPanel } from '../SupportLiveChatPanel';
 import { LiveChatWorkspace } from '../LiveChatWorkspace';
 import { VerificationBadge } from '../VerificationBadge';
@@ -1464,47 +1464,12 @@ export function PublisherAnalyticsAndMonetization({
 
   // --- REFERRAL PROGRAM TAB ---
   if (tab === 'referrals') {
-    const refLink = `${window.location.origin}/?ref=${profile.referralCode}`;
     return (
-      <div className="space-y-6 max-w-4xl">
-        <div>
-          <h2 className="text-xl font-bold text-slate-900 dark:text-white">Program Referral</h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Dapatkan komisi {platformSettings.referralCommissionPct}% dari penghasilan valid pengguna yang mendaftar melalui tautan referral Anda.
-          </p>
-        </div>
-
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-          <div>
-            <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Kode Referral Anda</p>
-            <p className="text-xl font-mono font-bold text-slate-900 dark:text-white mt-1">{profile.referralCode}</p>
-          </div>
-          <div>
-            <p className="text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">Tautan Undangan Unik</p>
-            <div className="flex flex-col sm:flex-row gap-2">
-              <input
-                type="text"
-                readOnly
-                value={refLink}
-                className="flex-1 px-3.5 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono dark:text-slate-200"
-              />
-              <button
-                type="button"
-                onClick={() => copyText(refLink, 'ref')}
-                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-slate-900 dark:bg-blue-700 text-white text-xs font-semibold rounded-lg cursor-pointer shrink-0"
-              >
-                {copiedId === 'ref' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedId === 'ref' ? 'Disalin' : 'Salin Link'}</span>
-              </button>
-            </div>
-          </div>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Perlindungan Anti-Fraud: Pendaftaran massal dari IP yang sama atau self-referral diblokir otomatis oleh sistem.
-          </p>
-        </div>
-
-        <TopReferrersCard />
-      </div>
+      <PublisherReferralProgramTab
+        profile={profile}
+        platformSettings={platformSettings}
+        onNotify={onNotify}
+      />
     );
   }
 
