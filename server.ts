@@ -3452,6 +3452,15 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
             };
         lastPgMigrationReport = { health, ...migrationReport };
         await hydratePlatformStoreFromPostgres(platformStore);
+        if (hasDatabaseUrl()) {
+          const pgInteg = await pgGetKv<PlatformIntegrationsConfig>('integrations').catch(() => null);
+          if (pgInteg && typeof pgInteg === 'object') {
+            platformStore.integrations = {
+              ...(platformStore.integrations || {}),
+              ...pgInteg,
+            };
+          }
+        }
         for (const [slug, gl] of Object.entries(platformStore.guestLinks || {})) {
           if (gl?.slug) guestLinks.set(slug, gl as GuestLink);
         }
