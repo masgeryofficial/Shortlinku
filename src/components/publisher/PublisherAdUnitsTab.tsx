@@ -1,23 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Activity,
-  AlertCircle,
+  AlertTriangle,
   Check,
-  CheckCircle2,
   Code2,
   Copy,
-  Download,
   Edit3,
   Eye,
   Monitor,
+  MoreVertical,
   Play,
   Pause,
   Plus,
-  Radio,
   RefreshCw,
-  ShieldAlert,
   Smartphone,
-  Terminal,
   Trash2,
   Volume2,
   VolumeX,
@@ -31,7 +26,6 @@ import {
   SdkDiagnosticLogLine,
   buildTestPlacementSnippet,
   buildUniversalAdEmbedSnippet,
-  downloadSdkErrorLogsJson,
   getCachedPublicRuntimeConfig,
   loadPublicRuntimeConfig,
   runAdSdkDiagnostics,
@@ -42,14 +36,6 @@ interface PublisherAdUnitsTabProps {
   websites: Website[];
   onGoToWebsites: () => void;
   onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
-}
-
-interface UnitLiveStatus {
-  unitId: string;
-  activeLast60s: boolean;
-  impressionsLast60s: number;
-  lastImpressionAt: number;
-  lastError?: string;
 }
 
 const AD_FORMATS: Array<{ value: PublisherAdFormat; label: string }> = [
@@ -96,7 +82,6 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
       lastServedAt?: string;
     }>
   >([]);
-  const [unitLiveStatus, setUnitLiveStatus] = useState<Record<string, UnitLiveStatus>>({});
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
 
@@ -107,19 +92,23 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
 
   const [codeModalUnit, setCodeModalUnit] = useState<PublisherAdUnit | null>(null);
   const [editModalUnit, setEditModalUnit] = useState<PublisherAdUnit | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [deleteConfirmUnit, setDeleteConfirmUnit] = useState<PublisherAdUnit | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [togglingId, setTogglingId] = useState<string | null>(null);
+
+  const [openMenu, setOpenMenu] = useState<{
+    unit: PublisherAdUnit;
+    top: number;
+    left: number;
+    openUpward: boolean;
+  } | null>(null);
+
   const [previewUnit, setPreviewUnit] = useState<PublisherAdUnit | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
   const [previewLogs, setPreviewLogs] = useState<SdkDiagnosticLogLine[]>([]);
   const [previewResult, setPreviewResult] = useState<AdSdkDiagnosticResult | null>(null);
   const previewMountRef = useRef<HTMLDivElement | null>(null);
-
-  // Diagnostic Console state
-  const [diagTargetUrl, setDiagTargetUrl] = useState('');
-  const [diagUnitId, setDiagUnitId] = useState('');
-  const [diagBusy, setDiagBusy] = useState(false);
-  const [diagResult, setDiagResult] = useState<AdSdkDiagnosticResult | null>(null);
-  const [diagLogs, setDiagLogs] = useState<SdkDiagnosticLogLine[]>([]);
-  const [downloadingLogs, setDownloadingLogs] = useState(false);
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [embedPlatform, setEmbedPlatform] = useState<'html' | 'blogger' | 'php'>('html');
@@ -143,18 +132,23 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
   }, [websiteId, selectableSites]);
 
   useEffect(() => {
-    if (!diagTargetUrl && selectableSites.length > 0) {
-      setDiagTargetUrl(selectableSites[0].url || `https://${selectableSites[0].domain}`);
-    }
-  }, [diagTargetUrl, selectableSites]);
+    if (!openMenu) return;
+    const close = () => setOpenMenu(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('resize', close);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [openMenu]);
 
-  useEffect(() => {
-    if (!diagUnitId && units.length > 0) {
-      setDiagUnitId(units[0].id);
-    }
-  }, [diagUnitId, units]);
-
-  const liveSigRef = useRef<string>('');
   const fetchingUnitsRef = useRef(false);
 
   const fetchUnits = useCallback(async (opts?: { silent?: boolean }) => {
@@ -194,47 +188,14 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
     }
   }, []);
 
-  const fetchUnitLiveStatuses = useCallback(async () => {
-    if (!auth.currentUser) return;
-    try {
-      const idToken = await auth.currentUser.getIdToken();
-      const resp = await fetch('/api/sdk/unit-status', {
-        headers: { Authorization: `Bearer ${idToken}` },
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        if (data?.units && typeof data.units === 'object') {
-          setUnitLiveStatus(data.units);
-          const nextSig = Object.entries(data.units)
-            .sort(([a], [b]) => a.localeCompare(b))
-            .map(
-              ([uid, st]: [string, any]) =>
-                `${uid}:${st?.impressionsLast60s || 0}:${st?.clicksLast60s || 0}:${st?.lastImpressionAt || ''}:${st?.lastClickAt || ''}`
-            )
-            .join('|');
-          if (liveSigRef.current && nextSig !== liveSigRef.current) {
-            void fetchUnits({ silent: true });
-          }
-          liveSigRef.current = nextSig;
-        }
-      }
-    } catch {
-      // ignore transient polling error
-    }
+  useEffect(() => {
+    void fetchUnits();
   }, [fetchUnits]);
 
-  useEffect(() => {
-    void (async () => {
-      await fetchUnits();
-      await fetchUnitLiveStatuses();
-    })();
-  }, [fetchUnits, fetchUnitLiveStatuses]);
-
-  // Periodically refresh 60s active status window & units every 12s and on tab focus
+  // Periodically refresh units & performance metrics every 12s and on tab focus
   useEffect(() => {
     const syncNow = () => {
       if (document.visibilityState === 'visible') {
-        void fetchUnitLiveStatuses();
         void fetchUnits({ silent: true });
       }
     };
@@ -249,17 +210,11 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
       document.removeEventListener('visibilitychange', onVis);
       window.removeEventListener('focus', syncNow);
     };
-  }, [fetchUnitLiveStatuses, fetchUnits]);
+  }, [fetchUnits]);
 
-  // Real-time WebSocket updates for ad impressions & 60s Status Badge
-  const { connected: wsConnected } = useRealtimeSocket('user', (evt) => {
-    if (evt.type === 'ad:unit_status' && evt.data?.unitId) {
-      setUnitLiveStatus((prev) => ({
-        ...prev,
-        [evt.data.unitId]: evt.data as UnitLiveStatus,
-      }));
-      void fetchUnits({ silent: true });
-    } else if (evt.type === 'ad:impression' || evt.type === 'ad:click') {
+  // Real-time WebSocket updates for ad impressions & clicks
+  useRealtimeSocket('user', (evt) => {
+    if (evt.type === 'ad:unit_status' || evt.type === 'ad:impression' || evt.type === 'ad:click') {
       void fetchUnits({ silent: true });
     }
   });
@@ -306,7 +261,8 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
   };
 
   const handleToggleStatus = async (unit: PublisherAdUnit) => {
-    if (!auth.currentUser) return;
+    if (!auth.currentUser || togglingId) return;
+    setTogglingId(unit.id);
     try {
       const idToken = await auth.currentUser.getIdToken();
       const nextStatus = unit.status === 'active' ? 'paused' : 'active';
@@ -320,15 +276,23 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
       });
       if (!resp.ok) throw new Error('Gagal mengubah status unit iklan.');
       await fetchUnits({ silent: true });
-      onNotify('info', `Unit "${unit.name}" sekarang ${nextStatus.toUpperCase()}.`);
+      onNotify(
+        'success',
+        nextStatus === 'paused'
+          ? `Ad Unit "${unit.name}" berhasil dijeda (Paused).`
+          : `Ad Unit "${unit.name}" berhasil diaktifkan kembali (Active).`
+      );
     } catch (err: any) {
       onNotify('error', err?.message || 'Gagal memperbarui status.');
+    } finally {
+      setTogglingId(null);
     }
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editModalUnit || !auth.currentUser) return;
+    if (!editModalUnit || !auth.currentUser || savingEdit) return;
+    setSavingEdit(true);
     try {
       const idToken = await auth.currentUser.getIdToken();
       const resp = await fetch(`/api/publisher/ad-units/${encodeURIComponent(editModalUnit.id)}`, {
@@ -349,11 +313,14 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
       onNotify('success', 'Konfigurasi unit iklan berhasil diperbarui.');
     } catch (err: any) {
       onNotify('error', err?.message || 'Gagal menyimpan perubahan.');
+    } finally {
+      setSavingEdit(false);
     }
   };
 
-  const handleDelete = async (unit: PublisherAdUnit) => {
-    if (!auth.currentUser) return;
+  const handleConfirmDelete = async (unit: PublisherAdUnit) => {
+    if (!auth.currentUser || deletingId) return;
+    setDeletingId(unit.id);
     try {
       const idToken = await auth.currentUser.getIdToken();
       const resp = await fetch(`/api/publisher/ad-units/${encodeURIComponent(unit.id)}`, {
@@ -361,10 +328,13 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
         headers: { Authorization: `Bearer ${idToken}` },
       });
       if (!resp.ok) throw new Error('Gagal menghapus unit iklan.');
+      setDeleteConfirmUnit(null);
       await fetchUnits();
-      onNotify('info', `Unit iklan "${unit.name}" dihapus.`);
+      onNotify('success', `Ad Unit "${unit.name}" berhasil dihapus.`);
     } catch (err: any) {
       onNotify('error', err?.message || 'Gagal menghapus unit iklan.');
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -407,7 +377,6 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
           onLog: (line) => setPreviewLogs((prev) => [...prev.slice(-24), line]),
         });
         setPreviewResult(result);
-        await fetchUnitLiveStatuses();
       } catch (err: any) {
         onNotify('error', err?.message || 'Gagal menjalankan Ad Preview.');
       } finally {
@@ -416,46 +385,20 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
     }, 80);
   };
 
-  const handleRunDiagnostics = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!diagTargetUrl.trim()) {
-      onNotify('error', 'Masukkan URL website tujuan untuk pengujian.');
+  const handleOpenActionMenu = (e: React.MouseEvent<HTMLButtonElement>, unit: PublisherAdUnit) => {
+    e.stopPropagation();
+    if (openMenu?.unit.id === unit.id) {
+      setOpenMenu(null);
       return;
     }
-    setDiagBusy(true);
-    setDiagLogs([]);
-    setDiagResult(null);
-    try {
-      const selectedUnit = units.find((u) => u.id === diagUnitId);
-      const res = await runAdSdkDiagnostics({
-        targetUrl: diagTargetUrl.trim(),
-        unitId: diagUnitId.trim(),
-        size: selectedUnit?.size || '300x250',
-        onLog: (line) => setDiagLogs((prev) => [...prev.slice(-29), line]),
-      });
-      setDiagResult(res);
-      if (res.ok) {
-        onNotify('success', 'Konfigurasi Ad SDK & konektivitas lintas-domain tervalidasi sehat.');
-      } else {
-        onNotify('info', 'Pemeriksaan diagnostik selesai. Periksa detail hasil di bawah.');
-      }
-    } catch (err: any) {
-      onNotify('error', err?.message || 'Gagal menjalankan Diagnostic Console.');
-    } finally {
-      setDiagBusy(false);
-    }
-  };
-
-  const handleDownloadErrors = async () => {
-    setDownloadingLogs(true);
-    try {
-      const count = await downloadSdkErrorLogsJson();
-      onNotify('success', `Berhasil mengunduh ${count} log error SDK terbaru (.json).`);
-    } catch (err: any) {
-      onNotify('error', err?.message || 'Gagal mengunduh log error SDK.');
-    } finally {
-      setDownloadingLogs(false);
-    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const menuWidth = 192;
+    const menuHeight = 232;
+    const left = Math.min(Math.max(12, rect.right - menuWidth), window.innerWidth - menuWidth - 12);
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const openUpward = spaceBelow < menuHeight && rect.top > menuHeight;
+    const top = openUpward ? rect.top - 6 : rect.bottom + 6;
+    setOpenMenu({ unit, top, left, openUpward });
   };
 
   const buildAdSnippet = (
@@ -483,27 +426,13 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900 dark:text-white">
-            Ad Unit Management &amp; Diagnostic SDK
-          </h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Buat unit iklan lintas-domain Shortlinku Ad Exchange, pantau Status Badge real-time 60 detik, dan uji konektivitas di website eksternal Anda.
-          </p>
-        </div>
-        <div className="flex items-center gap-2 self-start sm:self-auto">
-          <span
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold ${
-              wsConnected
-                ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400'
-                : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            <Radio className={`w-3.5 h-3.5 ${wsConnected ? 'animate-pulse' : ''}`} />
-            <span>{wsConnected ? 'WebSocket Live' : 'Polling 15s'}</span>
-          </span>
-        </div>
+      <div>
+        <h1 className="text-xl font-bold text-slate-900 dark:text-white">
+          Ad Unit Management
+        </h1>
+        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+          Kelola unit iklan lintas-domain Shortlinku Ad Exchange, pantau performa tayangan dan klik, serta ambil kode embed untuk website Anda.
+        </p>
       </div>
 
       {websites.length === 0 ? (
@@ -612,15 +541,12 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
         </form>
       )}
 
-      {/* Units Table with Real-time Status Badge (60s window) */}
+      {/* Ad Units List (Desktop Table & Mobile Responsive Cards) */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-sm">
-        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-          <span className="font-semibold text-sm text-slate-900 dark:text-white">
-            Daftar Ad Units ({units.length})
-          </span>
-          <span className="text-xs text-slate-500 dark:text-slate-400">
-            Status Live dihitung dari tayangan nyata dalam 60 detik terakhir
-          </span>
+        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800">
+          <h2 className="font-semibold text-sm text-slate-900 dark:text-white">
+            Daftar Ad Units
+          </h2>
         </div>
 
         {loading ? (
@@ -630,183 +556,221 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
             Belum ada unit iklan. Buat unit iklan pertama Anda menggunakan formulir di atas.
           </p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
-                  <th className="py-3 px-4">Ad Unit &amp; ID</th>
-                  <th className="py-3 px-4">Website Domain</th>
-                  <th className="py-3 px-4">Format &amp; Ukuran</th>
-                  <th className="py-3 px-4">Dibuat &amp; Status</th>
-                  <th className="py-3 px-4 text-right">Impressions</th>
-                  <th className="py-3 px-4 text-right">Valid Clicks (CTR)</th>
-                  <th className="py-3 px-4 text-right">Est. Earnings</th>
-                  <th className="py-3 px-4">Live Status (60s)</th>
-                  <th className="py-3 px-4 text-right">Aksi</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {units.map((u) => {
-                  const ctr = u.impressions > 0 ? ((u.clicks / u.impressions) * 100).toFixed(2) : '0.00';
-                  const live = unitLiveStatus[u.id];
-                  const isLiveActive = Boolean(live?.activeLast60s);
-                  const hasLiveErr = Boolean(live?.lastError);
-                  const siteObj = websites.find((w) => w.id === u.websiteId);
-                  const domainStatus = siteObj?.verificationStatus || 'pending';
-                  const domainLabel =
-                    domainStatus === 'verified'
-                      ? 'Approved'
-                      : domainStatus === 'suspended'
-                      ? 'Suspended'
-                      : domainStatus === 'rejected'
-                      ? 'Rejected'
-                      : 'Pending';
+          <>
+            {/* Desktop Table */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                    <th className="py-3 px-4">Ad Unit &amp; ID</th>
+                    <th className="py-3 px-4">Website Domain</th>
+                    <th className="py-3 px-4">Format &amp; Ukuran</th>
+                    <th className="py-3 px-4">Dibuat &amp; Status</th>
+                    <th className="py-3 px-4 text-right">Impressions</th>
+                    <th className="py-3 px-4 text-right">Valid Clicks (CTR)</th>
+                    <th className="py-3 px-4 text-right">Est. Earnings</th>
+                    <th className="py-3 px-4 text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {units.map((u) => {
+                    const ctr = u.impressions > 0 ? ((u.clicks / u.impressions) * 100).toFixed(2) : '0.00';
+                    const siteObj = websites.find((w) => w.id === u.websiteId);
+                    const domainStatus = siteObj?.verificationStatus || 'pending';
+                    const domainLabel =
+                      domainStatus === 'verified'
+                        ? 'Approved'
+                        : domainStatus === 'suspended'
+                        ? 'Suspended'
+                        : domainStatus === 'rejected'
+                        ? 'Rejected'
+                        : 'Pending';
+                    const formatLabel = AD_FORMATS.find((f) => f.value === u.format)?.label || u.format;
+                    const isMenuOpen = openMenu?.unit.id === u.id;
 
-                  return (
-                    <tr key={u.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                      <td className="py-3 px-4">
-                        <p className="font-bold text-slate-900 dark:text-white">{u.name}</p>
-                        <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                    return (
+                      <tr key={u.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors">
+                        <td className="py-3 px-4">
+                          <p className="font-bold text-slate-900 dark:text-white">{u.name}</p>
+                          <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                            {u.id} · v{u.codeVersion || 1}
+                          </p>
+                          <p className="text-[10px] font-mono text-slate-400">
+                            Pub: {u.userId.slice(0, 12)}...
+                          </p>
+                        </td>
+                        <td className="py-3 px-4 text-slate-600 dark:text-slate-300">
+                          <p className="font-medium">{u.websiteName}</p>
+                          <p className="text-[11px] font-mono text-slate-400">{u.websiteDomain}</p>
+                          <p
+                            className={`text-[10px] font-semibold mt-0.5 ${
+                              domainStatus === 'verified'
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : domainStatus === 'suspended' || domainStatus === 'rejected'
+                                ? 'text-red-600 dark:text-red-400'
+                                : 'text-amber-600 dark:text-amber-400'
+                            }`}
+                          >
+                            Domain: {domainLabel}
+                          </p>
+                        </td>
+                        <td className="py-3 px-4 font-mono text-slate-700 dark:text-slate-200">
+                          <p>{formatLabel}</p>
+                          <p className="text-[11px] text-slate-500">{u.size}</p>
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <p className="text-slate-700 dark:text-slate-300 font-mono text-[11px]">
+                            {u.createdAt ? new Date(u.createdAt).toLocaleDateString('id-ID') : '-'}
+                          </p>
+                          <p
+                            className={`text-[11px] font-bold uppercase mt-0.5 ${
+                              u.status === 'active'
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-amber-600 dark:text-amber-400'
+                            }`}
+                          >
+                            {u.status === 'active' ? 'Active' : 'Paused'}
+                          </p>
+                          <p
+                            className={`text-[10px] font-semibold mt-0.5 ${
+                              (u.approvalStatus || 'approved') === 'approved'
+                                ? 'text-blue-600 dark:text-blue-400'
+                                : u.approvalStatus === 'rejected'
+                                ? 'text-red-600 dark:text-red-400'
+                                : 'text-amber-600 dark:text-amber-400'
+                            }`}
+                          >
+                            Review: {(u.approvalStatus || 'approved').toUpperCase()}
+                          </p>
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums dark:text-slate-200">
+                          {u.impressions.toLocaleString('id-ID')}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums dark:text-slate-200">
+                          {u.clicks.toLocaleString('id-ID')} ({ctr}%)
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-400">
+                          {formatMoney(u.earningsUsd)}
+                        </td>
+                        <td className="py-3 px-4 text-right">
+                          <button
+                            type="button"
+                            aria-label={`Menu aksi untuk ${u.name}`}
+                            aria-haspopup="menu"
+                            aria-expanded={isMenuOpen}
+                            onClick={(e) => handleOpenActionMenu(e, u)}
+                            className={`inline-flex items-center justify-center w-9 h-9 rounded-lg border transition-colors cursor-pointer ${
+                              isMenuOpen
+                                ? 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-600 text-slate-900 dark:text-white'
+                                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white'
+                            }`}
+                          >
+                            <MoreVertical className="w-4 h-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile & Tablet Responsive Cards */}
+            <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800">
+              {units.map((u) => {
+                const ctr = u.impressions > 0 ? ((u.clicks / u.impressions) * 100).toFixed(2) : '0.00';
+                const siteObj = websites.find((w) => w.id === u.websiteId);
+                const domainStatus = siteObj?.verificationStatus || 'pending';
+                const domainLabel =
+                  domainStatus === 'verified'
+                    ? 'Approved'
+                    : domainStatus === 'suspended'
+                    ? 'Suspended'
+                    : domainStatus === 'rejected'
+                    ? 'Rejected'
+                    : 'Pending';
+                const formatLabel = AD_FORMATS.find((f) => f.value === u.format)?.label || u.format;
+                const isMenuOpen = openMenu?.unit.id === u.id;
+
+                return (
+                  <div key={u.id} className="p-4 space-y-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0 space-y-0.5">
+                        <p className="font-bold text-sm text-slate-900 dark:text-white truncate">{u.name}</p>
+                        <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 break-all">
                           {u.id} · v{u.codeVersion || 1}
                         </p>
-                        <p className="text-[10px] font-mono text-slate-400">
-                          Pub: {u.userId.slice(0, 12)}...
-                        </p>
-                      </td>
-                      <td className="py-3 px-4 text-slate-600 dark:text-slate-300">
-                        <p className="font-medium">{u.websiteName}</p>
-                        <p className="text-[11px] font-mono text-slate-400">{u.websiteDomain}</p>
-                        <p
-                          className={`text-[10px] font-semibold mt-0.5 ${
-                            domainStatus === 'verified'
-                              ? 'text-emerald-600 dark:text-emerald-400'
-                              : domainStatus === 'suspended' || domainStatus === 'rejected'
-                              ? 'text-red-600 dark:text-red-400'
-                              : 'text-amber-600 dark:text-amber-400'
-                          }`}
-                        >
-                          Domain: {domainLabel}
-                        </p>
-                      </td>
-                      <td className="py-3 px-4 font-mono text-slate-700 dark:text-slate-200">
-                        <p>{AD_FORMATS.find((f) => f.value === u.format)?.label || u.format}</p>
-                        <p className="text-[11px] text-slate-500">{u.size}</p>
-                      </td>
-                      <td className="py-3 px-4 whitespace-nowrap">
-                        <p className="text-slate-700 dark:text-slate-300 font-mono text-[11px]">
-                          {u.createdAt ? new Date(u.createdAt).toLocaleDateString('id-ID') : '-'}
-                        </p>
-                        <p
-                          className={`text-[11px] font-bold uppercase mt-0.5 ${
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className={`text-[11px] font-bold uppercase ${
                             u.status === 'active'
                               ? 'text-emerald-600 dark:text-emerald-400'
                               : 'text-amber-600 dark:text-amber-400'
                           }`}
                         >
-                          {u.status}
-                        </p>
-                        <p
-                          className={`text-[10px] font-semibold mt-0.5 ${
-                            (u.approvalStatus || 'approved') === 'approved'
-                              ? 'text-blue-600 dark:text-blue-400'
-                              : u.approvalStatus === 'rejected'
-                              ? 'text-red-600 dark:text-red-400'
-                              : 'text-amber-600 dark:text-amber-400'
+                          {u.status === 'active' ? 'Active' : 'Paused'}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label={`Menu aksi untuk ${u.name}`}
+                          aria-haspopup="menu"
+                          aria-expanded={isMenuOpen}
+                          onClick={(e) => handleOpenActionMenu(e, u)}
+                          className={`inline-flex items-center justify-center w-10 h-10 rounded-lg border transition-colors cursor-pointer ${
+                            isMenuOpen
+                              ? 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-600 text-slate-900 dark:text-white'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
                           }`}
                         >
-                          Review: {(u.approvalStatus || 'approved').toUpperCase()}
+                          <MoreVertical className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
+                      <span className="font-medium text-slate-800 dark:text-slate-200">{u.websiteDomain}</span>
+                      <span aria-hidden="true">·</span>
+                      <span
+                        className={`font-semibold ${
+                          domainStatus === 'verified'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : domainStatus === 'suspended' || domainStatus === 'rejected'
+                            ? 'text-red-600 dark:text-red-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        Domain: {domainLabel}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono">{formatLabel} ({u.size})</span>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 p-3">
+                      <div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">Impressions</p>
+                        <p className="text-xs font-mono tabular-nums font-semibold text-slate-900 dark:text-white mt-0.5">
+                          {u.impressions.toLocaleString('id-ID')}
                         </p>
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono tabular-nums dark:text-slate-200">
-                        {u.impressions.toLocaleString('id-ID')}
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono tabular-nums dark:text-slate-200">
-                        {u.clicks.toLocaleString('id-ID')} ({ctr}%)
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-400">
-                        {formatMoney(u.earningsUsd)}
-                      </td>
-                      <td className="py-3 px-4">
-                        <div className="space-y-0.5">
-                          <span
-                            title={
-                              isLiveActive
-                                ? `${live.impressionsLast60s} tayangan ditangkap dalam 60 detik terakhir`
-                                : live?.lastError || 'Belum ada tayangan masuk dalam 60 detik terakhir'
-                            }
-                            className={`inline-flex items-center gap-1.5 font-semibold ${
-                              isLiveActive
-                                ? 'text-emerald-600 dark:text-emerald-400'
-                                : 'text-red-600 dark:text-red-400'
-                            }`}
-                          >
-                            <span
-                              className={`w-2 h-2 rounded-full ${
-                                isLiveActive ? 'bg-emerald-500 animate-pulse' : 'bg-red-500'
-                              }`}
-                            />
-                            <span>
-                              {isLiveActive
-                                ? `Active (${live.impressionsLast60s}/60s)`
-                                : hasLiveErr
-                                ? 'Error'
-                                : 'Inactive'}
-                            </span>
-                          </span>
-                          <p className="text-[10px] font-mono uppercase text-slate-400">
-                            {hasLiveErr ? live?.lastError : 'Standby'}
-                          </p>
-                        </div>
-                      </td>
-                      <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => openCodeModal(u)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-900 dark:bg-blue-600 text-white rounded-lg text-[11px] font-semibold cursor-pointer"
-                        >
-                          <Code2 className="w-3 h-3" />
-                          <span>Kode Iklan</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleOpenAdPreview(u)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 rounded-lg text-[11px] font-semibold cursor-pointer"
-                          title="Preview Ad & Format Simulator"
-                        >
-                          <Eye className="w-3 h-3" />
-                          <span>Preview</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleToggleStatus(u)}
-                          className="p-1 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer"
-                          title={u.status === 'active' ? 'Pause' : 'Resume'}
-                        >
-                          {u.status === 'active' ? <Pause className="w-3.5 h-3.5 inline" /> : <Play className="w-3.5 h-3.5 inline" />}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setEditModalUnit({ ...u })}
-                          className="p-1 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer"
-                          title="Edit Unit"
-                        >
-                          <Edit3 className="w-3.5 h-3.5 inline" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDelete(u)}
-                          className="p-1 text-red-700 dark:text-red-400 hover:text-red-900 cursor-pointer"
-                          title="Hapus Unit"
-                        >
-                          <Trash2 className="w-3.5 h-3.5 inline" />
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                      </div>
+                      <div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">Clicks (CTR)</p>
+                        <p className="text-xs font-mono tabular-nums font-semibold text-slate-900 dark:text-white mt-0.5">
+                          {u.clicks.toLocaleString('id-ID')} ({ctr}%)
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">Est. Earnings</p>
+                        <p className="text-xs font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5">
+                          {formatMoney(u.earningsUsd)}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </>
         )}
       </div>
 
@@ -871,145 +835,98 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
         )}
       </div>
 
-      {/* Diagnostic Console (CORS, DB Domain & Ad Unit Validation) */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5 shadow-sm">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <div className="p-2.5 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 shrink-0">
-              <Terminal className="w-5 h-5" />
-            </div>
-            <div>
-              <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-                Diagnostic Console — Uji Penempatan Ad SDK Lintas Website
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Masukkan URL website eksternal tempat Anda memasang kode JS Shortlinku untuk memvalidasi kepemilikan domain DB, header CORS, keberadaan Ad Unit ID, serta mengirim sinyal <code>diagnostic-ping</code>.
-              </p>
-            </div>
-          </div>
+      {/* Floating Three-Dot Dropdown Menu */}
+      {openMenu && (
+        <div
+          role="menu"
+          aria-label={`Aksi untuk ${openMenu.unit.name}`}
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            top: `${openMenu.top}px`,
+            left: `${openMenu.left}px`,
+          }}
+          className={`fixed z-50 w-48 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl py-1.5 text-xs ${
+            openMenu.openUpward ? '-translate-y-full' : ''
+          }`}
+        >
           <button
             type="button"
-            disabled={downloadingLogs}
-            onClick={() => void handleDownloadErrors()}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer shrink-0 disabled:opacity-60"
+            role="menuitem"
+            disabled={togglingId === openMenu.unit.id}
+            onClick={() => {
+              const target = openMenu.unit;
+              setOpenMenu(null);
+              void handleToggleStatus(target);
+            }}
+            className="w-full flex items-center gap-2.5 px-3.5 py-2 text-left font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50 whitespace-nowrap"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span>{downloadingLogs ? 'Mengunduh...' : 'Export 50 Error Logs (.json)'}</span>
+            {openMenu.unit.status === 'active' ? (
+              <Pause className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+            ) : (
+              <Play className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            )}
+            <span>{openMenu.unit.status === 'active' ? 'Pause' : 'Resume'}</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = openMenu.unit;
+              setOpenMenu(null);
+              setEditModalUnit({ ...target });
+            }}
+            className="w-full flex items-center gap-2.5 px-3.5 py-2 text-left font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+          >
+            <Edit3 className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+            <span>Edit</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = openMenu.unit;
+              setOpenMenu(null);
+              void handleOpenAdPreview(target);
+            }}
+            className="w-full flex items-center gap-2.5 px-3.5 py-2 text-left font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+          >
+            <Eye className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+            <span>Preview</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = openMenu.unit;
+              setOpenMenu(null);
+              openCodeModal(target);
+            }}
+            className="w-full flex items-center gap-2.5 px-3.5 py-2 text-left font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+          >
+            <Code2 className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+            <span>Kode Iklan</span>
+          </button>
+
+          <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = openMenu.unit;
+              setOpenMenu(null);
+              setDeleteConfirmUnit(target);
+            }}
+            className="w-full flex items-center gap-2.5 px-3.5 py-2 text-left font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer whitespace-nowrap"
+          >
+            <Trash2 className="w-3.5 h-3.5 shrink-0" />
+            <span>Delete</span>
           </button>
         </div>
-
-        <form onSubmit={handleRunDiagnostics} className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-          <div className="md:col-span-5">
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-              URL Website Eksternal Target *
-            </label>
-            <input
-              type="text"
-              required
-              value={diagTargetUrl}
-              onChange={(e) => setDiagTargetUrl(e.target.value)}
-              placeholder="https://websiteanda.com/artikel"
-              className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-xl text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
-            />
-          </div>
-          <div className="md:col-span-4">
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-              Pilih Ad Unit ID *
-            </label>
-            <select
-              value={diagUnitId}
-              onChange={(e) => setDiagUnitId(e.target.value)}
-              className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-xl text-sm bg-white dark:bg-slate-800 dark:text-slate-100 font-mono"
-            >
-              <option value="">-- Pilih Ad Unit --</option>
-              {units.map((u) => (
-                <option key={u.id} value={u.id}>
-                  {u.name} ({u.id})
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="md:col-span-3">
-            <button
-              type="submit"
-              disabled={diagBusy}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-gradient-to-r from-blue-600 to-violet-600 hover:from-blue-700 hover:to-violet-700 text-white text-xs font-semibold rounded-xl cursor-pointer disabled:opacity-60"
-            >
-              <Activity className="w-4 h-4" />
-              <span>{diagBusy ? 'Menguji Koneksi...' : 'Jalankan Diagnostik SDK'}</span>
-            </button>
-          </div>
-        </form>
-
-        {(diagResult || diagLogs.length > 0) && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-2 border-t border-slate-100 dark:border-slate-800">
-            <div className="lg:col-span-6 space-y-2.5">
-              <p className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                Hasil Validasi Konfigurasi ({diagResult?.targetHost || diagTargetUrl})
-              </p>
-              {diagResult?.checks.map((chk) => (
-                <div
-                  key={chk.key}
-                  className={`p-3 rounded-xl border text-xs flex items-start gap-2.5 ${
-                    chk.status === 'pass'
-                      ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
-                      : chk.status === 'warn'
-                      ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
-                      : 'bg-red-50/70 dark:bg-red-950/30 border-red-200 dark:border-red-800 text-red-900 dark:text-red-200'
-                  }`}
-                >
-                  {chk.status === 'pass' ? (
-                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
-                  ) : chk.status === 'warn' ? (
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-                  ) : (
-                    <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
-                  )}
-                  <div>
-                    <p className="font-bold">{chk.label}</p>
-                    <p className="opacity-90 mt-0.5 leading-relaxed">{chk.detail}</p>
-                  </div>
-                </div>
-              ))}
-              {diagResult && (
-                <div className="flex flex-wrap gap-3 text-[11px] text-slate-600 dark:text-slate-400 font-mono pt-1">
-                  <span>SDK JS CORS: {diagResult.corsScriptOk ? 'PASS' : 'FAIL'}</span>
-                  <span>·</span>
-                  <span>Serve API CORS: {diagResult.corsServeOk ? 'PASS' : 'FAIL'}</span>
-                  <span>·</span>
-                  <span>Heartbeat Ping: {diagResult.pingOk ? 'OK' : 'FAIL'}</span>
-                </div>
-              )}
-            </div>
-
-            <div className="lg:col-span-6 space-y-2">
-              <p className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                Console Telemetry Steps
-              </p>
-              <div className="bg-slate-950 text-slate-200 rounded-xl p-3.5 font-mono text-[11px] max-h-56 overflow-y-auto space-y-1.5">
-                {diagLogs.map((l, idx) => (
-                  <div key={idx} className="flex items-start gap-2">
-                    <span
-                      className={`shrink-0 ${
-                        l.level === 'success'
-                          ? 'text-emerald-400'
-                          : l.level === 'warn'
-                          ? 'text-amber-400'
-                          : l.level === 'error'
-                          ? 'text-red-400'
-                          : 'text-blue-400'
-                      }`}
-                    >
-                      [{l.step}]
-                    </span>
-                    <span className="break-words">{l.message}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        )}
-      </div>
+      )}
 
       {/* Ad Code Modal */}
       {codeModalUnit && (
@@ -1094,7 +1011,7 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
               ) : (
                 <>
                   <p className="font-bold">Penayangan Lintas Domain Standalone (Blogger / PHP / WordPress / HTML):</p>
-                  <p>Kode embed memuat materi iklan Advertiser aktif langsung secara lintas-domain tanpa terblokir proxy otorisasi, serta mencatat tayangan &amp; klik nyata ke status <strong>Live Status (60s)</strong> secara real-time. Banner uji hanya muncul jika <strong>Mode Uji</strong> diaktifkan.</p>
+                  <p>Kode embed memuat materi iklan Advertiser aktif langsung secara lintas-domain tanpa terblokir proxy otorisasi, serta mencatat tayangan &amp; klik nyata ke statistik Ad Unit secara real-time. Banner uji hanya muncul jika <strong>Mode Uji</strong> diaktifkan.</p>
                 </>
               )}
             </div>
@@ -1174,14 +1091,76 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
               </div>
             </div>
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setEditModalUnit(null)} className="px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-semibold dark:text-slate-200 cursor-pointer">
+              <button
+                type="button"
+                disabled={savingEdit}
+                onClick={() => setEditModalUnit(null)}
+                className="px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-semibold dark:text-slate-200 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
                 Batal
               </button>
-              <button type="submit" className="px-4 py-2 bg-gradient-to-r from-blue-600 to-blue-500 text-white rounded-xl text-xs font-semibold cursor-pointer">
-                Simpan
+              <button
+                type="submit"
+                disabled={savingEdit}
+                className="px-4 py-2 bg-gradient-to-r from-blue-600 to-blue-500 text-white rounded-xl text-xs font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                {savingEdit ? 'Menyimpan...' : 'Simpan'}
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal */}
+      {deleteConfirmUnit && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-ad-unit-title"
+          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+          onClick={() => {
+            if (!deletingId) setDeleteConfirmUnit(null);
+          }}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-400 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 id="delete-ad-unit-title" className="text-base font-bold text-slate-900 dark:text-white">
+                  Hapus Ad Unit?
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  Anda yakin ingin menghapus unit iklan{' '}
+                  <strong className="text-slate-900 dark:text-white">{deleteConfirmUnit.name}</strong>{' '}
+                  ({deleteConfirmUnit.websiteDomain})? Kode embed yang sudah terpasang tidak akan lagi menayangkan iklan setelah unit ini dihapus.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={Boolean(deletingId)}
+                onClick={() => setDeleteConfirmUnit(null)}
+                className="px-4 py-2 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(deletingId)}
+                onClick={() => void handleConfirmDelete(deleteConfirmUnit)}
+                className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-semibold cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
+              >
+                {deletingId === deleteConfirmUnit.id ? 'Menghapus...' : 'Hapus Ad Unit'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -1368,7 +1347,7 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
             {previewLogs.length > 0 && (
               <div className="space-y-1.5">
                 <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                  Diagnostic Execution Log
+                  Live Preview Log
                 </span>
                 <div className="bg-slate-950 text-slate-300 rounded-xl p-3 font-mono text-[11px] max-h-40 overflow-y-auto space-y-1">
                   {previewLogs.map((l, idx) => (
