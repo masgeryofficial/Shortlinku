@@ -3532,6 +3532,10 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
 
   const ENV_AUDIT_KEYS = [
     'DATABASE_URL',
+    'DATABASE_URL_UNPOOLED',
+    'POSTGRES_URL',
+    'POSTGRES_PRISMA_URL',
+    'POSTGRES_URL_NON_POOLING',
     'DATABASE_URL_DEVELOPMENT',
     'DATABASE_URL_PREVIEW',
     'DEV_DATABASE_URL',
