@@ -1523,10 +1523,16 @@ function classifyDbOrSyncError(err: any): {
     };
   }
 
+  const safeMsg = String(err?.message || '').trim();
+  const detailedMsg =
+    safeMsg && !safeMsg.toLowerCase().includes('password') && !safeMsg.toLowerCase().includes('secret')
+      ? `Gagal menyinkronkan profil: ${safeMsg} (Code: ${pgCode || 'UNKNOWN'})`
+      : 'Gagal menyinkronkan profil pengguna dengan database. Silakan coba lagi.';
+
   return {
     statusCode: 500,
     code: pgCode || 'PROFILE_SYNC_FAILED',
-    message: 'Gagal menyinkronkan profil pengguna dengan database. Silakan coba lagi.',
+    message: detailedMsg,
     pgCode,
     retryable: true,
   };
