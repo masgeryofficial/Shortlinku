@@ -3351,6 +3351,11 @@ export async function createExpressServer(): Promise<{ app: express.Express; htt
 async function buildExpressServer(): Promise<{ app: express.Express; httpServer: http.Server }> {
   const app = express();
   const httpServer = http.createServer(app);
+  app.get('/googlef61e1ecbc83235fc.html', (_req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    return res.send('google-site-verification: googlef61e1ecbc83235fc.html');
+  });
   app.set('trust proxy', 1);
 
   // Dynamic CORS for /api/* supporting Vercel temporary & custom production domains (never '*' with credentials)
@@ -3901,6 +3906,11 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   app.get('/icon-192x192.png', (_req: Request, res: Response) => servePublicAsset(res, 'icon-192x192.png', 'image/png'));
   app.get('/icon-512x512.png', (_req: Request, res: Response) => servePublicAsset(res, 'icon-512x512.png', 'image/png'));
   app.get('/site.webmanifest', (_req: Request, res: Response) => servePublicAsset(res, 'site.webmanifest', 'application/manifest+json; charset=utf-8', 3600));
+  app.get('/googlef61e1ecbc83235fc.html', (_req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    return res.send('google-site-verification: googlef61e1ecbc83235fc.html');
+  });
 
   app.get('/favicon.jpg', (_req: Request, res: Response) => {
     const publicFavicon = path.resolve(__dirname, 'public', 'favicon.jpg');
@@ -21182,7 +21192,8 @@ Tugas evaluasi:
       lowPath.startsWith('/@') ||
       lowPath === '/ads.js' ||
       lowPath === '/robots.txt' ||
-      lowPath === '/sitemap.xml'
+      lowPath === '/sitemap.xml' ||
+      lowPath === '/googlef61e1ecbc83235fc.html'
     ) {
       return next();
     }
