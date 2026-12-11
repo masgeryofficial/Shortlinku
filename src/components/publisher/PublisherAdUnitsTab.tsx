@@ -207,7 +207,10 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
           setUnitLiveStatus(data.units);
           const nextSig = Object.entries(data.units)
             .sort(([a], [b]) => a.localeCompare(b))
-            .map(([uid, st]: [string, any]) => `${uid}:${st?.impressionsLast60s || 0}:${st?.lastImpressionAt || ''}`)
+            .map(
+              ([uid, st]: [string, any]) =>
+                `${uid}:${st?.impressionsLast60s || 0}:${st?.clicksLast60s || 0}:${st?.lastImpressionAt || ''}:${st?.lastClickAt || ''}`
+            )
             .join('|');
           if (liveSigRef.current && nextSig !== liveSigRef.current) {
             void fetchUnits({ silent: true });
@@ -227,13 +230,26 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
     })();
   }, [fetchUnits, fetchUnitLiveStatuses]);
 
-  // Periodically refresh 60s active status window
+  // Periodically refresh 60s active status window & units every 12s and on tab focus
   useEffect(() => {
-    const id = window.setInterval(() => {
-      void fetchUnitLiveStatuses();
-    }, 15000);
-    return () => window.clearInterval(id);
-  }, [fetchUnitLiveStatuses]);
+    const syncNow = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchUnitLiveStatuses();
+        void fetchUnits({ silent: true });
+      }
+    };
+    const id = window.setInterval(syncNow, 12000);
+    const onVis = () => {
+      if (document.visibilityState === 'visible') syncNow();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('focus', syncNow);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('focus', syncNow);
+    };
+  }, [fetchUnitLiveStatuses, fetchUnits]);
 
   // Real-time WebSocket updates for ad impressions & 60s Status Badge
   const { connected: wsConnected } = useRealtimeSocket('user', (evt) => {

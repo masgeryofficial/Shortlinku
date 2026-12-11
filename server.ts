@@ -1845,7 +1845,7 @@ function detectCountry(req: Request): string {
   return 'ID';
 }
 
-function analyzeVisitor(req: Request, linkId: string, overrideReferrer?: unknown) {
+function analyzeVisitor(req: Request, linkId: string, overrideReferrer?: unknown, cooldownMs?: number) {
   const uaString = String(req.headers['user-agent'] || '');
   const parser = new UAParser(uaString);
   const parsed = parser.getResult();
@@ -1861,11 +1861,14 @@ function analyzeVisitor(req: Request, linkId: string, overrideReferrer?: unknown
       (b?.ip === ip || b?.ipHash === ipHash || (b?.ipOrHash && (b.ipOrHash === ip || b.ipOrHash === ipHash)))
   );
   const cooldownKey = `${ipHash}:${linkId}`;
+  const effectiveCooldownMs = typeof cooldownMs === 'number' && Number.isFinite(cooldownMs) && cooldownMs >= 0
+    ? cooldownMs
+    : 15 * 60 * 1000;
   const now = Date.now();
   const lastSeen = recentClickCooldown.get(cooldownKey);
-  const isDuplicate = Boolean(lastSeen && now - lastSeen < 15 * 60 * 1000);
+  const isDuplicate = effectiveCooldownMs > 0 && Boolean(lastSeen && now - lastSeen < effectiveCooldownMs);
 
-  if (!isDuplicate) {
+  if (effectiveCooldownMs > 0 && !isDuplicate) {
     recentClickCooldown.set(cooldownKey, now);
     if (recentClickCooldown.size > 10000) {
       const oldestKey = recentClickCooldown.keys().next().value;
@@ -3378,7 +3381,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   });
 
   app.use(express.json({ limit: '4mb' }));
-  app.use(['/api/ad-unit', '/api/sdk'], express.text({ type: 'text/plain', limit: '256kb' }));
+  app.use(['/api/ad-unit', '/api/sdk', '/api/public/monetized-ad-event'], express.text({ type: 'text/plain', limit: '256kb' }));
 
   let lastObservedExternalBaseUrl = '';
   let pgInitDone = !hasDatabaseUrl();
@@ -4626,9 +4629,27 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     max: () => Math.max(20, Math.min(2000, Number(platformStore.settings?.apiRateLimitPerMin ?? 120) || 120)),
     standardHeaders: true,
     legacyHeaders: false,
+    skip: (req) => {
+      const p = String(req.path || '');
+      return (
+        p.startsWith('/ad-unit/') ||
+        p.startsWith('/sdk/') ||
+        p.startsWith('/public/ad-click/') ||
+        p === '/public/monetized-ad-event' ||
+        p === '/public/ad-report'
+      );
+    },
     message: { error: 'Terlalu banyak permintaan. Coba lagi dalam 1 menit.' },
   });
+  const adTrafficLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: () => Math.max(600, Math.min(10000, Number(platformStore.settings?.adTrafficRateLimitPerMin ?? 1800) || 1800)),
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Batas trafik iklan per menit terlampaui.' },
+  });
   app.use('/api/', apiLimiter);
+  app.use(['/api/ad-unit', '/api/public/ad-click', '/api/public/monetized-ad-event'], adTrafficLimiter);
 
   const ADMIN_TOKEN_SECRET =
     process.env.ADMIN_SESSION_SECRET ||

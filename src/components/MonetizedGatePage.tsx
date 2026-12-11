@@ -266,6 +266,41 @@ function logMonetizedImpression(
   }
 }
 
+const sentGateClickTokens = new Set<string>();
+
+function sendGateClickBeacon(ad: any, sourcePath: string, slotPosition: string) {
+  if (!ad?.id || !ad?.clickToken) return;
+  const dedupKey = `${String(ad.id)}:${slotPosition}:${String(ad.clickToken)}`;
+  if (sentGateClickTokens.has(dedupKey)) return;
+  sentGateClickTokens.add(dedupKey);
+  const payload = JSON.stringify({
+    campaignId: ad.id,
+    eventType: 'click',
+    adType: ad.adType || 'banner',
+    sourcePath,
+    slotPosition,
+    token: ad.clickToken,
+  });
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      const blob = new Blob([payload], { type: 'text/plain;charset=UTF-8' });
+      if (navigator.sendBeacon('/api/public/monetized-ad-event', blob)) return;
+    }
+  } catch {
+    // fallback to keepalive fetch
+  }
+  try {
+    void fetch('/api/public/monetized-ad-event', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      keepalive: true,
+      body: payload,
+    }).catch(() => {});
+  } catch {
+    // Ignore transient errors
+  }
+}
+
 /**
  * Google AdSense Slot Renderer — renders ONLY when Admin verified Publisher ID & Slot ID.
  */
@@ -500,6 +535,7 @@ function DisplayBannerAdContent({
       href={clickUrl}
       target="_blank"
       rel="noopener noreferrer sponsored"
+      onClick={() => sendGateClickBeacon(ad, sourcePath, slotPosition)}
       className="group block p-3 hover:bg-[#f8f9fa] dark:hover:bg-slate-800/30 transition-colors"
     >
       <div className="flex flex-col items-center gap-3">
@@ -580,6 +616,7 @@ function ResponsiveAdContent({
       href={clickUrl}
       target="_blank"
       rel="noopener noreferrer sponsored"
+      onClick={() => sendGateClickBeacon(ad, sourcePath, slotPosition)}
       className="group flex flex-col sm:flex-row sm:items-center gap-3.5 p-3.5 sm:p-4 hover:bg-[#f8f9fa] dark:hover:bg-slate-800/40 transition-colors min-h-[104px]"
     >
       {ad.imageUrl && !imgError ? (
@@ -682,6 +719,7 @@ function NativeOrInArticleAdCard({
         href={clickUrl}
         target="_blank"
         rel="noopener noreferrer sponsored"
+        onClick={() => sendGateClickBeacon(ad, sourcePath, slotPosition)}
         className="group flex flex-col sm:flex-row items-stretch gap-3.5 p-3.5 hover:bg-white dark:hover:bg-slate-800/80 transition-colors"
       >
         {ad.imageUrl && !imgError && (
@@ -767,6 +805,7 @@ function InFeedAdCard({
           href={clickUrl}
           target="_blank"
           rel="noopener noreferrer sponsored"
+          onClick={() => sendGateClickBeacon(ad, sourcePath, 'slot_in_feed')}
           className="block group"
         >
           {ad.imageUrl && !imgError ? (
@@ -797,6 +836,7 @@ function InFeedAdCard({
           href={clickUrl}
           target="_blank"
           rel="noopener noreferrer sponsored"
+          onClick={() => sendGateClickBeacon(ad, sourcePath, 'slot_in_feed')}
           className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-[11px] font-semibold"
         >
           <span>{ad.callToAction || 'Kunjungi'}</span>
@@ -946,6 +986,7 @@ function InterstitialOverlayModal({
               href={clickUrl}
               target="_blank"
               rel="noopener noreferrer sponsored"
+              onClick={() => sendGateClickBeacon(ad, sourcePath, 'slot_interstitial_overlay')}
               className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-bold"
             >
               <span>{ad.callToAction || 'Kunjungi Penawaran'}</span>
@@ -1018,6 +1059,7 @@ function ControlledPopupAdCard({
           href={clickUrl}
           target="_blank"
           rel="noopener noreferrer sponsored"
+          onClick={() => sendGateClickBeacon(ad, sourcePath, 'slot_popup_floating')}
           className="group flex items-center gap-3"
         >
           {ad.imageUrl && !imgError ? (
@@ -1059,6 +1101,7 @@ function ControlledPopupAdCard({
             href={clickUrl}
             target="_blank"
             rel="noopener noreferrer sponsored"
+            onClick={() => sendGateClickBeacon(ad, sourcePath, 'slot_popup_floating')}
             className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold"
           >
             <span>{ad.callToAction || 'Buka Penawaran'}</span>
@@ -1208,6 +1251,7 @@ function SingleVideoAdContent({
                     href={clickUrl}
                     target="_blank"
                     rel="noopener noreferrer sponsored"
+                    onClick={() => sendGateClickBeacon(ad, sourcePath, slotPosition)}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#1a73e8] hover:bg-[#1557b0] text-xs font-semibold text-white"
                   >
                     <span>{ad.callToAction || 'Kunjungi Situs'}</span>
@@ -1218,7 +1262,13 @@ function SingleVideoAdContent({
             )}
           </>
         ) : (
-          <a href={clickUrl} target="_blank" rel="noopener noreferrer sponsored" className="block relative group">
+          <a
+            href={clickUrl}
+            target="_blank"
+            rel="noopener noreferrer sponsored"
+            onClick={() => sendGateClickBeacon(ad, sourcePath, slotPosition)}
+            className="block relative group"
+          >
             {ad.imageUrl ? (
               <img
                 src={ad.imageUrl}
@@ -1241,7 +1291,13 @@ function SingleVideoAdContent({
       </div>
 
       <div className="p-3 sm:px-4 sm:py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <a href={clickUrl} target="_blank" rel="noopener noreferrer sponsored" className="min-w-0 group flex-1">
+        <a
+          href={clickUrl}
+          target="_blank"
+          rel="noopener noreferrer sponsored"
+          onClick={() => sendGateClickBeacon(ad, sourcePath, slotPosition)}
+          className="min-w-0 group flex-1"
+        >
           <p className="text-sm font-semibold text-[#1a0dab] dark:text-blue-400 group-hover:underline line-clamp-1">
             {ad.title}
           </p>
@@ -1254,6 +1310,7 @@ function SingleVideoAdContent({
           href={clickUrl}
           target="_blank"
           rel="noopener noreferrer sponsored"
+          onClick={() => sendGateClickBeacon(ad, sourcePath, slotPosition)}
           className="inline-flex items-center justify-center gap-1.5 px-4 py-2 min-h-[38px] rounded-full bg-[#1a73e8] hover:bg-[#1557b0] text-white text-xs font-semibold shrink-0 transition-colors"
         >
           <span>{ad.callToAction || 'Kunjungi'}</span>

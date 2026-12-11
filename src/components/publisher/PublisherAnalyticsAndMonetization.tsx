@@ -320,9 +320,28 @@ export function PublisherAnalyticsAndMonetization({
     const periodValid = perfSeries.reduce((s, p) => s + p.validClicks, 0);
     const periodEarned = perfSeries.reduce((s, p) => s + p.earningsUsd, 0);
 
+    const claimedSiteIds = new Set(websites.map((site) => site.id));
+    const normDomain = (raw?: string) =>
+      String(raw || '')
+        .toLowerCase()
+        .replace(/^https?:\/\//, '')
+        .split('/')[0]
+        .split('?')[0]
+        .split(':')[0]
+        .replace(/^www\./, '');
+
     const websitePerfRows = websites.map((w) => {
-      const wUnits = adUnits.filter((u) => u.websiteId === w.id);
-      const wDirect = directLinks.filter((d) => d.websiteId === w.id);
+      const wDomain = normDomain(w.domain || w.url);
+      const wUnits = adUnits.filter(
+        (u) =>
+          u.websiteId === w.id ||
+          (!claimedSiteIds.has(u.websiteId) && Boolean(wDomain) && normDomain(u.websiteDomain) === wDomain)
+      );
+      const wDirect = directLinks.filter(
+        (d) =>
+          d.websiteId === w.id ||
+          (!claimedSiteIds.has(d.websiteId || '') && Boolean(wDomain) && normDomain(d.websiteUrl) === wDomain)
+      );
       const imp =
         wUnits.reduce((s, u) => s + Number(u.impressions || 0), 0) +
         wDirect.reduce((s, d) => s + Number(d.totalClicks || 0), 0);

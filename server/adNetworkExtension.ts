@@ -152,7 +152,7 @@ export interface ExtensionDeps {
     email: string;
     username: string;
   } | null>;
-  analyzeVisitor: (req: Request, linkId: string, overrideReferrer?: unknown) => {
+  analyzeVisitor: (req: Request, linkId: string, overrideReferrer?: unknown, cooldownMs?: number) => {
     ipHash: string;
     country: string;
     device: string;
@@ -755,9 +755,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     crypto.randomBytes(32).toString('hex');
 
   const inMemoryProcessedIdemKeys = new Set<string>();
-  function markIdempotencyKeySeen(key: string): boolean {
-    if (!key) return false;
-    if (inMemoryProcessedIdemKeys.has(key)) return true;
+  function hasIdempotencyKeySeen(key: string): boolean {
+    return Boolean(key && inMemoryProcessedIdemKeys.has(key));
+  }
+  function recordIdempotencyKeySeen(key: string): void {
+    if (!key) return;
     inMemoryProcessedIdemKeys.add(key);
     if (inMemoryProcessedIdemKeys.size > 15000) {
       const iter = inMemoryProcessedIdemKeys.values();
@@ -767,7 +769,17 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         inMemoryProcessedIdemKeys.delete(next.value);
       }
     }
-    return false;
+  }
+  function isPrefetchOrScannerRequest(req: Request): boolean {
+    if (req.method === 'HEAD') return true;
+    const purpose = String(
+      req.headers['purpose'] ||
+      req.headers['sec-purpose'] ||
+      req.headers['x-purpose'] ||
+      req.headers['x-moz'] ||
+      ''
+    ).toLowerCase();
+    return purpose.includes('prefetch') || purpose.includes('preview') || purpose.includes('prerender');
   }
 
   const inMemoryHourlyDedupKeys = new Map<string, number>();
@@ -1091,6 +1103,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
   const freqCapTracker = new Map<string, number[]>();
   const unitRecentImpressions = new Map<string, number[]>();
+  const unitRecentClicks = new Map<string, number[]>();
   const unitLastError = new Map<string, { code: string; message: string; at: string }>();
   const wsClients = new Map<WebSocket, { channel: string; uid?: string; isAdmin?: boolean }>();
 
@@ -1219,28 +1232,33 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
   }
 
-  function recordUnitHeartbeat(unitId: string, atMs = Date.now()) {
+  function recordUnitHeartbeat(unitId: string, kind: 'impression' | 'click' = 'impression', atMs = Date.now()) {
     const now = Date.now();
     const cutoff = now - 60_000;
     if (atMs < cutoff) return;
-    const prev = (unitRecentImpressions.get(unitId) || []).filter((ts) => ts >= cutoff);
+    const storeMap = kind === 'click' ? unitRecentClicks : unitRecentImpressions;
+    const prev = (storeMap.get(unitId) || []).filter((ts) => ts >= cutoff);
     if (!prev.includes(atMs)) {
       prev.push(atMs);
       prev.sort((a, b) => a - b);
     }
-    unitRecentImpressions.set(unitId, prev);
+    storeMap.set(unitId, prev);
   }
 
   function getUnitLiveStatus(unitId: string) {
     const cutoff = Date.now() - 60_000;
-    const hits = (unitRecentImpressions.get(unitId) || []).filter((ts) => ts >= cutoff);
-    unitRecentImpressions.set(unitId, hits);
+    const impHits = (unitRecentImpressions.get(unitId) || []).filter((ts) => ts >= cutoff);
+    unitRecentImpressions.set(unitId, impHits);
+    const clkHits = (unitRecentClicks.get(unitId) || []).filter((ts) => ts >= cutoff);
+    unitRecentClicks.set(unitId, clkHits);
     const err = unitLastError.get(unitId) || null;
     return {
       unitId,
-      activeLast60s: hits.length > 0,
-      impressionsLast60s: hits.length,
-      lastImpressionAt: hits.length > 0 ? new Date(hits[hits.length - 1]).toISOString() : null,
+      activeLast60s: impHits.length > 0 || clkHits.length > 0,
+      impressionsLast60s: impHits.length,
+      clicksLast60s: clkHits.length,
+      lastImpressionAt: impHits.length > 0 ? new Date(impHits[impHits.length - 1]).toISOString() : null,
+      lastClickAt: clkHits.length > 0 ? new Date(clkHits[clkHits.length - 1]).toISOString() : null,
       lastError: err,
     };
   }
@@ -2223,6 +2241,60 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       });
   }
 
+  var sentClickTokens = {};
+  function extractClickToken(ad, res) {
+    if (res && res.clickToken) return String(res.clickToken);
+    try {
+      if (ad && ad.clickTrackUrl) {
+        var u = new URL(String(ad.clickTrackUrl), origin);
+        return String(u.searchParams.get('token') || '');
+      }
+    } catch(_) {}
+    return '';
+  }
+
+  function sendVerifiedClick(unitId, ad, res, debugOn, formatName) {
+    if (!ad || ad.isFallback || ad.isTestAd) return;
+    var clkToken = extractClickToken(ad, res);
+    if (!clkToken || clkToken === 'fallback' || clkToken === 'test_mode_no_charge') return;
+    var dedupKey = String(unitId || '') + ':' + String(ad.id || '') + ':' + clkToken;
+    if (sentClickTokens[dedupKey]) return;
+    sentClickTokens[dedupKey] = true;
+    var payload = JSON.stringify({
+      unitId: unitId,
+      campaignId: ad.id,
+      token: clkToken,
+      format: formatName || '',
+      pageUrl: window.location.href,
+      siteOrigin: safePageOrigin()
+    });
+    recordStep(debugOn, 'click_dispatched', { unitId: unitId, campaignId: ad.id, format: formatName || '' });
+    if (typeof hooks.onClick === 'function') {
+      try { hooks.onClick({ unitId: unitId, campaignId: ad.id, clickTrackUrl: ad.clickTrackUrl }); } catch(_) {}
+    }
+    var clickEndpoint = origin + '/api/ad-unit/click';
+    var beaconOk = false;
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        var blob = typeof Blob !== 'undefined' ? new Blob([payload], { type: 'text/plain;charset=UTF-8' }) : payload;
+        beaconOk = Boolean(navigator.sendBeacon(clickEndpoint, blob));
+      }
+    } catch(_) {
+      beaconOk = false;
+    }
+    if (!beaconOk) {
+      try {
+        fetch(clickEndpoint, {
+          method: 'POST',
+          mode: 'cors',
+          keepalive: true,
+          headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+          body: payload
+        }).catch(function(){});
+      } catch(_) {}
+    }
+  }
+
   function getHourlyImpCacheKey(unitId, campaignId) {
     return 'slu_imp_hr_' + String(unitId || '') + '_' + String(campaignId || '') + '_' + Math.floor(Date.now() / 3600000);
   }
@@ -2406,7 +2478,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     ctaBtn.textContent = ad.callToAction || 'Kunjungi Sekarang';
     ctaBtn.style.cssText = 'display:block;width:100%;box-sizing:border-box;text-align:center;padding:10px 14px;background:#1769FF;color:#fff;border-radius:10px;font-size:12.5px;font-weight:700;text-decoration:none;margin-bottom:10px;box-shadow:0 6px 18px rgba(23,105,255,0.4);';
     ctaBtn.addEventListener('click', function() {
-      recordStep(debugOn, 'click_dispatched', { unitId: unitId, campaignId: ad.id });
+      sendVerifiedClick(unitId, ad, res, debugOn, 'video_9_16');
     });
     infoRow.appendChild(ctaBtn);
     botBar.appendChild(infoRow);
@@ -2640,10 +2712,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       ctaBtn.textContent = ad.callToAction || 'Kunjungi Sekarang';
       ctaBtn.style.cssText = 'display:block;width:100%;box-sizing:border-box;text-align:center;padding:12px 16px;background:#1769FF;color:#fff;border-radius:11px;font-size:13.5px;font-weight:700;text-decoration:none;box-shadow:0 8px 20px rgba(23,105,255,0.28);';
       ctaBtn.addEventListener('click', function() {
-        recordStep(debugOn, 'click_dispatched', { unitId: unitId, campaignId: ad.id, format: 'interstitial' });
-        if (typeof hooks.onClick === 'function') {
-          try { hooks.onClick({ unitId: unitId, campaignId: ad.id, clickTrackUrl: ad.clickTrackUrl }); } catch(_) {}
-        }
+        sendVerifiedClick(unitId, ad, res, debugOn, 'interstitial');
       });
       body.appendChild(ctaBtn);
       card.appendChild(body);
@@ -2759,11 +2828,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       cta.textContent = ad.callToAction || 'Buka Penawaran';
       cta.style.cssText = 'display:block;width:100%;box-sizing:border-box;text-align:center;padding:11px 14px;background:#1769FF;color:#fff;border-radius:10px;font-size:13px;font-weight:700;text-decoration:none;';
       cta.addEventListener('click', function() {
-        recordStep(debugOn, 'click_dispatched', { unitId: unitId, campaignId: ad.id, format: 'popup' });
-        if (typeof hooks.onClick === 'function') {
-          try { hooks.onClick({ unitId: unitId, campaignId: ad.id, clickTrackUrl: ad.clickTrackUrl }); } catch(_) {}
-        }
-        closePopup();
+        sendVerifiedClick(unitId, ad, res, debugOn, 'popup');
+        setTimeout(closePopup, 150);
       });
       body.appendChild(cta);
       modal.appendChild(body);
@@ -2857,9 +2923,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     ctaBtn.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;padding:11px 22px;background:#1769FF;color:#fff;border-radius:10px;font-size:13px;font-weight:700;text-decoration:none;box-shadow:0 6px 18px rgba(23,105,255,0.28);';
     ctaBtn.addEventListener('click', function() {
       if (!ad.isFallback) sendAdEvent(unitId, ad.id, 'native_engage', 0);
-      if (typeof hooks.onClick === 'function') {
-        try { hooks.onClick({ unitId: unitId, campaignId: ad.id, clickTrackUrl: ad.clickTrackUrl }); } catch(_) {}
-      }
+      sendVerifiedClick(unitId, ad, res, debugOn, 'native_fullscreen');
     });
     body.appendChild(ctaBtn);
     card.appendChild(body);
@@ -3044,9 +3108,13 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       if (isInlineNative && !ad.isFallback) {
         sendAdEvent(unitId, ad.id, 'native_engage', 0);
       }
-      recordStep(debugOn, isTestBanner ? 'test_banner_clicked' : 'click_dispatched', { unitId: unitId, campaignId: ad.id, isTestAd: isTestBanner, format: unitFmt || adFmt });
-      if (typeof hooks.onClick === 'function') {
-        try { hooks.onClick({ unitId: unitId, campaignId: ad.id, clickTrackUrl: ad.clickTrackUrl }); } catch(_) {}
+      if (isTestBanner) {
+        recordStep(debugOn, 'test_banner_clicked', { unitId: unitId, campaignId: ad.id, isTestAd: true, format: unitFmt || adFmt });
+        if (typeof hooks.onClick === 'function') {
+          try { hooks.onClick({ unitId: unitId, campaignId: ad.id, clickTrackUrl: ad.clickTrackUrl }); } catch(_) {}
+        }
+      } else {
+        sendVerifiedClick(unitId, ad, res, debugOn, unitFmt || adFmt || 'banner');
       }
     });
 
@@ -3379,15 +3447,21 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const liveSettings = await getLivePlatformSettings().catch(() => platformStore.settings || {});
     const logRows = await pgDb
       .query(
-        `SELECT status, COUNT(*)::int AS cnt
+        `SELECT decision AS status, COUNT(*)::int AS cnt
          FROM ad_server_logs
          WHERE created_at >= NOW() - INTERVAL '24 hours'
-         GROUP BY status`
+         GROUP BY decision`
       )
       .then((r) => r.rows)
       .catch(() => []);
     const recentLogs = await pgDb
-      .query(`SELECT id, event_type, unit_id, status, reason, origin, message, created_at FROM ad_server_logs ORDER BY created_at DESC LIMIT 25`)
+      .query(
+        `SELECT id, source_type AS event_type, unit_id, website_id, website_domain AS origin, campaign_id,
+                decision AS status, reason, diagnostics_json, created_at
+         FROM ad_server_logs
+         ORDER BY created_at DESC
+         LIMIT 25`
+      )
       .then((r) => r.rows)
       .catch(() => []);
 
@@ -3500,7 +3574,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         }
       }
 
-      const visitor = analyzeVisitor(req, unitId, req.query.ref);
+      const visitor = analyzeVisitor(req, unitId, req.query.ref, 0);
       const settings = await getLivePlatformSettings();
       const slotCfg = await loadDirectLinkAdSlotsConfig().catch(() => DEFAULT_DIRECT_LINK_AD_SLOTS_CONFIG);
       const adSourceConfig = buildAdSourceConfigPayload(settings);
@@ -3553,6 +3627,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         settings: controlSettings,
         adSourceConfig,
         impressionToken: 'test_mode_no_charge',
+        clickToken: 'test_mode_no_charge',
         ad: {
           id: 'shortlinku_test_ad',
           isTestAd: true,
@@ -3829,6 +3904,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         settings: controlSettings,
         adSourceConfig,
         impressionToken,
+        clickToken,
         ad: {
           id: matched.id,
           advertiserId: advDisclosure.advertiserId,
@@ -3893,13 +3969,13 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     }
 
     const idempotencyKey = `adunit:${expectedTyp}:${String(parsedToken.jti)}`;
-    if (markIdempotencyKeySeen(idempotencyKey)) {
+    if (hasIdempotencyKeySeen(idempotencyKey)) {
       return { ok: true, valid: false, deduplicated: true, reason: 'duplicate_event_ignored' };
     }
 
     const unit = await resolveAdUnitForServing(params.unitId);
     let campaign = platformStore.campaigns?.[params.campaignId];
-    if (!campaign) {
+    if (hasDatabaseUrl() || !campaign) {
       const cRes = await pgDb.query('SELECT * FROM ad_campaigns WHERE id = $1 LIMIT 1', [params.campaignId]).catch(() => ({ rows: [] }));
       if (cRes.rows.length > 0) {
         campaign = pgDb.mapCampaignRow(cRes.rows[0]);
@@ -3908,11 +3984,17 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     }
     if (!unit || !campaign) return { ok: false, valid: false, reason: 'missing_unit_or_campaign' };
 
-    const visitor = analyzeVisitor(params.req, `${params.unitId}:${params.campaignId}:${params.eventType}`);
+    const visitorCooldownMs = params.eventType === 'click' ? 45_000 : 15 * 60 * 1000;
+    const visitor = analyzeVisitor(
+      params.req,
+      `${params.unitId}:${params.campaignId}:${params.eventType}`,
+      undefined,
+      visitorCooldownMs
+    );
     const settings = await getLivePlatformSettings();
     const baseRevShare = Number(settings?.publisherRevenueSharePct || 70);
     let pubUser = platformStore.users?.[unit.userId];
-    if (!pubUser && unit.userId) {
+    if ((hasDatabaseUrl() || !pubUser) && unit.userId) {
       const uRes = await pgDb.query('SELECT * FROM users WHERE uid = $1 LIMIT 1', [unit.userId]).catch(() => ({ rows: [] }));
       if (uRes.rows.length > 0) {
         pubUser = pgDb.mapUserRow(uRes.rows[0]);
@@ -3935,7 +4017,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     } else {
       const impCount = Number(unit.impressions || 0);
       const clickCount = Number(unit.clicks || 0);
-      if (params.eventType === 'click' && impCount > 20 && clickCount / Math.max(1, impCount) > 0.45) {
+      if (params.eventType === 'click' && impCount >= 200 && clickCount / Math.max(1, impCount) > 0.65) {
         qualityScore = 40;
         fraudReason = 'abnormal_ctr_spike';
       }
@@ -3943,11 +4025,13 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     const isEventValid = qualityScore >= 50;
     const hourBucket = Math.floor(Date.now() / 3_600_000);
-    const hourlyDedupKey = isEventValid
-      ? `hourly:${expectedTyp}:${unit.id}:${campaign.id}:${visitor.ipHash}:${hourBucket}`
-      : undefined;
+    const hourlyDedupKey =
+      params.eventType === 'impression' && isEventValid
+        ? `hourly:${expectedTyp}:${unit.id}:${campaign.id}:${visitor.ipHash}:${hourBucket}`
+        : undefined;
 
     if (!hasDatabaseUrl() && hourlyDedupKey && markHourlyDedupKeySeen(hourlyDedupKey)) {
+      recordIdempotencyKeySeen(idempotencyKey);
       return { ok: true, valid: false, deduplicated: true, reason: 'duplicate_event_ignored' };
     }
 
@@ -3970,32 +4054,189 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       normalizeHostname(String(parsedToken.dom || params.req.headers.origin || params.req.headers.referer || unit.websiteDomain || '')) ||
       String(unit.websiteDomain || '');
 
+    const runInMemoryAdExchangeSettlement = (): {
+      campaign?: Record<string, any>;
+      unit?: Record<string, any>;
+      advUser?: Record<string, any>;
+      pubUser?: Record<string, any>;
+      ledgerEntries: Record<string, any>[];
+      deduplicated?: boolean;
+      blockedReason?: string;
+    } => {
+      if (hasIdempotencyKeySeen(idempotencyKey)) {
+        return { unit, campaign, ledgerEntries: [], deduplicated: true };
+      }
+      const nowIso = new Date().toISOString();
+      const round6 = (v: number) => Number(Number(v || 0).toFixed(6));
+      const nextUnit = { ...unit };
+      const nextCmp = { ...campaign };
+      const advUid = String(campaign.advertiserId || '');
+      const pubUid = String(unit.userId || '');
+      const nextAdv = advUid && platformStore.users?.[advUid] ? { ...platformStore.users[advUid] } : undefined;
+      const nextPub = pubUid && platformStore.users?.[pubUid] ? { ...platformStore.users[pubUid] } : undefined;
+      const memLedger: Record<string, any>[] = [];
+
+      if (!isEventValid) {
+        if (params.eventType === 'impression') {
+          nextUnit.impressions = Number(nextUnit.impressions || 0) + 1;
+          nextUnit.invalidImpressions = Number(nextUnit.invalidImpressions || 0) + 1;
+          nextCmp.invalidImpressions = Number(nextCmp.invalidImpressions || 0) + 1;
+        } else {
+          nextUnit.invalidClicks = Number(nextUnit.invalidClicks || 0) + 1;
+          nextCmp.invalidClicks = Number(nextCmp.invalidClicks || 0) + 1;
+        }
+        nextUnit.updatedAt = nowIso;
+        nextCmp.updatedAt = nowIso;
+        return { unit: nextUnit, campaign: nextCmp, advUser: nextAdv, pubUser: nextPub, ledgerEntries: memLedger };
+      }
+
+      const totalBudget = Number(nextCmp.totalBudget || 0);
+      const currentSpent = Number(nextCmp.spentBudget || 0);
+      if (totalBudget > 0 && currentSpent >= totalBudget) {
+        nextCmp.status = 'completed';
+        nextCmp.updatedAt = nowIso;
+        return {
+          unit: nextUnit,
+          campaign: nextCmp,
+          advUser: nextAdv,
+          pubUser: nextPub,
+          ledgerEntries: memLedger,
+          blockedReason: 'total_budget_exhausted',
+        };
+      }
+
+      const advCost = round6(Math.max(0, advertiserCost));
+      if (advCost > 0) {
+        const totalFunds = nextAdv
+          ? round6(Number(nextAdv.promoCreditBalance || 0) + Number(nextAdv.advertiserBalance || 0))
+          : 0;
+        if (!nextAdv || totalFunds + 1e-9 < advCost) {
+          nextCmp.status = 'paused';
+          nextCmp.updatedAt = nowIso;
+          return {
+            unit: nextUnit,
+            campaign: nextCmp,
+            advUser: nextAdv,
+            pubUser: nextPub,
+            ledgerEntries: memLedger,
+            blockedReason: 'insufficient_advertiser_balance',
+          };
+        }
+      }
+
+      if (params.eventType === 'impression') {
+        nextUnit.impressions = Number(nextUnit.impressions || 0) + 1;
+        nextUnit.validImpressions = Number(nextUnit.validImpressions || 0) + 1;
+        nextCmp.impressions = Number(nextCmp.impressions || 0) + 1;
+      } else {
+        nextUnit.clicks = Number(nextUnit.clicks || 0) + 1;
+        nextUnit.validClicks = Number(nextUnit.validClicks || 0) + 1;
+        nextCmp.validClicks = Number(nextCmp.validClicks || 0) + 1;
+      }
+      nextUnit.earningsUsd = round6(Number(nextUnit.earningsUsd || 0) + pubShare);
+      nextUnit.updatedAt = nowIso;
+
+      const nextSpent = round6(currentSpent + advCost);
+      nextCmp.spentBudget = nextSpent;
+      nextCmp.status = totalBudget > 0 && nextSpent >= totalBudget ? 'completed' : nextCmp.status;
+      nextCmp.updatedAt = nowIso;
+
+      if (advCost > 0 && nextAdv) {
+        let rem = advCost;
+        let nextPromo = Number(nextAdv.promoCreditBalance || 0);
+        if (nextPromo > 0) {
+          const used = Math.min(nextPromo, rem);
+          nextPromo = round6(nextPromo - used);
+          rem = round6(rem - used);
+        }
+        nextAdv.promoCreditBalance = nextPromo;
+        nextAdv.advertiserBalance = round6(Math.max(0, Number(nextAdv.advertiserBalance || 0) - rem));
+        nextAdv.updatedAt = nowIso;
+        memLedger.push({
+          id: idGen('tx'),
+          userId: advUid,
+          roleContext: 'advertiser',
+          type: 'ad_spend',
+          amountUsd: -advCost,
+          platformFeeUsd: platformProfit,
+          balanceAfterUsd: nextAdv.advertiserBalance,
+          referenceId: nextCmp.id,
+          description: `${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} valid iklan "${nextCmp.name}" (${sourceDomain || unit.websiteDomain || unit.name})`,
+          status: 'completed',
+          createdAt: nowIso,
+        });
+      }
+
+      if (pubShare > 0 && nextPub) {
+        nextPub.availableBalance = round6(Number(nextPub.availableBalance || 0) + pubShare);
+        nextPub.totalEarnings = round6(Number(nextPub.totalEarnings || 0) + pubShare);
+        nextPub.updatedAt = nowIso;
+        memLedger.push({
+          id: idGen('tx'),
+          userId: pubUid,
+          roleContext: 'publisher',
+          type: 'publisher_earning',
+          amountUsd: pubShare,
+          platformFeeUsd: platformProfit,
+          balanceAfterUsd: nextPub.availableBalance,
+          referenceId: nextUnit.id,
+          description: `${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} valid pada unit "${nextUnit.name}"`,
+          status: 'completed',
+          createdAt: nowIso,
+        });
+      }
+
+      return { unit: nextUnit, campaign: nextCmp, advUser: nextAdv, pubUser: nextPub, ledgerEntries: memLedger };
+    };
+
     const prevCmpStatus = String(campaign.status || 'active');
-    const settlement = await pgDb.txProcessAdExchangeSettlement({
-      unitId: unit.id,
-      campaignId: campaign.id,
-      eventType: params.eventType,
-      isValid: isEventValid,
-      advertiserCost,
-      pubShare,
-      platformProfit,
-      idempotencyKey,
-      hourlyDedupKey,
-      websiteId: unit.websiteId,
-      websiteDomain: sourceDomain || unit.websiteDomain || '',
-      ipHash: visitor.ipHash,
-      country: visitor.country,
-      device: visitor.device,
-      viewMs: viewDurationMs || (params.eventType === 'impression' ? 1000 : 0),
-      viewDurationMs: viewDurationMs || (params.eventType === 'impression' ? 1000 : 0),
-      sourceDomain,
-      fraudReason,
-    });
+    const settlement = hasDatabaseUrl()
+      ? await pgDb.txProcessAdExchangeSettlement({
+          unitId: unit.id,
+          campaignId: campaign.id,
+          eventType: params.eventType,
+          isValid: isEventValid,
+          advertiserCost,
+          pubShare,
+          platformProfit,
+          idempotencyKey,
+          hourlyDedupKey,
+          websiteId: unit.websiteId,
+          websiteDomain: sourceDomain || unit.websiteDomain || '',
+          ipHash: visitor.ipHash,
+          country: visitor.country,
+          device: visitor.device,
+          viewMs: viewDurationMs || (params.eventType === 'impression' ? 1000 : 0),
+          viewDurationMs: viewDurationMs || (params.eventType === 'impression' ? 1000 : 0),
+          sourceDomain,
+          fraudReason,
+        })
+      : runInMemoryAdExchangeSettlement();
+
+    recordIdempotencyKeySeen(idempotencyKey);
 
     if (settlement.deduplicated) {
       return { ok: true, valid: false, deduplicated: true, reason: 'duplicate_event_ignored' };
     }
     if (settlement.blockedReason) {
+      if (settlement.campaign) {
+        Object.assign(campaign, settlement.campaign);
+        platformStore.campaigns[campaign.id] = campaign;
+      }
+      recordSdkRequestHealth({
+        status: 'failed',
+        eventType: params.eventType,
+        unitId: unit.id,
+        campaignId: campaign.id,
+        websiteDomain: sourceDomain || unit.websiteDomain || '',
+        origin: String(params.req.headers.origin || params.req.headers.referer || ''),
+        reason: settlement.blockedReason,
+        message: `Event ${params.eventType} diblokir: ${settlement.blockedReason}`,
+        userId: unit.userId,
+        advertiserId: String(campaign.advertiserId || ''),
+        country: visitor.country,
+        device: visitor.device,
+      });
       return { ok: false, valid: false, reason: settlement.blockedReason };
     }
 
@@ -4083,19 +4324,43 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
          VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9) ON CONFLICT (id) DO NOTHING`,
         [alertItem.id, alertItem.targetUserId, alertItem.adUnitId, alertItem.campaignId, alertItem.severity, alertItem.status, JSON.stringify(alertItem), alertItem.createdAt, alertItem.updatedAt]
       ).catch(() => {});
+      recordSdkRequestHealth({
+        status: 'failed',
+        eventType: params.eventType,
+        unitId: unit.id,
+        campaignId: campaign.id,
+        websiteDomain: sourceDomain || unit.websiteDomain || '',
+        origin: String(params.req.headers.origin || params.req.headers.referer || ''),
+        reason: fraudReason,
+        message: `Event ${params.eventType} ditandai invalid: ${fraudReason}`,
+        userId: unit.userId,
+        advertiserId: String(campaign.advertiserId || ''),
+        country: visitor.country,
+        device: visitor.device,
+      });
       scheduleSaveStore();
 
       broadcastRealtime('admin', 'fraud:alert', alertItem);
       broadcastRealtime(`user:${unit.userId}`, 'fraud:alert', alertItem);
+      if (campaign.advertiserId) {
+        broadcastRealtime(`user:${String(campaign.advertiserId)}`, params.eventType === 'impression' ? 'ad:impression' : 'ad:click', {
+          campaignId: campaign.id,
+          impressions: campaign.impressions || 0,
+          validClicks: campaign.validClicks || 0,
+          invalidClicks: campaign.invalidClicks || 0,
+          conversions: campaign.conversions || 0,
+          spentBudget: campaign.spentBudget || 0,
+          status: campaign.status,
+          updatedAt: campaign.updatedAt || new Date().toISOString(),
+        });
+      }
       return { ok: true, valid: false, qualityScore, fraudReason };
     }
 
     const advId = String(campaign.advertiserId || '');
     const advUser = settlement.advUser || platformStore.users?.[advId] || { advertiserBalance: 0 };
 
-    if (params.eventType === 'impression') {
-      recordUnitHeartbeat(unit.id);
-    }
+    recordUnitHeartbeat(unit.id, params.eventType === 'click' ? 'click' : 'impression');
     recordSdkRequestHealth({
       status: 'success',
       eventType: params.eventType,
@@ -4116,7 +4381,16 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     broadcastRealtime(`user:${unit.userId}`, 'ad:unit_status', getUnitLiveStatus(unit.id));
     broadcastRealtime(`user:${unit.userId}`, 'wallet:updated', { availableBalance: pubUser.availableBalance, totalEarnings: pubUser.totalEarnings });
     if (advId) {
-      broadcastRealtime(`user:${advId}`, eventName, { campaignId: campaign.id, spentBudget: campaign.spentBudget });
+      broadcastRealtime(`user:${advId}`, eventName, {
+        campaignId: campaign.id,
+        impressions: campaign.impressions || 0,
+        validClicks: campaign.validClicks || 0,
+        invalidClicks: campaign.invalidClicks || 0,
+        conversions: campaign.conversions || 0,
+        spentBudget: campaign.spentBudget || 0,
+        status: campaign.status,
+        updatedAt: campaign.updatedAt || new Date().toISOString(),
+      });
       broadcastRealtime(`user:${advId}`, 'wallet:updated', { advertiserBalance: advUser.advertiserBalance });
     }
     broadcastRealtime('admin', eventName, { unitId: unit.id, campaignId: campaign.id, platformProfit });
@@ -4243,8 +4517,30 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const campaignId = String(req.query.campaignId || '');
     const token = String(req.query.token || '');
     const dest = String(req.query.dest || '');
-    if (unitId && campaignId && token) {
-      await processAdExchangeEvent({ req, unitId, campaignId, eventType: 'click', token }).catch(() => {});
+    if (!isPrefetchOrScannerRequest(req) && unitId && campaignId && token) {
+      const clickRes = await processAdExchangeEvent({ req, unitId, campaignId, eventType: 'click', token }).catch((err: any) => {
+        recordSdkRequestHealth({
+          status: 'failed',
+          eventType: 'click',
+          unitId,
+          campaignId,
+          origin: String(req.headers.origin || req.headers.referer || ''),
+          reason: 'click_redirect_error',
+          message: err?.message || 'Gagal memproses click redirect',
+        });
+        return null;
+      });
+      if (clickRes && !clickRes.ok && !clickRes.deduplicated && !clickRes.isTestAd) {
+        recordSdkRequestHealth({
+          status: 'failed',
+          eventType: 'click',
+          unitId,
+          campaignId,
+          origin: String(req.headers.origin || req.headers.referer || ''),
+          reason: String(clickRes.reason || 'click_rejected'),
+          message: `Click redirect ditolak (${String(clickRes.reason || 'click_rejected')})`,
+        });
+      }
     }
     const safety = isUrlSafe(dest);
     return res.redirect(302, safety.safe ? dest : '/');
@@ -7573,22 +7869,26 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     const slotPos = String(params.slotPosition || 'gate').slice(0, 48);
     const idempotencyKey = `gate:${type}:${String(parsedToken.sid || '')}:${slotPos}:${cid}`;
-    if (markIdempotencyKeySeen(idempotencyKey)) {
+    if (hasIdempotencyKeySeen(idempotencyKey)) {
       return { ok: true, valid: false, deduplicated: true, reason: 'duplicate_event_ignored', id: '' };
     }
 
     const cleanSource = String(params.sourcePath || '').slice(0, 120);
     const cooldownScope =
       type === 'click' ? `gate_clk:${cid}:${cleanSource}` : `gate_imp:${cid}:${cleanSource}`;
-    const visitor = analyzeVisitor(params.req, cooldownScope);
+    const gateCooldownMs = type === 'click' ? 45_000 : 15 * 60 * 1000;
+    const visitor = analyzeVisitor(params.req, cooldownScope, undefined, gateCooldownMs);
     const now = new Date().toISOString();
     let campaign = platformStore.campaigns?.[cid] || null;
-    if (!campaign) {
+    if (hasDatabaseUrl() || !campaign) {
       try {
         const cRes = await pgDb.query('SELECT * FROM ad_campaigns WHERE id = $1 LIMIT 1', [cid]);
-        if (cRes.rows.length > 0) campaign = pgDb.mapCampaignRow(cRes.rows[0]);
+        if (cRes.rows.length > 0) {
+          campaign = pgDb.mapCampaignRow(cRes.rows[0]);
+          platformStore.campaigns[cid] = campaign;
+        }
       } catch {
-        campaign = null;
+        // fallback to in-memory cache if available
       }
     }
     if (campaign) {
@@ -7629,6 +7929,84 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       }
 
       const prevGateStatus = String(campaign.status || 'active');
+      const runInMemoryGateSpend = (): {
+        campaign?: Record<string, any>;
+        advUser?: Record<string, any>;
+        ledgerEntry?: Record<string, any>;
+        deduplicated?: boolean;
+        blockedReason?: string;
+      } => {
+        if (hasIdempotencyKeySeen(idempotencyKey)) {
+          return { campaign, deduplicated: true };
+        }
+        const round6 = (v: number) => Number(Number(v || 0).toFixed(6));
+        const nextCmp = { ...campaign };
+        const advId = String(nextCmp.advertiserId || '');
+        const advUser = advId && platformStore.users?.[advId] ? { ...platformStore.users[advId] } : undefined;
+        if (!visitor.isValid) {
+          if (type === 'impression') {
+            nextCmp.invalidImpressions = Number(nextCmp.invalidImpressions || 0) + 1;
+          } else {
+            nextCmp.invalidClicks = Number(nextCmp.invalidClicks || 0) + 1;
+          }
+          nextCmp.updatedAt = now;
+          return { campaign: nextCmp, advUser };
+        }
+        const totalBudget = Number(nextCmp.totalBudget || 0);
+        const currentSpent = Number(nextCmp.spentBudget || 0);
+        if (totalBudget > 0 && currentSpent >= totalBudget) {
+          nextCmp.status = 'completed';
+          nextCmp.updatedAt = now;
+          return { campaign: nextCmp, advUser, blockedReason: 'total_budget_exhausted' };
+        }
+        const cost = round6(Math.max(0, advertiserCost));
+        if (cost > 0 && advId && advUser) {
+          const totalFunds = round6(Number(advUser.promoCreditBalance || 0) + Number(advUser.advertiserBalance || 0));
+          if (totalFunds + 1e-9 < cost) {
+            nextCmp.status = 'paused';
+            nextCmp.updatedAt = now;
+            return { campaign: nextCmp, advUser, blockedReason: 'insufficient_advertiser_balance' };
+          }
+        }
+        if (type === 'impression') {
+          nextCmp.impressions = Number(nextCmp.impressions || 0) + 1;
+        } else {
+          nextCmp.validClicks = Number(nextCmp.validClicks || 0) + 1;
+        }
+        const nextSpent = round6(currentSpent + cost);
+        nextCmp.spentBudget = nextSpent;
+        nextCmp.status = totalBudget > 0 && nextSpent >= totalBudget ? 'completed' : nextCmp.status;
+        nextCmp.updatedAt = now;
+
+        let ledgerEntry: Record<string, any> | undefined;
+        if (cost > 0 && advId && advUser) {
+          let rem = cost;
+          let nextPromo = Number(advUser.promoCreditBalance || 0);
+          if (nextPromo > 0) {
+            const used = Math.min(nextPromo, rem);
+            nextPromo = round6(nextPromo - used);
+            rem = round6(rem - used);
+          }
+          advUser.promoCreditBalance = nextPromo;
+          advUser.advertiserBalance = round6(Math.max(0, Number(advUser.advertiserBalance || 0) - rem));
+          advUser.updatedAt = now;
+          ledgerEntry = {
+            id: idGen('tx'),
+            userId: advId,
+            roleContext: 'advertiser',
+            type: 'ad_spend',
+            amountUsd: -cost,
+            platformFeeUsd: cost,
+            balanceAfterUsd: advUser.advertiserBalance,
+            referenceId: cid,
+            description: `${type === 'impression' ? 'Tayangan' : 'Klik'} iklan "${nextCmp.title || nextCmp.name}" (${cleanSource || 'direct-link-gate'})`,
+            status: 'completed',
+            createdAt: now,
+          };
+        }
+        return { campaign: nextCmp, advUser, ledgerEntry };
+      };
+
       const txRes: {
         campaign?: Record<string, any>;
         advUser?: Record<string, any>;
@@ -7649,24 +8027,17 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
             viewDurationMs: viewDurationMs || (type === 'impression' ? 1000 : 0),
             sourceDomain: 'shortlinku.gate',
           })
-        : (() => {
-            const nextCmp = { ...campaign };
-            if (visitor.isValid) {
-              if (type === 'impression') {
-                nextCmp.impressions = Number(nextCmp.impressions || 0) + 1;
-              } else {
-                nextCmp.validClicks = Number(nextCmp.validClicks || 0) + 1;
-              }
-              nextCmp.spentBudget = Number((Number(nextCmp.spentBudget || 0) + advertiserCost).toFixed(6));
-            }
-            nextCmp.updatedAt = now;
-            return { campaign: nextCmp };
-          })();
+        : runInMemoryGateSpend();
+
+      recordIdempotencyKeySeen(idempotencyKey);
 
       if (txRes.deduplicated) {
         return { ok: true, valid: false, deduplicated: true, reason: 'duplicate_event_ignored', id: evtId };
       }
       if (txRes.blockedReason) {
+        if (txRes.campaign) {
+          platformStore.campaigns[cid] = { ...(platformStore.campaigns?.[cid] || {}), ...txRes.campaign };
+        }
         return { ok: false, valid: false, reason: txRes.blockedReason, id: evtId };
       }
 
@@ -7726,6 +8097,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           campaignId: cid,
           impressions: campaign.impressions || 0,
           validClicks: campaign.validClicks || 0,
+          invalidClicks: campaign.invalidClicks || 0,
           conversions: campaign.conversions || 0,
           spentBudget: campaign.spentBudget || 0,
           status: campaign.status,
@@ -7741,6 +8113,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           });
         }
       }
+    } else {
+      recordIdempotencyKeySeen(idempotencyKey);
     }
 
     if (!visitor.isValid && visitor.isBot) {
@@ -7808,21 +8182,30 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
   // Google AdSense / Adsterra style click-through redirect: logs click & opens advertiser promoted website in new tab
   app.get('/api/public/ad-click/:campaignId', async (req: Request, res: Response) => {
+    res.removeHeader('X-Frame-Options');
     const cid = String(req.params.campaignId || '').trim();
     if (!cid) return res.redirect('/');
     const sourcePath = String(req.query.source || '').slice(0, 120);
     const adType = String(req.query.adType || '').slice(0, 40);
     const token = String(req.query.token || '');
     const slotPosition = String(req.query.slot || 'gate');
-    const result = await recordMonetizedGateEvent({
-      req,
-      campaignId: cid,
-      eventType: 'click',
-      adType,
-      sourcePath,
-      slotPosition,
-      token,
-    }).catch(() => ({ campaign: null }));
+    let result: any = { campaign: platformStore.campaigns?.[cid] || null };
+    if (!isPrefetchOrScannerRequest(req)) {
+      result = await recordMonetizedGateEvent({
+        req,
+        campaignId: cid,
+        eventType: 'click',
+        adType,
+        sourcePath,
+        slotPosition,
+        token,
+      }).catch(() => ({ campaign: platformStore.campaigns?.[cid] || null }));
+    } else if (!result.campaign && hasDatabaseUrl()) {
+      const cRes = await pgDb.query('SELECT destination_url FROM ad_campaigns WHERE id = $1 LIMIT 1', [cid]).catch(() => ({ rows: [] }));
+      if (cRes.rows[0]?.destination_url) {
+        result = { campaign: { destinationUrl: String(cRes.rows[0].destination_url) } };
+      }
+    }
 
     const rawDest =
       result.campaign?.destinationUrl ||

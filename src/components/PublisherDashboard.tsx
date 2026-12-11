@@ -94,6 +94,7 @@ import {
   fetchUserWebsites,
   fetchUserWithdrawals,
   getCountryCpmRates,
+  invalidatePublisherOverviewCache,
   markAllNotificationsRead,
   markNotificationsRead,
   reportUserViolation,
@@ -467,27 +468,34 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
   const [asAdCode, setAsAdCode] = useState('');
   const [asAutoAds, setAsAutoAds] = useState(false);
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (opts?: { silent?: boolean; force?: boolean }) => {
     if (!firebaseUser) return;
-    setLoadingData(true);
+    if (!opts?.silent) setLoadingData(true);
+    const forceRefresh = Boolean(opts?.force);
     try {
+      if (forceRefresh) {
+        invalidatePublisherOverviewCache(firebaseUser.uid);
+      }
       if (firebaseUser.emailVerified || profile?.smtpEmailVerified || profile?.emailVerified) {
         await syncPublisherClicksAndEarnings(firebaseUser.uid);
       }
       const idToken = await firebaseUser.getIdToken().catch(() => '');
       const [sl, dl, ws, as, cl, wd, ak, nf, tk, rates, unitsResp, eventsPayload] = await Promise.all([
-        fetchUserShortLinks(firebaseUser.uid),
-        fetchUserDirectLinks(firebaseUser.uid),
-        fetchUserWebsites(firebaseUser.uid),
-        fetchUserAdSense(firebaseUser.uid),
-        fetchUserClicks(firebaseUser.uid),
-        fetchUserWithdrawals(firebaseUser.uid),
+        fetchUserShortLinks(firebaseUser.uid, forceRefresh),
+        fetchUserDirectLinks(firebaseUser.uid, forceRefresh),
+        fetchUserWebsites(firebaseUser.uid, forceRefresh),
+        fetchUserAdSense(firebaseUser.uid, forceRefresh),
+        fetchUserClicks(firebaseUser.uid, forceRefresh),
+        fetchUserWithdrawals(firebaseUser.uid, forceRefresh),
         fetchUserApiKeys(firebaseUser.uid),
         fetchUserNotifications(firebaseUser.uid, 'publisher'),
         fetchUserTickets(firebaseUser.uid),
-        getCountryCpmRates(),
+        getCountryCpmRates(forceRefresh),
         idToken
-          ? fetch('/api/publisher/ad-units', { headers: { Authorization: `Bearer ${idToken}` } })
+          ? fetch('/api/publisher/ad-units', {
+              headers: { Authorization: `Bearer ${idToken}` },
+              cache: 'no-store',
+            })
               .then((r) => (r.ok ? r.json() : { items: [] }))
               .catch(() => ({ items: [] }))
           : Promise.resolve({ items: [] }),
@@ -525,13 +533,37 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
     } catch (err) {
       console.error('Error loading publisher data:', err);
     } finally {
-      setLoadingData(false);
+      if (!opts?.silent) setLoadingData(false);
     }
   }, [firebaseUser, selectedGuideSiteId, asWebsiteId]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (!firebaseUser) return;
+    const syncFresh = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshAccount({ keepInDashboard: true });
+        void loadAll({ silent: true, force: true });
+      }
+    };
+    const intervalId = window.setInterval(syncFresh, 12000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncFresh();
+      }
+    };
+    const onFocus = () => syncFresh();
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [firebaseUser, loadAll, refreshAccount]);
 
   useRealtimeSocket('user', (evt) => {
     if (evt.type === 'support:ticket_updated' && evt.data?.id) {
@@ -632,7 +664,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
     }
     if (evt.type === 'ad:impression' || evt.type === 'ad:click' || evt.type === 'wallet:updated' || evt.type === 'fraud:alert') {
       void refreshAccount({ keepInDashboard: true });
-      void loadAll();
+      void loadAll({ silent: true, force: true });
     }
   });
 
@@ -1759,7 +1791,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
             />
             <button
               type="button"
-              onClick={loadAll}
+              onClick={() => void loadAll({ force: true })}
               title="Sinkronkan data"
               aria-label="Sinkronkan data"
               className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
@@ -2403,10 +2435,35 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                       <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800">
                         {(websites.length > 0
                           ? websites.slice(0, 5).map((w) => {
-                              const wUnits = adUnits.filter((u) => u.websiteId === w.id);
-                              const wImp = wUnits.reduce((s, u) => s + Number(u.impressions || 0), 0);
-                              const wClk = wUnits.reduce((s, u) => s + Number(u.clicks || 0), 0);
-                              const wEarn = wUnits.reduce((s, u) => s + Number(u.earningsUsd || 0), 0);
+                              const claimedIds = new Set(websites.map((item) => item.id));
+                              const normHost = (raw?: string) =>
+                                String(raw || '')
+                                  .toLowerCase()
+                                  .replace(/^https?:\/\//, '')
+                                  .split('/')[0]
+                                  .split('?')[0]
+                                  .split(':')[0]
+                                  .replace(/^www\./, '');
+                              const wHost = normHost(w.domain || w.url);
+                              const wUnits = adUnits.filter(
+                                (u) =>
+                                  u.websiteId === w.id ||
+                                  (!claimedIds.has(u.websiteId) && Boolean(wHost) && normHost(u.websiteDomain) === wHost)
+                              );
+                              const wDirect = directLinks.filter(
+                                (d) =>
+                                  d.websiteId === w.id ||
+                                  (!claimedIds.has(d.websiteId || '') && Boolean(wHost) && normHost(d.websiteUrl) === wHost)
+                              );
+                              const wImp =
+                                wUnits.reduce((s, u) => s + Number(u.impressions || 0), 0) +
+                                wDirect.reduce((s, d) => s + Number(d.totalClicks || 0), 0);
+                              const wClk =
+                                wUnits.reduce((s, u) => s + Number(u.clicks || 0), 0) +
+                                wDirect.reduce((s, d) => s + Number(d.validClicks || 0), 0);
+                              const wEarn =
+                                wUnits.reduce((s, u) => s + Number(u.earningsUsd || 0), 0) +
+                                wDirect.reduce((s, d) => s + Number(d.earnings || 0), 0);
                               const pageCtr = wImp > 0 ? (wClk / wImp) * 100 : 0;
                               return {
                                 id: w.id,
@@ -2494,10 +2551,35 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                           <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                             {(websites.length > 0
                               ? websites.map((w) => {
-                                  const wUnits = adUnits.filter((u) => u.websiteId === w.id);
-                                  const wImp = wUnits.reduce((s, u) => s + Number(u.impressions || 0), 0);
-                                  const wClk = wUnits.reduce((s, u) => s + Number(u.clicks || 0), 0);
-                                  const wEarn = wUnits.reduce((s, u) => s + Number(u.earningsUsd || 0), 0);
+                                  const claimedIds = new Set(websites.map((item) => item.id));
+                                  const normHost = (raw?: string) =>
+                                    String(raw || '')
+                                      .toLowerCase()
+                                      .replace(/^https?:\/\//, '')
+                                      .split('/')[0]
+                                      .split('?')[0]
+                                      .split(':')[0]
+                                      .replace(/^www\./, '');
+                                  const wHost = normHost(w.domain || w.url);
+                                  const wUnits = adUnits.filter(
+                                    (u) =>
+                                      u.websiteId === w.id ||
+                                      (!claimedIds.has(u.websiteId) && Boolean(wHost) && normHost(u.websiteDomain) === wHost)
+                                  );
+                                  const wDirect = directLinks.filter(
+                                    (d) =>
+                                      d.websiteId === w.id ||
+                                      (!claimedIds.has(d.websiteId || '') && Boolean(wHost) && normHost(d.websiteUrl) === wHost)
+                                  );
+                                  const wImp =
+                                    wUnits.reduce((s, u) => s + Number(u.impressions || 0), 0) +
+                                    wDirect.reduce((s, d) => s + Number(d.totalClicks || 0), 0);
+                                  const wClk =
+                                    wUnits.reduce((s, u) => s + Number(u.clicks || 0), 0) +
+                                    wDirect.reduce((s, d) => s + Number(d.validClicks || 0), 0);
+                                  const wEarn =
+                                    wUnits.reduce((s, u) => s + Number(u.earningsUsd || 0), 0) +
+                                    wDirect.reduce((s, d) => s + Number(d.earnings || 0), 0);
                                   const ctrVal = wImp > 0 ? (wClk / wImp) * 100 : 0;
                                   return {
                                     id: w.id,

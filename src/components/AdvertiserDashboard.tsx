@@ -460,6 +460,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
             ...c,
             impressions: Math.max(Number(old.impressions || 0), Number(c.impressions || 0)),
             validClicks: Math.max(Number(old.validClicks || 0), Number(c.validClicks || 0)),
+            invalidClicks: Math.max(Number(old.invalidClicks || 0), Number(c.invalidClicks || 0)),
             conversions: Math.max(Number(old.conversions || 0), Number(c.conversions || 0)),
             spentBudget: Math.max(Number(old.spentBudget || 0), Number(c.spentBudget || 0)),
           };
@@ -498,6 +499,29 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     void loadCampaigns();
   }, [loadCampaigns]);
 
+  useEffect(() => {
+    if (!firebaseUser) return;
+    const syncFresh = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshAccount({ keepInDashboard: true });
+        void loadCampaigns({ silent: true });
+      }
+    };
+    const intervalId = window.setInterval(syncFresh, 12000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncFresh();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', syncFresh);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', syncFresh);
+    };
+  }, [firebaseUser, loadCampaigns, refreshAccount]);
+
   useRealtimeSocket('user', (evt) => {
     if (evt.type === 'ad:impression' || evt.type === 'ad:click') {
       const p = evt.data || {};
@@ -509,6 +533,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                   ...c,
                   impressions: Math.max(Number(c.impressions || 0), Number(p.impressions || 0)),
                   validClicks: Math.max(Number(c.validClicks || 0), Number(p.validClicks || 0)),
+                  invalidClicks: Math.max(Number(c.invalidClicks || 0), Number(p.invalidClicks || 0)),
                   conversions: Math.max(Number(c.conversions || 0), Number(p.conversions || 0)),
                   spentBudget: Math.max(Number(c.spentBudget || 0), Number(p.spentBudget || 0)),
                   status: p.status || c.status,

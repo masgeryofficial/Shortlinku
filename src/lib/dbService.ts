@@ -70,7 +70,7 @@ type PublisherOverviewCache = {
 const publisherOverviewCache = new Map<string, PublisherOverviewCache>();
 const publisherOverviewInFlight = new Map<string, Promise<any>>();
 
-function invalidatePublisherOverviewCache(uid?: string) {
+export function invalidatePublisherOverviewCache(uid?: string) {
   if (uid) {
     publisherOverviewCache.delete(uid);
     publisherOverviewInFlight.delete(uid);
@@ -1296,8 +1296,8 @@ export async function deleteShortLinkDoc(link: ShortLink) {
   }
 }
 
-export async function fetchUserShortLinks(userId: string): Promise<ShortLink[]> {
-  const ov = await fetchPublisherOverview(userId);
+export async function fetchUserShortLinks(userId: string, force = false): Promise<ShortLink[]> {
+  const ov = await fetchPublisherOverview(userId, force);
   return Array.isArray(ov?.shortLinks) ? (ov.shortLinks as ShortLink[]) : [];
 }
 
@@ -1329,8 +1329,8 @@ export async function createDirectLinkDoc(
   return data.directLink as DirectLink;
 }
 
-export async function fetchUserDirectLinks(userId: string): Promise<DirectLink[]> {
-  const ov = await fetchPublisherOverview(userId);
+export async function fetchUserDirectLinks(userId: string, force = false): Promise<DirectLink[]> {
+  const ov = await fetchPublisherOverview(userId, force);
   return Array.isArray(ov?.directLinks) ? (ov.directLinks as DirectLink[]) : [];
 }
 
@@ -1390,8 +1390,8 @@ export async function deleteDirectLinkDoc(direct: DirectLink) {
   }
 }
 
-export async function fetchUserClicks(userId: string): Promise<LinkClick[]> {
-  const ov = await fetchPublisherOverview(userId);
+export async function fetchUserClicks(userId: string, force = false): Promise<LinkClick[]> {
+  const ov = await fetchPublisherOverview(userId, force);
   return Array.isArray(ov?.clicks) ? (ov.clicks as LinkClick[]) : [];
 }
 
@@ -1436,8 +1436,8 @@ export async function updateWebsiteDoc(
   invalidatePublisherOverviewCache(auth.currentUser?.uid);
 }
 
-export async function fetchUserWebsites(userId: string): Promise<Website[]> {
-  const ov = await fetchPublisherOverview(userId);
+export async function fetchUserWebsites(userId: string, force = false): Promise<Website[]> {
+  const ov = await fetchPublisherOverview(userId, force);
   return Array.isArray(ov?.websites) ? (ov.websites as Website[]) : [];
 }
 
@@ -1472,8 +1472,8 @@ export async function createAdSenseDoc(
   return data.config as AdSenseIntegration;
 }
 
-export async function fetchUserAdSense(userId: string): Promise<AdSenseIntegration[]> {
-  const ov = await fetchPublisherOverview(userId);
+export async function fetchUserAdSense(userId: string, force = false): Promise<AdSenseIntegration[]> {
+  const ov = await fetchPublisherOverview(userId, force);
   return Array.isArray(ov?.adsenseConfigs) ? (ov.adsenseConfigs as AdSenseIntegration[]) : [];
 }
 
@@ -1735,8 +1735,8 @@ export async function createWithdrawalDoc(
   return data.withdrawal as Withdrawal;
 }
 
-export async function fetchUserWithdrawals(userId: string): Promise<Withdrawal[]> {
-  const ov = await fetchPublisherOverview(userId);
+export async function fetchUserWithdrawals(userId: string, force = false): Promise<Withdrawal[]> {
+  const ov = await fetchPublisherOverview(userId, force);
   return Array.isArray(ov?.withdrawals) ? (ov.withdrawals as Withdrawal[]) : [];
 }
 
