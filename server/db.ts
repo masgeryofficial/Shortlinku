@@ -59,7 +59,15 @@ export type ShortlinkuDeploymentMode = 'vercel-preview' | 'production' | 'local'
 export interface ActiveDbResolution {
   deploymentMode: ShortlinkuDeploymentMode;
   runtimeEnv: AppRuntimeEnvironment;
-  envVarUsed: 'DATABASE_URL' | 'DATABASE_URL_DEVELOPMENT' | 'DATABASE_URL_PREVIEW' | 'DEV_DATABASE_URL' | 'none';
+  envVarUsed:
+    | 'DATABASE_URL'
+    | 'DATABASE_URL_DEVELOPMENT'
+    | 'DATABASE_URL_PREVIEW'
+    | 'DEV_DATABASE_URL'
+    | 'DATABASE_URL_UNPOOLED'
+    | 'POSTGRES_URL'
+    | 'POSTGRES_PRISMA_URL'
+    | 'none';
   connectionString: string;
   isolatedFromProduction: boolean;
   blockedReason: string | null;
@@ -210,7 +218,22 @@ export function resolveRuntimeEnvironment(): AppRuntimeEnvironment {
 export function resolveActiveDatabaseConfig(): ActiveDbResolution {
   const deploymentMode = resolveDeploymentMode();
   const runtimeEnv = resolveRuntimeEnvironment();
-  const prodUrl = String(process.env.DATABASE_URL || '').trim();
+  const prodUrl = String(
+    process.env.DATABASE_URL ||
+    process.env.DATABASE_URL_UNPOOLED ||
+    process.env.POSTGRES_URL ||
+    process.env.POSTGRES_PRISMA_URL ||
+    ''
+  ).trim();
+  const prodVarUsed = process.env.DATABASE_URL
+    ? 'DATABASE_URL'
+    : process.env.DATABASE_URL_UNPOOLED
+    ? 'DATABASE_URL_UNPOOLED'
+    : process.env.POSTGRES_URL
+    ? 'POSTGRES_URL'
+    : process.env.POSTGRES_PRISMA_URL
+    ? 'POSTGRES_PRISMA_URL'
+    : 'none';
   const vercelEnv = String(process.env.VERCEL_ENV || '').trim().toLowerCase();
 
   if (runtimeEnv === 'ambiguous') {
@@ -281,10 +304,10 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
     return {
       deploymentMode,
       runtimeEnv,
-      envVarUsed: prodUrl ? 'DATABASE_URL' : 'none',
+      envVarUsed: prodUrl ? prodVarUsed : 'none',
       connectionString: prodUrl,
       isolatedFromProduction: true,
-      blockedReason: prodUrl ? null : 'DATABASE_URL belum dikonfigurasi pada environment Production.',
+      blockedReason: prodUrl ? null : 'DATABASE_URL / DATABASE_URL_UNPOOLED / POSTGRES_URL belum dikonfigurasi pada environment Production.',
     };
   }
 
