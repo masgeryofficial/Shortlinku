@@ -220,19 +220,19 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
   const deploymentMode = resolveDeploymentMode();
   const runtimeEnv = resolveRuntimeEnvironment();
   const prodUrl = String(
+    process.env.POSTGRES_PRISMA_URL ||
     process.env.DATABASE_URL ||
     process.env.POSTGRES_URL ||
-    process.env.POSTGRES_PRISMA_URL ||
     process.env.DATABASE_URL_UNPOOLED ||
     process.env.POSTGRES_URL_NON_POOLING ||
     ''
   ).trim();
-  const prodVarUsed = process.env.DATABASE_URL
+  const prodVarUsed = process.env.POSTGRES_PRISMA_URL
+    ? 'POSTGRES_PRISMA_URL'
+    : process.env.DATABASE_URL
     ? 'DATABASE_URL'
     : process.env.POSTGRES_URL
     ? 'POSTGRES_URL'
-    : process.env.POSTGRES_PRISMA_URL
-    ? 'POSTGRES_PRISMA_URL'
     : process.env.DATABASE_URL_UNPOOLED
     ? 'DATABASE_URL_UNPOOLED'
     : process.env.POSTGRES_URL_NON_POOLING
@@ -401,6 +401,11 @@ function buildPoolConfig() {
   if (!connectionString) {
     throw new Error(resolved.blockedReason || 'DATABASE_URL belum dikonfigurasi pada environment server.');
   }
+  // Normalize Prisma Postgres protocol for pg driver compatibility
+  connectionString = connectionString
+    .replace(/^prisma\+postgres:\/\//i, 'postgresql://')
+    .replace(/^prisma:\/\//i, 'postgresql://');
+
   // Sanitize unsupported pg query params like channel_binding
   try {
     const u = new URL(connectionString);
