@@ -626,9 +626,7 @@ export async function runNeonDeepAudit(params: {
         !backgroundJobsEnabled
           ? 'PASS'
           : runtimeEnv === 'production' &&
-            (activeDb.envVarUsed === 'DT_PRISMA_DATABASE_URL' ||
-              activeDb.envVarUsed === 'POSTGRES_PRISMA_URL' ||
-              activeDb.envVarUsed === 'DATABASE_URL')
+            activeDb.envVarUsed === 'DATABASE_URL'
           ? 'PASS'
           : 'FAIL',
       evidence: `runtimeEnv=${runtimeEnv}, envVarUsed=${activeDb.envVarUsed}, isolated=${activeDb.isolatedFromProduction}, backgroundJobsEnabled=${backgroundJobsEnabled}, productionStatus=${urlConfig.productionStatus}, publicAppUrl=${effectiveAppBase || 'NOT CONFIGURED'}`,

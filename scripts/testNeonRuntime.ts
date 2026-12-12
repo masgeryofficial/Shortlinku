@@ -118,21 +118,15 @@ async function runRuntimeNeonTests() {
       detail: `Both variables handled harmoniously without conflict. Active env var: ${resolvedConflictConfig.envVarUsed}`
     });
 
-    // 9. Vercel Prisma Postgres (prisma-postgres-fuchsia-lighthouse) resolution test
+    // 9. Neon Preview Branch isolation test
     delete process.env.DATABASE_URL_UNPOOLED;
-    process.env.POSTGRES_PRISMA_URL = 'postgres://prisma_user:prisma_pass@prisma-postgres-fuchsia-lighthouse.postgres.database.azure.com:5432/verceldb?sslmode=require';
-    const prismaConfig = resolveActiveDatabaseConfig();
-    process.env.DT_PRISMA_DATABASE_URL = 'postgres://dt_user:dt_pass@db.prisma.io:5432/postgres?sslmode=require';
-    const dtPrismaConfig = resolveActiveDatabaseConfig();
+    process.env.DATABASE_URL_PREVIEW = 'postgres://preview_user:pass@ep-test-preview.aws.neon.tech/neondb?sslmode=require';
+    const previewConfig = resolveActiveDatabaseConfig();
     results.push({
       item: 9,
-      name: 'Vercel Prisma Postgres (DT_PRISMA_DATABASE_URL & POSTGRES_PRISMA_URL) Compatibility',
-      passed:
-        Boolean(prismaConfig.connectionString) &&
-        prismaConfig.envVarUsed === 'POSTGRES_PRISMA_URL' &&
-        Boolean(dtPrismaConfig.connectionString) &&
-        dtPrismaConfig.envVarUsed === 'DT_PRISMA_DATABASE_URL',
-      detail: `Target database resolved via ${dtPrismaConfig.envVarUsed} (fallback ${prismaConfig.envVarUsed}) without exposing credentials.`
+      name: 'Neon Preview Branch Resolution & Isolation',
+      passed: Boolean(previewConfig.connectionString) && previewConfig.envVarUsed === 'DATABASE_URL_PREVIEW',
+      detail: `Preview database resolved via ${previewConfig.envVarUsed} securely without exposing credentials.`
     });
 
     // 10. Production Data Integrity
@@ -165,8 +159,7 @@ async function runRuntimeNeonTests() {
     else delete process.env.DATABASE_URL;
     if (prevUnpooled !== undefined) process.env.DATABASE_URL_UNPOOLED = prevUnpooled;
     else delete process.env.DATABASE_URL_UNPOOLED;
-    delete process.env.POSTGRES_PRISMA_URL;
-    delete process.env.DT_PRISMA_DATABASE_URL;
+    delete process.env.DATABASE_URL_PREVIEW;
   }
 
   // Print Summary Table

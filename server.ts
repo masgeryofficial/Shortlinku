@@ -155,13 +155,7 @@ import {
   type AdvertiserVideoAssetRecord,
 } from './server/db.ts';
 import { probePrismaClientConnection } from './server/prismaClient.ts';
-import {
-  runFullNeonBackup,
-  runNeonNewReadOnlyStatus,
-  runNeonToPrismaMigration,
-  runPrismaMigrationVerification,
-  runReadOnlyConnectionsAudit,
-} from './server/prismaMigrationRunner.ts';
+
 import {
   createSystemEmailService,
   createDefaultEmailTemplates,
@@ -3555,11 +3549,9 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   })();
 
   const ENV_AUDIT_KEYS = [
-    'DT_PRISMA_DATABASE_URL',
     'DATABASE_URL',
     'DATABASE_URL_UNPOOLED',
     'POSTGRES_URL',
-    'POSTGRES_PRISMA_URL',
     'POSTGRES_URL_NON_POOLING',
     'DATABASE_URL_DEVELOPMENT',
     'DATABASE_URL_PREVIEW',
@@ -3790,8 +3782,6 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     }
 
     const configuredDbVars = {
-      DT_PRISMA_DATABASE_URL: Boolean(String(process.env.DT_PRISMA_DATABASE_URL || '').trim()),
-      POSTGRES_PRISMA_URL: Boolean(String(process.env.POSTGRES_PRISMA_URL || '').trim()),
       POSTGRES_URL_NON_POOLING: Boolean(String(process.env.POSTGRES_URL_NON_POOLING || '').trim()),
       POSTGRES_URL: Boolean(String(process.env.POSTGRES_URL || '').trim()),
       DATABASE_URL: Boolean(String(process.env.DATABASE_URL || '').trim()),
@@ -13095,62 +13085,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     // ignore in read-only serverless fs
   }
 
-  async function requireAdminOrLocalMigrationNonce(req: Request, res: Response): Promise<boolean> {
-    const providedNonce = String(req.headers['x-migration-nonce'] || '');
-    const remoteIp = String(req.socket?.remoteAddress || req.ip || '');
-    const isLoopback = remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
-    const hasForwarded = Boolean(req.headers['x-forwarded-for']);
-    if (isLoopback && !hasForwarded && providedNonce && providedNonce === localMigrationNonce) {
-      return true;
-    }
-    const actor = await resolveAdminActor(req);
-    if (!actor) {
-      res.status(403).json({ ok: false, error: 'Akses ditolak.' });
-      return false;
-    }
-    return true;
-  }
 
-  app.post('/api/admin/prisma-migration/audit', async (req: Request, res: Response) => {
-    if (!(await requireAdminOrLocalMigrationNonce(req, res))) return;
-    try {
-      const result = await runReadOnlyConnectionsAudit();
-      return res.json({ ok: true, ...result });
-    } catch (err: any) {
-      return res.status(500).json({ ok: false, error: err?.message || 'Audit failed' });
-    }
-  });
-
-  app.post('/api/admin/prisma-migration/backup', async (req: Request, res: Response) => {
-    if (!(await requireAdminOrLocalMigrationNonce(req, res))) return;
-    try {
-      const result = await runFullNeonBackup();
-      return res.json(result);
-    } catch (err: any) {
-      return res.status(500).json({ ok: false, error: err?.message || 'Backup failed' });
-    }
-  });
-
-  app.post('/api/admin/prisma-migration/execute', async (req: Request, res: Response) => {
-    if (!(await requireAdminOrLocalMigrationNonce(req, res))) return;
-    try {
-      const backupDir = req.body?.backupDir ? String(req.body.backupDir) : undefined;
-      const result = await runNeonToPrismaMigration({ backupDir });
-      return res.json(result);
-    } catch (err: any) {
-      return res.status(500).json({ ok: false, error: err?.message || 'Migration execution failed' });
-    }
-  });
-
-  app.post('/api/admin/prisma-migration/verify', async (req: Request, res: Response) => {
-    if (!(await requireAdminOrLocalMigrationNonce(req, res))) return;
-    try {
-      const result = await runPrismaMigrationVerification();
-      return res.json({ ok: true, ...result });
-    } catch (err: any) {
-      return res.status(500).json({ ok: false, error: err?.message || 'Verification failed' });
-    }
-  });
 
   // 0a9b. Option 2B Zero-IAM Super Admin Read-Only Firestore Backup Vault & Neon Baru Status
   const SAFE_BACKUP_TOKEN_RE = /^[a-zA-Z0-9_-]{2,120}$/;
@@ -13185,11 +13120,13 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   }
 
   app.get('/api/admin/neon-new/status', async (req: Request, res: Response) => {
-    if (!(await requireAdminOrLocalMigrationNonce(req, res))) return;
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      return res.status(403).json({ ok: false, error: 'Akses ditolak.' });
+    }
     try {
-      const result = await runNeonNewReadOnlyStatus();
       res.setHeader('Cache-Control', 'no-store');
-      return res.json({ ok: true, ...result });
+      return res.json({ ok: true, status: 'neon_new_deprecated_and_removed' });
     } catch (err: any) {
       return res.status(500).json({ ok: false, error: err?.message || 'Gagal memeriksa status Neon Baru.' });
     }
@@ -13726,7 +13663,10 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   });
 
   app.get('/api/admin/legacy-pg-backup/status', async (req: Request, res: Response) => {
-    if (!(await requireAdminOrLocalMigrationNonce(req, res))) return;
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      return res.status(403).json({ ok: false, error: 'Akses ditolak.' });
+    }
     try {
       ensureDirSafe(FIRESTORE_BACKUP_ROOT);
       const entries = fs.readdirSync(FIRESTORE_BACKUP_ROOT, { withFileTypes: true });

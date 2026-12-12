@@ -66,9 +66,7 @@ export interface ActiveDbResolution {
     | 'DEV_DATABASE_URL'
     | 'DATABASE_URL_UNPOOLED'
     | 'POSTGRES_URL'
-    | 'POSTGRES_PRISMA_URL'
     | 'POSTGRES_URL_NON_POOLING'
-    | 'DT_PRISMA_DATABASE_URL'
     | 'none';
   connectionString: string;
   isolatedFromProduction: boolean;
@@ -221,19 +219,13 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
   const deploymentMode = resolveDeploymentMode();
   const runtimeEnv = resolveRuntimeEnvironment();
   const prodUrl = String(
-    process.env.DT_PRISMA_DATABASE_URL ||
-    process.env.POSTGRES_PRISMA_URL ||
     process.env.DATABASE_URL ||
     process.env.POSTGRES_URL ||
     process.env.DATABASE_URL_UNPOOLED ||
     process.env.POSTGRES_URL_NON_POOLING ||
     ''
   ).trim();
-  const prodVarUsed = process.env.DT_PRISMA_DATABASE_URL
-    ? 'DT_PRISMA_DATABASE_URL'
-    : process.env.POSTGRES_PRISMA_URL
-    ? 'POSTGRES_PRISMA_URL'
-    : process.env.DATABASE_URL
+  const prodVarUsed = process.env.DATABASE_URL
     ? 'DATABASE_URL'
     : process.env.POSTGRES_URL
     ? 'POSTGRES_URL'
@@ -474,8 +466,6 @@ export function getDatabaseProviderInfo(resolvedInput?: ActiveDbResolution): {
     hostname = '';
   }
   const isPrismaTarget =
-    resolved.envVarUsed === 'DT_PRISMA_DATABASE_URL' ||
-    resolved.envVarUsed === 'POSTGRES_PRISMA_URL' ||
     hostname.includes('prisma') ||
     hostname.includes('db.prisma.io') ||
     hostname.includes('prisma-data.net');
@@ -494,11 +484,7 @@ export function getDatabaseProviderInfo(resolvedInput?: ActiveDbResolution): {
       .join('.');
   }
 
-  const hasPrismaEnv = Boolean(
-    String(process.env.DT_PRISMA_DATABASE_URL || process.env.POSTGRES_PRISMA_URL || '').trim()
-  );
-  const neonFallbackActive =
-    resolved.runtimeEnv === 'production' && isNeonTarget && hasPrismaEnv;
+  const neonFallbackActive = false;
 
   return {
     provider,
