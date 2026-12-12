@@ -121,6 +121,7 @@ async function runRuntimeNeonTests() {
     // 9. Neon Preview Branch isolation test
     delete process.env.DATABASE_URL_UNPOOLED;
     process.env.DATABASE_URL_PREVIEW = 'postgres://preview_user:pass@ep-test-preview.aws.neon.tech/neondb?sslmode=require';
+    process.env.VERCEL_ENV = 'preview';
     const previewConfig = resolveActiveDatabaseConfig();
     results.push({
       item: 9,
@@ -128,6 +129,8 @@ async function runRuntimeNeonTests() {
       passed: Boolean(previewConfig.connectionString) && previewConfig.envVarUsed === 'DATABASE_URL_PREVIEW',
       detail: `Preview database resolved via ${previewConfig.envVarUsed} securely without exposing credentials.`
     });
+    process.env.VERCEL_ENV = 'production';
+    delete process.env.DATABASE_URL_PREVIEW;
 
     // 10. Production Data Integrity
     results.push({
