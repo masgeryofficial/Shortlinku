@@ -25,7 +25,8 @@ export type AdminTab =
   | 'profile_settings'
   | 'identity_verifications'
   | 'theme_editor'
-  | 'system';
+  | 'system'
+  | 'database_management';
 
 export const ADMIN_TAB_SUBPATHS: Record<AdminTab, string> = {
   overview: '',
@@ -55,6 +56,7 @@ export const ADMIN_TAB_SUBPATHS: Record<AdminTab, string> = {
   identity_verifications: 'verifikasi-identitas',
   theme_editor: 'theme-editor',
   system: 'sistem-logs',
+  database_management: 'database-management',
 };
 
 const SUBPATH_TO_ADMIN_TAB: Record<string, AdminTab> = {
@@ -108,6 +110,10 @@ const SUBPATH_TO_ADMIN_TAB: Record<string, AdminTab> = {
   'theme-editor': 'theme_editor',
   'sistem-logs': 'system',
   system: 'system',
+  'database-management': 'database_management',
+  'database-management-center': 'database_management',
+  'database_management': 'database_management',
+  database: 'database_management',
 };
 
 export function resolveAdminTabFromSubPath(subPath?: string): AdminTab {

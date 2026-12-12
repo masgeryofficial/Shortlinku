@@ -155,6 +155,19 @@ import {
   type AdvertiserVideoAssetRecord,
 } from './server/db.ts';
 import { probePrismaClientConnection } from './server/prismaClient.ts';
+import {
+  getDatabaseManagementOverview,
+  checkDualDatabaseHealth,
+  triggerManualFailover,
+  executeControlledFailback,
+} from './server/databaseRouter.ts';
+import {
+  getContinuousReplicationOverview,
+  startContinuousReplicationWorker,
+} from './server/continuousReplication.ts';
+import {
+  startFailoverMonitor,
+} from './server/failoverController.ts';
 
 import {
   createSystemEmailService,
@@ -13132,6 +13145,65 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     }
   });
 
+  // --- DATABASE MANAGEMENT CENTER (DUAL DATABASE ARCHITECTURE) ---
+  app.get('/api/admin/database-management/overview', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      const overview = await getDatabaseManagementOverview();
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json(overview);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat Database Management Overview.' });
+    }
+  });
+
+  app.post('/api/admin/database-management/health-check', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      const result = await checkDualDatabaseHealth();
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menjalankan health check.' });
+    }
+  });
+
+  app.post('/api/admin/database-management/failover', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      const reason = String(req.body?.reason || 'Manual trigger from Database Management Center');
+      const success = await triggerManualFailover(reason, actor.uid || 'Admin');
+      return res.json({ ok: success });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menjalankan failover.' });
+    }
+  });
+
+  app.post('/api/admin/database-management/failback', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      const result = await executeControlledFailback(actor.uid || 'Admin');
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menjalankan failback.' });
+    }
+  });
+
+  app.get('/api/admin/database-management/replication-overview', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      const overview = await getContinuousReplicationOverview();
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json(overview);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat status replikasi.' });
+    }
+  });
+
   app.get('/api/admin/firestore-backup/sessions', async (req: Request, res: Response) => {
     const actor = await requireVerifiedSuperAdminBackupActor(req, res);
     if (!actor) return;
@@ -22565,6 +22637,10 @@ Tugas evaluasi:
       void runScheduledEmailReports().catch(() => {});
     }, 6 * 60 * 60 * 1000);
     scheduledReportsTimer.unref?.();
+
+    // Start Dual Database Continuous Replication & Failover Monitor
+    startContinuousReplicationWorker(10000);
+    startFailoverMonitor(6000);
   }
 
   return { app, httpServer };

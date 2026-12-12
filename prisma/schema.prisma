@@ -1119,3 +1119,99 @@ model AdvertiserVideoAsset {
   @@index([advertiserUid, createdAt(sort: Desc)], map: "idx_advertiser_video_assets_uid")
   @@map("advertiser_video_assets")
 }
+
+model ReplicationState {
+  id               String   @id @default("global")
+  status           String   @default("IDLE") // HEALTHY, REPLICATING, LAGGING, ERROR, PAUSED
+  activeWriter     String   @default("PRIMARY") @map("active_writer") // PRIMARY, SECONDARY
+  currentLagMs     Int      @default(0) @map("current_lag_ms")
+  totalSyncedTables Int     @default(0) @map("total_synced_tables")
+  totalSyncedRows  BigInt   @default(0) @map("total_synced_rows")
+  failedEvents     Int      @default(0) @map("failed_events")
+  lastSyncAt       DateTime? @map("last_sync_at") @db.Timestamptz
+  lastCheckpointAt DateTime? @map("last_checkpoint_at") @db.Timestamptz
+  metadata         Json     @default("{}") @db.JsonB
+  updatedAt        DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@map("replication_state")
+}
+
+model ReplicationCheckpoint {
+  id               String   @id @default(cuid())
+  tableName        String   @map("table_name")
+  lastAppliedId    String   @default("") @map("last_applied_id")
+  lastAppliedAt    DateTime? @map("last_applied_at") @db.Timestamptz
+  syncedRowCount   BigInt   @default(0) @map("synced_row_count")
+  checksumSha256   String?  @map("checksum_sha256")
+  status           String   @default("SYNCED") // SYNCED, IN_PROGRESS, CONFLICT, ERROR
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@unique([tableName], map: "uniq_replication_checkpoint_table")
+  @@map("replication_checkpoints")
+}
+
+model ReplicationLog {
+  id               String   @id @default(cuid())
+  tableName        String   @map("table_name")
+  operation        String   // INSERT, UPDATE, DELETE
+  recordId         String   @map("record_id")
+  payload          Json?    @db.JsonB
+  sourceDb         String   @default("PRIMARY") @map("source_db")
+  targetDb         String   @default("SECONDARY") @map("target_db")
+  status           String   @default("PENDING") // PENDING, APPLIED, SKIPPED, FAILED
+  appliedAt        DateTime? @map("applied_at") @db.Timestamptz
+  retryCount       Int      @default(0) @map("retry_count")
+  errorMessage     String?  @map("error_message")
+  idempotencyKey   String?  @unique(map: "uniq_replication_log_idempotency") @map("idempotency_key")
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([tableName, status], map: "idx_replication_logs_table_status")
+  @@index([createdAt(sort: Desc)], map: "idx_replication_logs_created")
+  @@map("replication_logs")
+}
+
+model ReplicationError {
+  id               String   @id @default(cuid())
+  tableName        String   @map("table_name")
+  recordId         String   @default("") @map("record_id")
+  operation        String   @default("UNKNOWN")
+  errorMessage     String   @map("error_message")
+  stackTrace       String?  @map("stack_trace")
+  resolved         Boolean  @default(false)
+  resolvedAt       DateTime? @map("resolved_at") @db.Timestamptz
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([resolved, createdAt(sort: Desc)], map: "idx_replication_errors_resolved")
+  @@map("replication_errors")
+}
+
+model DatabaseHealthLog {
+  id               String   @id @default(cuid())
+  target           String   // PRIMARY, SECONDARY
+  connected        Boolean
+  latencyMs        Int      @default(0) @map("latency_ms")
+  statusCode       String   @default("OK") @map("status_code")
+  errorMessage     String?  @map("error_message")
+  checkedAt        DateTime @default(now()) @map("checked_at") @db.Timestamptz
+
+  @@index([target, checkedAt(sort: Desc)], map: "idx_db_health_target_checked")
+  @@map("database_health_logs")
+}
+
+model FailoverEvent {
+  id               String   @id @default(cuid())
+  eventType        String   @map("event_type") // FAILOVER, RECOVERY_DETECTED, RECONCILIATION_STARTED, FAILBACK_COMPLETED, MANUAL_TRIGGER
+  fromDatabase     String   @map("from_database")
+  toDatabase       String   @map("to_database")
+  reason           String
+  reconciledRows   Int      @default(0) @map("reconciled_rows")
+  status           String   @default("COMPLETED") // IN_PROGRESS, COMPLETED, FAILED, RECONCILIATION_REQUIRED
+  details          Json     @default("{}") @db.JsonB
+  triggeredBy      String   @default("AUTOMATIC_HEALTH_MONITOR") @map("triggered_by")
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([eventType, createdAt(sort: Desc)], map: "idx_failover_events_type_created")
+  @@map("failover_events")
+}
+

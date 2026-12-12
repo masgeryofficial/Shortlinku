@@ -4,7 +4,7 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx server.ts",
+    "dev": "prisma generate && tsx server.ts",
     "start": "node server.ts",
     "build": "prisma generate && vite build",
     "preview": "vite preview",
@@ -14,8 +14,6 @@
     "db:migrate": "tsx scripts/migrate-postgres.ts",
     "db:audit-branches": "tsx scripts/audit-neon-branches.ts",
     "db:backup": "tsx scripts/backup-neon.ts",
-    "db:migrate:prisma": "tsx scripts/migrate-neon-to-prisma.ts",
-    "db:verify:prisma": "tsx scripts/verify-prisma-migration.ts",
     "prisma:validate": "prisma validate && prisma generate"
   },
   "dependencies": {

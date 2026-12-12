@@ -1,6 +1,12 @@
-import { PrismaClient } from '@prisma/client';
+import type { PrismaClient } from '@prisma/client';
+import prismaPkg from '@prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { getPool, hasDatabaseUrl } from './db.ts';
+
+const PrismaClientConstructor =
+  (prismaPkg as any)?.PrismaClient ||
+  (prismaPkg as any)?.default?.PrismaClient ||
+  (prismaPkg as any);
 
 let prismaSingleton: PrismaClient | null = null;
 
@@ -8,9 +14,14 @@ export function getPrismaClient(): PrismaClient | null {
   if (!hasDatabaseUrl()) {
     return null;
   }
-  if (!prismaSingleton) {
-    const adapter = new PrismaPg(getPool());
-    prismaSingleton = new PrismaClient({ adapter });
+  if (!prismaSingleton && typeof PrismaClientConstructor === 'function') {
+    try {
+      const adapter = new PrismaPg(getPool());
+      prismaSingleton = new PrismaClientConstructor({ adapter });
+    } catch (err) {
+      console.warn('[prisma] Failed to initialize Prisma client:', (err as any)?.message || err);
+      return null;
+    }
   }
   return prismaSingleton;
 }
@@ -25,7 +36,7 @@ export async function probePrismaClientConnection(): Promise<{
     return {
       connected: false,
       select1Ok: false,
-      error: 'Database URL not configured',
+      error: 'Database URL not configured or Prisma client unavailable',
     };
   }
   try {

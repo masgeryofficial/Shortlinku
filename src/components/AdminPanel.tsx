@@ -8,6 +8,7 @@ import {
   Link2,
   Layers,
   LayoutGrid,
+  Database,
   DollarSign,
   Wallet,
   Globe,
@@ -123,6 +124,7 @@ import {
   AdminProfileData,
   AdminProfileSettingsTab,
 } from './admin/AdminProfileSettingsTab';
+import { DatabaseManagementCenter } from './admin/DatabaseManagementCenter';
 
 const ADMIN_MENU: { id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'overview', label: 'Dashboard', icon: LayoutDashboard },
@@ -152,6 +154,7 @@ const ADMIN_MENU: { id: AdminTab; label: string; icon: React.ComponentType<{ cla
   { id: 'identity_verifications', label: 'Verifikasi Identitas', icon: ScanFace },
   { id: 'theme_editor', label: 'Theme Editor', icon: Palette },
   { id: 'system', label: 'System & Audit', icon: ShieldCheck },
+  { id: 'database_management', label: 'Database Management Center', icon: Database },
 ];
 
 interface AdminPanelProps {
@@ -3328,6 +3331,11 @@ export function AdminPanel({
               users={users}
               onNotify={onNotify}
             />
+          )}
+
+          {/* DATABASE MANAGEMENT CENTER */}
+          {tab === 'database_management' && (
+            <DatabaseManagementCenter />
           )}
 
           {/* EXTRA TABS */}
