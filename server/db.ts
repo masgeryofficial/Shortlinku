@@ -311,7 +311,7 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
       envVarUsed: prodUrl ? prodVarUsed : 'none',
       connectionString: prodUrl,
       isolatedFromProduction: true,
-      blockedReason: prodUrl ? null : 'DATABASE_URL / DATABASE_URL_UNPOOLED / POSTGRES_URL belum dikonfigurasi pada environment Production.',
+      blockedReason: prodUrl ? null : 'POSTGRES_PRISMA_URL / DATABASE_URL / POSTGRES_URL belum dikonfigurasi pada environment Production.',
     };
   }
 
@@ -1876,6 +1876,11 @@ let inFlightSchemaReadyPromise: Promise<void> | null = null;
 export async function ensurePostgresSchemaReady(): Promise<boolean> {
   if (!hasDatabaseUrl()) return false;
   if (schemaInitialized) return true;
+  const allowSchemaMigration =
+    String(process.env.ENABLE_POSTGRES_SCHEMA_MIGRATION || 'false').trim().toLowerCase() === 'true';
+  if (!allowSchemaMigration) {
+    return false;
+  }
   if (!inFlightSchemaReadyPromise) {
     inFlightSchemaReadyPromise = runPostgresMigrations().finally(() => {
       inFlightSchemaReadyPromise = null;

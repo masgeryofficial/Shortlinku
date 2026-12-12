@@ -3442,22 +3442,28 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     if (activeDb.connectionString) {
       try {
         const health = await testPostgresConnection();
-        await runPostgresMigrations();
-        const allowLegacyImport =
-          runtimeEnv === 'production' &&
-          String(process.env.ALLOW_LEGACY_JSON_IMPORT || 'true').trim().toLowerCase() !== 'false';
-        const migrationReport = allowLegacyImport
-          ? await importLegacyJsonToPostgresOnce(PLATFORM_STORE_FILE)
-          : {
-              executedAt: new Date().toISOString(),
-              alreadyMigrated: true,
-              sourceFile: PLATFORM_STORE_FILE,
-              beforeJsonCounts: {},
-              afterPgCounts: {},
-              skippedOrOrphanNotes: [`Legacy JSON import dilewati otomatis pada runtime ${runtimeEnv}.`],
-            };
-        lastPgMigrationReport = { health, ...migrationReport };
-        await hydratePlatformStoreFromPostgres(platformStore);
+        const allowSchemaMigration =
+          String(process.env.ENABLE_POSTGRES_SCHEMA_MIGRATION || 'false').trim().toLowerCase() === 'true';
+        if (allowSchemaMigration) {
+          await runPostgresMigrations();
+          const allowLegacyImport =
+            runtimeEnv === 'production' &&
+            String(process.env.ALLOW_LEGACY_JSON_IMPORT || 'true').trim().toLowerCase() !== 'false';
+          const migrationReport = allowLegacyImport
+            ? await importLegacyJsonToPostgresOnce(PLATFORM_STORE_FILE)
+            : {
+                executedAt: new Date().toISOString(),
+                alreadyMigrated: true,
+                sourceFile: PLATFORM_STORE_FILE,
+                beforeJsonCounts: {},
+                afterPgCounts: {},
+                skippedOrOrphanNotes: [`Legacy JSON import dilewati otomatis pada runtime ${runtimeEnv}.`],
+              };
+          lastPgMigrationReport = { health, ...migrationReport };
+          await hydratePlatformStoreFromPostgres(platformStore);
+        } else {
+          console.log('[pg] Schema migration guard active: database connection verified via SELECT 1 without executing DDL.');
+        }
         if (hasDatabaseUrl()) {
           const pgInteg = await pgGetKv<PlatformIntegrationsConfig>('integrations').catch(() => null);
           if (pgInteg && typeof pgInteg === 'object') {
