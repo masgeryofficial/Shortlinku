@@ -68,6 +68,7 @@ export interface ActiveDbResolution {
     | 'POSTGRES_URL'
     | 'POSTGRES_PRISMA_URL'
     | 'POSTGRES_URL_NON_POOLING'
+    | 'DT_PRISMA_DATABASE_URL'
     | 'none';
   connectionString: string;
   isolatedFromProduction: boolean;
@@ -220,6 +221,7 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
   const deploymentMode = resolveDeploymentMode();
   const runtimeEnv = resolveRuntimeEnvironment();
   const prodUrl = String(
+    process.env.DT_PRISMA_DATABASE_URL ||
     process.env.POSTGRES_PRISMA_URL ||
     process.env.DATABASE_URL ||
     process.env.POSTGRES_URL ||
@@ -227,7 +229,9 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
     process.env.POSTGRES_URL_NON_POOLING ||
     ''
   ).trim();
-  const prodVarUsed = process.env.POSTGRES_PRISMA_URL
+  const prodVarUsed = process.env.DT_PRISMA_DATABASE_URL
+    ? 'DT_PRISMA_DATABASE_URL'
+    : process.env.POSTGRES_PRISMA_URL
     ? 'POSTGRES_PRISMA_URL'
     : process.env.DATABASE_URL
     ? 'DATABASE_URL'
@@ -1876,9 +1880,32 @@ let inFlightSchemaReadyPromise: Promise<void> | null = null;
 export async function ensurePostgresSchemaReady(): Promise<boolean> {
   if (!hasDatabaseUrl()) return false;
   if (schemaInitialized) return true;
+
+  // Fast check: if tables already exist, mark schema ready immediately
+  try {
+    const res = await query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`
+    );
+    if (Number(res.rows[0]?.cnt || 0) >= 10) {
+      schemaInitialized = true;
+      return true;
+    }
+  } catch {
+    // ignore query failure and proceed to run migrations
+  }
+
   const allowSchemaMigration =
-    String(process.env.ENABLE_POSTGRES_SCHEMA_MIGRATION || 'false').trim().toLowerCase() === 'true';
+    String(process.env.ENABLE_POSTGRES_SCHEMA_MIGRATION || 'true').trim().toLowerCase() !== 'false';
   if (!allowSchemaMigration) {
+    try {
+      const res = await query<{ cnt: number }>(
+        `SELECT COUNT(*)::int AS cnt FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`
+      );
+      if (Number(res.rows[0]?.cnt || 0) > 0) {
+        schemaInitialized = true;
+        return true;
+      }
+    } catch {}
     return false;
   }
   if (!inFlightSchemaReadyPromise) {
