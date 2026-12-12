@@ -151,8 +151,17 @@ import {
   pgLinkAdvertiserVideoAssetToCampaign,
   pgDeleteAdvertiserVideoAssetByUrl,
   pgCountCampaignsUsingVideoUrl,
+  getDatabaseProviderInfo,
   type AdvertiserVideoAssetRecord,
 } from './server/db.ts';
+import { probePrismaClientConnection } from './server/prismaClient.ts';
+import {
+  runFullNeonBackup,
+  runNeonNewReadOnlyStatus,
+  runNeonToPrismaMigration,
+  runPrismaMigrationVerification,
+  runReadOnlyConnectionsAudit,
+} from './server/prismaMigrationRunner.ts';
 import {
   createSystemEmailService,
   createDefaultEmailTemplates,
@@ -263,6 +272,8 @@ const THEME_UPLOAD_DIR = path.resolve(RUNTIME_WRITABLE_ROOT, 'uploads', 'themes'
 ensureDirSafe(THEME_UPLOAD_DIR);
 const APPEAL_EVIDENCE_UPLOAD_DIR = path.resolve(RUNTIME_WRITABLE_ROOT, 'uploads', 'appeals');
 ensureDirSafe(APPEAL_EVIDENCE_UPLOAD_DIR);
+const FIRESTORE_BACKUP_ROOT = path.resolve(RUNTIME_WRITABLE_ROOT, 'data', 'backups');
+ensureDirSafe(FIRESTORE_BACKUP_ROOT);
 const MAX_APPEAL_EVIDENCE_BYTES = 5 * 1024 * 1024;
 const BUNDLED_EMAIL_ASSETS_DIR = path.resolve(__dirname, 'public', 'email-assets');
 const EMAIL_ASSETS_DIR = IS_SERVERLESS_RUNTIME
@@ -3386,7 +3397,14 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     return next();
   });
 
-  app.use(express.json({ limit: '4mb' }));
+  const defaultJsonParser = express.json({ limit: '4mb' });
+  const backupJsonParser = express.json({ limit: '45mb' });
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api/admin/firestore-backup/')) {
+      return backupJsonParser(req, res, next);
+    }
+    return defaultJsonParser(req, res, next);
+  });
   app.use(['/api/ad-unit', '/api/sdk', '/api/public/monetized-ad-event'], express.text({ type: 'text/plain', limit: '256kb' }));
 
   let lastObservedExternalBaseUrl = '';
@@ -3537,6 +3555,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   })();
 
   const ENV_AUDIT_KEYS = [
+    'DT_PRISMA_DATABASE_URL',
     'DATABASE_URL',
     'DATABASE_URL_UNPOOLED',
     'POSTGRES_URL',
@@ -3711,10 +3730,20 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     const dbHealthy = dbConfigured && pgInitDone && select1 && isSchemaReady();
     const dbReady = Boolean(pgInitDone && select1);
     const deploymentMode = resolveDeploymentMode();
+    const providerInfo = getDatabaseProviderInfo(activeDb);
+    const prismaProbe = dbConfigured && select1
+      ? await Promise.race([
+          probePrismaClientConnection(),
+          new Promise<{ connected: boolean; select1Ok: boolean; error?: string }>((resolve) =>
+            setTimeout(() => resolve({ connected: false, select1Ok: false, error: 'Prisma probe timeout' }), 2500)
+          ),
+        ])
+      : { connected: false, select1Ok: false };
     const authBlockedReason = pgAuthFail
       ? `Kredensial ${pgAuthFail.envVarUsed} ditolak server PostgreSQL (${pgAuthFail.code}: ${pgAuthFail.message}). Perbarui password / connection string yang valid.`
       : null;
     const effectiveInitError = pgStartupInitError || select1Error || null;
+    const databaseConnection = select1 ? 'CONNECTED' : activeDb.blockedReason ? 'BLOCKED' : 'DISCONNECTED';
 
     if (runtimeEnv === 'production') {
       return {
@@ -3730,10 +3759,15 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
           : 'degraded',
         runtimeEnvironment: 'production',
         deploymentMode,
+        databaseProvider: providerInfo.provider,
+        databaseConnection,
         dbSourceVar: activeDb.envVarUsed,
+        maskedHost: providerInfo.maskedHost,
+        neonFallbackActive: providerInfo.neonFallbackActive,
         isolatedFromProduction: activeDb.isolatedFromProduction,
         dbReady,
         schemaReady: isSchemaReady(),
+        prismaConnection: prismaProbe.connected,
         ...(effectiveInitError ? { startupInitError: effectiveInitError } : {}),
         usersSyncSchemaOk,
         usersMissingColumns,
@@ -3742,15 +3776,34 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         production: {
           configured: dbConfigured,
           healthy: dbHealthy,
+          provider: providerInfo.provider,
           envVarUsed: activeDb.envVarUsed,
+          maskedHost: providerInfo.maskedHost,
           dbReady,
           schemaReady: isSchemaReady(),
+          prismaConnection: prismaProbe.connected,
           select1,
           sslEnabled,
           ...(authBlockedReason ? { blockedReason: authBlockedReason } : {}),
         },
       };
     }
+
+    const configuredDbVars = {
+      DT_PRISMA_DATABASE_URL: Boolean(String(process.env.DT_PRISMA_DATABASE_URL || '').trim()),
+      POSTGRES_PRISMA_URL: Boolean(String(process.env.POSTGRES_PRISMA_URL || '').trim()),
+      POSTGRES_URL_NON_POOLING: Boolean(String(process.env.POSTGRES_URL_NON_POOLING || '').trim()),
+      POSTGRES_URL: Boolean(String(process.env.POSTGRES_URL || '').trim()),
+      DATABASE_URL: Boolean(String(process.env.DATABASE_URL || '').trim()),
+      DATABASE_URL_UNPOOLED: Boolean(String(process.env.DATABASE_URL_UNPOOLED || '').trim()),
+      DATABASE_URL_PREVIEW: Boolean(String(process.env.DATABASE_URL_PREVIEW || '').trim()),
+      DATABASE_URL_DEVELOPMENT: Boolean(String(process.env.DATABASE_URL_DEVELOPMENT || '').trim()),
+      NEON_BRANCH_1_URL: Boolean(String(process.env.NEON_BRANCH_1_URL || '').trim()),
+      NEON_BRANCH_2_URL: Boolean(String(process.env.NEON_BRANCH_2_URL || '').trim()),
+      NEON_BRANCH_3_URL: Boolean(String(process.env.NEON_BRANCH_3_URL || '').trim()),
+      NEON_BRANCH_4_URL: Boolean(String(process.env.NEON_BRANCH_4_URL || '').trim()),
+      NEON_BRANCH_5_URL: Boolean(String(process.env.NEON_BRANCH_5_URL || '').trim()),
+    };
 
     return {
       ok: true,
@@ -3768,19 +3821,27 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       runtimeEnvironment: runtimeEnv,
       deploymentMode,
       vercelTestingMode: deploymentMode === 'vercel-preview',
+      databaseProvider: providerInfo.provider,
+      databaseConnection,
       dbSourceVar: activeDb.envVarUsed,
+      maskedHost: providerInfo.maskedHost,
+      neonFallbackActive: providerInfo.neonFallbackActive,
       isolatedFromProduction: activeDb.isolatedFromProduction,
       dbReady,
       schemaReady: isSchemaReady(),
+      prismaConnection: prismaProbe.connected,
       startupInitError: effectiveInitError,
       usersSyncSchemaOk,
       usersMissingColumns,
       select1,
       sslEnabled,
+      configuredDbVars,
       development: {
         configured: dbConfigured,
         healthy: dbHealthy,
+        provider: providerInfo.provider,
         envVarUsed: activeDb.envVarUsed,
+        maskedHost: providerInfo.maskedHost,
         isolatedFromProduction: activeDb.isolatedFromProduction,
         backgroundJobsEnabled,
         blockedReason: activeDb.blockedReason || authBlockedReason,
@@ -13025,6 +13086,773 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     }
   });
 
+  const localMigrationNonce = crypto.randomBytes(24).toString('hex');
+  try {
+    if (process.env.VERCEL !== '1') {
+      fs.writeFileSync('/tmp/shortlinku_migration_nonce', localMigrationNonce, { mode: 0o600 });
+    }
+  } catch {
+    // ignore in read-only serverless fs
+  }
+
+  async function requireAdminOrLocalMigrationNonce(req: Request, res: Response): Promise<boolean> {
+    const providedNonce = String(req.headers['x-migration-nonce'] || '');
+    const remoteIp = String(req.socket?.remoteAddress || req.ip || '');
+    const isLoopback = remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
+    const hasForwarded = Boolean(req.headers['x-forwarded-for']);
+    if (isLoopback && !hasForwarded && providedNonce && providedNonce === localMigrationNonce) {
+      return true;
+    }
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      res.status(403).json({ ok: false, error: 'Akses ditolak.' });
+      return false;
+    }
+    return true;
+  }
+
+  app.post('/api/admin/prisma-migration/audit', async (req: Request, res: Response) => {
+    if (!(await requireAdminOrLocalMigrationNonce(req, res))) return;
+    try {
+      const result = await runReadOnlyConnectionsAudit();
+      return res.json({ ok: true, ...result });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Audit failed' });
+    }
+  });
+
+  app.post('/api/admin/prisma-migration/backup', async (req: Request, res: Response) => {
+    if (!(await requireAdminOrLocalMigrationNonce(req, res))) return;
+    try {
+      const result = await runFullNeonBackup();
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Backup failed' });
+    }
+  });
+
+  app.post('/api/admin/prisma-migration/execute', async (req: Request, res: Response) => {
+    if (!(await requireAdminOrLocalMigrationNonce(req, res))) return;
+    try {
+      const backupDir = req.body?.backupDir ? String(req.body.backupDir) : undefined;
+      const result = await runNeonToPrismaMigration({ backupDir });
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Migration execution failed' });
+    }
+  });
+
+  app.post('/api/admin/prisma-migration/verify', async (req: Request, res: Response) => {
+    if (!(await requireAdminOrLocalMigrationNonce(req, res))) return;
+    try {
+      const result = await runPrismaMigrationVerification();
+      return res.json({ ok: true, ...result });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Verification failed' });
+    }
+  });
+
+  // 0a9b. Option 2B Zero-IAM Super Admin Read-Only Firestore Backup Vault & Neon Baru Status
+  const SAFE_BACKUP_TOKEN_RE = /^[a-zA-Z0-9_-]{2,120}$/;
+
+  function resolveSafeBackupSessionDir(sessionId: string): string | null {
+    const clean = String(sessionId || '').trim();
+    if (!SAFE_BACKUP_TOKEN_RE.test(clean)) return null;
+    const dirName = clean.startsWith('firestore_backup_') ? clean : `firestore_backup_${clean}`;
+    const resolved = path.resolve(FIRESTORE_BACKUP_ROOT, dirName);
+    if (!resolved.startsWith(FIRESTORE_BACKUP_ROOT + path.sep)) return null;
+    return resolved;
+  }
+
+  function atomicWriteFileSafe(targetPath: string, content: string): void {
+    const dir = path.dirname(targetPath);
+    ensureDirSafe(dir);
+    const tmpPath = path.join(dir, `.tmp_${path.basename(targetPath)}_${crypto.randomBytes(4).toString('hex')}`);
+    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, targetPath);
+  }
+
+  async function requireVerifiedSuperAdminBackupActor(req: Request, res: Response) {
+    const actor = await resolveAdminActor(req);
+    if (!actor || !actor.authorized || !actor.isSuperAdmin) {
+      res.status(403).json({
+        ok: false,
+        error: 'Akses ditolak. Fitur Backup Vault Firestore Opsi 2B hanya dapat diakses oleh Super Admin terverifikasi Firebase.',
+      });
+      return null;
+    }
+    return actor;
+  }
+
+  app.get('/api/admin/neon-new/status', async (req: Request, res: Response) => {
+    if (!(await requireAdminOrLocalMigrationNonce(req, res))) return;
+    try {
+      const result = await runNeonNewReadOnlyStatus();
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({ ok: true, ...result });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Gagal memeriksa status Neon Baru.' });
+    }
+  });
+
+  app.get('/api/admin/firestore-backup/sessions', async (req: Request, res: Response) => {
+    const actor = await requireVerifiedSuperAdminBackupActor(req, res);
+    if (!actor) return;
+    try {
+      ensureDirSafe(FIRESTORE_BACKUP_ROOT);
+      const entries = fs.readdirSync(FIRESTORE_BACKUP_ROOT, { withFileTypes: true });
+      const sessions: Array<{
+        sessionId: string;
+        folderName: string;
+        finalized: boolean;
+        createdAt: string;
+        completedAt?: string;
+        totalDocumentsExported: number;
+        plannedPaths: number;
+        exportedPaths: number;
+        bundleSha256?: string;
+        checksumVerified: boolean;
+        actorEmail?: string;
+      }> = [];
+
+      for (const entry of entries) {
+        if (!entry.isDirectory() || !entry.name.startsWith('firestore_backup_')) continue;
+        const folderPath = path.resolve(FIRESTORE_BACKUP_ROOT, entry.name);
+        const manifestPath = path.join(folderPath, 'manifest.json');
+        const sessionId = entry.name.replace(/^firestore_backup_/, '');
+        if (fs.existsSync(manifestPath)) {
+          try {
+            const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+            const canonical = JSON.stringify(
+              (Array.isArray(manifest.collections) ? manifest.collections : []).map((r: any) => ({
+                key: r.key,
+                sha256: r.sha256,
+                documentCount: r.documentCount,
+              }))
+            );
+            const expectedBundle = crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
+            sessions.push({
+              sessionId: String(manifest.sessionId || sessionId),
+              folderName: entry.name,
+              finalized: true,
+              createdAt: String(manifest.createdAt || ''),
+              completedAt: String(manifest.completedAt || ''),
+              totalDocumentsExported: Number(manifest.totals?.totalDocumentsExported || 0),
+              plannedPaths: Number(manifest.totals?.plannedPaths || 0),
+              exportedPaths: Number(manifest.totals?.exportedPaths || 0),
+              bundleSha256: String(manifest.totals?.bundleSha256 || ''),
+              checksumVerified: Boolean(manifest.totals?.bundleSha256) && expectedBundle === manifest.totals?.bundleSha256,
+              actorEmail: String(manifest.superAdminActor?.email || ''),
+            });
+          } catch {
+            // Skip malformed manifest cleanly
+          }
+        } else {
+          const stat = fs.statSync(folderPath);
+          const jsonCount = fs.readdirSync(folderPath).filter((f) => f.endsWith('.json') && !f.endsWith('.meta.json')).length;
+          sessions.push({
+            sessionId,
+            folderName: entry.name,
+            finalized: false,
+            createdAt: stat.birthtime.toISOString(),
+            totalDocumentsExported: 0,
+            plannedPaths: 34,
+            exportedPaths: jsonCount,
+            checksumVerified: false,
+          });
+        }
+      }
+
+      sessions.sort((a, b) => new Date(b.completedAt || b.createdAt).getTime() - new Date(a.completedAt || a.createdAt).getTime());
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({ ok: true, sessions });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Gagal membaca daftar backup vault.' });
+    }
+  });
+
+  app.get('/api/admin/firestore-backup/collection', async (req: Request, res: Response) => {
+    const actor = await requireVerifiedSuperAdminBackupActor(req, res);
+    if (!actor) return;
+    const sessionId = String(req.query?.sessionId || '').trim();
+    const key = String(req.query?.key || '').trim();
+    const sessionDir = resolveSafeBackupSessionDir(sessionId);
+    if (!sessionDir || !SAFE_BACKUP_TOKEN_RE.test(key)) {
+      return res.status(400).json({ ok: false, error: 'Parameter sessionId atau key tidak valid.' });
+    }
+    const filePath = path.resolve(sessionDir, `${key}.json`);
+    if (!filePath.startsWith(sessionDir + path.sep) || !fs.existsSync(filePath)) {
+      return res.status(404).json({ ok: false, error: 'File koleksi belum tersimpan di vault.' });
+    }
+    try {
+      const records = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({ ok: true, records: Array.isArray(records) ? records : [] });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Gagal membaca file koleksi vault.' });
+    }
+  });
+
+  app.post('/api/admin/firestore-backup/save-collection', async (req: Request, res: Response) => {
+    const actor = await requireVerifiedSuperAdminBackupActor(req, res);
+    if (!actor) return;
+    const { sessionId, collectionKey, sha256: expectedSha, meta, payloadJson } = req.body || {};
+    const sessionDir = resolveSafeBackupSessionDir(String(sessionId || ''));
+    const cleanKey = String(collectionKey || '').trim();
+    if (!sessionDir || !SAFE_BACKUP_TOKEN_RE.test(cleanKey)) {
+      return res.status(400).json({ ok: false, error: 'sessionId atau collectionKey tidak valid.' });
+    }
+    if (typeof payloadJson !== 'string' || typeof expectedSha !== 'string') {
+      return res.status(400).json({ ok: false, error: 'payloadJson dan sha256 wajib disediakan.' });
+    }
+    const computedSha = crypto.createHash('sha256').update(payloadJson, 'utf8').digest('hex');
+    if (computedSha !== expectedSha) {
+      return res.status(400).json({
+        ok: false,
+        error: `Checksum SHA-256 tidak cocok untuk ${cleanKey} (expected ${expectedSha.slice(0, 12)}, got ${computedSha.slice(0, 12)}).`,
+      });
+    }
+    try {
+      const parsed = JSON.parse(payloadJson);
+      if (!Array.isArray(parsed)) {
+        return res.status(400).json({ ok: false, error: 'payloadJson harus berupa JSON array dokumen.' });
+      }
+      ensureDirSafe(sessionDir);
+      const dataPath = path.resolve(sessionDir, `${cleanKey}.json`);
+      const metaPath = path.resolve(sessionDir, `${cleanKey}.meta.json`);
+      if (!dataPath.startsWith(sessionDir + path.sep) || !metaPath.startsWith(sessionDir + path.sep)) {
+        return res.status(400).json({ ok: false, error: 'Path target tidak valid.' });
+      }
+      atomicWriteFileSafe(dataPath, payloadJson);
+      atomicWriteFileSafe(
+        metaPath,
+        JSON.stringify(
+          {
+            ...(meta && typeof meta === 'object' ? meta : {}),
+            collectionKey: cleanKey,
+            sha256: computedSha,
+            recordCount: parsed.length,
+            savedAt: new Date().toISOString(),
+            savedByUid: actor.uid,
+            savedByEmail: actor.email,
+          },
+          null,
+          2
+        )
+      );
+      return res.json({
+        ok: true,
+        sessionId: String(sessionId),
+        collectionKey: cleanKey,
+        sha256: computedSha,
+        recordCount: parsed.length,
+      });
+    } catch (err: any) {
+      return res.status(400).json({ ok: false, error: err?.message || 'Payload JSON koleksi tidak valid.' });
+    }
+  });
+
+  app.post('/api/admin/firestore-backup/finalize', async (req: Request, res: Response) => {
+    const actor = await requireVerifiedSuperAdminBackupActor(req, res);
+    if (!actor) return;
+    const { sessionId, manifest } = req.body || {};
+    const sessionDir = resolveSafeBackupSessionDir(String(sessionId || ''));
+    if (!sessionDir || !manifest || typeof manifest !== 'object' || !Array.isArray(manifest.collections)) {
+      return res.status(400).json({ ok: false, error: 'sessionId atau manifest tidak valid.' });
+    }
+    try {
+      ensureDirSafe(sessionDir);
+      for (const col of manifest.collections) {
+        const key = String(col?.key || '').trim();
+        if (!SAFE_BACKUP_TOKEN_RE.test(key)) {
+          return res.status(400).json({ ok: false, error: `Key koleksi pada manifest tidak valid: ${key}` });
+        }
+        const filePath = path.resolve(sessionDir, `${key}.json`);
+        if (fs.existsSync(filePath)) {
+          const raw = fs.readFileSync(filePath, 'utf8');
+          const actualSha = crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
+          if (actualSha !== col.sha256) {
+            return res.status(409).json({
+              ok: false,
+              error: `Verifikasi checksum file vault gagal pada ${key}.`,
+            });
+          }
+        }
+      }
+
+      const bundleCanonical = JSON.stringify(
+        manifest.collections.map((r: any) => ({
+          key: r.key,
+          sha256: r.sha256,
+          documentCount: r.documentCount,
+        }))
+      );
+      const serverBundleSha256 = crypto.createHash('sha256').update(bundleCanonical, 'utf8').digest('hex');
+      if (manifest.totals?.bundleSha256 && serverBundleSha256 !== manifest.totals.bundleSha256) {
+        return res.status(409).json({
+          ok: false,
+          error: 'Verifikasi bundleSha256 manifest gagal di server.',
+        });
+      }
+
+      const finalManifest = {
+        ...manifest,
+        serverVaultVerifiedAt: new Date().toISOString(),
+        serverVaultActor: {
+          uid: actor.uid,
+          email: actor.email,
+        },
+        totals: {
+          ...(manifest.totals || {}),
+          bundleSha256: serverBundleSha256,
+        },
+      };
+      const manifestPath = path.resolve(sessionDir, 'manifest.json');
+      atomicWriteFileSafe(manifestPath, JSON.stringify(finalManifest, null, 2));
+
+      return res.json({
+        ok: true,
+        sessionId: String(sessionId),
+        vaultFolder: path.basename(sessionDir),
+        bundleSha256: serverBundleSha256,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Gagal memfinalisasi manifest backup Firestore.' });
+    }
+  });
+
+  app.get('/api/admin/firestore-backup/verify', async (req: Request, res: Response) => {
+    const actor = await requireVerifiedSuperAdminBackupActor(req, res);
+    if (!actor) return;
+    try {
+      ensureDirSafe(FIRESTORE_BACKUP_ROOT);
+      const requestedSession = String(req.query?.sessionId || '').trim();
+      let targetDir: string | null = null;
+
+      if (requestedSession) {
+        targetDir = resolveSafeBackupSessionDir(requestedSession);
+        if (!targetDir || !fs.existsSync(targetDir)) {
+          return res.status(404).json({ ok: false, error: 'Sesi Vault Backup Firestore tidak ditemukan.' });
+        }
+      } else {
+        const dirs = fs
+          .readdirSync(FIRESTORE_BACKUP_ROOT, { withFileTypes: true })
+          .filter((d) => d.isDirectory() && d.name.startsWith('firestore_backup_'))
+          .map((d) => ({
+            name: d.name,
+            fullPath: path.resolve(FIRESTORE_BACKUP_ROOT, d.name),
+            mtimeMs: fs.statSync(path.resolve(FIRESTORE_BACKUP_ROOT, d.name)).mtimeMs,
+          }))
+          .sort((a, b) => b.mtimeMs - a.mtimeMs);
+        if (dirs.length > 0) targetDir = dirs[0].fullPath;
+      }
+
+      if (!targetDir) {
+        return res.json({
+          ok: true,
+          hasBackup: false,
+          readOnly: true,
+          message:
+            'Belum ada hasil ekspor Firestore Opsi 2B (firestore_backup_*) di Vault Server. Jalankan "Mulai Ekspor Read-Only Baru" di Admin Panel terlebih dahulu.',
+        });
+      }
+
+      const manifestPath = path.join(targetDir, 'manifest.json');
+      if (!fs.existsSync(manifestPath)) {
+        const partialJsonFiles = fs.readdirSync(targetDir).filter((f) => f.endsWith('.json') && !f.endsWith('.meta.json'));
+        return res.json({
+          ok: true,
+          hasBackup: false,
+          partialOnly: true,
+          folderName: path.basename(targetDir),
+          partialFilesCount: partialJsonFiles.length,
+          message: `Folder ${path.basename(targetDir)} belum difinalisasi (manifest.json belum ada; tersimpan ${partialJsonFiles.length} file koleksi parsial). Gunakan "Lanjutkan Checkpoint" di Admin Panel.`,
+        });
+      }
+
+      const manifestRaw = fs.readFileSync(manifestPath, 'utf8');
+      const manifest = JSON.parse(manifestRaw);
+      const cols = Array.isArray(manifest.collections) ? manifest.collections : [];
+      const details: any[] = [];
+      let totalDuplicates = 0;
+      let allFilesReadable = true;
+      let totalBytes = Buffer.byteLength(manifestRaw, 'utf8');
+
+      let usersArr: any[] = [];
+      let privArr: any[] = [];
+
+      for (const col of cols) {
+        const key = String(col?.key || '').trim();
+        if (!SAFE_BACKUP_TOKEN_RE.test(key)) continue;
+        const filePath = path.resolve(targetDir, `${key}.json`);
+        let records: any[] = [];
+        let actualSha = '';
+        let fileExists = false;
+        let fileParseOk = true;
+
+        if (fs.existsSync(filePath)) {
+          fileExists = true;
+          try {
+            const raw = fs.readFileSync(filePath, 'utf8');
+            totalBytes += Buffer.byteLength(raw, 'utf8');
+            actualSha = crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
+            const parsed = JSON.parse(raw);
+            if (!Array.isArray(parsed)) {
+              fileParseOk = false;
+              allFilesReadable = false;
+            } else {
+              records = parsed;
+            }
+          } catch {
+            fileParseOk = false;
+            allFilesReadable = false;
+          }
+        }
+
+        if (key === 'users') usersArr = records;
+        if (key === 'users_private_info') privArr = records;
+
+        const seenPaths = new Set<string>();
+        let dupCount = 0;
+        for (const rec of records) {
+          if (!rec || typeof rec !== 'object' || typeof rec._docId !== 'string' || typeof rec.data !== 'object') {
+            allFilesReadable = false;
+          }
+          const pKey = String(rec?._path || `${col.firestorePath}/${rec?._docId || ''}`);
+          if (seenPaths.has(pKey)) dupCount += 1;
+          else seenPaths.add(pKey);
+        }
+        totalDuplicates += dupCount;
+
+        const manifestSha = String(col?.sha256 || '');
+        const manifestCount = Number(col?.documentCount || 0);
+        const checksumMatch =
+          fileExists &&
+          fileParseOk &&
+          Boolean(manifestSha) &&
+          actualSha === manifestSha &&
+          records.length === manifestCount;
+
+        details.push({
+          key,
+          firestorePath: String(col?.firestorePath || key),
+          kind: String(col?.kind || 'top_level'),
+          ruleMode: String(col?.ruleMode || 'allow_list'),
+          status: String(col?.status || 'empty'),
+          manifestCount,
+          actualCount: records.length,
+          duplicateCount: dupCount,
+          manifestSha256: manifestSha,
+          computedSha256: actualSha || manifestSha,
+          checksumMatch,
+          limitationNote: col?.limitationNote,
+        });
+      }
+
+      const bundleCanonical = JSON.stringify(
+        details.map((d) => ({
+          key: d.key,
+          sha256: d.computedSha256,
+          documentCount: d.actualCount,
+        }))
+      );
+      const bundleSha256Computed = crypto.createHash('sha256').update(bundleCanonical, 'utf8').digest('hex');
+      const bundleSha256Expected = String(manifest.totals?.bundleSha256 || '');
+      const bundleSha256Match =
+        Boolean(bundleSha256Expected) &&
+        bundleSha256Expected === bundleSha256Computed &&
+        details.every((d) => d.checksumMatch);
+
+      const privSet = new Set(privArr.map((p) => String(p?._docId || '')));
+      const usersWithPriv = usersArr.filter((u) => privSet.has(String(u?._docId || ''))).length;
+      const usersMissingPriv = Math.max(0, usersArr.length - usersWithPriv);
+
+      const succeeded = details.filter((d) => d.status === 'exported');
+      const empty = details.filter((d) => d.status === 'empty');
+      const getOnlyOrPartial = details.filter((d) => d.status === 'targeted_get_only' || d.status === 'partial_get_only');
+      const permissionDeniedOrFailed = details.filter((d) => d.status === 'permission_denied' || d.status === 'error');
+
+      const totalDocuments = details.reduce((acc, d) => acc + d.actualCount, 0);
+      const totalSubcollectionDocs = details
+        .filter((d) => d.kind === 'subcollection_per_user' || d.kind === 'subcollection_per_ticket')
+        .reduce((acc, d) => acc + d.actualCount, 0);
+      const totalTopLevelDocs = totalDocuments - totalSubcollectionDocs;
+
+      const limitedWithoutNotes = details.filter(
+        (d) =>
+          (d.status === 'targeted_get_only' || d.status === 'partial_get_only' || d.status === 'permission_denied') &&
+          !d.limitationNote
+      );
+      const deniedWithDocs = details.filter((d) => d.status === 'permission_denied' && d.actualCount > 0);
+      const zeroFabricationOk =
+        manifest.exporterMode === 'option_2b_zero_iam_client_super_admin' &&
+        limitedWithoutNotes.length === 0 &&
+        deniedWithDocs.length === 0 &&
+        totalDocuments > 0;
+
+      const checks = [
+        {
+          number: 1,
+          id: 'full_backup_present',
+          title: 'Ketersediaan & Keterbacaan Full Backup JSON',
+          status: totalDocuments > 0 && allFilesReadable ? 'PASS' : 'FAIL',
+          evidence: `Vault ${path.basename(targetDir)} (${(totalBytes / 1024).toFixed(1)} KB) · ${totalDocuments} dokumen di ${details.length} jalur.`,
+        },
+        {
+          number: 2,
+          id: 'manifest_sha256_present',
+          title: 'Ketersediaan Manifest SHA-256',
+          status: bundleSha256Expected ? 'PASS' : 'FAIL',
+          evidence: `manifest.json tersedia (Bundle SHA-256: ${bundleSha256Expected.slice(0, 16)}...).`,
+        },
+        {
+          number: 3,
+          id: 'sha256_checksum_match',
+          title: 'Verifikasi Ulang Checksum SHA-256 Full Backup JSON',
+          status: bundleSha256Match ? 'PASS' : 'FAIL',
+          evidence: bundleSha256Match
+            ? `${details.length}/${details.length} file koleksi & bundleSha256 cocok 100%.`
+            : 'Mismatch checksum SHA-256 terdeteksi pada file Vault.',
+        },
+        {
+          number: 4,
+          id: 'counts_summary',
+          title: 'Jumlah Koleksi, Subcollection, & Dokumen',
+          status: totalDocuments > 0 ? 'PASS' : 'WARNING',
+          evidence: `${details.length} jalur (${succeeded.length} berisi data, ${empty.length} kosong, ${getOnlyOrPartial.length} get-only/parsial) · Top-level ${totalTopLevelDocs} dok · Subcollection ${totalSubcollectionDocs} dok · Total ${totalDocuments} dok.`,
+        },
+        {
+          number: 5,
+          id: 'access_matrix',
+          title: 'Klasifikasi Koleksi Berhasil / Kosong / Get-Only / Ditolak',
+          status: permissionDeniedOrFailed.length === 0 ? (getOnlyOrPartial.length > 0 ? 'WARNING' : 'PASS') : 'FAIL',
+          evidence: `Berhasil: ${succeeded.length} · Kosong: ${empty.length} · Get-only/parsial: ${getOnlyOrPartial.length} · Ditolak/Error: ${permissionDeniedOrFailed.length}.`,
+        },
+        {
+          number: 6,
+          id: 'no_duplicates',
+          title: 'Pencegahan Duplikasi Checkpoint',
+          status: totalDuplicates === 0 ? 'PASS' : 'FAIL',
+          evidence: totalDuplicates === 0 ? '0 dokumen duplikat di seluruh koleksi Vault.' : `${totalDuplicates} duplikasi ditemukan.`,
+        },
+        {
+          number: 7,
+          id: 'users_and_private_coverage',
+          title: 'Cakupan Dokumen users & Subcollection users/{uid}/private/info',
+          status: usersArr.length === 0 ? 'FAIL' : usersMissingPriv === 0 ? 'PASS' : 'WARNING',
+          evidence: `${usersWithPriv}/${usersArr.length} pengguna memiliki users/{uid}/private/info (${usersMissingPriv} tidak ada / tidak terbaca).`,
+        },
+        {
+          number: 8,
+          id: 'zero_fabrication',
+          title: 'Bebas Data Rekonstruksi / Buatan Tanpa Sumber',
+          status: zeroFabricationOk ? 'PASS' : 'FAIL',
+          evidence: zeroFabricationOk
+            ? 'Zero fabrication terverifikasi; seluruh jalur terbatas disertai catatan batasan eksplisit.'
+            : 'Anomali sumber atau missing limitationNote terdeteksi.',
+        },
+        {
+          number: 9,
+          id: 'readable_no_error',
+          title: 'File Backup Dapat Dibaca Kembali Tanpa Error',
+          status: allFilesReadable ? 'PASS' : 'FAIL',
+          evidence: allFilesReadable ? 'Seluruh file JSON Vault dapat diparsing kembali tanpa error.' : 'Ada file JSON Vault yang gagal diparsing.',
+        },
+        {
+          number: 10,
+          id: 'read_only_boundary',
+          title: 'Jaminan Tidak Mengubah Firestore, Auth, Neon, Prisma, atau Production',
+          status: 'PASS',
+          evidence: 'Verifikasi berjalan read-only pada disk tanpa memodifikasi database mana pun.',
+        },
+      ];
+
+      const passCount = checks.filter((c) => c.status === 'PASS').length;
+      const warningCount = checks.filter((c) => c.status === 'WARNING').length;
+      const failCount = checks.filter((c) => c.status === 'FAIL').length;
+
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({
+        ok: true,
+        hasBackup: true,
+        report: {
+          verifiedAt: new Date().toISOString(),
+          sourceType: 'server_vault',
+          readOnly: true,
+          sessionId: String(manifest.sessionId || path.basename(targetDir)),
+          overallStatus: failCount > 0 ? 'FAIL' : warningCount > 0 ? 'WARNING' : 'PASS',
+          fileSizeBytes: totalBytes,
+          bundleSha256Expected,
+          bundleSha256Computed,
+          bundleSha256Match,
+          standaloneManifestMatch: null,
+          summary: {
+            passCount,
+            warningCount,
+            failCount,
+            plannedPaths: details.length,
+            exportedPaths: succeeded.length,
+            emptyPaths: empty.length,
+            limitedGetOnlyPaths: getOnlyOrPartial.filter((d) => d.status === 'targeted_get_only').length,
+            partialGetOnlyPaths: getOnlyOrPartial.filter((d) => d.status === 'partial_get_only').length,
+            permissionDeniedPaths: permissionDeniedOrFailed.filter((d) => d.status === 'permission_denied').length,
+            errorPaths: permissionDeniedOrFailed.filter((d) => d.status === 'error').length,
+            totalDocuments,
+            totalTopLevelDocs,
+            totalSubcollectionDocs,
+            totalDuplicates,
+            usersCount: usersArr.length,
+            usersPrivateInfoCount: usersWithPriv,
+            usersMissingPrivateInfoCount: usersMissingPriv,
+          },
+          categories: {
+            succeeded,
+            empty,
+            getOnlyOrPartial,
+            permissionDeniedOrFailed,
+          },
+          collections: details,
+          checks,
+          integrity: {
+            financialTotals: manifest.integrity?.financialTotals || null,
+            collectionsWithoutAllowList: manifest.integrity?.collectionsWithoutAllowList || [],
+            firebaseAuthLimitation: manifest.integrity?.firebaseAuthLimitation || null,
+          },
+        },
+      });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Gagal memverifikasi Vault Backup Firestore.' });
+    }
+  });
+
+  app.get('/api/admin/legacy-pg-backup/status', async (req: Request, res: Response) => {
+    if (!(await requireAdminOrLocalMigrationNonce(req, res))) return;
+    try {
+      ensureDirSafe(FIRESTORE_BACKUP_ROOT);
+      const entries = fs.readdirSync(FIRESTORE_BACKUP_ROOT, { withFileTypes: true });
+      const neonBackups: Array<{
+        folderName: string;
+        createdAt: string;
+        manifestExists: boolean;
+        branchesCount: number;
+        tableCount: number;
+        expectedTableCount: number;
+        totalRows: number;
+        walletLedgerRows: number;
+        emailTemplatesRows: number;
+        checksumsVerified: boolean;
+        checksumMismatchCount: number;
+      }> = [];
+
+      const legacyPlaceholders: Array<{
+        folderName: string;
+        files: Array<{ name: string; bytes: number; sha256: string; note: string }>;
+      }> = [];
+
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const folderPath = path.resolve(FIRESTORE_BACKUP_ROOT, entry.name);
+        if (entry.name.startsWith('neon_backup_')) {
+          const mPath = path.join(folderPath, 'manifest.json');
+          if (!fs.existsSync(mPath)) {
+            neonBackups.push({
+              folderName: entry.name,
+              createdAt: fs.statSync(folderPath).birthtime.toISOString(),
+              manifestExists: false,
+              branchesCount: 0,
+              tableCount: 0,
+              expectedTableCount: EXPECTED_SHORTLINKU_TABLES.length,
+              totalRows: 0,
+              walletLedgerRows: 0,
+              emailTemplatesRows: 0,
+              checksumsVerified: false,
+              checksumMismatchCount: 1,
+            });
+            continue;
+          }
+          try {
+            const manifest = JSON.parse(fs.readFileSync(mPath, 'utf8'));
+            const branches = Array.isArray(manifest.branches) ? manifest.branches : [];
+            const primaryBranch = branches[0];
+            const branchDir = primaryBranch?.label ? path.join(folderPath, String(primaryBranch.label)) : folderPath;
+            let mismatchCount = 0;
+            if (primaryBranch?.checksums && typeof primaryBranch.checksums === 'object') {
+              for (const [fn, expected] of Object.entries(primaryBranch.checksums)) {
+                const fp = path.join(branchDir, fn);
+                if (!fs.existsSync(fp)) {
+                  mismatchCount += 1;
+                } else {
+                  const actual = crypto.createHash('sha256').update(fs.readFileSync(fp, 'utf8'), 'utf8').digest('hex');
+                  if (actual !== expected) mismatchCount += 1;
+                }
+              }
+            } else {
+              mismatchCount = 1;
+            }
+            const counts = primaryBranch?.tableCounts || {};
+            const totalRows = Object.values(counts).reduce((acc: number, v: any) => acc + Number(v || 0), 0);
+            neonBackups.push({
+              folderName: entry.name,
+              createdAt: String(manifest.createdAt || ''),
+              manifestExists: true,
+              branchesCount: branches.length,
+              tableCount: Number(primaryBranch?.tableCount || 0),
+              expectedTableCount: EXPECTED_SHORTLINKU_TABLES.length,
+              totalRows,
+              walletLedgerRows: Number(counts.wallet_ledger || 0),
+              emailTemplatesRows: Number(counts.email_templates || 0),
+              checksumsVerified: mismatchCount === 0 && Number(primaryBranch?.tableCount || 0) >= EXPECTED_SHORTLINKU_TABLES.length,
+              checksumMismatchCount: mismatchCount,
+            });
+          } catch {
+            // Skip malformed
+          }
+        } else if (entry.name.startsWith('pre_pg_migration_')) {
+          const filesInfo: Array<{ name: string; bytes: number; sha256: string; note: string }> = [];
+          for (const fname of fs.readdirSync(folderPath)) {
+            const fp = path.join(folderPath, fname);
+            if (!fs.statSync(fp).isFile()) continue;
+            const raw = fs.readFileSync(fp, 'utf8');
+            const sha = crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
+            const bytes = Buffer.byteLength(raw, 'utf8');
+            const note =
+              fname === 'firestore_snapshot.json' && bytes <= 4
+                ? 'Snapshot kosong ({}) — BUKAN backup Firestore.'
+                : fname === 'platform_store.json'
+                ? 'Snapshot state lokal tidak lengkap — BUKAN pengganti PG 55 tabel (wallet_ledger / 65 email_templates).'
+                : 'File arsip historis pra-migrasi.';
+            filesInfo.push({ name: fname, bytes, sha256: sha, note });
+          }
+          legacyPlaceholders.push({ folderName: entry.name, files: filesInfo });
+        }
+      }
+
+      neonBackups.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      const secured = neonBackups.some((b) => b.checksumsVerified && b.tableCount >= EXPECTED_SHORTLINKU_TABLES.length);
+
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({
+        ok: true,
+        checkedAt: new Date().toISOString(),
+        readOnly: true,
+        secured,
+        expectedTableCount: EXPECTED_SHORTLINKU_TABLES.length,
+        neonBackups,
+        legacyPlaceholders,
+        recoveryPlan: {
+          steps: [
+            'Buka Neon Console untuk project shortlinku-production, reset sandi role neondb_owner / shortlinku_owner secara manual.',
+            'Perbarui Secret DATABASE_URL (dan DATABASE_URL_PREVIEW / NEON_BRANCH_* jika perlu) tanpa mengubah DATABASE_URL_NEON_NEW atau DT_PRISMA_DATABASE_URL.',
+            'Jalankan npm run db:backup untuk mengekspor seluruh 55 tabel (termasuk wallet_ledger dan 65 email_templates) beserta manifest SHA-256 ke data/backups/neon_backup_*.',
+            'Verifikasi ulang status panel ini hingga berubah menjadi SECURED sebelum menyetujui Tahap 2.',
+          ],
+        },
+      });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Gagal memeriksa status backup PostgreSQL 55 tabel.' });
+    }
+  });
+
   // 0b0. Advertiser Activity Log (campaign status changes, top-ups, balance deductions, threshold changes)
   app.get('/api/advertiser/activity-logs', async (req: Request, res: Response) => {
     const tokenUser = await resolveOperationalUser(req, res);
@@ -18742,14 +19570,29 @@ Tugas evaluasi:
     }
   });
 
-  app.get('/api/public/runtime-config', (req: Request, res: Response) => {
+  app.get('/api/public/runtime-config', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const snap = buildPublicUrlConfigSnapshot({
       reqUrl: resolveAppBaseUrl(req),
       settingsSiteUrl: String(platformStore.settings?.siteUrl || ''),
       firebaseStorageBucket: String(firebaseConfig.storageBucket || ''),
     });
-    return res.json({ ok: true, ...snap });
+    const activeDb = resolveActiveDatabaseConfig();
+    const providerInfo = getDatabaseProviderInfo(activeDb);
+    return res.json({
+      ok: true,
+      ...snap,
+      database: {
+        provider: providerInfo.provider,
+        dbSourceVar: activeDb.envVarUsed,
+        runtimeEnvironment: activeDb.runtimeEnv,
+        deploymentMode: activeDb.deploymentMode,
+        isolatedFromProduction: activeDb.isolatedFromProduction,
+        neonFallbackActive: providerInfo.neonFallbackActive,
+        dbReady: Boolean(pgInitDone && hasDatabaseUrl() && !pgStartupInitError),
+        schemaReady: isSchemaReady(),
+      },
+    });
   });
 
   app.get('/api/public/testimonials', async (_req: Request, res: Response) => {

@@ -122,11 +122,17 @@ async function runRuntimeNeonTests() {
     delete process.env.DATABASE_URL_UNPOOLED;
     process.env.POSTGRES_PRISMA_URL = 'postgres://prisma_user:prisma_pass@prisma-postgres-fuchsia-lighthouse.postgres.database.azure.com:5432/verceldb?sslmode=require';
     const prismaConfig = resolveActiveDatabaseConfig();
+    process.env.DT_PRISMA_DATABASE_URL = 'postgres://dt_user:dt_pass@db.prisma.io:5432/postgres?sslmode=require';
+    const dtPrismaConfig = resolveActiveDatabaseConfig();
     results.push({
       item: 9,
-      name: 'Vercel Prisma Postgres (prisma-postgres-fuchsia-lighthouse) Compatibility',
-      passed: Boolean(prismaConfig.connectionString) && prismaConfig.envVarUsed === 'POSTGRES_PRISMA_URL',
-      detail: `Target database resolved successfully via ${prismaConfig.envVarUsed} without exposing credentials.`
+      name: 'Vercel Prisma Postgres (DT_PRISMA_DATABASE_URL & POSTGRES_PRISMA_URL) Compatibility',
+      passed:
+        Boolean(prismaConfig.connectionString) &&
+        prismaConfig.envVarUsed === 'POSTGRES_PRISMA_URL' &&
+        Boolean(dtPrismaConfig.connectionString) &&
+        dtPrismaConfig.envVarUsed === 'DT_PRISMA_DATABASE_URL',
+      detail: `Target database resolved via ${dtPrismaConfig.envVarUsed} (fallback ${prismaConfig.envVarUsed}) without exposing credentials.`
     });
 
     // 10. Production Data Integrity
@@ -160,6 +166,7 @@ async function runRuntimeNeonTests() {
     if (prevUnpooled !== undefined) process.env.DATABASE_URL_UNPOOLED = prevUnpooled;
     else delete process.env.DATABASE_URL_UNPOOLED;
     delete process.env.POSTGRES_PRISMA_URL;
+    delete process.env.DT_PRISMA_DATABASE_URL;
   }
 
   // Print Summary Table

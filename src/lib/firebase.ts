@@ -1,5 +1,6 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import { getDownloadURL, getStorage, ref, uploadBytes } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -11,13 +12,39 @@ const resolvedFirebaseConfig = {
   storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || firebaseConfig.storageBucket,
   messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || firebaseConfig.messagingSenderId,
   appId: import.meta.env.VITE_FIREBASE_APP_ID || firebaseConfig.appId,
+  firestoreDatabaseId:
+    import.meta.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID || firebaseConfig.firestoreDatabaseId,
 };
 
 const app = initializeApp(resolvedFirebaseConfig);
 export const auth = getAuth(app);
+export const db = getFirestore(app, resolvedFirebaseConfig.firestoreDatabaseId);
 export const storage = getStorage(app);
+export const firebaseProjectMeta = {
+  projectId: resolvedFirebaseConfig.projectId,
+  firestoreDatabaseId: resolvedFirebaseConfig.firestoreDatabaseId,
+  authDomain: resolvedFirebaseConfig.authDomain,
+  storageBucket: resolvedFirebaseConfig.storageBucket,
+};
 export const googleAuthProvider = new GoogleAuthProvider();
 googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
+
+export async function testFirestoreConnectionReadOnly(): Promise<{
+  ok: boolean;
+  exists: boolean;
+  error?: string;
+}> {
+  try {
+    const snap = await getDocFromServer(doc(db, 'admin_settings', 'public'));
+    return { ok: true, exists: snap.exists() };
+  } catch (error: any) {
+    const msg = error instanceof Error ? error.message : String(error || 'Firestore connection failed');
+    if (msg.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+    return { ok: false, exists: false, error: msg };
+  }
+}
 
 export async function uploadPublicEmailAssetToFirebaseStorage(
   assetType: 'logo' | 'banner',

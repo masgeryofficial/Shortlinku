@@ -1,0 +1,1121 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model User {
+  uid                        String    @id
+  username                   String    @default("")
+  email                      String    @default("")
+  fullName                   String    @default("") @map("full_name")
+  role                       String    @default("publisher")
+  adminSubRole               String?   @map("admin_sub_role")
+  activeWorkspace            String?   @map("active_workspace")
+  status                     String    @default("active")
+  accountStatus              String    @default("active") @map("account_status")
+  availableBalance           Decimal   @default(0) @map("available_balance") @db.Decimal(18, 6)
+  pendingBalance             Decimal   @default(0) @map("pending_balance") @db.Decimal(18, 6)
+  totalPaid                  Decimal   @default(0) @map("total_paid") @db.Decimal(18, 6)
+  totalEarnings              Decimal   @default(0) @map("total_earnings") @db.Decimal(18, 6)
+  advertiserBalance          Decimal   @default(0) @map("advertiser_balance") @db.Decimal(18, 6)
+  promoCreditBalance         Decimal   @default(0) @map("promo_credit_balance") @db.Decimal(18, 6)
+  referralCode               String    @default("") @map("referral_code")
+  referredBy                 String?   @map("referred_by")
+  country                    String?   @default("Indonesia")
+  phone                      String?   @default("")
+  avatarUrl                  String?   @default("") @map("avatar_url")
+  avatarDataUrl              String?   @map("avatar_data_url")
+  customCpmOverride          Decimal?  @default(0) @map("custom_cpm_override") @db.Decimal(10, 4)
+  identityVerified           Boolean   @default(false) @map("identity_verified")
+  identityVerificationStatus String?   @default("unverified") @map("identity_verification_status")
+  identityVerifiedAt         DateTime? @map("identity_verified_at") @db.Timestamptz
+  identityVerificationId     String?   @map("identity_verification_id")
+  identityReviewedByType     String?   @map("identity_reviewed_by_type")
+  identityRejectionReason    String?   @map("identity_rejection_reason")
+  emailVerified              Boolean   @default(false) @map("email_verified")
+  emailVerifiedAt            DateTime? @map("email_verified_at") @db.Timestamptz
+  profileCompleted           Boolean   @default(false) @map("profile_completed")
+  profileCompletedAt         DateTime? @map("profile_completed_at") @db.Timestamptz
+  authProvider               String?   @default("") @map("auth_provider")
+  oauthProvider              String?   @default("") @map("oauth_provider")
+  oauthSubjectId             String?   @default("") @map("oauth_subject_id")
+  passwordHash               String?   @default("") @map("password_hash")
+  localPasswordOverride      Boolean   @default(false) @map("local_password_override")
+  passwordUpdatedAt          DateTime? @map("password_updated_at") @db.Timestamptz
+  deletionStatus             String?   @default("none") @map("deletion_status")
+  deletionRequestedAt        DateTime? @map("deletion_requested_at") @db.Timestamptz
+  deletionScheduledAt        DateTime? @map("deletion_scheduled_at") @db.Timestamptz
+  deactivatedAt              DateTime? @map("deactivated_at") @db.Timestamptz
+  reactivatedAt              DateTime? @map("reactivated_at") @db.Timestamptz
+  deletionCancelledAt        DateTime? @map("deletion_cancelled_at") @db.Timestamptz
+  deletedAt                  DateTime? @map("deleted_at") @db.Timestamptz
+  violationCount             Int       @default(0) @map("violation_count")
+  suspendDays                Int       @default(0) @map("suspend_days")
+  suspendedUntilMs           BigInt    @default(0) @map("suspended_until_ms")
+  banType                    String?   @default("") @map("ban_type")
+  moderationReason           String?   @default("") @map("moderation_reason")
+  sessionEpoch               Int       @default(1) @map("session_epoch")
+  lowBalanceThreshold        Decimal?  @default(10) @map("low_balance_threshold") @db.Decimal(18, 2)
+  lowBalanceAlertEnabled     Boolean?  @default(false) @map("low_balance_alert_enabled")
+  premiumPlanId              String?   @map("premium_plan_id")
+  premiumExpiresAt           DateTime? @map("premium_expires_at") @db.Timestamptz
+  extraData                  Json      @default("{}") @map("extra_data") @db.JsonB
+  createdAt                  DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt                  DateTime  @default(now()) @map("updated_at") @db.Timestamptz
+
+  shortLinks            ShortLink[]
+  directLinks           DirectLink[]
+  websites              Website[]
+  adUnits               AdUnit[]
+  adCampaigns           AdCampaign[]
+  withdrawals           Withdrawal[]
+  advertiserTopups      AdvertiserTopup[]
+  identityVerifications IdentityVerification[]
+  adsenseIntegrations   AdsenseIntegration[]
+  apiKeys               ApiKey[]
+  accountLifecycleLogs  AccountLifecycleLog[]
+  accountSanctions      AccountSanction[]
+  accountAppeals        AccountAppeal[]
+
+  @@index([role], map: "idx_users_role")
+  @@index([status], map: "idx_users_status")
+  @@index([accountStatus], map: "idx_users_account_status")
+  @@map("users")
+}
+
+model ShortLink {
+  id             String    @id
+  userId         String    @map("user_id")
+  slug           String    @unique
+  originalUrl    String    @map("original_url")
+  title          String?   @default("")
+  redirectMode   String    @default("monetized") @map("redirect_mode")
+  status         String    @default("active")
+  securityStatus String    @default("safe") @map("security_status")
+  hasPassword    Boolean   @default(false) @map("has_password")
+  passwordHash   String?   @map("password_hash")
+  totalClicks    Int       @default(0) @map("total_clicks")
+  validClicks    Int       @default(0) @map("valid_clicks")
+  uniqueVisitors Int       @default(0) @map("unique_visitors")
+  earnings       Decimal   @default(0) @db.Decimal(18, 6)
+  expiresAt      DateTime? @map("expires_at") @db.Timestamptz
+  countryRules   String?   @map("country_rules")
+  deviceRules    String?   @map("device_rules")
+  extraData      Json      @default("{}") @map("extra_data") @db.JsonB
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime  @default(now()) @map("updated_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [uid], onDelete: Cascade)
+
+  @@index([userId], map: "idx_short_links_user_id")
+  @@index([status], map: "idx_short_links_status")
+  @@index([createdAt(sort: Desc)], map: "idx_short_links_created_at")
+  @@map("short_links")
+}
+
+model DirectLink {
+  id             String    @id
+  userId         String    @map("user_id")
+  code           String    @unique
+  websiteId      String?   @map("website_id")
+  websiteName    String?   @default("") @map("website_name")
+  destinationUrl String    @map("destination_url")
+  mode           String    @default("monetized")
+  status         String    @default("active")
+  totalClicks    Int       @default(0) @map("total_clicks")
+  validClicks    Int       @default(0) @map("valid_clicks")
+  earnings       Decimal   @default(0) @db.Decimal(18, 6)
+  expiresAt      DateTime? @map("expires_at") @db.Timestamptz
+  extraData      Json      @default("{}") @map("extra_data") @db.JsonB
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime  @default(now()) @map("updated_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [uid], onDelete: Cascade)
+
+  @@index([userId], map: "idx_direct_links_user_id")
+  @@index([websiteId], map: "idx_direct_links_website_id")
+  @@index([status], map: "idx_direct_links_status")
+  @@map("direct_links")
+}
+
+model LinkClick {
+  id           String   @id
+  linkId       String   @map("link_id")
+  linkType     String   @default("short") @map("link_type")
+  ownerId      String   @map("owner_id")
+  ipHash       String?  @default("") @map("ip_hash")
+  country      String   @default("ID")
+  device       String   @default("desktop")
+  browser      String?  @default("Other")
+  os           String?  @default("Other")
+  referrer     String?  @default("Direct")
+  isValid      Boolean  @default(true) @map("is_valid")
+  isBot        Boolean  @default(false) @map("is_bot")
+  fraudReason  String?  @default("") @map("fraud_reason")
+  cpmRate      Decimal  @default(0) @map("cpm_rate") @db.Decimal(12, 6)
+  earnedAmount Decimal  @default(0) @map("earned_amount") @db.Decimal(18, 6)
+  credited     Boolean  @default(false)
+  extraData    Json     @default("{}") @map("extra_data") @db.JsonB
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([linkId], map: "idx_link_clicks_link_id")
+  @@index([ownerId], map: "idx_link_clicks_owner_id")
+  @@index([isValid, isBot, country], map: "idx_link_clicks_valid_country")
+  @@index([createdAt(sort: Desc)], map: "idx_link_clicks_created_at")
+  @@map("link_clicks")
+}
+
+model Website {
+  id                 String   @id
+  userId             String   @map("user_id")
+  name               String   @default("")
+  domain             String
+  url                String
+  category           String?  @default("")
+  verificationMethod String   @default("meta") @map("verification_method")
+  verificationToken  String?  @default("") @map("verification_token")
+  verificationStatus String   @default("pending") @map("verification_status")
+  rejectionReason    String?  @default("") @map("rejection_reason")
+  trackingEnabled    Boolean  @default(true) @map("tracking_enabled")
+  webhookUrl         String?  @default("") @map("webhook_url")
+  extraData          Json     @default("{}") @map("extra_data") @db.JsonB
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  user    User     @relation(fields: [userId], references: [uid], onDelete: Cascade)
+  adUnits AdUnit[]
+
+  @@index([userId], map: "idx_websites_user_id")
+  @@index([verificationStatus], map: "idx_websites_status")
+  @@map("websites")
+}
+
+model AdUnit {
+  id                 String   @id
+  userId             String   @map("user_id")
+  websiteId          String?  @map("website_id")
+  websiteName        String?  @default("") @map("website_name")
+  websiteDomain      String?  @default("") @map("website_domain")
+  name               String
+  format             String   @default("display_banner")
+  size               String   @default("responsive")
+  category           String?  @default("")
+  status             String   @default("active")
+  approvalStatus     String   @default("approved") @map("approval_status")
+  embedToken         String?  @unique @map("embed_token")
+  codeVersion        Int      @default(1) @map("code_version")
+  impressions        BigInt   @default(0)
+  validImpressions   BigInt   @default(0) @map("valid_impressions")
+  invalidImpressions BigInt   @default(0) @map("invalid_impressions")
+  clicks             BigInt   @default(0)
+  validClicks        BigInt   @default(0) @map("valid_clicks")
+  invalidClicks      BigInt   @default(0) @map("invalid_clicks")
+  fillRatePct        Decimal  @default(100) @map("fill_rate_pct") @db.Decimal(6, 2)
+  earningsUsd        Decimal  @default(0) @map("earnings_usd") @db.Decimal(18, 6)
+  extraData          Json     @default("{}") @map("extra_data") @db.JsonB
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  user    User     @relation(fields: [userId], references: [uid], onDelete: Cascade)
+  website Website? @relation(fields: [websiteId], references: [id], onDelete: SetNull)
+
+  @@index([userId], map: "idx_ad_units_user_id")
+  @@index([websiteId], map: "idx_ad_units_website_id")
+  @@index([status], map: "idx_ad_units_status")
+  @@map("ad_units")
+}
+
+model AdCampaign {
+  id                 String   @id
+  advertiserId       String   @map("advertiser_id")
+  name               String
+  campaignObjective  String?  @default("traffic") @map("campaign_objective")
+  adType             String   @default("banner") @map("ad_type")
+  bannerSize         String?  @default("responsive") @map("banner_size")
+  pricingModel       String   @default("cpm") @map("pricing_model")
+  title              String   @default("")
+  description        String?  @default("")
+  callToAction       String?  @default("") @map("call_to_action")
+  destinationUrl     String   @default("") @map("destination_url")
+  imageUrl           String?  @default("") @map("image_url")
+  videoUrl           String?  @default("") @map("video_url")
+  status             String   @default("pending_review")
+  rejectionReason    String?  @default("") @map("rejection_reason")
+  bidRate            Decimal  @default(1) @map("bid_rate") @db.Decimal(18, 6)
+  maxBidCap          Decimal? @map("max_bid_cap") @db.Decimal(18, 6)
+  dailyBudget        Decimal  @default(0) @map("daily_budget") @db.Decimal(18, 6)
+  totalBudget        Decimal  @default(0) @map("total_budget") @db.Decimal(18, 6)
+  spentBudget        Decimal  @default(0) @map("spent_budget") @db.Decimal(18, 6)
+  impressions        BigInt   @default(0)
+  validClicks        BigInt   @default(0) @map("valid_clicks")
+  invalidImpressions BigInt   @default(0) @map("invalid_impressions")
+  invalidClicks      BigInt   @default(0) @map("invalid_clicks")
+  conversions        BigInt   @default(0)
+  priorityWeight     Decimal  @default(1) @map("priority_weight") @db.Decimal(10, 2)
+  qualityScore       Decimal  @default(80) @map("quality_score") @db.Decimal(10, 2)
+  geoTargetingMode   String?  @default("all") @map("geo_targeting_mode")
+  geoTargetCountries Json     @default("[]") @map("geo_target_countries") @db.JsonB
+  startDate          String?  @map("start_date")
+  endDate            String?  @map("end_date")
+  extraData          Json     @default("{}") @map("extra_data") @db.JsonB
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  advertiser User @relation(fields: [advertiserId], references: [uid], onDelete: Cascade)
+
+  @@index([advertiserId], map: "idx_ad_campaigns_advertiser_id")
+  @@index([status], map: "idx_ad_campaigns_status")
+  @@index([adType], map: "idx_ad_campaigns_ad_type")
+  @@index([createdAt(sort: Desc)], map: "idx_ad_campaigns_created_at")
+  @@map("ad_campaigns")
+}
+
+model Withdrawal {
+  id                String   @id
+  userId            String   @map("user_id")
+  amount            Decimal  @db.Decimal(18, 6)
+  amountIdr         Decimal  @default(0) @map("amount_idr") @db.Decimal(18, 2)
+  method            String
+  accountName       String   @map("account_name")
+  accountNumber     String   @map("account_number")
+  status            String   @default("pending")
+  balanceReturned   Boolean  @default(false) @map("balance_returned")
+  receiptUrl        String?  @default("") @map("receipt_url")
+  adminNote         String?  @default("") @map("admin_note")
+  processedBy       String?  @default("") @map("processed_by")
+  kycVerificationId String?  @map("kyc_verification_id")
+  extraData         Json     @default("{}") @map("extra_data") @db.JsonB
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [uid], onDelete: Cascade)
+
+  @@index([userId], map: "idx_withdrawals_user_id")
+  @@index([status], map: "idx_withdrawals_status")
+  @@index([createdAt(sort: Desc)], map: "idx_withdrawals_created_at")
+  @@map("withdrawals")
+}
+
+model AdvertiserTopup {
+  id            String   @id
+  userId        String   @map("user_id")
+  amountIdr     Decimal  @map("amount_idr") @db.Decimal(18, 2)
+  amountUsd     Decimal  @map("amount_usd") @db.Decimal(18, 6)
+  method        String
+  channel       String
+  paymentCode   String?  @default("") @map("payment_code")
+  referenceCode String?  @default("") @map("reference_code")
+  status        String   @default("pending")
+  adminNote     String?  @default("") @map("admin_note")
+  extraData     Json     @default("{}") @map("extra_data") @db.JsonB
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [uid], onDelete: Cascade)
+
+  @@index([userId], map: "idx_advertiser_topups_user_id")
+  @@index([status], map: "idx_advertiser_topups_status")
+  @@index([createdAt(sort: Desc)], map: "idx_advertiser_topups_created_at")
+  @@map("advertiser_topups")
+}
+
+model WalletLedger {
+  id              String   @id
+  userId          String   @map("user_id")
+  roleContext     String   @default("publisher") @map("role_context")
+  type            String
+  amountUsd       Decimal  @map("amount_usd") @db.Decimal(18, 6)
+  platformFeeUsd  Decimal  @default(0) @map("platform_fee_usd") @db.Decimal(18, 6)
+  balanceAfterUsd Decimal  @default(0) @map("balance_after_usd") @db.Decimal(18, 6)
+  referenceId     String?  @default("") @map("reference_id")
+  description     String   @default("")
+  status          String   @default("completed")
+  extraData       Json     @default("{}") @map("extra_data") @db.JsonB
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([userId], map: "idx_wallet_ledger_user_id")
+  @@index([roleContext, type], map: "idx_wallet_ledger_role_type")
+  @@index([createdAt(sort: Desc)], map: "idx_wallet_ledger_created_at")
+  @@map("wallet_ledger")
+}
+
+model IdentityVerification {
+  id                    String   @id
+  userId                String   @map("user_id")
+  username              String?  @default("")
+  email                 String?  @default("")
+  nik                   String   @default("")
+  fullName              String   @default("") @map("full_name")
+  birthDate             String?  @default("") @map("birth_date")
+  address               String?  @default("")
+  ktpImageUrl           String?  @default("") @map("ktp_image_url")
+  selfieImageUrl        String?  @default("") @map("selfie_image_url")
+  status                String   @default("pending")
+  reviewedByType        String?  @default("system") @map("reviewed_by_type")
+  reviewedById          String?  @default("") @map("reviewed_by_id")
+  reviewNote            String?  @default("") @map("review_note")
+  systemScore           Decimal? @map("system_score") @db.Decimal(6, 2)
+  systemDetectedSummary String?  @default("") @map("system_detected_summary")
+  faceMatched           Boolean? @default(false) @map("face_matched")
+  extraData             Json     @default("{}") @map("extra_data") @db.JsonB
+  createdAt             DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt             DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [uid], onDelete: Cascade)
+
+  @@index([userId], map: "idx_identity_verifications_user_id")
+  @@index([status], map: "idx_identity_verifications_status")
+  @@index([createdAt(sort: Desc)], map: "idx_identity_verifications_created_at")
+  @@map("identity_verifications")
+}
+
+model Notification {
+  id          String   @id
+  userId      String   @default("all") @map("user_id")
+  type        String   @default("system")
+  title       String
+  message     String
+  roleContext String?  @default("both") @map("role_context")
+  category    String?  @default("system")
+  targetTab   String?  @default("") @map("target_tab")
+  relatedId   String?  @default("") @map("related_id")
+  extraData   Json     @default("{}") @map("extra_data") @db.JsonB
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([userId], map: "idx_notifications_user_id")
+  @@index([createdAt(sort: Desc)], map: "idx_notifications_created_at")
+  @@map("notifications")
+}
+
+model AuditLog {
+  id         String   @id
+  actorId    String   @map("actor_id")
+  actorRole  String   @default("admin") @map("actor_role")
+  action     String
+  targetType String   @default("") @map("target_type")
+  targetId   String   @default("") @map("target_id")
+  details    String?  @default("")
+  extraData  Json     @default("{}") @map("extra_data") @db.JsonB
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([actorId], map: "idx_audit_logs_actor_id")
+  @@index([action], map: "idx_audit_logs_action")
+  @@index([createdAt(sort: Desc)], map: "idx_audit_logs_created_at")
+  @@map("audit_logs")
+}
+
+model Setting {
+  id                        String   @id
+  siteName                  String   @default("SHORTLINKU") @map("site_name")
+  maintenanceMode           Boolean  @default(false) @map("maintenance_mode")
+  publisherRevenueSharePct  Decimal  @default(70) @map("publisher_revenue_share_pct") @db.Decimal(6, 2)
+  minWithdrawalIdr          Decimal  @default(50000) @map("min_withdrawal_idr") @db.Decimal(18, 2)
+  usdToIdrRate              Decimal  @default(16000) @map("usd_to_idr_rate") @db.Decimal(14, 2)
+  data                      Json     @default("{}") @db.JsonB
+  updatedAt                 DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@map("settings")
+}
+
+model AdsenseIntegration {
+  id            String   @id
+  userId        String   @map("user_id")
+  websiteId     String?  @default("") @map("website_id")
+  websiteUrl    String?  @default("") @map("website_url")
+  publisherId   String   @default("") @map("publisher_id")
+  clientId      String?  @default("") @map("client_id")
+  adUnitName    String   @default("") @map("ad_unit_name")
+  adSlotId      String?  @default("") @map("ad_slot_id")
+  adPlacement   String?  @default("display") @map("ad_placement")
+  status        String   @default("active")
+  autoAds       Boolean  @default(false) @map("auto_ads")
+  adCode        String?  @default("") @map("ad_code")
+  adsTxtContent String?  @default("") @map("ads_txt_content")
+  extraData     Json     @default("{}") @map("extra_data") @db.JsonB
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [uid], onDelete: Cascade)
+
+  @@index([userId], map: "idx_adsense_user_id")
+  @@map("adsense_integrations")
+}
+
+model ApiKey {
+  id               String   @id
+  userId           String   @map("user_id")
+  name             String
+  keyPrefix        String   @map("key_prefix")
+  keyHash          String   @map("key_hash")
+  secretHash       String   @map("secret_hash")
+  rateLimitPerMin  Int      @default(60) @map("rate_limit_per_min")
+  requestsCount    BigInt   @default(0) @map("requests_count")
+  status           String   @default("active")
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [uid], onDelete: Cascade)
+
+  @@index([userId], map: "idx_api_keys_user_id")
+  @@index([status], map: "idx_api_keys_status")
+  @@map("api_keys")
+}
+
+model CountryCpmRate {
+  countryCode       String   @id @map("country_code")
+  countryName       String   @map("country_name")
+  cpmRate           Decimal  @default(0.5) @map("cpm_rate") @db.Decimal(12, 4)
+  cpcRate           Decimal  @default(0.01) @map("cpc_rate") @db.Decimal(12, 4)
+  mobileMultiplier  Decimal  @default(1) @map("mobile_multiplier") @db.Decimal(8, 4)
+  desktopMultiplier Decimal  @default(1.05) @map("desktop_multiplier") @db.Decimal(8, 4)
+  updatedAt         DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@map("country_cpm_rates")
+}
+
+model SupportTicket {
+  id                String    @id
+  userId            String    @map("user_id")
+  subject           String    @default("")
+  category          String?   @default("general")
+  priority          String?   @default("medium")
+  status            String    @default("open")
+  ticketCode        String?   @default("") @map("ticket_code")
+  userRole          String?   @default("user") @map("user_role")
+  userName          String?   @default("") @map("user_name")
+  userEmail         String?   @default("") @map("user_email")
+  assignedTo        String?   @default("") @map("assigned_to")
+  assignedAdminName String?   @default("") @map("assigned_admin_name")
+  attachmentsJson   Json      @default("[]") @map("attachments_json") @db.JsonB
+  closedAt          DateTime? @map("closed_at") @db.Timestamptz
+  extraData         Json      @default("{}") @map("extra_data") @db.JsonB
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime  @default(now()) @map("updated_at") @db.Timestamptz
+
+  messages SupportChatMessage[]
+
+  @@index([userId], map: "idx_support_tickets_user_id")
+  @@index([status], map: "idx_support_tickets_status")
+  @@index([updatedAt(sort: Desc)], map: "idx_support_tickets_updated_at")
+  @@map("support_tickets")
+}
+
+model SupportChatMessage {
+  id              String   @id
+  ticketId        String   @map("ticket_id")
+  senderId        String   @map("sender_id")
+  senderName      String?  @default("") @map("sender_name")
+  senderRole      String   @default("user") @map("sender_role")
+  message         String   @default("")
+  isInternalNote  Boolean  @default(false) @map("is_internal_note")
+  attachmentsJson Json     @default("[]") @map("attachments_json") @db.JsonB
+  extraData       Json     @default("{}") @map("extra_data") @db.JsonB
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  ticket SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@index([ticketId, createdAt(sort: Asc)], map: "idx_support_chat_ticket_id")
+  @@map("support_chat_messages")
+}
+
+model Article {
+  id        String   @id
+  slug      String?  @default("")
+  title     String   @default("")
+  category  String?  @default("Berita")
+  status    String   @default("published")
+  data      Json     @default("{}") @db.JsonB
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@index([status], map: "idx_articles_status")
+  @@map("articles")
+}
+
+model HelpArticle {
+  id        String   @id
+  slug      String?  @default("")
+  title     String   @default("")
+  category  String?  @default("Tutorial")
+  status    String   @default("published")
+  data      Json     @default("{}") @db.JsonB
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@index([status], map: "idx_help_articles_status")
+  @@map("help_articles")
+}
+
+model WebsiteTheme {
+  id        String   @id
+  name      String   @default("")
+  category  String?  @default("Minimalist")
+  isDefault Boolean  @default(false) @map("is_default")
+  data      Json     @default("{}") @db.JsonB
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@map("website_themes")
+}
+
+model GuestLink {
+  slug         String   @id
+  originalUrl  String   @map("original_url")
+  redirectMode String   @default("direct") @map("redirect_mode")
+  clicks       Int      @default(0)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@map("guest_links")
+}
+
+model BlockedAd {
+  id           String   @id
+  userId       String   @map("user_id")
+  campaignId   String   @map("campaign_id")
+  advertiserId String?  @default("") @map("advertiser_id")
+  reason       String?  @default("")
+  sourcePath   String?  @default("") @map("source_path")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([userId], map: "idx_blocked_ads_user_id")
+  @@map("blocked_ads")
+}
+
+model AdReport {
+  id             String   @id
+  campaignId     String   @map("campaign_id")
+  reporterUserId String?  @default("") @map("reporter_user_id")
+  status         String   @default("open")
+  data           Json     @default("{}") @db.JsonB
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@index([status], map: "idx_ad_reports_status")
+  @@map("ad_reports")
+}
+
+model FraudAlert {
+  id           String   @id
+  targetUserId String?  @default("") @map("target_user_id")
+  adUnitId     String?  @default("") @map("ad_unit_id")
+  campaignId   String?  @default("") @map("campaign_id")
+  severity     String?  @default("medium")
+  status       String   @default("open")
+  data         Json     @default("{}") @db.JsonB
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt    DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@index([targetUserId], map: "idx_fraud_alerts_target_user")
+  @@map("fraud_alerts")
+}
+
+model TrafficAppeal {
+  id        String   @id
+  userId    String   @map("user_id")
+  status    String   @default("pending")
+  data      Json     @default("{}") @db.JsonB
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@index([userId], map: "idx_traffic_appeals_user_id")
+  @@map("traffic_appeals")
+}
+
+model BlacklistedIp {
+  id        String   @id
+  ip        String?  @default("")
+  ipHash    String?  @default("") @map("ip_hash")
+  active    Boolean  @default(true)
+  data      Json     @default("{}") @db.JsonB
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@map("blacklisted_ips")
+}
+
+model UserSession {
+  sessionId    String   @id @map("session_id")
+  uid          String
+  revoked      Boolean  @default(false)
+  data         Json     @default("{}") @db.JsonB
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+  lastActiveAt DateTime @default(now()) @map("last_active_at") @db.Timestamptz
+
+  @@index([uid], map: "idx_user_sessions_uid")
+  @@map("user_sessions")
+}
+
+model EmailActivation {
+  uid         String    @id
+  email       String?   @default("")
+  tokenHash   String?   @default("") @map("token_hash")
+  expiresAtMs BigInt    @default(0) @map("expires_at_ms")
+  usedAt      DateTime? @map("used_at") @db.Timestamptz
+  data        Json      @default("{}") @db.JsonB
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  @@map("email_activations")
+}
+
+model EmailLog {
+  id           String   @id
+  templateType String?  @default("system") @map("template_type")
+  recipient    String   @default("")
+  subject      String   @default("")
+  status       String   @default("success")
+  data         Json     @default("{}") @db.JsonB
+  timestamp    DateTime @default(now()) @db.Timestamptz
+
+  @@index([timestamp(sort: Desc)], map: "idx_email_logs_timestamp")
+  @@map("email_logs")
+}
+
+model NotificationRead {
+  userId         String   @map("user_id")
+  notificationId String   @map("notification_id")
+  roleContext    String   @default("both") @map("role_context")
+  readAt         DateTime @default(now()) @map("read_at") @db.Timestamptz
+
+  @@id([userId, notificationId, roleContext])
+  @@map("notification_reads")
+}
+
+model PlatformStateKv {
+  key       String   @id
+  value     Json     @default("{}") @db.JsonB
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@map("platform_state_kv")
+}
+
+model EmailTemplate {
+  templateKey  String   @id @map("template_key")
+  roleGroup    String   @default("publisher") @map("role_group")
+  category     String   @default("announcement")
+  subject      String
+  html         String
+  enabled      Boolean  @default(true)
+  designConfig Json     @default("{}") @map("design_config") @db.JsonB
+  version      Int      @default(2)
+  updatedAt    DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@index([roleGroup], map: "idx_email_templates_role_group")
+  @@map("email_templates")
+}
+
+model EmailQueue {
+  id            String    @id
+  templateKey   String    @default("system") @map("template_key")
+  recipient     String
+  subject       String
+  html          String
+  textBody      String    @default("") @map("text_body")
+  dedupKey      String?   @default("") @map("dedup_key")
+  status        String    @default("pending")
+  attempts      Int       @default(0)
+  maxAttempts   Int       @default(3) @map("max_attempts")
+  lastError     String?   @default("") @map("last_error")
+  nextAttemptAt DateTime  @default(now()) @map("next_attempt_at") @db.Timestamptz
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  sentAt        DateTime? @map("sent_at") @db.Timestamptz
+
+  @@index([status, nextAttemptAt(sort: Asc)], map: "idx_email_queue_status_next")
+  @@index([dedupKey, createdAt(sort: Desc)], map: "idx_email_queue_dedup")
+  @@map("email_queue")
+}
+
+model EmailPreference {
+  email              String   @id
+  userId             String?  @default("") @map("user_id")
+  promoOptOut        Boolean  @default(false) @map("promo_opt_out")
+  weeklyDigestOptOut Boolean  @default(false) @map("weekly_digest_opt_out")
+  updatedAt          DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@index([userId], map: "idx_email_preferences_user_id")
+  @@map("email_preferences")
+}
+
+model AdImpression {
+  id             String   @id
+  idempotencyKey String   @unique @map("idempotency_key")
+  sourceType     String   @default("publisher_slot") @map("source_type")
+  slotPosition   String?  @default("") @map("slot_position")
+  unitId         String?  @default("") @map("unit_id")
+  websiteId      String?  @default("") @map("website_id")
+  websiteDomain  String?  @default("") @map("website_domain")
+  publisherId    String?  @default("") @map("publisher_id")
+  campaignId     String   @map("campaign_id")
+  advertiserId   String?  @default("") @map("advertiser_id")
+  sessionId      String?  @default("") @map("session_id")
+  ipHash         String?  @default("") @map("ip_hash")
+  country        String   @default("ID")
+  device         String   @default("desktop")
+  viewMs         Int      @default(0) @map("view_ms")
+  isValid        Boolean  @default(true) @map("is_valid")
+  fraudReason    String?  @default("") @map("fraud_reason")
+  pricingModel   String   @default("cpm") @map("pricing_model")
+  advertiserCost Decimal  @default(0) @map("advertiser_cost") @db.Decimal(18, 6)
+  pubShare       Decimal  @default(0) @map("pub_share") @db.Decimal(18, 6)
+  platformProfit Decimal  @default(0) @map("platform_profit") @db.Decimal(18, 6)
+  hourlyDedupKey String?  @map("hourly_dedup_key")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([campaignId, createdAt(sort: Desc)], map: "idx_ad_impressions_campaign_id")
+  @@index([advertiserId, createdAt(sort: Desc)], map: "idx_ad_impressions_advertiser_id")
+  @@index([publisherId, createdAt(sort: Desc)], map: "idx_ad_impressions_publisher_id")
+  @@index([unitId, createdAt(sort: Desc)], map: "idx_ad_impressions_unit_id")
+  @@map("ad_impressions")
+}
+
+model AdClick {
+  id             String   @id
+  idempotencyKey String   @unique @map("idempotency_key")
+  sourceType     String   @default("publisher_slot") @map("source_type")
+  slotPosition   String?  @default("") @map("slot_position")
+  unitId         String?  @default("") @map("unit_id")
+  websiteId      String?  @default("") @map("website_id")
+  websiteDomain  String?  @default("") @map("website_domain")
+  publisherId    String?  @default("") @map("publisher_id")
+  campaignId     String   @map("campaign_id")
+  advertiserId   String?  @default("") @map("advertiser_id")
+  sessionId      String?  @default("") @map("session_id")
+  ipHash         String?  @default("") @map("ip_hash")
+  country        String   @default("ID")
+  device         String   @default("desktop")
+  isValid        Boolean  @default(true) @map("is_valid")
+  fraudReason    String?  @default("") @map("fraud_reason")
+  pricingModel   String   @default("cpc") @map("pricing_model")
+  advertiserCost Decimal  @default(0) @map("advertiser_cost") @db.Decimal(18, 6)
+  pubShare       Decimal  @default(0) @map("pub_share") @db.Decimal(18, 6)
+  platformProfit Decimal  @default(0) @map("platform_profit") @db.Decimal(18, 6)
+  hourlyDedupKey String?  @map("hourly_dedup_key")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([campaignId, createdAt(sort: Desc)], map: "idx_ad_clicks_campaign_id")
+  @@index([advertiserId, createdAt(sort: Desc)], map: "idx_ad_clicks_advertiser_id")
+  @@index([publisherId, createdAt(sort: Desc)], map: "idx_ad_clicks_publisher_id")
+  @@map("ad_clicks")
+}
+
+model DirectLinkSession {
+  id          String    @id
+  tokenHash   String    @unique @map("token_hash")
+  linkType    String    @default("short") @map("link_type")
+  linkId      String    @default("") @map("link_id")
+  slugOrCode  String    @default("") @map("slug_or_code")
+  ownerId     String    @default("") @map("owner_id")
+  ipHash      String?   @default("") @map("ip_hash")
+  country     String    @default("ID")
+  device      String    @default("desktop")
+  status      String    @default("opened")
+  completedAt DateTime? @map("completed_at") @db.Timestamptz
+  expiresAt   DateTime  @map("expires_at") @db.Timestamptz
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([slugOrCode, createdAt(sort: Desc)], map: "idx_direct_link_sessions_slug")
+  @@map("direct_link_sessions")
+}
+
+model AdServerLog {
+  id              String   @id
+  sourceType      String   @default("publisher_slot") @map("source_type")
+  unitId          String?  @default("") @map("unit_id")
+  websiteId       String?  @default("") @map("website_id")
+  websiteDomain   String?  @default("") @map("website_domain")
+  campaignId      String?  @default("") @map("campaign_id")
+  decision        String   @default("filled")
+  reason          String?  @default("")
+  diagnosticsJson Json     @default("{}") @map("diagnostics_json") @db.JsonB
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([createdAt(sort: Desc)], map: "idx_ad_server_logs_created_at")
+  @@index([unitId, createdAt(sort: Desc)], map: "idx_ad_server_logs_unit_id")
+  @@map("ad_server_logs")
+}
+
+model AccountLifecycleLog {
+  id         String   @id
+  userId     String   @map("user_id")
+  eventType  String   @map("event_type")
+  fromStatus String   @default("active") @map("from_status")
+  toStatus   String   @map("to_status")
+  reason     String?  @default("")
+  actorId    String   @default("") @map("actor_id")
+  actorRole  String   @default("user") @map("actor_role")
+  metadata   Json     @default("{}") @db.JsonB
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [uid], onDelete: Cascade)
+
+  @@index([userId, createdAt(sort: Desc)], map: "idx_account_lifecycle_user")
+  @@map("account_lifecycle_logs")
+}
+
+model AccountSanction {
+  id                String    @id
+  userId            String    @map("user_id")
+  sanctionType      String    @map("sanction_type")
+  sanctionStatus    String    @default("active") @map("sanction_status")
+  durationDays      Int       @default(0) @map("duration_days")
+  reason            String    @default("")
+  violationCategory String?   @default("") @map("violation_category")
+  evidence          String?   @default("")
+  issuedBy          String    @default("system") @map("issued_by")
+  issuedSource      String    @default("admin") @map("issued_source")
+  startedAt         DateTime  @default(now()) @map("started_at") @db.Timestamptz
+  expiresAt         DateTime? @map("expires_at") @db.Timestamptz
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime  @default(now()) @map("updated_at") @db.Timestamptz
+
+  user           User            @relation(fields: [userId], references: [uid], onDelete: Cascade)
+  accountAppeals AccountAppeal[]
+
+  @@index([userId, sanctionStatus, createdAt(sort: Desc)], map: "idx_account_sanctions_user_status")
+  @@map("account_sanctions")
+}
+
+model AccountAppeal {
+  id                 String    @id
+  ticketNumber       String    @unique @map("ticket_number")
+  userId             String    @map("user_id")
+  sanctionId         String    @map("sanction_id")
+  subject            String
+  appealReason       String    @map("appeal_reason")
+  evidenceUrls       Json      @default("[]") @map("evidence_urls") @db.JsonB
+  appealStatus       String    @default("pending") @map("appeal_status")
+  needsMoreInfo      Boolean   @default(false) @map("needs_more_info")
+  infoRequestMessage String?   @default("") @map("info_request_message")
+  publisherReply     String?   @default("") @map("publisher_reply")
+  publisherReplyAt   DateTime? @map("publisher_reply_at") @db.Timestamptz
+  adminNotes         String?   @default("") @map("admin_notes")
+  reviewedBy         String?   @default("") @map("reviewed_by")
+  submittedAt        DateTime  @default(now()) @map("submitted_at") @db.Timestamptz
+  reviewedAt         DateTime? @map("reviewed_at") @db.Timestamptz
+  updatedAt          DateTime  @default(now()) @map("updated_at") @db.Timestamptz
+
+  user     User                   @relation(fields: [userId], references: [uid], onDelete: Cascade)
+  sanction AccountSanction        @relation(fields: [sanctionId], references: [id], onDelete: Cascade)
+  history  AccountAppealHistory[]
+
+  @@index([userId, submittedAt(sort: Desc)], map: "idx_account_appeals_user")
+  @@index([appealStatus, submittedAt(sort: Desc)], map: "idx_account_appeals_status")
+  @@index([sanctionId, appealStatus], map: "idx_account_appeals_sanction")
+  @@map("account_appeals")
+}
+
+model AccountAppealHistory {
+  id         String   @id
+  appealId   String   @map("appeal_id")
+  action     String
+  fromStatus String?  @default("") @map("from_status")
+  toStatus   String?  @default("") @map("to_status")
+  note       String?  @default("")
+  actorId    String   @default("") @map("actor_id")
+  actorRole  String   @default("system") @map("actor_role")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  appeal AccountAppeal @relation(fields: [appealId], references: [id], onDelete: Cascade)
+
+  @@index([appealId, createdAt(sort: Asc)], map: "idx_account_appeal_history_appeal")
+  @@map("account_appeal_history")
+}
+
+model PasswordResetToken {
+  id        String    @id
+  tokenHash String    @unique @map("token_hash")
+  uid       String
+  email     String
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz
+  usedAt    DateTime? @map("used_at") @db.Timestamptz
+  createdIp String?   @default("") @map("created_ip")
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([uid, createdAt(sort: Desc)], map: "idx_password_reset_tokens_uid")
+  @@index([expiresAt], map: "idx_password_reset_tokens_expires")
+  @@map("password_reset_tokens")
+}
+
+model EmailBrandingConfig {
+  id            String   @id
+  logoUrl       String   @default("") @map("logo_url")
+  bannerUrl     String   @default("") @map("banner_url")
+  primaryColor  String   @default("#2563eb") @map("primary_color")
+  headerBgColor String   @default("#eff6ff") @map("header_bg_color")
+  footerText    String   @default("") @map("footer_text")
+  applyGlobally Boolean  @default(true) @map("apply_globally")
+  updatedAt     DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@map("email_branding_config")
+}
+
+model EmailAsset {
+  filename   String   @id
+  mimeType   String   @default("image/png") @map("mime_type")
+  dataBase64 String   @map("data_base64")
+  assetType  String   @default("logo") @map("asset_type")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@map("email_assets")
+}
+
+model LiveChatSession {
+  id                String    @id
+  sessionCode       String    @default("") @map("session_code")
+  userId            String    @map("user_id")
+  userName          String    @default("") @map("user_name")
+  userEmail         String    @default("") @map("user_email")
+  userRole          String    @default("user") @map("user_role")
+  status            String    @default("waiting")
+  assignedAdminId   String?   @default("") @map("assigned_admin_id")
+  assignedAdminName String?   @default("") @map("assigned_admin_name")
+  userPresence      String    @default("offline") @map("user_presence")
+  adminPresence     String    @default("offline") @map("admin_presence")
+  unreadForAdmin    Int       @default(0) @map("unread_for_admin")
+  unreadForUser     Int       @default(0) @map("unread_for_user")
+  lastMessage       String?   @default("") @map("last_message")
+  lastSenderRole    String?   @default("user") @map("last_sender_role")
+  lastMessageAt     DateTime  @default(now()) @map("last_message_at") @db.Timestamptz
+  startedAt         DateTime  @default(now()) @map("started_at") @db.Timestamptz
+  endedAt           DateTime? @map("ended_at") @db.Timestamptz
+  extraData         Json      @default("{}") @map("extra_data") @db.JsonB
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime  @default(now()) @map("updated_at") @db.Timestamptz
+
+  messages LiveChatMessage[]
+
+  @@index([userId, updatedAt(sort: Desc)], map: "idx_live_chat_sessions_user")
+  @@index([status, updatedAt(sort: Desc)], map: "idx_live_chat_sessions_status")
+  @@map("live_chat_sessions")
+}
+
+model LiveChatMessage {
+  id              String   @id
+  sessionId       String   @map("session_id")
+  senderId        String   @map("sender_id")
+  senderName      String   @default("") @map("sender_name")
+  senderRole      String   @default("user") @map("sender_role")
+  message         String   @default("")
+  attachmentsJson Json     @default("[]") @map("attachments_json") @db.JsonB
+  readByAdmin     Boolean  @default(false) @map("read_by_admin")
+  readByUser      Boolean  @default(false) @map("read_by_user")
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  session LiveChatSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, createdAt(sort: Asc)], map: "idx_live_chat_messages_session")
+  @@map("live_chat_messages")
+}
+
+model DirectLinkAdSlotSetting {
+  id         String   @id
+  configJson Json     @default("{}") @map("config_json") @db.JsonB
+  updatedAt  DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@map("direct_link_ad_slot_settings")
+}
+
+model SeoRedirect {
+  id            String    @id
+  sourcePath    String    @map("source_path")
+  targetUrl     String    @map("target_url")
+  statusCode    Int       @default(301) @map("status_code")
+  isActive      Boolean   @default(true) @map("is_active")
+  preserveQuery Boolean   @default(true) @map("preserve_query")
+  notes         String    @default("")
+  hitCount      Int       @default(0) @map("hit_count")
+  lastHitAt     DateTime? @map("last_hit_at") @db.Timestamptz
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime  @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@index([isActive, updatedAt(sort: Desc)], map: "idx_seo_redirects_active")
+  @@map("seo_redirects")
+}
+
+model AuthSecurityLog {
+  id         String   @id
+  userId     String   @default("") @map("user_id")
+  username   String   @default("")
+  email      String   @default("")
+  role       String   @default("")
+  eventType  String   @map("event_type")
+  method     String   @default("")
+  status     String   @default("success")
+  ipMasked   String   @default("") @map("ip_masked")
+  deviceInfo String   @default("") @map("device_info")
+  details    String   @default("")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([createdAt(sort: Desc)], map: "idx_auth_security_logs_created")
+  @@map("auth_security_logs")
+}
+
+model PaymentWebhookLog {
+  id             String   @id
+  provider       String
+  orderId        String   @default("") @map("order_id")
+  transactionId  String   @default("") @map("transaction_id")
+  eventType      String   @default("") @map("event_type")
+  httpStatus     Int      @default(200) @map("http_status")
+  signatureValid Boolean  @default(false) @map("signature_valid")
+  processStatus  String   @default("received") @map("process_status")
+  errorMessage   String   @default("") @map("error_message")
+  payloadSummary Json     @default("{}") @map("payload_summary") @db.JsonB
+  retryCount     Int      @default(0) @map("retry_count")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@index([createdAt(sort: Desc)], map: "idx_payment_webhook_logs_created")
+  @@index([orderId, createdAt(sort: Desc)], map: "idx_payment_webhook_logs_order")
+  @@map("payment_webhook_logs")
+}
+
+model PublisherEvent {
+  id                 String    @id
+  title              String
+  description        String    @default("")
+  bannerUrl          String    @default("") @map("banner_url")
+  eventType          String    @default("general") @map("event_type")
+  rewardSummary      String    @default("") @map("reward_summary")
+  cpmBoosterValue    String    @default("") @map("cpm_booster_value")
+  cpmBoosterRules    String    @default("") @map("cpm_booster_rules")
+  rankPrizes         Json      @default("[]") @map("rank_prizes") @db.JsonB
+  startAt            DateTime  @map("start_at") @db.Timestamptz
+  endAt              DateTime  @map("end_at") @db.Timestamptz
+  status             String    @default("draft")
+  targetType         String    @default("all") @map("target_type")
+  targetUids         Json      @default("[]") @map("target_uids") @db.JsonB
+  terms              String    @default("")
+  additionalInfo     String    @default("") @map("additional_info")
+  notificationSent   Boolean   @default(false) @map("notification_sent")
+  notificationId     String    @default("") @map("notification_id")
+  notificationSentAt DateTime? @map("notification_sent_at") @db.Timestamptz
+  createdBy          String    @default("admin") @map("created_by")
+  extraData          Json      @default("{}") @map("extra_data") @db.JsonB
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime  @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@index([status, startAt(sort: Desc)], map: "idx_publisher_events_status")
+  @@index([startAt, endAt], map: "idx_publisher_events_dates")
+  @@map("publisher_events")
+}
+
+model AdvertiserVideoAsset {
+  id               String   @id
+  advertiserUid    String   @map("advertiser_uid")
+  campaignId       String   @default("") @map("campaign_id")
+  blobUrl          String   @unique(map: "idx_advertiser_video_assets_blob_url") @map("blob_url")
+  pathname         String   @default("")
+  originalFilename String   @default("") @map("original_filename")
+  contentType      String   @default("video/mp4") @map("content_type")
+  sizeBytes        BigInt   @default(0) @map("size_bytes")
+  storageProvider  String   @default("vercel_blob") @map("storage_provider")
+  status           String   @default("ready")
+  extraData        Json     @default("{}") @map("extra_data") @db.JsonB
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@index([advertiserUid, createdAt(sort: Desc)], map: "idx_advertiser_video_assets_uid")
+  @@map("advertiser_video_assets")
+}

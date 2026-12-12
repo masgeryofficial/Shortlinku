@@ -399,13 +399,40 @@ export function isBackgroundJobsEnabled(): boolean {
   return String(process.env.ENABLE_BACKGROUND_JOBS || 'true').trim().toLowerCase() !== 'false';
 }
 
-function buildPoolConfig() {
-  const resolved = resolveActiveDatabaseConfig();
-  let connectionString = resolved.connectionString;
-  if (!connectionString) {
-    throw new Error(resolved.blockedReason || 'DATABASE_URL belum dikonfigurasi pada environment server.');
+export function normalizePostgresConnectionString(rawUrl: string): string {
+  let connectionString = String(rawUrl || '').trim();
+  if (!connectionString) return '';
+
+  // Support Prisma Accelerate/Postgres token URLs if direct databaseUrl is embedded or fallback to direct Prisma URL env if needed
+  if (/^prisma\+postgres:\/\//i.test(connectionString)) {
+    try {
+      const parsed = new URL(connectionString);
+      const apiKey = parsed.searchParams.get('api_key');
+      if (apiKey && !parsed.username && !parsed.password) {
+        try {
+          const decoded = JSON.parse(Buffer.from(apiKey, 'base64').toString('utf8'));
+          if (decoded && typeof decoded.databaseUrl === 'string' && decoded.databaseUrl.trim()) {
+            connectionString = decoded.databaseUrl.trim();
+          }
+        } catch {
+          // Not a base64 JSON wrapper; fall through to direct TCP fallback check if available
+        }
+      }
+      if (/^prisma\+postgres:\/\//i.test(connectionString) && parsed.hostname.includes('accelerate.prisma-data.net') && !parsed.username) {
+        const directFallback = String(
+          process.env.POSTGRES_URL_NON_POOLING ||
+            process.env.POSTGRES_URL ||
+            ''
+        ).trim();
+        if (/^postgres(ql)?:\/\//i.test(directFallback)) {
+          connectionString = directFallback;
+        }
+      }
+    } catch {
+      // ignore URL parse error
+    }
   }
-  // Normalize Prisma Postgres protocol for pg driver compatibility
+
   connectionString = connectionString
     .replace(/^prisma\+postgres:\/\//i, 'postgresql://')
     .replace(/^prisma:\/\//i, 'postgresql://');
@@ -418,6 +445,77 @@ function buildPoolConfig() {
   } catch {
     connectionString = connectionString.replace(/[?&]channel_binding=[^&]*/gi, '');
   }
+
+  return connectionString;
+}
+
+export function getDatabaseProviderInfo(resolvedInput?: ActiveDbResolution): {
+  provider: 'prisma-postgres' | 'neon-postgres' | 'postgres' | 'none';
+  isPrismaPostgres: boolean;
+  isNeonPostgres: boolean;
+  maskedHost: string;
+  neonFallbackActive: boolean;
+} {
+  const resolved = resolvedInput || resolveActiveDatabaseConfig();
+  if (!resolved.connectionString) {
+    return {
+      provider: 'none',
+      isPrismaPostgres: false,
+      isNeonPostgres: false,
+      maskedHost: 'unconfigured',
+      neonFallbackActive: false,
+    };
+  }
+  const normalized = normalizePostgresConnectionString(resolved.connectionString);
+  let hostname = '';
+  try {
+    hostname = new URL(normalized).hostname.toLowerCase();
+  } catch {
+    hostname = '';
+  }
+  const isPrismaTarget =
+    resolved.envVarUsed === 'DT_PRISMA_DATABASE_URL' ||
+    resolved.envVarUsed === 'POSTGRES_PRISMA_URL' ||
+    hostname.includes('prisma') ||
+    hostname.includes('db.prisma.io') ||
+    hostname.includes('prisma-data.net');
+  const isNeonTarget = !isPrismaTarget && hostname.includes('neon.tech');
+  const provider: 'prisma-postgres' | 'neon-postgres' | 'postgres' = isPrismaTarget
+    ? 'prisma-postgres'
+    : isNeonTarget
+    ? 'neon-postgres'
+    : 'postgres';
+
+  let maskedHost = 'masked';
+  if (hostname) {
+    const parts = hostname.split('.');
+    maskedHost = parts
+      .map((p, idx) => (idx === 0 && p.length > 4 ? `${p.slice(0, 4)}***` : idx === parts.length - 1 ? p : `${p.slice(0, 2)}***`))
+      .join('.');
+  }
+
+  const hasPrismaEnv = Boolean(
+    String(process.env.DT_PRISMA_DATABASE_URL || process.env.POSTGRES_PRISMA_URL || '').trim()
+  );
+  const neonFallbackActive =
+    resolved.runtimeEnv === 'production' && isNeonTarget && hasPrismaEnv;
+
+  return {
+    provider,
+    isPrismaPostgres: isPrismaTarget,
+    isNeonPostgres: isNeonTarget,
+    maskedHost,
+    neonFallbackActive,
+  };
+}
+
+export function buildPoolConfig(overrideConnectionString?: string) {
+  const resolved = resolveActiveDatabaseConfig();
+  const rawConn = overrideConnectionString ? String(overrideConnectionString).trim() : resolved.connectionString;
+  if (!rawConn) {
+    throw new Error(resolved.blockedReason || 'DATABASE_URL belum dikonfigurasi pada environment server.');
+  }
+  const connectionString = normalizePostgresConnectionString(rawConn);
 
   const isLocalHost =
     connectionString.includes('localhost') ||
@@ -1731,15 +1829,16 @@ const MIGRATION_STATEMENTS: string[] = [
 
 const POSTGRES_SCHEMA_VERSION = '2026_12_10_advertiser_video_assets_v1';
 
-export async function runPostgresMigrations(): Promise<void> {
-  if (!hasDatabaseUrl()) {
+export async function runPostgresMigrations(targetPool?: Pool): Promise<void> {
+  const activePool = targetPool || getPool();
+  if (!targetPool && !hasDatabaseUrl()) {
     throw new Error('DATABASE_URL tidak ditemukan. Tidak dapat menjalankan migrasi PostgreSQL.');
   }
 
   // Fast-path: on warm/serverless cold starts where all expected tables + current schema version
   // are already present, skip running 180+ DDL statements & full-table duplicate checks.
   try {
-    const fastCheck = await query<{ table_cnt: number; schema_ver: string | null }>(
+    const fastCheck = await activePool.query<{ table_cnt: number; schema_ver: string | null }>(
       `SELECT
          (SELECT COUNT(*)::int FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name = ANY($1::text[])) AS table_cnt,
          (SELECT value->>'version' FROM platform_state_kv WHERE key = 'pg_schema_version' LIMIT 1) AS schema_ver`,
@@ -1750,11 +1849,11 @@ export async function runPostgresMigrations(): Promise<void> {
       Number(row?.table_cnt || 0) >= EXPECTED_SHORTLINKU_TABLES.length &&
       String(row?.schema_ver || '') === POSTGRES_SCHEMA_VERSION
     ) {
-      schemaInitialized = true;
+      if (!targetPool) schemaInitialized = true;
       return;
     }
   } catch (fastErr: any) {
-    if (isPostgresAuthFailure(fastErr)) {
+    if (!targetPool && isPostgresAuthFailure(fastErr)) {
       recordPostgresAuthFailure(fastErr);
       throw fastErr;
     }
@@ -1764,9 +1863,9 @@ export async function runPostgresMigrations(): Promise<void> {
   const MIGRATION_LOCK_KEY = 8842101;
   let client: PoolClient;
   try {
-    client = await getPool().connect();
+    client = await activePool.connect();
   } catch (err: any) {
-    if (isPostgresAuthFailure(err)) {
+    if (!targetPool && isPostgresAuthFailure(err)) {
       recordPostgresAuthFailure(err);
     }
     throw err;
@@ -1863,7 +1962,7 @@ export async function runPostgresMigrations(): Promise<void> {
       // Non-fatal if KV marker write fails
     }
 
-    schemaInitialized = true;
+    if (!targetPool) schemaInitialized = true;
   } finally {
     if (lockAcquired) {
       await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY]).catch(() => {});

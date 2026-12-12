@@ -12,6 +12,7 @@ import {
 import { generateId } from '../../../lib/defaults';
 import { SystemHealthSnapshot } from '../../../types';
 import { AdminNeonAuditSection } from '../AdminNeonAuditSection';
+import { AdminFirestoreBackupSection } from '../AdminFirestoreBackupSection';
 import { Cat10Props } from './settingsTypes';
 
 interface Props extends Cat10Props {
@@ -162,6 +163,7 @@ export function Cat10GeneralSystemSection({
         </div>
 
         <AdminNeonAuditSection getAdminAuthHeaders={getAdminAuthHeaders} onNotify={onNotify} />
+        <AdminFirestoreBackupSection getAdminAuthHeaders={getAdminAuthHeaders} onNotify={onNotify} />
       </div>
     );
   }
@@ -270,6 +272,10 @@ export function Cat10GeneralSystemSection({
           <Download className="w-4 h-4" />
           <span>Ekspor Backup Konfigurasi &amp; Data (JSON)</span>
         </button>
+
+        <div className="pt-4 border-t border-slate-200 dark:border-slate-800">
+          <AdminFirestoreBackupSection getAdminAuthHeaders={getAdminAuthHeaders} onNotify={onNotify} />
+        </div>
       </div>
     );
   }

@@ -28,6 +28,7 @@ import {
 import { auth } from '../../lib/firebase';
 import { writeAuditLog } from '../../lib/dbService';
 import { AdminNeonAuditSection } from './AdminNeonAuditSection';
+import { AdminFirestoreBackupSection } from './AdminFirestoreBackupSection';
 import { AdminSettingsCenter } from './settings/AdminSettingsCenter';
 import {
   DEFAULT_BANK_TRANSFER_ACCOUNTS,
@@ -3535,6 +3536,7 @@ export function AdminExtraTabs({
       </div>
 
       <AdminNeonAuditSection getAdminAuthHeaders={getAdminAuthHeaders} onNotify={onNotify} />
+      <AdminFirestoreBackupSection getAdminAuthHeaders={getAdminAuthHeaders} onNotify={onNotify} />
 
       {renderAutoModerationCard(true)}
 
