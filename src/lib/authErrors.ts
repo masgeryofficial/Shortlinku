@@ -172,8 +172,8 @@ export function formatAuthErrorMessage(err: unknown, context: AuthErrorContext =
     return 'Terjadi kendala sinkronisasi profil akun. Silakan muat ulang halaman atau coba masuk kembali.';
   }
 
-  if (lowMsg.includes('quota') || lowMsg.includes('resource-exhausted') || code.includes('resource-exhausted')) {
-    return 'Layanan database sedang padat sementara. Mohon tunggu beberapa saat lalu coba kembali.';
+  if (lowMsg.includes('quota') || lowMsg.includes('resource-exhausted') || code.includes('resource-exhausted') || code.includes('53000') || lowMsg.includes('53000')) {
+    return 'Gagal menyinkronkan profil: Kuota database Neon tercapai (Code 53000). Infrastruktur tetap dalam status Freeze Read-Only menunggu reset kuota atau pemindahan ke Hostinger.';
   }
 
   if (message && !message.startsWith('{') && message.length <= 240) {
