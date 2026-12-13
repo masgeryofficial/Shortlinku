@@ -112,7 +112,7 @@ model ShortLink {
 
   @@index([userId], map: "idx_short_links_user_id")
   @@index([status], map: "idx_short_links_status")
-  @@index([createdAt(sort: Desc)], map: "idx_short_links_created_at")
+  @@index([createdAt], map: "idx_short_links_created_at")
   @@map("short_links")
 }
 
@@ -164,7 +164,7 @@ model LinkClick {
   @@index([linkId], map: "idx_link_clicks_link_id")
   @@index([ownerId], map: "idx_link_clicks_owner_id")
   @@index([isValid, isBot, country], map: "idx_link_clicks_valid_country")
-  @@index([createdAt(sort: Desc)], map: "idx_link_clicks_created_at")
+  @@index([createdAt], map: "idx_link_clicks_created_at")
   @@map("link_clicks")
 }
 
@@ -269,7 +269,7 @@ model AdCampaign {
   @@index([advertiserId], map: "idx_ad_campaigns_advertiser_id")
   @@index([status], map: "idx_ad_campaigns_status")
   @@index([adType], map: "idx_ad_campaigns_ad_type")
-  @@index([createdAt(sort: Desc)], map: "idx_ad_campaigns_created_at")
+  @@index([createdAt], map: "idx_ad_campaigns_created_at")
   @@map("ad_campaigns")
 }
 
@@ -295,7 +295,7 @@ model Withdrawal {
 
   @@index([userId], map: "idx_withdrawals_user_id")
   @@index([status], map: "idx_withdrawals_status")
-  @@index([createdAt(sort: Desc)], map: "idx_withdrawals_created_at")
+  @@index([createdAt], map: "idx_withdrawals_created_at")
   @@map("withdrawals")
 }
 
@@ -318,7 +318,7 @@ model AdvertiserTopup {
 
   @@index([userId], map: "idx_advertiser_topups_user_id")
   @@index([status], map: "idx_advertiser_topups_status")
-  @@index([createdAt(sort: Desc)], map: "idx_advertiser_topups_created_at")
+  @@index([createdAt], map: "idx_advertiser_topups_created_at")
   @@map("advertiser_topups")
 }
 
@@ -338,7 +338,7 @@ model WalletLedger {
 
   @@index([userId], map: "idx_wallet_ledger_user_id")
   @@index([roleContext, type], map: "idx_wallet_ledger_role_type")
-  @@index([createdAt(sort: Desc)], map: "idx_wallet_ledger_created_at")
+  @@index([createdAt], map: "idx_wallet_ledger_created_at")
   @@map("wallet_ledger")
 }
 
@@ -368,7 +368,7 @@ model IdentityVerification {
 
   @@index([userId], map: "idx_identity_verifications_user_id")
   @@index([status], map: "idx_identity_verifications_status")
-  @@index([createdAt(sort: Desc)], map: "idx_identity_verifications_created_at")
+  @@index([createdAt], map: "idx_identity_verifications_created_at")
   @@map("identity_verifications")
 }
 
@@ -386,7 +386,7 @@ model Notification {
   createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
 
   @@index([userId], map: "idx_notifications_user_id")
-  @@index([createdAt(sort: Desc)], map: "idx_notifications_created_at")
+  @@index([createdAt], map: "idx_notifications_created_at")
   @@map("notifications")
 }
 
@@ -403,7 +403,7 @@ model AuditLog {
 
   @@index([actorId], map: "idx_audit_logs_actor_id")
   @@index([action], map: "idx_audit_logs_action")
-  @@index([createdAt(sort: Desc)], map: "idx_audit_logs_created_at")
+  @@index([createdAt], map: "idx_audit_logs_created_at")
   @@map("audit_logs")
 }
 
@@ -499,7 +499,7 @@ model SupportTicket {
 
   @@index([userId], map: "idx_support_tickets_user_id")
   @@index([status], map: "idx_support_tickets_status")
-  @@index([updatedAt(sort: Desc)], map: "idx_support_tickets_updated_at")
+  @@index([updatedAt], map: "idx_support_tickets_updated_at")
   @@map("support_tickets")
 }
 
@@ -517,7 +517,7 @@ model SupportChatMessage {
 
   ticket SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
 
-  @@index([ticketId, createdAt(sort: Asc)], map: "idx_support_chat_ticket_id")
+  @@index([ticketId, createdAt], map: "idx_support_chat_ticket_id")
   @@map("support_chat_messages")
 }
 
@@ -668,7 +668,7 @@ model EmailLog {
   data         Json     @default("{}") @db.JsonB
   timestamp    DateTime @default(now()) @db.Timestamptz
 
-  @@index([timestamp(sort: Desc)], map: "idx_email_logs_timestamp")
+  @@index([timestamp], map: "idx_email_logs_timestamp")
   @@map("email_logs")
 }
 
@@ -721,8 +721,8 @@ model EmailQueue {
   createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
   sentAt        DateTime? @map("sent_at") @db.Timestamptz
 
-  @@index([status, nextAttemptAt(sort: Asc)], map: "idx_email_queue_status_next")
-  @@index([dedupKey, createdAt(sort: Desc)], map: "idx_email_queue_dedup")
+  @@index([status, nextAttemptAt], map: "idx_email_queue_status_next")
+  @@index([dedupKey, createdAt], map: "idx_email_queue_dedup")
   @@map("email_queue")
 }
 
@@ -762,10 +762,10 @@ model AdImpression {
   hourlyDedupKey String?  @map("hourly_dedup_key")
   createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
 
-  @@index([campaignId, createdAt(sort: Desc)], map: "idx_ad_impressions_campaign_id")
-  @@index([advertiserId, createdAt(sort: Desc)], map: "idx_ad_impressions_advertiser_id")
-  @@index([publisherId, createdAt(sort: Desc)], map: "idx_ad_impressions_publisher_id")
-  @@index([unitId, createdAt(sort: Desc)], map: "idx_ad_impressions_unit_id")
+  @@index([campaignId, createdAt], map: "idx_ad_impressions_campaign_id")
+  @@index([advertiserId, createdAt], map: "idx_ad_impressions_advertiser_id")
+  @@index([publisherId, createdAt], map: "idx_ad_impressions_publisher_id")
+  @@index([unitId, createdAt], map: "idx_ad_impressions_unit_id")
   @@map("ad_impressions")
 }
 
@@ -793,9 +793,9 @@ model AdClick {
   hourlyDedupKey String?  @map("hourly_dedup_key")
   createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
 
-  @@index([campaignId, createdAt(sort: Desc)], map: "idx_ad_clicks_campaign_id")
-  @@index([advertiserId, createdAt(sort: Desc)], map: "idx_ad_clicks_advertiser_id")
-  @@index([publisherId, createdAt(sort: Desc)], map: "idx_ad_clicks_publisher_id")
+  @@index([campaignId, createdAt], map: "idx_ad_clicks_campaign_id")
+  @@index([advertiserId, createdAt], map: "idx_ad_clicks_advertiser_id")
+  @@index([publisherId, createdAt], map: "idx_ad_clicks_publisher_id")
   @@map("ad_clicks")
 }
 
@@ -814,7 +814,7 @@ model DirectLinkSession {
   expiresAt   DateTime  @map("expires_at") @db.Timestamptz
   createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz
 
-  @@index([slugOrCode, createdAt(sort: Desc)], map: "idx_direct_link_sessions_slug")
+  @@index([slugOrCode, createdAt], map: "idx_direct_link_sessions_slug")
   @@map("direct_link_sessions")
 }
 
@@ -830,8 +830,8 @@ model AdServerLog {
   diagnosticsJson Json     @default("{}") @map("diagnostics_json") @db.JsonB
   createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
 
-  @@index([createdAt(sort: Desc)], map: "idx_ad_server_logs_created_at")
-  @@index([unitId, createdAt(sort: Desc)], map: "idx_ad_server_logs_unit_id")
+  @@index([createdAt], map: "idx_ad_server_logs_created_at")
+  @@index([unitId, createdAt], map: "idx_ad_server_logs_unit_id")
   @@map("ad_server_logs")
 }
 
@@ -849,7 +849,7 @@ model AccountLifecycleLog {
 
   user User @relation(fields: [userId], references: [uid], onDelete: Cascade)
 
-  @@index([userId, createdAt(sort: Desc)], map: "idx_account_lifecycle_user")
+  @@index([userId, createdAt], map: "idx_account_lifecycle_user")
   @@map("account_lifecycle_logs")
 }
 
@@ -872,7 +872,7 @@ model AccountSanction {
   user           User            @relation(fields: [userId], references: [uid], onDelete: Cascade)
   accountAppeals AccountAppeal[]
 
-  @@index([userId, sanctionStatus, createdAt(sort: Desc)], map: "idx_account_sanctions_user_status")
+  @@index([userId, sanctionStatus, createdAt], map: "idx_account_sanctions_user_status")
   @@map("account_sanctions")
 }
 
@@ -899,8 +899,8 @@ model AccountAppeal {
   sanction AccountSanction        @relation(fields: [sanctionId], references: [id], onDelete: Cascade)
   history  AccountAppealHistory[]
 
-  @@index([userId, submittedAt(sort: Desc)], map: "idx_account_appeals_user")
-  @@index([appealStatus, submittedAt(sort: Desc)], map: "idx_account_appeals_status")
+  @@index([userId, submittedAt], map: "idx_account_appeals_user")
+  @@index([appealStatus, submittedAt], map: "idx_account_appeals_status")
   @@index([sanctionId, appealStatus], map: "idx_account_appeals_sanction")
   @@map("account_appeals")
 }
@@ -918,7 +918,7 @@ model AccountAppealHistory {
 
   appeal AccountAppeal @relation(fields: [appealId], references: [id], onDelete: Cascade)
 
-  @@index([appealId, createdAt(sort: Asc)], map: "idx_account_appeal_history_appeal")
+  @@index([appealId, createdAt], map: "idx_account_appeal_history_appeal")
   @@map("account_appeal_history")
 }
 
@@ -932,7 +932,7 @@ model PasswordResetToken {
   createdIp String?   @default("") @map("created_ip")
   createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz
 
-  @@index([uid, createdAt(sort: Desc)], map: "idx_password_reset_tokens_uid")
+  @@index([uid, createdAt], map: "idx_password_reset_tokens_uid")
   @@index([expiresAt], map: "idx_password_reset_tokens_expires")
   @@map("password_reset_tokens")
 }
@@ -985,8 +985,8 @@ model LiveChatSession {
 
   messages LiveChatMessage[]
 
-  @@index([userId, updatedAt(sort: Desc)], map: "idx_live_chat_sessions_user")
-  @@index([status, updatedAt(sort: Desc)], map: "idx_live_chat_sessions_status")
+  @@index([userId, updatedAt], map: "idx_live_chat_sessions_user")
+  @@index([status, updatedAt], map: "idx_live_chat_sessions_status")
   @@map("live_chat_sessions")
 }
 
@@ -1004,7 +1004,7 @@ model LiveChatMessage {
 
   session LiveChatSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
 
-  @@index([sessionId, createdAt(sort: Asc)], map: "idx_live_chat_messages_session")
+  @@index([sessionId, createdAt], map: "idx_live_chat_messages_session")
   @@map("live_chat_messages")
 }
 
@@ -1029,7 +1029,7 @@ model SeoRedirect {
   createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
   updatedAt     DateTime  @default(now()) @map("updated_at") @db.Timestamptz
 
-  @@index([isActive, updatedAt(sort: Desc)], map: "idx_seo_redirects_active")
+  @@index([isActive, updatedAt], map: "idx_seo_redirects_active")
   @@map("seo_redirects")
 }
 
@@ -1047,7 +1047,7 @@ model AuthSecurityLog {
   details    String   @default("")
   createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
 
-  @@index([createdAt(sort: Desc)], map: "idx_auth_security_logs_created")
+  @@index([createdAt], map: "idx_auth_security_logs_created")
   @@map("auth_security_logs")
 }
 
@@ -1066,8 +1066,8 @@ model PaymentWebhookLog {
   createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
   updatedAt      DateTime @default(now()) @map("updated_at") @db.Timestamptz
 
-  @@index([createdAt(sort: Desc)], map: "idx_payment_webhook_logs_created")
-  @@index([orderId, createdAt(sort: Desc)], map: "idx_payment_webhook_logs_order")
+  @@index([createdAt], map: "idx_payment_webhook_logs_created")
+  @@index([orderId, createdAt], map: "idx_payment_webhook_logs_order")
   @@map("payment_webhook_logs")
 }
 
@@ -1096,7 +1096,7 @@ model PublisherEvent {
   createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz
   updatedAt          DateTime  @default(now()) @map("updated_at") @db.Timestamptz
 
-  @@index([status, startAt(sort: Desc)], map: "idx_publisher_events_status")
+  @@index([status, startAt], map: "idx_publisher_events_status")
   @@index([startAt, endAt], map: "idx_publisher_events_dates")
   @@map("publisher_events")
 }
@@ -1116,7 +1116,7 @@ model AdvertiserVideoAsset {
   createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
   updatedAt        DateTime @default(now()) @map("updated_at") @db.Timestamptz
 
-  @@index([advertiserUid, createdAt(sort: Desc)], map: "idx_advertiser_video_assets_uid")
+  @@index([advertiserUid, createdAt], map: "idx_advertiser_video_assets_uid")
   @@map("advertiser_video_assets")
 }
 
@@ -1167,7 +1167,7 @@ model ReplicationLog {
   createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
 
   @@index([tableName, status], map: "idx_replication_logs_table_status")
-  @@index([createdAt(sort: Desc)], map: "idx_replication_logs_created")
+  @@index([createdAt], map: "idx_replication_logs_created")
   @@map("replication_logs")
 }
 
@@ -1182,7 +1182,7 @@ model ReplicationError {
   resolvedAt       DateTime? @map("resolved_at") @db.Timestamptz
   createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
 
-  @@index([resolved, createdAt(sort: Desc)], map: "idx_replication_errors_resolved")
+  @@index([resolved, createdAt], map: "idx_replication_errors_resolved")
   @@map("replication_errors")
 }
 
@@ -1195,7 +1195,7 @@ model DatabaseHealthLog {
   errorMessage     String?  @map("error_message")
   checkedAt        DateTime @default(now()) @map("checked_at") @db.Timestamptz
 
-  @@index([target, checkedAt(sort: Desc)], map: "idx_db_health_target_checked")
+  @@index([target, checkedAt], map: "idx_db_health_target_checked")
   @@map("database_health_logs")
 }
 
@@ -1211,7 +1211,7 @@ model FailoverEvent {
   triggeredBy      String   @default("AUTOMATIC_HEALTH_MONITOR") @map("triggered_by")
   createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
 
-  @@index([eventType, createdAt(sort: Desc)], map: "idx_failover_events_type_created")
+  @@index([eventType, createdAt], map: "idx_failover_events_type_created")
   @@map("failover_events")
 }
 
@@ -1234,7 +1234,7 @@ model OutboxEvent {
   createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz
 
   @@index([supabaseStatus, prismaStatus, nextRetryAt], map: "idx_outbox_status_retry")
-  @@index([tableName, createdAt(sort: Desc)], map: "idx_outbox_table_created")
+  @@index([tableName, createdAt], map: "idx_outbox_table_created")
   @@map("outbox_events")
 }
 
@@ -1254,6 +1254,6 @@ model DeadLetterEvent {
   createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz
 
   @@unique([targetDatabase, idempotencyKey], map: "uniq_dlq_target_idem")
-  @@index([status, createdAt(sort: Desc)], map: "idx_dlq_status_created")
+  @@index([status, createdAt], map: "idx_dlq_status_created")
   @@map("dead_letter_events")
 }

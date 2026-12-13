@@ -1099,11 +1099,11 @@ export async function runComprehensiveThreeDbAudit(): Promise<ComprehensiveThree
     neonDiagnostics,
     directAndPooledProbes,
     prismaOrmAudit: {
-      prismaVersion: '7.10.1',
+      prismaVersion: '8.0.0-rc.41',
       modelCount: parsedModels.length || 63,
       coreModelCount,
       replicationModelCount,
-      adapter: '@prisma/adapter-pg',
+      adapter: 'service-declaration (Prisma ORM 8)',
       targets: prismaProbes,
       modelCompatibility,
     },

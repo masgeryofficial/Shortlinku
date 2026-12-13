@@ -3,6 +3,7 @@ import path from 'path';
 import tls from 'tls';
 import crypto from 'crypto';
 import { Pool, type PoolClient, type QueryResultRow } from 'pg';
+import { getServiceDatabaseUrl } from './serviceBinding.ts';
 import {
   resolveRegistrationValidationPolicy,
   validateRegistrationFields,
@@ -69,6 +70,7 @@ export interface ActiveDbResolution {
     | 'DATABASE_URL_UNPOOLED'
     | 'POSTGRES_URL'
     | 'POSTGRES_URL_NON_POOLING'
+    | 'SERVICE_DB'
     | 'none';
   connectionString: string;
   isolatedFromProduction: boolean;
@@ -220,6 +222,22 @@ export function resolveRuntimeEnvironment(): AppRuntimeEnvironment {
 export function resolveActiveDatabaseConfig(): ActiveDbResolution {
   const deploymentMode = resolveDeploymentMode();
   const runtimeEnv = resolveRuntimeEnvironment();
+
+  // The database wired through the service declaration (module.mjs / service.mjs)
+  // always wins: on Prisma Compute the app gets its database from
+  // service.load(), never from DATABASE_URL (which is "-" there).
+  const serviceUrl = getServiceDatabaseUrl();
+  if (serviceUrl) {
+    return {
+      deploymentMode,
+      runtimeEnv,
+      envVarUsed: 'SERVICE_DB',
+      connectionString: serviceUrl,
+      isolatedFromProduction: true,
+      blockedReason: null,
+    };
+  }
+
   const prodUrl = String(
     process.env.DATABASE_URL ||
     process.env.POSTGRES_URL ||

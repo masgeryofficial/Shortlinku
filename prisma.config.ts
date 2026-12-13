@@ -1,23 +1,29 @@
+import { definePrismaConfig } from 'prisma/config';
+import { defineConfig as ormConfig, postgres18, postgresDriver, prisma7Schema } from '@prisma/orm-postgres/config';
+import { defineConfig as composer } from '@prisma/composer/config';
+import { nodeBuild } from '@prisma/composer/node/control';
+import { prismaCloud, prismaState } from '@prisma/composer-prisma-cloud/control';
+
 import 'dotenv/config';
-import { defineConfig } from 'prisma/config';
 
-// Prioritize PRISMA_DIRECT_URL / PRISMA_DATABASE_URL for Prisma Postgres schema management,
-// falling back to SUPABASE_DATABASE_URL or Neon only when explicitly targeted.
-const datasourceUrl =
-  process.env.PRISMA_DIRECT_URL ||
-  process.env.PRISMA_DATABASE_URL ||
-  process.env.SUPABASE_DATABASE_URL ||
-  process.env.DATABASE_URL_PREVIEW ||
-  process.env.DATABASE_URL_DEVELOPMENT ||
-  process.env.DATABASE_URL ||
-  'postgresql://placeholder:placeholder@localhost:5432/shortlinku';
+// On Prisma Compute DATABASE_URL is "-", and the deploy passes the provisioned
+// database to the ORM itself, so only a real local URL is used here.
+const localDbUrl =
+  process.env.DATABASE_URL && process.env.DATABASE_URL.trim() !== '-'
+    ? process.env.DATABASE_URL
+    : undefined;
 
-export default defineConfig({
-  schema: 'prisma/schema.prisma',
-  migrations: {
-    path: 'prisma/migrations',
-  },
-  datasource: {
-    url: datasourceUrl,
-  },
+export default definePrismaConfig({
+  orm: ormConfig({
+    contract: prisma7Schema('prisma/schema.prisma', {
+      requiredCapabilities: [...postgres18, ...postgresDriver],
+    }),
+    output: 'src/prisma',
+    db: { connection: localDbUrl },
+  }),
+  composer: composer({
+    entry: './module.mjs',
+    extensions: [prismaCloud(), nodeBuild()],
+    state: prismaState(),
+  }),
 });

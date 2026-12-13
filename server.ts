@@ -22695,7 +22695,9 @@ Tugas evaluasi:
   });
 
   // Vite / Static SPA Middleware
-  if (!IS_SERVERLESS_RUNTIME && process.env.NODE_ENV !== 'production') {
+  const builtSpaIndexPath = path.resolve(__dirname, 'dist', 'index.html');
+  const hasBuiltSpa = fs.existsSync(builtSpaIndexPath);
+  if (!IS_SERVERLESS_RUNTIME && !hasBuiltSpa && process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const disableHmr = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
@@ -22709,8 +22711,8 @@ Tugas evaluasi:
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
-    const distIndexPath = path.join(distPath, 'index.html');
+    const distPath = path.dirname(builtSpaIndexPath);
+    const distIndexPath = builtSpaIndexPath;
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
     }

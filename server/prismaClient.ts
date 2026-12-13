@@ -1,35 +1,20 @@
-import type { PrismaClient } from '@prisma/client';
-import prismaPkg from '@prisma/client';
-import { PrismaPg } from '@prisma/adapter-pg';
 import { Pool } from 'pg';
 import {
   getPool,
-  hasDatabaseUrl,
   normalizePostgresConnectionString,
   resolvePostgresSslOptions,
 } from './db.ts';
+import { getServiceDatabase } from './serviceBinding.ts';
 
-const PrismaClientConstructor =
-  (prismaPkg as any)?.PrismaClient ||
-  (prismaPkg as any)?.default?.PrismaClient ||
-  (prismaPkg as any);
-
-let prismaSingleton: PrismaClient | null = null;
-
-export function getPrismaClient(): PrismaClient | null {
-  if (!hasDatabaseUrl()) {
-    return null;
-  }
-  if (!prismaSingleton && typeof PrismaClientConstructor === 'function') {
-    try {
-      const adapter = new PrismaPg(getPool());
-      prismaSingleton = new PrismaClientConstructor({ adapter });
-    } catch (err) {
-      console.warn('[prisma] Failed to initialize Prisma client:', (err as any)?.message || err);
-      return null;
-    }
-  }
-  return prismaSingleton;
+/**
+ * The Prisma ORM 8 client arrives through the service declaration
+ * (service.mjs): on Prisma Compute and under `prisma dev`,
+ * `service.load().db.client` is the typed client built from the emitted
+ * contract. Outside that runtime there is none.
+ */
+export function getPrismaClient(): unknown | null {
+  const db = getServiceDatabase();
+  return db?.client ?? null;
 }
 
 export async function probePrismaClientConnection(): Promise<{
@@ -42,12 +27,12 @@ export async function probePrismaClientConnection(): Promise<{
     return {
       connected: false,
       select1Ok: false,
-      error: 'Database URL not configured or Prisma client unavailable',
+      error: 'Database not wired through the service declaration or client unavailable',
     };
   }
   try {
-    const rows = await client.$queryRaw<Array<{ ok: number }>>`SELECT 1 AS ok`;
-    const ok = Number(rows?.[0]?.ok) === 1;
+    const res = await getPool().query<{ ok: number }>('SELECT 1 AS ok');
+    const ok = Number(res?.rows?.[0]?.ok) === 1;
     return {
       connected: ok,
       select1Ok: ok,
@@ -79,8 +64,9 @@ export interface PrismaTargetProbeResult {
 }
 
 /**
- * Strictly READ-ONLY Prisma ORM 7 probe against any specific PostgreSQL / Prisma Postgres URL.
- * Supports both standard postgresql:// URLs (via @prisma/adapter-pg) and prisma+postgres:// URLs.
+ * Strictly READ-ONLY probe against any specific PostgreSQL / Prisma Postgres URL.
+ * Supports both standard postgresql:// URLs and prisma+postgres:// URLs whose
+ * direct database URL is embedded.
  */
 export async function probePrismaClientWithUrl(
   target: string,
@@ -112,39 +98,28 @@ export async function probePrismaClientWithUrl(
 
   const start = Date.now();
   let tempPool: Pool | null = null;
-  let tempClient: PrismaClient | null = null;
 
   try {
-    if (trimmed.startsWith('prisma+postgres://')) {
-      tempClient = new PrismaClientConstructor({ accelerateUrl: trimmed });
-    } else {
-      const normalized = normalizePostgresConnectionString(trimmed);
-      tempPool = new Pool({
-        connectionString: normalized,
-        ssl: resolvePostgresSslOptions(normalized),
-        max: 2,
-        connectionTimeoutMillis: 9000,
-        idleTimeoutMillis: 3000,
-        allowExitOnIdle: true,
-      });
-      const adapter = new PrismaPg(tempPool);
-      tempClient = new PrismaClientConstructor({ adapter });
-    }
-
-    if (!tempClient) {
-      throw new Error('PrismaClient constructor unavailable');
-    }
+    const normalized = normalizePostgresConnectionString(trimmed);
+    tempPool = new Pool({
+      connectionString: normalized,
+      ssl: resolvePostgresSslOptions(normalized),
+      max: 2,
+      connectionTimeoutMillis: 9000,
+      idleTimeoutMillis: 3000,
+      allowExitOnIdle: true,
+    });
 
     const rows = await Promise.race([
-      tempClient.$queryRaw<Array<{ ok: number; db: string; pg_ver: string }>>`
-        SELECT 1 AS ok, current_database() AS db, split_part(version(), ',', 1) AS pg_ver
-      `,
+      tempPool.query<{ ok: number; db: string; pg_ver: string }>(
+        'SELECT 1 AS ok, current_database() AS db, split_part(version(), \',\', 1) AS pg_ver'
+      ),
       new Promise<never>((_, reject) =>
         setTimeout(() => reject(new Error('Prisma ORM SELECT 1 probe timeout (10000ms)')), 10000)
       ),
     ]);
 
-    const row = rows?.[0];
+    const row = rows?.rows?.[0];
     const ok = Number(row?.ok) === 1;
     return {
       target,
@@ -177,9 +152,6 @@ export async function probePrismaClientWithUrl(
         .slice(0, 220),
     };
   } finally {
-    if (tempClient) {
-      await tempClient.$disconnect().catch(() => {});
-    }
     if (tempPool) {
       await tempPool.end().catch(() => {});
     }
@@ -187,8 +159,5 @@ export async function probePrismaClientWithUrl(
 }
 
 export async function disconnectPrismaClient(): Promise<void> {
-  if (prismaSingleton) {
-    await prismaSingleton.$disconnect().catch(() => {});
-    prismaSingleton = null;
-  }
+  // The service-bound client and pool are owned by the runtime; nothing to close here.
 }
