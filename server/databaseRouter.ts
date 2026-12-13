@@ -1449,10 +1449,10 @@ export async function getDatabaseManagementOverview(): Promise<DatabaseManagemen
       prismaPostgres,
     },
     prismaOrm: {
-      version: '7.10.1',
+      version: '8.0.0-rc.41',
       modelCount: 63,
       connected: Boolean(prismaProbe.connected),
-      adapter: '@prisma/adapter-pg',
+      adapter: 'service-declaration (Prisma ORM 8)',
       error: prismaProbe.error || null,
     },
     outboxTelemetry: {

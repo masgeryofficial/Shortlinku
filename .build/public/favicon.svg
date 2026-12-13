@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="slFavBg" x1="24" y1="24" x2="488" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB" />
+      <stop offset="52%" stop-color="#4F46E5" />
+      <stop offset="100%" stop-color="#7C3AED" />
+    </linearGradient>
+    <linearGradient id="slFavGlow" x1="64" y1="36" x2="280" y2="260" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded Square Container -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#slFavBg)" />
+  <rect x="20" y="20" width="472" height="472" rx="108" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="4" />
+  <path d="M128 16H384C445.856 16 496 66.1441 496 128V200C380 156 180 144 16 256V128C16 66.1441 66.1441 16 128 16Z" fill="url(#slFavGlow)" />
+
+  <!-- Centered Pure White Chain-Link Icon (Clean Open-Link + Interlock Bar, Zero Text) -->
+  <g transform="translate(256 256) rotate(-45) translate(-256 -256)">
+    <!-- Left Open Chain Loop -->
+    <path
+      d="M224 190H154C117.549 190 88 219.549 88 256C88 292.451 117.549 322 154 322H224"
+      stroke="#FFFFFF"
+      stroke-width="44"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <!-- Right Open Chain Loop -->
+    <path
+      d="M288 190H358C394.451 190 424 219.549 424 256C424 292.451 394.451 322 358 322H288"
+      stroke="#FFFFFF"
+      stroke-width="44"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <!-- Center Connecting Bar -->
+    <line
+      x1="196"
+      y1="256"
+      x2="316"
+      y2="256"
+      stroke="#FFFFFF"
+      stroke-width="44"
+      stroke-linecap="round"
+    />
+  </g>
+</svg>
