@@ -1215,3 +1215,45 @@ model FailoverEvent {
   @@map("failover_events")
 }
 
+model OutboxEvent {
+  id               String    @id @default(cuid())
+  aggregateType    String    @map("aggregate_type")
+  aggregateId      String    @map("aggregate_id")
+  eventType        String    @map("event_type") // INSERT, UPDATE, DELETE, BALANCE_DELTA
+  tableName        String    @map("table_name")
+  payload          Json      @db.JsonB
+  idempotencyKey   String    @unique(map: "uniq_outbox_idempotency_key") @map("idempotency_key")
+  sourceTarget     String    @default("NEON") @map("source_target")
+  supabaseStatus   String    @default("PENDING") @map("supabase_status") // PENDING, APPLIED, FAILED, DEAD_LETTER, SKIPPED
+  prismaStatus     String    @default("PENDING") @map("prisma_status") // PENDING, APPLIED, FAILED, DEAD_LETTER, SKIPPED
+  retryCount       Int       @default(0) @map("retry_count")
+  maxRetries       Int       @default(5) @map("max_retries")
+  nextRetryAt      DateTime? @map("next_retry_at") @db.Timestamptz
+  lastError        String?   @map("last_error")
+  processedAt      DateTime? @map("processed_at") @db.Timestamptz
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([supabaseStatus, prismaStatus, nextRetryAt], map: "idx_outbox_status_retry")
+  @@index([tableName, createdAt(sort: Desc)], map: "idx_outbox_table_created")
+  @@map("outbox_events")
+}
+
+model DeadLetterEvent {
+  id               String    @id @default(cuid())
+  outboxEventId    String?   @map("outbox_event_id")
+  targetDatabase   String    @map("target_database") // SUPABASE, PRISMA_POSTGRES
+  tableName        String    @map("table_name")
+  aggregateId      String    @map("aggregate_id")
+  eventType        String    @map("event_type")
+  payload          Json      @db.JsonB
+  idempotencyKey   String    @map("idempotency_key")
+  errorMessage     String    @map("error_message")
+  retryCount       Int       @default(0) @map("retry_count")
+  status           String    @default("OPEN") // OPEN, RETRIED, RESOLVED
+  resolvedAt       DateTime? @map("resolved_at") @db.Timestamptz
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  @@unique([targetDatabase, idempotencyKey], map: "uniq_dlq_target_idem")
+  @@index([status, createdAt(sort: Desc)], map: "idx_dlq_status_created")
+  @@map("dead_letter_events")
+}

@@ -160,14 +160,25 @@ import {
   checkDualDatabaseHealth,
   triggerManualFailover,
   executeControlledFailback,
+  flushOutboxToReplicas,
+  retryDeadLetterEvent,
+  getNeonPreviewComputeAudit,
+  isSyncWritesEnabled,
 } from './server/databaseRouter.ts';
 import {
   getContinuousReplicationOverview,
+  runScheduledReconciliation,
   startContinuousReplicationWorker,
 } from './server/continuousReplication.ts';
 import {
   startFailoverMonitor,
 } from './server/failoverController.ts';
+import {
+  auditThreeDatabases,
+  buildSanitizedHealthAuditReport,
+  migrateNeonToTarget,
+  runComprehensiveThreeDbAudit,
+} from './server/threeDbMigrationEngine.ts';
 
 import {
   createSystemEmailService,
@@ -3750,6 +3761,32 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     const effectiveInitError = pgStartupInitError || select1Error || null;
     const databaseConnection = select1 ? 'CONNECTED' : activeDb.blockedReason ? 'BLOCKED' : 'DISCONNECTED';
 
+    const threeDbArchitecture = {
+      neon: {
+        project: 'shortlinku_production',
+        configured: Boolean(String(process.env.DATABASE_URL || '').trim()),
+        previewConfigured: Boolean(String(process.env.DATABASE_URL_PREVIEW || '').trim()),
+      },
+      supabase: {
+        project: 'shortlinku-production',
+        configured: Boolean(
+          String(process.env.SUPABASE_DATABASE_URL || process.env.SUPABASE_DATABASE_URL_POOLED || '').trim()
+        ),
+      },
+      prismaPostgres: {
+        project: 'prisma-postgres-emerald-compass',
+        configured: Boolean(
+          String(process.env.PRISMA_DATABASE_URL || process.env.PRISMA_DIRECT_URL || '').trim()
+        ),
+      },
+      prismaOrm: {
+        version: '7.10.1',
+        connected: prismaProbe.connected,
+      },
+      syncWritesEnabled: isSyncWritesEnabled(),
+      neonPreviewOptimization: getNeonPreviewComputeAudit(),
+    };
+
     if (runtimeEnv === 'production') {
       return {
         ok: true,
@@ -3773,6 +3810,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         dbReady,
         schemaReady: isSchemaReady(),
         prismaConnection: prismaProbe.connected,
+        threeDatabaseArchitecture: threeDbArchitecture,
         ...(effectiveInitError ? { startupInitError: effectiveInitError } : {}),
         usersSyncSchemaOk,
         usersMissingColumns,
@@ -3801,11 +3839,11 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       DATABASE_URL_UNPOOLED: Boolean(String(process.env.DATABASE_URL_UNPOOLED || '').trim()),
       DATABASE_URL_PREVIEW: Boolean(String(process.env.DATABASE_URL_PREVIEW || '').trim()),
       DATABASE_URL_DEVELOPMENT: Boolean(String(process.env.DATABASE_URL_DEVELOPMENT || '').trim()),
-      NEON_BRANCH_1_URL: Boolean(String(process.env.NEON_BRANCH_1_URL || '').trim()),
-      NEON_BRANCH_2_URL: Boolean(String(process.env.NEON_BRANCH_2_URL || '').trim()),
-      NEON_BRANCH_3_URL: Boolean(String(process.env.NEON_BRANCH_3_URL || '').trim()),
-      NEON_BRANCH_4_URL: Boolean(String(process.env.NEON_BRANCH_4_URL || '').trim()),
-      NEON_BRANCH_5_URL: Boolean(String(process.env.NEON_BRANCH_5_URL || '').trim()),
+      SUPABASE_DATABASE_URL: Boolean(String(process.env.SUPABASE_DATABASE_URL || '').trim()),
+      SUPABASE_DATABASE_URL_POOLED: Boolean(String(process.env.SUPABASE_DATABASE_URL_POOLED || '').trim()),
+      SUPABASE_URL: Boolean(String(process.env.SUPABASE_URL || '').trim()),
+      PRISMA_DATABASE_URL: Boolean(String(process.env.PRISMA_DATABASE_URL || '').trim()),
+      PRISMA_DIRECT_URL: Boolean(String(process.env.PRISMA_DIRECT_URL || '').trim()),
     };
 
     return {
@@ -3833,6 +3871,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       dbReady,
       schemaReady: isSchemaReady(),
       prismaConnection: prismaProbe.connected,
+      threeDatabaseArchitecture: threeDbArchitecture,
       startupInitError: effectiveInitError,
       usersSyncSchemaOk,
       usersMissingColumns,
@@ -3852,12 +3891,30 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     };
   }
 
-  app.get('/healthz', async (_req: Request, res: Response) => {
-    const payload = await buildHealthStatusPayload();
+  app.get('/healthz', async (req: Request, res: Response) => {
+    const payload: Record<string, any> = await buildHealthStatusPayload();
+    if (String(req.query?.audit3db || '') === '1') {
+      try {
+        const fullAudit = await runComprehensiveThreeDbAudit();
+        payload.audit3dbReport = buildSanitizedHealthAuditReport(fullAudit);
+      } catch (err: any) {
+        payload.audit3dbError = String(err?.message || err || 'Audit failed').slice(0, 200);
+      }
+    }
+    res.setHeader('Cache-Control', 'no-store');
     res.status(200).json(payload);
   });
-  app.get('/api/healthz', async (_req: Request, res: Response) => {
-    const payload = await buildHealthStatusPayload();
+  app.get('/api/healthz', async (req: Request, res: Response) => {
+    const payload: Record<string, any> = await buildHealthStatusPayload();
+    if (String(req.query?.audit3db || '') === '1') {
+      try {
+        const fullAudit = await runComprehensiveThreeDbAudit();
+        payload.audit3dbReport = buildSanitizedHealthAuditReport(fullAudit);
+      } catch (err: any) {
+        payload.audit3dbError = String(err?.message || err || 'Audit failed').slice(0, 200);
+      }
+    }
+    res.setHeader('Cache-Control', 'no-store');
     res.status(200).json(payload);
   });
 
@@ -13145,7 +13202,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     }
   });
 
-  // --- DATABASE MANAGEMENT CENTER (DUAL DATABASE ARCHITECTURE) ---
+  // --- DATABASE MANAGEMENT CENTER (3-DATABASE ARCHITECTURE: NEON + SUPABASE + PRISMA POSTGRES) ---
   app.get('/api/admin/database-management/overview', async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
     if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
@@ -13174,7 +13231,8 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
     try {
       const reason = String(req.body?.reason || 'Manual trigger from Database Management Center');
-      const success = await triggerManualFailover(reason, actor.uid || 'Admin');
+      const targetProvider = req.body?.targetProvider as 'NEON' | 'SUPABASE' | 'PRISMA_POSTGRES' | undefined;
+      const success = await triggerManualFailover(reason, actor.uid || 'Admin', targetProvider);
       return res.json({ ok: success });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Gagal menjalankan failover.' });
@@ -13201,6 +13259,64 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       return res.json(overview);
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Gagal memuat status replikasi.' });
+    }
+  });
+
+  app.get('/api/admin/database-management/audit-3db', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      const audit = await runComprehensiveThreeDbAudit();
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json(audit);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menjalankan audit 3-database.' });
+    }
+  });
+
+  app.post('/api/admin/database-management/outbox/flush', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      const result = await flushOutboxToReplicas({ limit: 50 });
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memproses antrean outbox.' });
+    }
+  });
+
+  app.post('/api/admin/database-management/dlq/:id/retry', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      const result = await retryDeadLetterEvent(String(req.params.id || ''));
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memproses ulang dead-letter event.' });
+    }
+  });
+
+  app.post('/api/admin/database-management/reconcile', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      const result = await runScheduledReconciliation();
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menjalankan rekonsiliasi 3-database.' });
+    }
+  });
+
+  app.post('/api/admin/database-management/migrate-preview', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      const target = req.body?.target === 'PRISMA_POSTGRES' ? 'PRISMA_POSTGRES' : 'SUPABASE';
+      const dryRun = req.body?.dryRun !== false;
+      const result = await migrateNeonToTarget({ target, dryRun });
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menjalankan migrasi non-destruktif.' });
     }
   });
 
@@ -22581,8 +22697,14 @@ Tugas evaluasi:
   // Vite / Static SPA Middleware
   if (!IS_SERVERLESS_RUNTIME && process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
+    const disableHmr = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ...(disableHmr
+          ? { hmr: false, ws: false, watch: null }
+          : { hmr: { server: httpServer } }),
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -22638,9 +22760,11 @@ Tugas evaluasi:
     }, 6 * 60 * 60 * 1000);
     scheduledReportsTimer.unref?.();
 
-    // Start Dual Database Continuous Replication & Failover Monitor
-    startContinuousReplicationWorker(10000);
-    startFailoverMonitor(6000);
+    // Start 3-Database Continuous Replication & Failover Monitor (respects sync & probe flags)
+    if (isSyncWritesEnabled()) {
+      startContinuousReplicationWorker(10000);
+    }
+    startFailoverMonitor(10000);
   }
 
   return { app, httpServer };

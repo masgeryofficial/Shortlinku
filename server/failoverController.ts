@@ -1,8 +1,9 @@
 import {
   checkDualDatabaseHealth,
   executeControlledFailback,
-  getDatabaseManagementOverview,
+  isActiveHealthProbeEnabled,
   triggerManualFailover,
+  type DatabaseProviderKey,
 } from './databaseRouter.ts';
 
 let failoverMonitorTimer: NodeJS.Timeout | null = null;
@@ -10,10 +11,16 @@ let lastMonitorCheckAt: string | null = null;
 
 /**
  * Starts the automatic failover background health monitor.
- * Probes primary & secondary database every 5 seconds.
+ * In Preview/Local, stays paused unless SHORTLINKU_ACTIVE_HEALTH_PROBE=true to allow Neon auto-suspend.
  */
-export function startFailoverMonitor(intervalMs = 5000): void {
+export function startFailoverMonitor(intervalMs = 10_000): void {
   if (failoverMonitorTimer) return;
+  if (!isActiveHealthProbeEnabled()) {
+    console.log(
+      '[failoverController] Background probe paused in non-production to conserve Neon Preview compute.'
+    );
+    return;
+  }
 
   failoverMonitorTimer = setInterval(async () => {
     try {
@@ -24,7 +31,10 @@ export function startFailoverMonitor(intervalMs = 5000): void {
     }
   }, intervalMs);
 
-  console.log(`[failoverController] Automatic Failover Monitor started (probe interval: ${intervalMs}ms, threshold: 3 failures)`);
+  failoverMonitorTimer.unref?.();
+  console.log(
+    `[failoverController] Automatic Failover Monitor started (probe interval: ${intervalMs}ms, threshold: 3 failures)`
+  );
 }
 
 export function stopFailoverMonitor(): void {
@@ -35,12 +45,24 @@ export function stopFailoverMonitor(): void {
   }
 }
 
+export function getFailoverControllerStatus() {
+  return {
+    monitorActive: Boolean(failoverMonitorTimer),
+    activeProbeEnabled: isActiveHealthProbeEnabled(),
+    lastMonitorCheckAt,
+  };
+}
+
 export async function runManualHealthCheckNow() {
   return await checkDualDatabaseHealth();
 }
 
-export async function requestManualFailover(reason: string, actor = 'Super Admin') {
-  return await triggerManualFailover(reason, actor);
+export async function requestManualFailover(
+  reason: string,
+  actor = 'Super Admin',
+  targetProvider?: DatabaseProviderKey
+) {
+  return await triggerManualFailover(reason, actor, targetProvider);
 }
 
 export async function requestControlledFailback(actor = 'Super Admin') {

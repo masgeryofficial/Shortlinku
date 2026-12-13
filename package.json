@@ -13,14 +13,20 @@
     "audit:users": "tsx scripts/audit-user-registration-sync.ts",
     "db:migrate": "tsx scripts/migrate-postgres.ts",
     "db:audit-branches": "tsx scripts/audit-neon-branches.ts",
+    "db:audit:3db": "tsx scripts/audit-3db.ts",
+    "db:migrate:3db": "tsx scripts/migrate-neon-to-3db.ts",
+    "db:test:3db": "tsx scripts/testDualDatabaseArchitecture.ts",
     "db:backup": "tsx scripts/backup-neon.ts",
-    "prisma:validate": "prisma validate && prisma generate"
+    "prisma:validate": "prisma validate && prisma generate",
+    "prisma:generate": "prisma generate",
+    "prisma:migrate:deploy": "prisma migrate deploy"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@google/genai": "^2.4.0",
     "@prisma/adapter-pg": "^7.10.1",
     "@prisma/client": "^7.10.1",
+    "@supabase/supabase-js": "^2.120.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/bcryptjs": "^2.4.6",
     "@types/d3": "^7.4.3",

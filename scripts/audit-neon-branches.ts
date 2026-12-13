@@ -52,7 +52,10 @@ function collectSources(): SourceTarget[] {
       add(`neon-branch-list-${idx + 1}`, 'NEON_BRANCH_URLS', entry);
     });
   }
-  add('prisma-target', 'DT_PRISMA_DATABASE_URL', process.env.DT_PRISMA_DATABASE_URL);
+  add('supabase-direct', 'SUPABASE_DATABASE_URL', process.env.SUPABASE_DATABASE_URL);
+  add('supabase-pooled', 'SUPABASE_DATABASE_URL_POOLED', process.env.SUPABASE_DATABASE_URL_POOLED);
+  add('prisma-postgres-direct', 'PRISMA_DIRECT_URL', process.env.PRISMA_DIRECT_URL);
+  add('prisma-postgres-runtime', 'PRISMA_DATABASE_URL', process.env.PRISMA_DATABASE_URL);
   return list;
 }
 
@@ -168,9 +171,10 @@ async function main() {
   if (sources.length === 0) {
     console.error('[AUDIT BLOCKED] Tidak ada variabel koneksi database ditemukan di environment.');
     console.error('Silakan konfigurasi Secrets berikut di AI Studio sebelum menjalankan audit nyata:');
-    console.error('  - DATABASE_URL (Neon primary branch shortlinku-production)');
-    console.error('  - NEON_BRANCH_1_URL .. NEON_BRANCH_5_URL (opsional untuk 5 branch Neon)');
-    console.error('  - DT_PRISMA_DATABASE_URL (Target Vercel Prisma Postgres prisma-postgres-fuchsia-lighthouse)');
+    console.error('  - DATABASE_URL (Neon primary branch shortlinku_production)');
+    console.error('  - DATABASE_URL_PREVIEW (Neon preview branch terisolasi)');
+    console.error('  - SUPABASE_DATABASE_URL (Supabase shortlinku-production)');
+    console.error('  - PRISMA_DIRECT_URL / PRISMA_DATABASE_URL (Vercel Prisma Postgres prisma-postgres-emerald-compass)');
     process.exitCode = 1;
     return;
   }

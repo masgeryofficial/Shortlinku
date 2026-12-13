@@ -1,4 +1,6 @@
 import fs from 'fs';
+import path from 'path';
+import tls from 'tls';
 import crypto from 'crypto';
 import { Pool, type PoolClient, type QueryResultRow } from 'pg';
 import {
@@ -495,6 +497,82 @@ export function getDatabaseProviderInfo(resolvedInput?: ActiveDbResolution): {
   };
 }
 
+let cachedSupabaseCaPem: { pem: string; source: 'env_SUPABASE_CA_CERT' | 'bundled_prod_ca_2021' | 'unavailable' } | null = null;
+
+export function isSupabaseHostname(hostname: string): boolean {
+  const h = String(hostname || '').trim().toLowerCase();
+  return (
+    h.endsWith('.supabase.co') ||
+    h.endsWith('.pooler.supabase.com') ||
+    h.endsWith('.supabase.com')
+  );
+}
+
+export function getSupabaseCaStatus(): {
+  available: boolean;
+  source: 'env_SUPABASE_CA_CERT' | 'bundled_prod_ca_2021' | 'unavailable';
+  pem: string | null;
+} {
+  const envCert = String(process.env.SUPABASE_CA_CERT || process.env.SUPABASE_SSL_ROOT_CERT || '').trim();
+  if (envCert && envCert.includes('-----BEGIN CERTIFICATE-----')) {
+    return { available: true, source: 'env_SUPABASE_CA_CERT', pem: envCert.replace(/\\n/g, '\n') };
+  }
+  if (cachedSupabaseCaPem) {
+    return {
+      available: Boolean(cachedSupabaseCaPem.pem),
+      source: cachedSupabaseCaPem.source,
+      pem: cachedSupabaseCaPem.pem || null,
+    };
+  }
+  const certPath = path.resolve(process.cwd(), 'server/certs/supabase-prod-ca-2021.crt');
+  try {
+    if (fs.existsSync(certPath)) {
+      const pem = fs.readFileSync(certPath, 'utf8').trim();
+      if (pem.includes('-----BEGIN CERTIFICATE-----')) {
+        cachedSupabaseCaPem = { pem, source: 'bundled_prod_ca_2021' };
+        return { available: true, source: 'bundled_prod_ca_2021', pem };
+      }
+    }
+  } catch {
+    // ignore fs read errors
+  }
+  cachedSupabaseCaPem = { pem: '', source: 'unavailable' };
+  return { available: false, source: 'unavailable', pem: null };
+}
+
+export function resolvePostgresSslOptions(connectionString: string):
+  | undefined
+  | { rejectUnauthorized: true; ca?: Array<string> } {
+  const normalized = String(connectionString || '').trim();
+  if (
+    !normalized ||
+    normalized.includes('localhost') ||
+    normalized.includes('127.0.0.1') ||
+    normalized.includes('sslmode=disable')
+  ) {
+    return undefined;
+  }
+
+  let hostname = '';
+  try {
+    hostname = new URL(normalizePostgresConnectionString(normalized)).hostname.toLowerCase();
+  } catch {
+    hostname = '';
+  }
+
+  if (isSupabaseHostname(hostname)) {
+    const caStatus = getSupabaseCaStatus();
+    if (caStatus.available && caStatus.pem) {
+      return {
+        rejectUnauthorized: true,
+        ca: [...tls.rootCertificates, caStatus.pem],
+      };
+    }
+  }
+
+  return { rejectUnauthorized: true };
+}
+
 export function buildPoolConfig(overrideConnectionString?: string) {
   const resolved = resolveActiveDatabaseConfig();
   const rawConn = overrideConnectionString ? String(overrideConnectionString).trim() : resolved.connectionString;
@@ -503,19 +581,17 @@ export function buildPoolConfig(overrideConnectionString?: string) {
   }
   const connectionString = normalizePostgresConnectionString(rawConn);
 
-  const isLocalHost =
-    connectionString.includes('localhost') ||
-    connectionString.includes('127.0.0.1') ||
-    connectionString.includes('sslmode=disable');
   const serverless = isServerlessRuntime();
+  const runtimeEnv = resolveRuntimeEnvironment();
+  const isPreviewOrLocal = runtimeEnv === 'preview' || runtimeEnv === 'local';
 
   return {
     connectionString,
-    ssl: isLocalHost ? undefined : { rejectUnauthorized: true },
-    max: serverless ? 12 : 15,
-    idleTimeoutMillis: serverless ? 10_000 : 30_000,
+    ssl: resolvePostgresSslOptions(connectionString),
+    max: isPreviewOrLocal ? 5 : serverless ? 10 : 15,
+    idleTimeoutMillis: isPreviewOrLocal ? 8_000 : serverless ? 8_000 : 20_000,
     connectionTimeoutMillis: 15_000,
-    allowExitOnIdle: serverless,
+    allowExitOnIdle: serverless || isPreviewOrLocal,
   };
 }
 
@@ -1813,7 +1889,7 @@ const MIGRATION_STATEMENTS: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_advertiser_video_assets_uid ON advertiser_video_assets (advertiser_uid, created_at DESC)`,
 ];
 
-const POSTGRES_SCHEMA_VERSION = '2026_12_10_advertiser_video_assets_v1';
+export const POSTGRES_SCHEMA_VERSION = '2026_12_10_advertiser_video_assets_v1';
 
 export async function runPostgresMigrations(targetPool?: Pool): Promise<void> {
   const activePool = targetPool || getPool();
