@@ -106,10 +106,6 @@ export function Cat04PaymentGatewaySection({
       onNotify('error', 'Konfigurasi dari database belum selesai dimuat. Muat ulang terlebih dahulu.');
       return;
     }
-    if (encryptionStatus && !encryptionStatus.validFormat) {
-      onNotify('error', encryptionStatus.error || 'Kunci enkripsi server belum valid.');
-      return;
-    }
     setSavingGateways(true);
     try {
       const baseHeaders = await getAdminAuthHeaders();
@@ -362,30 +358,9 @@ export function Cat04PaymentGatewaySection({
         </div>
       )}
 
-      {encryptionStatus && (
-        <div
-          className={`p-3 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
-            encryptionStatus.validFormat
-              ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
-              : 'border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200'
-          }`}
-        >
-          <span className="font-medium">
-            {encryptionStatus.validFormat
-              ? `Enkripsi Server Aktif: AES-256-GCM (${encryptionStatus.keyBits}-bit · ${encryptionStatus.format === 'hex64' ? 'Hex 64' : 'Base64 32-Byte'})`
-              : encryptionStatus.error || 'INTEGRATIONS_ENCRYPTION_KEY belum valid.'}
-          </span>
-          {encryptionStatus.activeDatabaseEnvVar && (
-            <span className="font-mono text-[11px] opacity-85">
-              DB Aktif: {encryptionStatus.activeDatabaseEnvVar}
-            </span>
-          )}
-        </div>
-      )}
-
       {!gatewaysLoaded && !gatewaysLoadError && (
         <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 text-xs text-slate-600 dark:text-slate-300">
-          Memuat konfigurasi Payment Gateway terenkripsi dari database aktif...
+          Memuat konfigurasi Payment Gateway dari database aktif...
         </div>
       )}
 
@@ -675,7 +650,7 @@ export function Cat04PaymentGatewaySection({
         <div className="flex justify-end pt-2 border-t border-slate-100 dark:border-slate-800">
           <button
             type="button"
-            disabled={savingGateways || !gatewaysLoaded || Boolean(encryptionStatus && !encryptionStatus.validFormat)}
+            disabled={savingGateways || !gatewaysLoaded}
             onClick={() => void handleSaveGateways()}
             className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg cursor-pointer"
           >

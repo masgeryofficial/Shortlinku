@@ -3702,106 +3702,17 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     };
   }
 
-  function validateIntegrationsEncryptionKey(): {
-    configured: boolean;
-    validFormat: boolean;
-    format: 'hex64' | 'base64_32b' | 'invalid' | 'missing';
-    keyBytes: number;
-    keyBits: number;
-    cipher: 'aes-256-gcm';
-    keyBuffer: Buffer | null;
-    diagnosticHint: string | null;
-    error: string | null;
-  } {
-    const rawEnv = String(process.env.INTEGRATIONS_ENCRYPTION_KEY || '');
-    const rawKey = rawEnv.trim();
-    if (!rawKey) {
-      return {
-        configured: false,
-        validFormat: false,
-        format: 'missing',
-        keyBytes: 0,
-        keyBits: 0,
-        cipher: 'aes-256-gcm',
-        keyBuffer: null,
-        diagnosticHint: 'env_missing_or_empty',
-        error: 'INTEGRATIONS_ENCRYPTION_KEY belum diatur pada environment server.',
-      };
-    }
-    if (/^[0-9a-fA-F]{64}$/.test(rawKey)) {
-      const buf = Buffer.from(rawKey, 'hex');
-      if (buf.length === 32) {
-        return {
-          configured: true,
-          validFormat: true,
-          format: 'hex64',
-          keyBytes: 32,
-          keyBits: 256,
-          cipher: 'aes-256-gcm',
-          keyBuffer: buf,
-          diagnosticHint: 'valid_hex_64_chars_32_bytes',
-          error: null,
-        };
-      }
-    }
-    if (/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(rawKey)) {
-      const buf = Buffer.from(rawKey, 'base64');
-      if (buf.length === 32 && buf.toString('base64') === rawKey) {
-        return {
-          configured: true,
-          validFormat: true,
-          format: 'base64_32b',
-          keyBytes: 32,
-          keyBits: 256,
-          cipher: 'aes-256-gcm',
-          keyBuffer: buf,
-          diagnosticHint: 'valid_base64_32_bytes',
-          error: null,
-        };
-      }
-    }
-
-    let diagnosticHint = 'invalid_key_format_not_hex64_or_base64_32b';
-    if ((rawKey.startsWith('"') && rawKey.endsWith('"')) || (rawKey.startsWith("'") && rawKey.endsWith("'"))) {
-      diagnosticHint = 'contains_surrounding_quotes';
-    } else if (/^0x[0-9a-fA-F]+$/i.test(rawKey)) {
-      diagnosticHint = 'contains_0x_prefix';
-    } else if (/^[A-Za-z0-9_-]{43}=?$/.test(rawKey)) {
-      diagnosticHint = 'base64url_or_missing_padding_equals';
-    } else if (/^[0-9a-fA-F]+$/.test(rawKey)) {
-      diagnosticHint = rawKey.length < 64 ? 'hex_too_short_needs_64_chars' : 'hex_too_long_needs_64_chars';
-    } else if (/^[A-Za-z0-9+/=]+$/.test(rawKey)) {
-      const decLen = Buffer.from(rawKey, 'base64').length;
-      diagnosticHint = `base64_decoded_bytes_${decLen}_expected_32`;
-    } else {
-      diagnosticHint = 'non_hex_non_base64_passphrase_or_whitespace';
-    }
-
-    return {
-      configured: true,
-      validFormat: false,
-      format: 'invalid',
-      keyBytes: 0,
-      keyBits: 0,
-      cipher: 'aes-256-gcm',
-      keyBuffer: null,
-      diagnosticHint,
-      error: 'Format INTEGRATIONS_ENCRYPTION_KEY tidak valid. Wajib tepat 64 karakter hex atau 32-byte base64.',
-    };
-  }
-
   function getIntegrationsEncryptionStatus() {
-    const v = validateIntegrationsEncryptionKey();
     const activeDb = resolveActiveDatabaseConfig();
     return {
-      configured: v.configured,
-      validFormat: v.validFormat,
-      format: v.format,
-      keyBits: v.keyBits,
-      cipher: v.cipher,
-      diagnosticHint: v.diagnosticHint,
+      configured: false,
+      validFormat: true,
+      format: 'not_required',
+      keyBits: 0,
+      cipher: 'none',
+      diagnosticHint: 'none',
       activeDatabaseEnvVar: activeDb.envVarUsed,
-      error: v.error,
+      error: null,
     };
   }
 
@@ -6212,62 +6123,23 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   // 0a2. SMTP Hosting Integration, Auto-Provisioning, Registration Approval Emails & Payment Gateway Config
   const INTEGRATION_ENC_PREFIX = 'enc:v1:';
 
-  function getIntegrationsEncryptionKey(): Buffer {
-    const status = validateIntegrationsEncryptionKey();
-    if (!status.validFormat || !status.keyBuffer) {
-      throw new Error(status.error || 'INTEGRATIONS_ENCRYPTION_KEY tidak valid atau belum dikonfigurasi.');
-    }
-    return status.keyBuffer;
-  }
-
   function isEncryptedIntegrationValue(val?: string): boolean {
     return typeof val === 'string' && val.startsWith(INTEGRATION_ENC_PREFIX);
   }
 
   function encryptIntegrationSecret(plainRaw?: string): string {
     const val = String(plainRaw || '').trim();
-    if (!val) return '';
-    if (isEncryptedIntegrationValue(val)) {
-      const dec = decryptIntegrationSecret(val);
-      if (dec) return val;
-      return '';
-    }
-    if (isPlaceholderPaymentKey(val)) return '';
-    const key = getIntegrationsEncryptionKey();
-    const iv = crypto.randomBytes(12);
-    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-    const encrypted = Buffer.concat([cipher.update(Buffer.from(val, 'utf8')), cipher.final()]);
-    const tag = cipher.getAuthTag();
-    return `${INTEGRATION_ENC_PREFIX}${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('base64')}`;
+    if (!val || isPlaceholderPaymentKey(val)) return '';
+    return val;
   }
 
   function decryptIntegrationSecret(storedRaw?: string): string {
     const val = String(storedRaw || '').trim();
     if (!val) return '';
-    if (!isEncryptedIntegrationValue(val)) {
-      return isPlaceholderPaymentKey(val) ? '' : val;
-    }
-    try {
-      const keyStatus = validateIntegrationsEncryptionKey();
-      if (!keyStatus.validFormat || !keyStatus.keyBuffer) {
-        console.warn(`[integrations] Cannot decrypt stored secret: ${keyStatus.error || 'encryption key invalid'}`);
-        return '';
-      }
-      const body = val.slice(INTEGRATION_ENC_PREFIX.length);
-      const parts = body.split(':');
-      if (parts.length !== 3) return '';
-      const iv = Buffer.from(parts[0], 'hex');
-      const tag = Buffer.from(parts[1], 'hex');
-      const ciphertext = Buffer.from(parts[2], 'base64');
-      if (iv.length !== 12 || tag.length !== 16) return '';
-      const decipher = crypto.createDecipheriv('aes-256-gcm', keyStatus.keyBuffer, iv);
-      decipher.setAuthTag(tag);
-      const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
-      return isPlaceholderPaymentKey(plain) ? '' : plain;
-    } catch {
-      console.warn('[integrations] Failed to decrypt stored gateway/SMTP secret (encryption key mismatch or corrupted payload).');
+    if (isEncryptedIntegrationValue(val)) {
       return '';
     }
+    return isPlaceholderPaymentKey(val) ? '' : val;
   }
 
   function getDefaultIntegrationsConfig(): PlatformIntegrationsConfig {
@@ -7416,7 +7288,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       emailBranding: integ.emailBranding,
       smtpStatus: getPublicSmtpStatus(),
       isSuperAdmin: actor.isSuperAdmin,
-      encryptedAtRest: true,
+      encryptedAtRest: false,
       encryptionStatus: getIntegrationsEncryptionStatus(),
     });
   });
@@ -7425,16 +7297,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     const actor = await resolveAdminActor(req);
     if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid. Silakan login ulang.' });
 
-    const keyValidation = validateIntegrationsEncryptionKey();
-    if (!keyValidation.validFormat) {
-      return res.status(503).json({
-        error: keyValidation.error || 'INTEGRATIONS_ENCRYPTION_KEY tidak valid.',
-        code: 'INTEGRATIONS_ENCRYPTION_KEY_INVALID',
-        encryptionStatus: getIntegrationsEncryptionStatus(),
-      });
-    }
-
-    // Load fresh decrypted state from active DB first so unrelated updates never overwrite secrets
+    // Load fresh state from active DB first so unrelated updates never overwrite secrets
     const integ = await loadFreshDecryptedIntegrations();
     const body = req.body || {};
     const now = new Date().toISOString();
@@ -7519,9 +7382,8 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       }
     }
 
-    // Always store AES-256-GCM encrypted secrets in memory store, DB, and disk JSON
-    const encryptedForStorage = encryptIntegrationsForStorage(integ);
-    platformStore.integrations = encryptedForStorage;
+    const storedConfig = encryptIntegrationsForStorage(integ);
+    platformStore.integrations = storedConfig;
     const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const auditEntry = {
       id: auditId,
@@ -7530,13 +7392,13 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       action: body.paymentGateways ? 'PAYMENT_GATEWAY_KEYS_UPDATED' : 'SMTP_INTEGRATION_UPDATED',
       targetType: 'integrations',
       targetId: 'platform',
-      details: `encrypted=aes-256-gcm smtpMode=${integ.smtp.mode} midtrans=${integ.paymentGateways.midtrans.environment} xendit=${integ.paymentGateways.xendit.environment} paypal=${integ.paymentGateways.paypal.environment}`,
+      details: `smtpMode=${integ.smtp.mode} midtrans=${integ.paymentGateways.midtrans.environment} xendit=${integ.paymentGateways.xendit.environment} paypal=${integ.paymentGateways.paypal.environment}`,
       createdAt: now,
     };
     platformStore.auditLogs[auditId] = auditEntry;
     if (hasDatabaseUrl()) {
       try {
-        await pgUpsertKv('integrations', encryptedForStorage);
+        await pgUpsertKv('integrations', storedConfig);
         await pgInsertAuditLog(auditEntry).catch(() => {});
       } catch (err: any) {
         return res.status(500).json({ error: `Gagal menyimpan konfigurasi integrasi ke database aktif: ${err?.message || 'DB error'}` });
@@ -7548,7 +7410,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       smtp: sanitizeSmtpConfigForClient(integ.smtp),
       paymentGateways: sanitizePaymentGatewaysForClient(integ.paymentGateways),
       smtpStatus: getPublicSmtpStatus(),
-      encryptedAtRest: true,
+      encryptedAtRest: false,
       encryptionStatus: getIntegrationsEncryptionStatus(),
     });
   });
