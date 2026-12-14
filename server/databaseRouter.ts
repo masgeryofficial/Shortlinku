@@ -1151,11 +1151,39 @@ export async function executeControlledFailback(actor = 'Super Admin'): Promise<
     blockedReason: neonDetails.blockedReason,
   });
 
-  if (!neonHealth.connected) {
+  if (!neonHealth.connected || !neonHealth.sslEnabled) {
     return {
       ok: false,
       reconciledCount: 0,
-      message: `Failback aborted: Primary Database is still unreachable (${neonHealth.error || 'Connection failure'}).`,
+      message: `Failback aborted: Primary Database is still unreachable or SSL inactive (${neonHealth.error || 'Connection failure'}).`,
+    };
+  }
+
+  if (resolveRuntimeEnvironment() === 'production' && process.env.DATABASE_URL_UNPOOLED) {
+    const directHealth = await probePostgresEndpoint({
+      cacheKey: 'neon_direct_failback_check',
+      provider: 'NEON',
+      label: 'Neon PostgreSQL (Direct)',
+      projectName: 'shortlinku_production',
+      branchOrTier: 'branch: production (direct)',
+      envVarUsed: 'DATABASE_URL_UNPOOLED',
+      rawUrl: String(process.env.DATABASE_URL_UNPOOLED || '').trim(),
+    });
+    if (!directHealth.connected || !directHealth.sslEnabled) {
+      return {
+        ok: false,
+        reconciledCount: 0,
+        message: `Failback aborted: Neon Direct (DATABASE_URL_UNPOOLED) failed pre-check (${directHealth.error || 'Connection/SSL failure'}).`,
+      };
+    }
+  }
+
+  const openDlq = deadLetterStore.filter((d) => d.status === 'OPEN').length;
+  if (isSyncWritesEnabled() && openDlq > 0) {
+    return {
+      ok: false,
+      reconciledCount: 0,
+      message: `Failback aborted: masih terdapat ${openDlq} Dead-Letter Queue (DLQ) terbuka yang harus diselesaikan sebelum failback.`,
     };
   }
 

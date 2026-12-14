@@ -37,6 +37,10 @@ export function Cat04PaymentGatewaySection({
   setSavingGateways,
   showGatewaySecrets,
   setShowGatewaySecrets,
+  gatewaysLoaded,
+  gatewaysLoadError,
+  reloadGatewaysConfig,
+  encryptionStatus,
 }: Props) {
   const [testingProvider, setTestingProvider] = useState<'midtrans' | 'xendit' | 'paypal' | null>(null);
   const [probeResults, setProbeResults] = useState<
@@ -98,9 +102,18 @@ export function Cat04PaymentGatewaySection({
       onNotify('error', 'Hanya Super Admin yang dapat memperbarui kredensial rahasia Payment Gateway.');
       return;
     }
+    if (!gatewaysLoaded) {
+      onNotify('error', 'Konfigurasi dari database belum selesai dimuat. Muat ulang terlebih dahulu.');
+      return;
+    }
+    if (encryptionStatus && !encryptionStatus.validFormat) {
+      onNotify('error', encryptionStatus.error || 'Kunci enkripsi server belum valid.');
+      return;
+    }
     setSavingGateways(true);
     try {
-      const headers = await getAdminAuthHeaders();
+      const baseHeaders = await getAdminAuthHeaders();
+      const headers = { ...baseHeaders, 'X-Requested-With': 'XMLHttpRequest', 'Cache-Control': 'no-store' };
       const resp = await fetch('/api/admin/integrations-config', {
         method: 'PUT',
         headers,
@@ -110,21 +123,22 @@ export function Cat04PaymentGatewaySection({
       if (!resp.ok) {
         throw new Error(data?.error || 'Gagal menyimpan API Key Payment Gateway.');
       }
-      if (data?.paymentGateways) setPaymentGateways(data.paymentGateways);
+      const savedGateways = data?.paymentGateways || paymentGateways;
+      setPaymentGateways(savedGateways);
       const nextSettings = {
         ...formSettings,
-        midtransEnabled: paymentGateways.midtrans.enabled,
-        xenditEnabled: paymentGateways.xendit.enabled,
-        paypalEnabled: paymentGateways.paypal.enabled,
+        midtransEnabled: Boolean(savedGateways.midtrans?.enabled),
+        xenditEnabled: Boolean(savedGateways.xendit?.enabled),
+        paypalEnabled: Boolean(savedGateways.paypal?.enabled),
       };
       setFormSettings(nextSettings);
       await persistSettings(
         nextSettings,
         'PAYMENT_GATEWAY_SETTINGS_UPDATED',
-        `midtrans=${paymentGateways.midtrans.enabled} xendit=${paymentGateways.xendit.enabled} paypal=${paymentGateways.paypal.enabled}`
+        `midtrans=${nextSettings.midtransEnabled} xendit=${nextSettings.xenditEnabled} paypal=${nextSettings.paypalEnabled}`
       );
-      await onRefresh();
-      onNotify('success', 'Konfigurasi Midtrans, Xendit & PayPal berhasil disimpan dengan aman.');
+      await Promise.all([reloadGatewaysConfig(), onRefresh()]);
+      onNotify('success', 'Konfigurasi Midtrans, Xendit & PayPal berhasil disimpan & dienkripsi di database.');
     } catch (err: any) {
       onNotify('error', err?.message || 'Gagal menyimpan Payment Gateway.');
     } finally {
@@ -164,16 +178,17 @@ export function Cat04PaymentGatewaySection({
         </span>
       );
     }
-    const placeholder = isMaskedOrPlaceholderSecret(secretVal, isPlaceholderFlag) && !hasKey;
+    const configured = Boolean(hasKey) && !Boolean(isPlaceholderFlag);
+    const maskedOrSet = configured || (!isPlaceholderFlag && !isMaskedOrPlaceholderSecret(secretVal, isPlaceholderFlag));
     return (
       <span
         className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase border ${
-          placeholder || isPlaceholderFlag
-            ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
-            : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+          maskedOrSet
+            ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+            : 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
         }`}
       >
-        {isPlaceholderFlag ? 'Placeholder / Not Configured' : 'API Key Tersimpan (Masked)'}
+        {maskedOrSet ? 'Terkonfigurasi · Terenkripsi DB' : 'Belum Dikonfigurasi'}
       </span>
     );
   };
@@ -316,13 +331,63 @@ export function Cat04PaymentGatewaySection({
             </p>
           </div>
         </div>
-        {!isSuperAdmin && (
-          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[11px] font-bold border border-amber-200 dark:border-amber-800 shrink-0">
-            <Lock className="w-3.5 h-3.5" />
-            <span>Read-Only (Edit khusus Super Admin)</span>
-          </span>
-        )}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => void reloadGatewaysConfig()}
+            className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+          >
+            <RefreshCw className="w-3 h-3" />
+            <span>Muat Ulang DB</span>
+          </button>
+          {!isSuperAdmin && (
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[11px] font-bold border border-amber-200 dark:border-amber-800 shrink-0">
+              <Lock className="w-3.5 h-3.5" />
+              <span>Read-Only (Edit khusus Super Admin)</span>
+            </span>
+          )}
+        </div>
       </div>
+
+      {gatewaysLoadError && (
+        <div className="p-3 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-800 dark:text-rose-200 flex items-center justify-between gap-2">
+          <span>{gatewaysLoadError}</span>
+          <button
+            type="button"
+            onClick={() => void reloadGatewaysConfig()}
+            className="px-2.5 py-1 rounded border border-rose-300 dark:border-rose-700 text-[11px] font-semibold cursor-pointer"
+          >
+            Coba Lagi
+          </button>
+        </div>
+      )}
+
+      {encryptionStatus && (
+        <div
+          className={`p-3 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+            encryptionStatus.validFormat
+              ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
+              : 'border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200'
+          }`}
+        >
+          <span className="font-medium">
+            {encryptionStatus.validFormat
+              ? `Enkripsi Server Aktif: AES-256-GCM (${encryptionStatus.keyBits}-bit · ${encryptionStatus.format === 'hex64' ? 'Hex 64' : 'Base64 32-Byte'})`
+              : encryptionStatus.error || 'INTEGRATIONS_ENCRYPTION_KEY belum valid.'}
+          </span>
+          {encryptionStatus.activeDatabaseEnvVar && (
+            <span className="font-mono text-[11px] opacity-85">
+              DB Aktif: {encryptionStatus.activeDatabaseEnvVar}
+            </span>
+          )}
+        </div>
+      )}
+
+      {!gatewaysLoaded && !gatewaysLoadError && (
+        <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 text-xs text-slate-600 dark:text-slate-300">
+          Memuat konfigurasi Payment Gateway terenkripsi dari database aktif...
+        </div>
+      )}
 
       {/* Midtrans */}
       <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 space-y-3">
@@ -610,7 +675,7 @@ export function Cat04PaymentGatewaySection({
         <div className="flex justify-end pt-2 border-t border-slate-100 dark:border-slate-800">
           <button
             type="button"
-            disabled={savingGateways}
+            disabled={savingGateways || !gatewaysLoaded || Boolean(encryptionStatus && !encryptionStatus.validFormat)}
             onClick={() => void handleSaveGateways()}
             className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg cursor-pointer"
           >

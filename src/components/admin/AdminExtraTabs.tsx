@@ -224,27 +224,38 @@ export function AdminExtraTabs({
 
   const [paymentGateways, setPaymentGateways] = useState<AdminPaymentGatewaysConfig>({
     midtrans: {
-      enabled: true,
+      enabled: false,
       environment: 'sandbox',
-      merchantId: 'G-SHORTLINKU-DEMO',
-      clientKey: 'SB-Mid-client-ShortlinkuDemoKey01',
-      serverKey: 'SB-Mid-server-ShortlinkuDemoKey01',
+      merchantId: '',
+      clientKey: '',
+      serverKey: '',
     },
     xendit: {
-      enabled: true,
+      enabled: false,
       environment: 'sandbox',
-      publicKey: 'xnd_public_development_shortlinku_demo_01',
-      secretKey: 'xnd_development_shortlinku_demo_01',
-      webhookToken: 'xnd_webhook_shortlinku_demo_01',
+      publicKey: '',
+      secretKey: '',
+      webhookToken: '',
     },
     paypal: {
-      enabled: true,
+      enabled: false,
       environment: 'sandbox',
-      clientId: 'AZ-Shortlinku-PayPal-Sandbox-ClientId-Demo01',
-      clientSecret: 'EL-Shortlinku-PayPal-Sandbox-Secret-Demo01',
-      businessEmail: 'billing@shortlinku.app',
+      clientId: '',
+      clientSecret: '',
+      businessEmail: '',
     },
   });
+  const [gatewaysLoaded, setGatewaysLoaded] = useState(false);
+  const [gatewaysLoadError, setGatewaysLoadError] = useState<string | null>(null);
+  const [encryptionStatus, setEncryptionStatus] = useState<{
+    configured: boolean;
+    validFormat: boolean;
+    format: 'hex64' | 'base64_32b' | 'invalid' | 'missing';
+    keyBits: number;
+    cipher: string;
+    activeDatabaseEnvVar?: string;
+    error: string | null;
+  } | null>(null);
   const [savingGateways, setSavingGateways] = useState(false);
   const [showGatewaySecrets, setShowGatewaySecrets] = useState({
     midtrans: false,
@@ -384,34 +395,76 @@ export function AdminExtraTabs({
     }
   };
 
+  const reloadGatewaysConfig = React.useCallback(async () => {
+    setGatewaysLoadError(null);
+    try {
+      const baseHeaders = await getAdminAuthHeaders();
+      const headers = { ...baseHeaders, 'Cache-Control': 'no-store', 'X-Requested-With': 'XMLHttpRequest' };
+      const integResp = await fetch('/api/admin/integrations-config', { headers, cache: 'no-store' });
+      const data = await integResp.json().catch(() => null);
+      if (!integResp.ok) {
+        const msg = data?.error || `Gagal memuat konfigurasi integrasi (${integResp.status}).`;
+        setGatewaysLoadError(msg);
+        return;
+      }
+      setServerIsSuperAdmin(Boolean(data?.isSuperAdmin));
+      if (data?.smtp) {
+        const loadedSecurity =
+          data.smtp.security ||
+          (data.smtp.secure || Number(data.smtp.port) === 465 ? 'ssl' : 'tls');
+        setSmtpHasSavedPass(Boolean(data.smtp.hasSavedPass));
+        setSmtpConfig({ ...data.smtp, pass: '', security: loadedSecurity });
+      }
+      if (data?.paymentGateways) {
+        setPaymentGateways(data.paymentGateways);
+      }
+      if (data?.encryptionStatus) setEncryptionStatus(data.encryptionStatus);
+      if (data?.smtpStatus) setSmtpStatus(data.smtpStatus);
+      if (data?.emailBranding) {
+        setEmailBranding((prev) => ({ ...prev, ...data.emailBranding }));
+      }
+      setGatewaysLoaded(true);
+    } catch (err: any) {
+      setGatewaysLoadError(err?.message || 'Gagal terhubung ke server untuk memuat Payment Gateway.');
+    }
+  }, [adminToken, isFirebaseAdmin]);
+
   useEffect(() => {
     if (tab !== 'website_settings' && tab !== 'system') return;
     let cancelled = false;
     (async () => {
       try {
-        const headers = await getAdminAuthHeaders();
+        const baseHeaders = await getAdminAuthHeaders();
+        const headers = { ...baseHeaders, 'Cache-Control': 'no-store', 'X-Requested-With': 'XMLHttpRequest' };
         const [integResp, tplResp] = await Promise.all([
-          fetch('/api/admin/integrations-config', { headers }),
-          fetch('/api/admin/email-templates', { headers }),
+          fetch('/api/admin/integrations-config', { headers, cache: 'no-store' }),
+          fetch('/api/admin/email-templates', { headers, cache: 'no-store' }),
         ]);
         if (cancelled) return;
-        if (integResp.ok) {
-          const data = await integResp.json();
+        const integData = await integResp.json().catch(() => null);
+        if (integResp.ok && integData) {
           if (!cancelled) {
-            setServerIsSuperAdmin(Boolean(data?.isSuperAdmin));
-            if (data?.smtp) {
+            setGatewaysLoadError(null);
+            setServerIsSuperAdmin(Boolean(integData?.isSuperAdmin));
+            if (integData?.smtp) {
               const loadedSecurity =
-                data.smtp.security ||
-                (data.smtp.secure || Number(data.smtp.port) === 465 ? 'ssl' : 'tls');
-              setSmtpHasSavedPass(Boolean(data.smtp.hasSavedPass));
-              setSmtpConfig({ ...data.smtp, pass: '', security: loadedSecurity });
+                integData.smtp.security ||
+                (integData.smtp.secure || Number(integData.smtp.port) === 465 ? 'ssl' : 'tls');
+              setSmtpHasSavedPass(Boolean(integData.smtp.hasSavedPass));
+              setSmtpConfig({ ...integData.smtp, pass: '', security: loadedSecurity });
             }
-            if (data?.paymentGateways) setPaymentGateways(data.paymentGateways);
-            if (data?.smtpStatus) setSmtpStatus(data.smtpStatus);
-            if (data?.emailBranding) {
-              setEmailBranding((prev) => ({ ...prev, ...data.emailBranding }));
+            if (integData?.paymentGateways) setPaymentGateways(integData.paymentGateways);
+            if (integData?.encryptionStatus) setEncryptionStatus(integData.encryptionStatus);
+            if (integData?.smtpStatus) setSmtpStatus(integData.smtpStatus);
+            if (integData?.emailBranding) {
+              setEmailBranding((prev) => ({ ...prev, ...integData.emailBranding }));
             }
+            setGatewaysLoaded(true);
           }
+        } else if (!cancelled) {
+          setGatewaysLoadError(
+            integData?.error || `Gagal memuat konfigurasi Payment Gateway (${integResp.status}).`
+          );
         }
         if (tplResp.ok) {
           const tplData = await tplResp.json();
@@ -442,8 +495,10 @@ export function AdminExtraTabs({
         if (!cancelled) {
           await loadEmailLogs();
         }
-      } catch {
-        // ignore if offline
+      } catch (err: any) {
+        if (!cancelled) {
+          setGatewaysLoadError(err?.message || 'Gagal memuat konfigurasi dari database.');
+        }
       }
     })();
     return () => {
@@ -3491,6 +3546,10 @@ export function AdminExtraTabs({
         setSavingGateways={setSavingGateways}
         showGatewaySecrets={showGatewaySecrets}
         setShowGatewaySecrets={setShowGatewaySecrets}
+        gatewaysLoaded={gatewaysLoaded}
+        gatewaysLoadError={gatewaysLoadError}
+        reloadGatewaysConfig={reloadGatewaysConfig}
+        encryptionStatus={encryptionStatus}
         currentBankAccounts={currentBankAccounts}
         newBankName={newBankName}
         setNewBankName={setNewBankName}

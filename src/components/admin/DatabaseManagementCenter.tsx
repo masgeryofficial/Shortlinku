@@ -16,6 +16,7 @@ import {
   RotateCcw,
   Table2,
 } from 'lucide-react';
+import { getAdminAuthHeaders } from '../../lib/dbService';
 
 interface DatabaseHealthMetric {
   provider: 'NEON' | 'SUPABASE' | 'PRISMA_POSTGRES';
@@ -149,6 +150,13 @@ interface DatabaseManagementData {
     replicationEnabled: boolean;
     syncWritesEnabled: boolean;
     activeHealthProbeEnabled: boolean;
+  };
+  actorContext?: {
+    uid: string;
+    username: string;
+    role: string;
+    isSuperAdmin: boolean;
+    permissions: string[];
   };
 }
 
@@ -290,34 +298,55 @@ export function DatabaseManagementCenter() {
   const [confirmFailoverTarget, setConfirmFailoverTarget] = useState<'SUPABASE' | 'PRISMA_POSTGRES' | null>(null);
   const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  const getAdminHeaders = useCallback(() => {
-    const token = localStorage.getItem('shortlinku_admin_token') || '';
+  const buildAdminHeaders = useCallback(async () => {
+    const authHeaders = await getAdminAuthHeaders();
     return {
-      'x-admin-token': token,
+      ...authHeaders,
       'Content-Type': 'application/json',
       'Cache-Control': 'no-store',
+      'X-Requested-With': 'XMLHttpRequest',
     };
   }, []);
+
+  const canControlDbCenter =
+    data?.actorContext?.isSuperAdmin ||
+    Boolean(data?.actorContext?.permissions?.includes('db_center:control'));
 
   const fetchOverview = useCallback(
     async (showRefreshing = false) => {
       if (showRefreshing) setRefreshing(true);
       try {
+        const headers = await buildAdminHeaders();
         const res = await fetch('/api/admin/database-management/overview', {
-          headers: getAdminHeaders(),
+          headers,
+          cache: 'no-store',
         });
-        if (res.ok) {
-          const json = await res.json();
+        const json = await res.json().catch(() => null);
+        if (res.ok && json) {
           setData(json);
+        } else {
+          setActionMessage({
+            type: 'error',
+            text:
+              json?.error ||
+              (res.status === 401
+                ? 'Sesi Admin tidak ditemukan atau telah berakhir. Silakan login ulang.'
+                : res.status === 403
+                ? 'Akses Database Management Center ditolak oleh RBAC.'
+                : `Gagal memuat overview (${res.status}).`),
+          });
         }
-      } catch (err) {
-        console.warn('Failed to fetch database management overview:', err);
+      } catch (err: any) {
+        setActionMessage({
+          type: 'error',
+          text: err?.message || 'Gagal terhubung ke endpoint Database Management Center.',
+        });
       } finally {
         setLoading(false);
         setRefreshing(false);
       }
     },
-    [getAdminHeaders]
+    [buildAdminHeaders]
   );
 
   useEffect(() => {
@@ -334,11 +363,12 @@ export function DatabaseManagementCenter() {
     setActionLoading('health-check');
     setActionMessage(null);
     try {
+      const headers = await buildAdminHeaders();
       const res = await fetch('/api/admin/database-management/health-check', {
         method: 'POST',
-        headers: getAdminHeaders(),
+        headers,
       });
-      const result = await res.json();
+      const result = await res.json().catch(() => ({}));
       if (res.ok) {
         setActionMessage({
           type: 'success',
@@ -359,10 +389,12 @@ export function DatabaseManagementCenter() {
     setActionLoading('audit-3db');
     setActionMessage(null);
     try {
+      const headers = await buildAdminHeaders();
       const res = await fetch('/api/admin/database-management/audit-3db', {
-        headers: getAdminHeaders(),
+        headers,
+        cache: 'no-store',
       });
-      const result = await res.json();
+      const result = await res.json().catch(() => ({}));
       if (res.ok) {
         setTableParity(result.tableParity || []);
         setComprehensiveAudit(result);
@@ -388,11 +420,12 @@ export function DatabaseManagementCenter() {
     setActionLoading('reconcile');
     setActionMessage(null);
     try {
+      const headers = await buildAdminHeaders();
       const res = await fetch('/api/admin/database-management/reconcile', {
         method: 'POST',
-        headers: getAdminHeaders(),
+        headers,
       });
-      const result = await res.json();
+      const result = await res.json().catch(() => ({}));
       if (res.ok) {
         setActionMessage({
           type: 'success',
@@ -413,11 +446,12 @@ export function DatabaseManagementCenter() {
     setActionLoading('flush-outbox');
     setActionMessage(null);
     try {
+      const headers = await buildAdminHeaders();
       const res = await fetch('/api/admin/database-management/outbox/flush', {
         method: 'POST',
-        headers: getAdminHeaders(),
+        headers,
       });
-      const result = await res.json();
+      const result = await res.json().catch(() => ({}));
       if (res.ok) {
         setActionMessage({
           type: 'success',
@@ -440,11 +474,12 @@ export function DatabaseManagementCenter() {
     setActionLoading(`dlq-${dlqId}`);
     setActionMessage(null);
     try {
+      const headers = await buildAdminHeaders();
       const res = await fetch(`/api/admin/database-management/dlq/${encodeURIComponent(dlqId)}/retry`, {
         method: 'POST',
-        headers: getAdminHeaders(),
+        headers,
       });
-      const result = await res.json();
+      const result = await res.json().catch(() => ({}));
       setActionMessage({
         type: res.ok && result.ok ? 'success' : 'error',
         text: result.message || result.error || 'Retry DLQ selesai.',
@@ -462,15 +497,16 @@ export function DatabaseManagementCenter() {
     setConfirmFailoverTarget(null);
     setActionMessage(null);
     try {
+      const headers = await buildAdminHeaders();
       const res = await fetch('/api/admin/database-management/failover', {
         method: 'POST',
-        headers: getAdminHeaders(),
+        headers,
         body: JSON.stringify({
           targetProvider,
           reason: `Manual failover simulation to ${targetProvider} from Database Management Center`,
         }),
       });
-      const result = await res.json();
+      const result = await res.json().catch(() => ({}));
       if (res.ok) {
         setActionMessage({ type: 'success', text: `Target aktif sementara dialihkan ke ${targetProvider}.` });
         await fetchOverview(false);
@@ -488,16 +524,20 @@ export function DatabaseManagementCenter() {
     setActionLoading('failback');
     setActionMessage(null);
     try {
+      const headers = await buildAdminHeaders();
       const res = await fetch('/api/admin/database-management/failback', {
         method: 'POST',
-        headers: getAdminHeaders(),
+        headers,
       });
-      const result = await res.json();
+      const result = await res.json().catch(() => ({}));
       if (res.ok && result.ok) {
         setActionMessage({ type: 'success', text: result.message || 'Controlled Failback selesai.' });
         await fetchOverview(false);
       } else {
-        setActionMessage({ type: 'error', text: result.message || result.error || 'Failback ditolak oleh safety check.' });
+        setActionMessage({
+          type: 'error',
+          text: result.message || result.error || 'Failback ditolak oleh safety check atau RBAC.',
+        });
       }
     } catch (err: any) {
       setActionMessage({ type: 'error', text: err?.message || 'Network error' });
@@ -789,15 +829,17 @@ export function DatabaseManagementCenter() {
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <button
               onClick={handleFlushOutbox}
-              disabled={Boolean(actionLoading)}
-              className="px-3 py-1.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 rounded-lg hover:bg-indigo-100 transition-colors"
+              disabled={Boolean(actionLoading) || (Boolean(data?.actorContext) && !canControlDbCenter)}
+              title={!canControlDbCenter ? 'Memerlukan izin RBAC db_center:control (Super Admin)' : undefined}
+              className="px-3 py-1.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 rounded-lg hover:bg-indigo-100 transition-colors disabled:opacity-50"
             >
               {actionLoading === 'flush-outbox' ? 'Memproses...' : 'Flush Outbox'}
             </button>
             <button
               onClick={handleReconcile}
-              disabled={Boolean(actionLoading)}
-              className="px-3 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-lg hover:bg-emerald-100 transition-colors"
+              disabled={Boolean(actionLoading) || (Boolean(data?.actorContext) && !canControlDbCenter)}
+              title={!canControlDbCenter ? 'Memerlukan izin RBAC db_center:control (Super Admin)' : undefined}
+              className="px-3 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-lg hover:bg-emerald-100 transition-colors disabled:opacity-50"
             >
               {actionLoading === 'reconcile' ? 'Merekonsiliasi...' : 'Jalankan Rekonsiliasi 3-DB'}
             </button>
@@ -875,15 +917,27 @@ export function DatabaseManagementCenter() {
 
       {/* Controlled Failover & Failback Controls */}
       <div className="p-5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700/70 rounded-xl space-y-4">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
             <ArrowRightLeft className="w-4 h-4 text-slate-500" />
-            Kontrol Failover & Controlled Failback (Strict Safety Lock)
+            Kontrol Failover &amp; Controlled Failback (Strict Safety Lock)
           </h3>
-          <StatusBadge status={data?.failoverState || 'IDLE'} />
+          <div className="flex items-center gap-2">
+            {data?.actorContext && (
+              <span className="px-2 py-0.5 text-[11px] font-mono rounded border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+                RBAC: {data.actorContext.role} ({canControlDbCenter ? 'Full Control' : 'Read & Probe Only'})
+              </span>
+            )}
+            <StatusBadge status={data?.failoverState || 'IDLE'} />
+          </div>
         </div>
         <p className="text-xs text-slate-500 dark:text-slate-400">
           Neon Production tidak pernah dimodifikasi selama migrasi. Gunakan tombol di bawah hanya untuk simulasi Preview/Staging atau mengembalikan writer ke Neon setelah pulih.
+          {data?.actorContext && !canControlDbCenter && (
+            <span className="block mt-1 text-amber-700 dark:text-amber-300 font-medium">
+              Izin khusus <code>db_center:control</code> (Super Admin) diperlukan untuk menjalankan simulasi Failover, Controlled Failback, Flush Outbox, dan Rekonsiliasi 3-DB.
+            </span>
+          )}
         </p>
 
         <div className="flex flex-wrap items-center gap-3">
@@ -891,8 +945,8 @@ export function DatabaseManagementCenter() {
             <div className="flex items-center gap-2">
               <button
                 onClick={() => handleTriggerFailover('SUPABASE')}
-                disabled={Boolean(actionLoading)}
-                className="px-3 py-1.5 text-xs font-semibold text-white bg-rose-600 rounded-lg hover:bg-rose-700"
+                disabled={Boolean(actionLoading) || (Boolean(data?.actorContext) && !canControlDbCenter)}
+                className="px-3 py-1.5 text-xs font-semibold text-white bg-rose-600 rounded-lg hover:bg-rose-700 disabled:opacity-50"
               >
                 Konfirmasi Failover ke Supabase
               </button>
@@ -906,8 +960,8 @@ export function DatabaseManagementCenter() {
           ) : (
             <button
               onClick={() => setConfirmFailoverTarget('SUPABASE')}
-              disabled={Boolean(actionLoading)}
-              className="px-3.5 py-2 text-xs font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 rounded-lg hover:bg-rose-100 transition-colors"
+              disabled={Boolean(actionLoading) || (Boolean(data?.actorContext) && !canControlDbCenter)}
+              className="px-3.5 py-2 text-xs font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 rounded-lg hover:bg-rose-100 transition-colors disabled:opacity-50"
             >
               Simulasi Failover → Supabase
             </button>
@@ -917,8 +971,8 @@ export function DatabaseManagementCenter() {
             <div className="flex items-center gap-2">
               <button
                 onClick={() => handleTriggerFailover('PRISMA_POSTGRES')}
-                disabled={Boolean(actionLoading)}
-                className="px-3 py-1.5 text-xs font-semibold text-white bg-rose-600 rounded-lg hover:bg-rose-700"
+                disabled={Boolean(actionLoading) || (Boolean(data?.actorContext) && !canControlDbCenter)}
+                className="px-3 py-1.5 text-xs font-semibold text-white bg-rose-600 rounded-lg hover:bg-rose-700 disabled:opacity-50"
               >
                 Konfirmasi Failover ke Prisma Postgres
               </button>
@@ -932,8 +986,8 @@ export function DatabaseManagementCenter() {
           ) : (
             <button
               onClick={() => setConfirmFailoverTarget('PRISMA_POSTGRES')}
-              disabled={Boolean(actionLoading)}
-              className="px-3.5 py-2 text-xs font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 rounded-lg hover:bg-rose-100 transition-colors"
+              disabled={Boolean(actionLoading) || (Boolean(data?.actorContext) && !canControlDbCenter)}
+              className="px-3.5 py-2 text-xs font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 rounded-lg hover:bg-rose-100 transition-colors disabled:opacity-50"
             >
               Simulasi Failover → Prisma Postgres
             </button>
@@ -941,10 +995,25 @@ export function DatabaseManagementCenter() {
 
           <button
             onClick={handleControlledFailback}
-            disabled={Boolean(actionLoading) || data?.activeProvider === 'NEON'}
+            disabled={
+              Boolean(actionLoading) ||
+              data?.activeProvider === 'NEON' ||
+              (Boolean(data?.actorContext) && !canControlDbCenter)
+            }
+            title={
+              data?.activeProvider === 'NEON'
+                ? 'Writer aktif sudah berada di Neon Primary'
+                : !canControlDbCenter
+                ? 'Memerlukan izin RBAC db_center:control'
+                : 'Jalankan Controlled Failback ke Neon Primary'
+            }
             className="px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-800 rounded-lg hover:bg-emerald-100 transition-colors disabled:opacity-50"
           >
-            {actionLoading === 'failback' ? 'Merekonsiliasi...' : 'Controlled Failback → Neon Primary'}
+            {actionLoading === 'failback'
+              ? 'Merekonsiliasi...'
+              : data?.activeProvider === 'NEON'
+              ? 'Neon Primary Aktif (Failback Standby)'
+              : 'Controlled Failback → Neon Primary'}
           </button>
         </div>
       </div>

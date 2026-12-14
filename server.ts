@@ -3397,6 +3397,24 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   });
   app.set('trust proxy', 1);
 
+  // Normalize /api/* duplicate slashes & trailing slashes before CORS and route matching
+  app.use((req: Request, _res: Response, next: NextFunction) => {
+    const rawUrl = String(req.url || '/');
+    const qIdx = rawUrl.indexOf('?');
+    const rawPath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+    const rawQuery = qIdx >= 0 ? rawUrl.slice(qIdx) : '';
+    if (rawPath.startsWith('/api')) {
+      let normPath = rawPath.replace(/\/{2,}/g, '/');
+      if (normPath.length > 4 && normPath.endsWith('/')) {
+        normPath = normPath.replace(/\/+$/, '');
+      }
+      if (normPath !== rawPath) {
+        req.url = `${normPath}${rawQuery}`;
+      }
+    }
+    next();
+  });
+
   // Dynamic CORS for /api/* supporting Vercel temporary & custom production domains (never '*' with credentials)
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
     const reqOrigin = String(req.headers['origin'] || '').trim();
@@ -3413,6 +3431,15 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       return res.status(204).end();
     }
     return next();
+  });
+
+  app.get('/api', (_req: Request, res: Response) => {
+    return res.json({
+      ok: true,
+      service: 'shortlinku-api',
+      health: '/api/healthz',
+      runtimeEnvironment: resolveRuntimeEnvironment(),
+    });
   });
 
   const defaultJsonParser = express.json({ limit: '4mb' });
@@ -3498,7 +3525,15 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
           lastPgMigrationReport = { health, ...migrationReport };
           await hydratePlatformStoreFromPostgres(platformStore);
         } else {
-          console.log('[pg] Schema migration guard active: database connection verified via SELECT 1 without executing DDL.');
+          const schemaReadyNow = await ensurePostgresSchemaReady().catch(() => false);
+          if (schemaReadyNow) {
+            await hydratePlatformStoreFromPostgres(platformStore).catch((err) => {
+              console.warn('[pg] Read-only hydration warning:', err?.message || err);
+            });
+          }
+          console.log(
+            `[pg] Schema migration guard active: database verified read-only (schemaReady=${schemaReadyNow}) without executing DDL.`
+          );
         }
         if (hasDatabaseUrl()) {
           const pgInteg = await pgGetKv<PlatformIntegrationsConfig>('integrations').catch(() => null);
@@ -3515,10 +3550,10 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         const hadNoSettingsBefore = !platformStore.settings;
         const hadNoRatesBefore = Object.keys(platformStore.cpmRates || {}).length === 0;
         seedInMemoryDefaults();
-        if (hadNoSettingsBefore && platformStore.settings) {
+        if (allowSchemaMigration && hadNoSettingsBefore && platformStore.settings) {
           await pgUpsertSettings(platformStore.settings);
         }
-        if (hadNoRatesBefore && Object.keys(platformStore.cpmRates || {}).length > 0) {
+        if (allowSchemaMigration && hadNoRatesBefore && Object.keys(platformStore.cpmRates || {}).length > 0) {
           await flushStoreMetadataToPostgres(platformStore);
         }
         syncKycVaultFiles();
@@ -3692,6 +3727,109 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     };
   }
 
+  function validateIntegrationsEncryptionKey(): {
+    configured: boolean;
+    validFormat: boolean;
+    format: 'hex64' | 'base64_32b' | 'invalid' | 'missing';
+    keyBytes: number;
+    keyBits: number;
+    cipher: 'aes-256-gcm';
+    keyBuffer: Buffer | null;
+    diagnosticHint: string | null;
+    error: string | null;
+  } {
+    const rawEnv = String(process.env.INTEGRATIONS_ENCRYPTION_KEY || '');
+    const rawKey = rawEnv.trim();
+    if (!rawKey) {
+      return {
+        configured: false,
+        validFormat: false,
+        format: 'missing',
+        keyBytes: 0,
+        keyBits: 0,
+        cipher: 'aes-256-gcm',
+        keyBuffer: null,
+        diagnosticHint: 'env_missing_or_empty',
+        error: 'INTEGRATIONS_ENCRYPTION_KEY belum diatur pada environment server.',
+      };
+    }
+    if (/^[0-9a-fA-F]{64}$/.test(rawKey)) {
+      const buf = Buffer.from(rawKey, 'hex');
+      if (buf.length === 32) {
+        return {
+          configured: true,
+          validFormat: true,
+          format: 'hex64',
+          keyBytes: 32,
+          keyBits: 256,
+          cipher: 'aes-256-gcm',
+          keyBuffer: buf,
+          diagnosticHint: 'valid_hex_64_chars_32_bytes',
+          error: null,
+        };
+      }
+    }
+    if (/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(rawKey)) {
+      const buf = Buffer.from(rawKey, 'base64');
+      if (buf.length === 32 && buf.toString('base64') === rawKey) {
+        return {
+          configured: true,
+          validFormat: true,
+          format: 'base64_32b',
+          keyBytes: 32,
+          keyBits: 256,
+          cipher: 'aes-256-gcm',
+          keyBuffer: buf,
+          diagnosticHint: 'valid_base64_32_bytes',
+          error: null,
+        };
+      }
+    }
+
+    let diagnosticHint = 'invalid_key_format_not_hex64_or_base64_32b';
+    if ((rawKey.startsWith('"') && rawKey.endsWith('"')) || (rawKey.startsWith("'") && rawKey.endsWith("'"))) {
+      diagnosticHint = 'contains_surrounding_quotes';
+    } else if (/^0x[0-9a-fA-F]+$/i.test(rawKey)) {
+      diagnosticHint = 'contains_0x_prefix';
+    } else if (/^[A-Za-z0-9_-]{43}=?$/.test(rawKey)) {
+      diagnosticHint = 'base64url_or_missing_padding_equals';
+    } else if (/^[0-9a-fA-F]+$/.test(rawKey)) {
+      diagnosticHint = rawKey.length < 64 ? 'hex_too_short_needs_64_chars' : 'hex_too_long_needs_64_chars';
+    } else if (/^[A-Za-z0-9+/=]+$/.test(rawKey)) {
+      const decLen = Buffer.from(rawKey, 'base64').length;
+      diagnosticHint = `base64_decoded_bytes_${decLen}_expected_32`;
+    } else {
+      diagnosticHint = 'non_hex_non_base64_passphrase_or_whitespace';
+    }
+
+    return {
+      configured: true,
+      validFormat: false,
+      format: 'invalid',
+      keyBytes: 0,
+      keyBits: 0,
+      cipher: 'aes-256-gcm',
+      keyBuffer: null,
+      diagnosticHint,
+      error: 'Format INTEGRATIONS_ENCRYPTION_KEY tidak valid. Wajib tepat 64 karakter hex atau 32-byte base64.',
+    };
+  }
+
+  function getIntegrationsEncryptionStatus() {
+    const v = validateIntegrationsEncryptionKey();
+    const activeDb = resolveActiveDatabaseConfig();
+    return {
+      configured: v.configured,
+      validFormat: v.validFormat,
+      format: v.format,
+      keyBits: v.keyBits,
+      cipher: v.cipher,
+      diagnosticHint: v.diagnosticHint,
+      activeDatabaseEnvVar: activeDb.envVarUsed,
+      error: v.error,
+    };
+  }
+
   async function buildHealthStatusPayload() {
     const activeDb = resolveActiveDatabaseConfig();
     let pgAuthFail = getPostgresAuthFailure();
@@ -3816,6 +3954,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         usersMissingColumns,
         select1,
         sslEnabled,
+        integrationsEncryption: getIntegrationsEncryptionStatus(),
         production: {
           configured: dbConfigured,
           healthy: dbHealthy,
@@ -3845,6 +3984,52 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       PRISMA_DATABASE_URL: Boolean(String(process.env.PRISMA_DATABASE_URL || '').trim()),
       PRISMA_DIRECT_URL: Boolean(String(process.env.PRISMA_DIRECT_URL || '').trim()),
     };
+
+    const previewSection =
+      runtimeEnv === 'preview'
+        ? {
+            preview: {
+              configured: dbConfigured,
+              healthy: dbHealthy,
+              provider: providerInfo.provider,
+              envVarUsed: activeDb.envVarUsed,
+              maskedHost: providerInfo.maskedHost,
+              isolatedFromProduction: activeDb.isolatedFromProduction,
+              dbReady,
+              schemaReady: isSchemaReady(),
+              prismaConnection: prismaProbe.connected,
+              select1,
+              sslEnabled,
+              backgroundJobsEnabled,
+              blockedReason: activeDb.blockedReason || authBlockedReason,
+            },
+            development: {
+              configured: Boolean(String(process.env.DATABASE_URL_DEVELOPMENT || '').trim()),
+              activeOnThisRuntime: false,
+              envVarUsed: String(process.env.DATABASE_URL_DEVELOPMENT || '').trim()
+                ? 'DATABASE_URL_DEVELOPMENT'
+                : 'none',
+              isolatedFromPreview: true,
+              isolatedFromProduction: true,
+            },
+          }
+        : {
+            development: {
+              configured: dbConfigured,
+              healthy: dbHealthy,
+              provider: providerInfo.provider,
+              envVarUsed: activeDb.envVarUsed,
+              maskedHost: providerInfo.maskedHost,
+              isolatedFromProduction: activeDb.isolatedFromProduction,
+              dbReady,
+              schemaReady: isSchemaReady(),
+              prismaConnection: prismaProbe.connected,
+              select1,
+              sslEnabled,
+              backgroundJobsEnabled,
+              blockedReason: activeDb.blockedReason || authBlockedReason,
+            },
+          };
 
     return {
       ok: true,
@@ -3877,21 +4062,13 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       usersMissingColumns,
       select1,
       sslEnabled,
+      integrationsEncryption: getIntegrationsEncryptionStatus(),
       configuredDbVars,
-      development: {
-        configured: dbConfigured,
-        healthy: dbHealthy,
-        provider: providerInfo.provider,
-        envVarUsed: activeDb.envVarUsed,
-        maskedHost: providerInfo.maskedHost,
-        isolatedFromProduction: activeDb.isolatedFromProduction,
-        backgroundJobsEnabled,
-        blockedReason: activeDb.blockedReason || authBlockedReason,
-      },
+      ...previewSection,
     };
   }
 
-  app.get('/healthz', async (req: Request, res: Response) => {
+  async function handleHealthzRequest(req: Request, res: Response) {
     const payload: Record<string, any> = await buildHealthStatusPayload();
     if (String(req.query?.audit3db || '') === '1') {
       try {
@@ -3903,20 +4080,11 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     }
     res.setHeader('Cache-Control', 'no-store');
     res.status(200).json(payload);
-  });
-  app.get('/api/healthz', async (req: Request, res: Response) => {
-    const payload: Record<string, any> = await buildHealthStatusPayload();
-    if (String(req.query?.audit3db || '') === '1') {
-      try {
-        const fullAudit = await runComprehensiveThreeDbAudit();
-        payload.audit3dbReport = buildSanitizedHealthAuditReport(fullAudit);
-      } catch (err: any) {
-        payload.audit3dbError = String(err?.message || err || 'Audit failed').slice(0, 200);
-      }
-    }
-    res.setHeader('Cache-Control', 'no-store');
-    res.status(200).json(payload);
-  });
+  }
+
+  app.get('/healthz', handleHealthzRequest);
+  app.get('/api/healthz', handleHealthzRequest);
+  app.get('/api/health', handleHealthzRequest);
 
   // Track external host + Security headers + Wait for PostgreSQL hydration on DB-backed routes
   app.use(async (req, res, next) => {
@@ -4875,6 +5043,8 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     return logItem;
   }
 
+  type DatabaseManagementPermission = 'db_center:read' | 'db_center:probe' | 'db_center:control';
+
   async function resolveAdminActor(req: Request): Promise<{
     authorized: boolean;
     actorRole: 'super_admin' | 'admin';
@@ -4882,6 +5052,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     uid: string;
     email: string;
     username: string;
+    permissions: string[];
   } | null> {
     const authHeader = String(req.headers['authorization'] || '');
     const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -4899,6 +5070,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
             uid: tokenUser.uid,
             email: tokenUser.email,
             username: platformStore.adminProfile?.username || ADMIN_PANEL_USER,
+            permissions: ['db_center:read', 'db_center:probe', 'db_center:control'],
           };
         }
         let userDoc = platformStore.users[tokenUser.uid];
@@ -4918,6 +5090,9 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
           return null;
         }
         const effectiveRole = String(userDoc?.role || '');
+        const explicitPerms = Array.isArray(userDoc?.permissions)
+          ? userDoc.permissions.map((p: unknown) => String(p))
+          : [];
         if (effectiveRole === 'super_admin') {
           return {
             authorized: true,
@@ -4926,9 +5101,14 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
             uid: tokenUser.uid,
             email: tokenUser.email,
             username: userDoc?.username || ADMIN_PANEL_USER,
+            permissions: ['db_center:read', 'db_center:probe', 'db_center:control'],
           };
         }
         if (effectiveRole === 'admin') {
+          const perms = ['db_center:read', 'db_center:probe'];
+          if (userDoc?.dbManagementControl === true || explicitPerms.includes('db_center:control')) {
+            perms.push('db_center:control');
+          }
           return {
             authorized: true,
             actorRole: 'admin',
@@ -4936,23 +5116,141 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
             uid: tokenUser.uid,
             email: tokenUser.email,
             username: userDoc?.username || ADMIN_PANEL_USER,
+            permissions: perms,
           };
         }
       }
     }
 
     if (parsedAdmin) {
+      const profileRole = platformStore.adminProfile?.role === 'super_admin' ? 'super_admin' : 'admin';
+      const perms =
+        profileRole === 'super_admin'
+          ? ['db_center:read', 'db_center:probe', 'db_center:control']
+          : ['db_center:read', 'db_center:probe'];
       return {
         authorized: true,
-        actorRole: 'admin',
-        isSuperAdmin: false,
+        actorRole: profileRole,
+        isSuperAdmin: profileRole === 'super_admin',
         uid: 'admin_panel',
         email: platformStore.adminProfile?.email || SUPER_ADMIN_EMAIL,
         username: parsedAdmin.u || ADMIN_PANEL_USER,
+        permissions: perms,
       };
     }
 
     return null;
+  }
+
+  function recordDbManagementAudit(params: {
+    actorId: string;
+    actorRole: string;
+    action: string;
+    targetId: string;
+    details: string;
+  }) {
+    const now = new Date().toISOString();
+    const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    const entry = {
+      id: auditId,
+      actorId: String(params.actorId || 'anonymous').slice(0, 120),
+      actorRole: String(params.actorRole || 'unknown').slice(0, 60),
+      action: String(params.action || 'DB_MANAGEMENT_ACTION').slice(0, 120),
+      targetType: 'database_management_center',
+      targetId: String(params.targetId || '3db').slice(0, 120),
+      details: sanitizeLogMessage(String(params.details || '')).slice(0, 500),
+      createdAt: now,
+    };
+    platformStore.auditLogs[auditId] = entry;
+    void pgInsertAuditLog(entry).catch(() => {});
+  }
+
+  async function requireDatabaseManagementPermission(
+    req: Request,
+    res: Response,
+    permission: DatabaseManagementPermission,
+    actionLabel: string
+  ) {
+    // CSRF origin validation on mutating requests when browser Origin is sent
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      const originHeader = String(req.headers['origin'] || '').trim();
+      if (originHeader && !isAllowedApiCorsOrigin(originHeader, req)) {
+        recordDbManagementAudit({
+          actorId: 'unknown',
+          actorRole: 'visitor',
+          action: `${actionLabel}_BLOCKED_ORIGIN`,
+          targetId: 'csrf_origin_guard',
+          details: `Origin tidak diizinkan untuk aksi ${actionLabel}.`,
+        });
+        res.status(403).json({
+          ok: false,
+          code: 'CSRF_ORIGIN_MISMATCH',
+          error: 'Akses ditolak: Origin permintaan tidak valid untuk Database Management Center.',
+        });
+        return null;
+      }
+    }
+
+    const authHeader = String(req.headers['authorization'] || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const adminToken = String(req.headers['x-admin-token'] || '');
+    const actor = await resolveAdminActor(req);
+
+    if (!actor) {
+      const hasAnyCred = Boolean(idToken || adminToken);
+      let code = hasAnyCred ? 'ADMIN_SESSION_INVALID' : 'ADMIN_SESSION_REQUIRED';
+      let reason = hasAnyCred
+        ? 'Token sesi Admin tidak valid, kedaluwarsa, atau akun tidak memiliki peran Admin.'
+        : 'Sesi Admin belum terverifikasi. Masuk kembali sebagai Admin atau Super Admin.';
+
+      if (idToken) {
+        const tokenUser = await verifyFirebaseTokenDetails(idToken).catch(() => null);
+        if (tokenUser && !tokenUser.emailVerified) {
+          code = 'EMAIL_VERIFICATION_REQUIRED';
+          reason = 'Email akun Admin harus terverifikasi sebelum mengakses Database Management Center.';
+        } else if (tokenUser) {
+          code = 'RBAC_FORBIDDEN';
+          reason = 'Akun terautentikasi bukan Admin/Super Admin sehingga tidak memiliki izin Database Management Center.';
+        }
+      }
+
+      recordDbManagementAudit({
+        actorId: 'unauthenticated',
+        actorRole: 'visitor',
+        action: `${actionLabel}_DENIED`,
+        targetId: permission,
+        details: `${code}: ${reason}`,
+      });
+
+      res.status(code === 'RBAC_FORBIDDEN' ? 403 : 401).json({
+        ok: false,
+        code,
+        requiredPermission: permission,
+        error: reason,
+      });
+      return null;
+    }
+
+    if (!actor.permissions.includes(permission)) {
+      const reason = `Akses ditolak oleh RBAC: aksi "${actionLabel}" membutuhkan izin "${permission}" (Super Admin atau Admin dengan hak kontrol DB).`;
+      recordDbManagementAudit({
+        actorId: actor.uid || actor.username,
+        actorRole: actor.actorRole,
+        action: `${actionLabel}_RBAC_DENIED`,
+        targetId: permission,
+        details: reason,
+      });
+      res.status(403).json({
+        ok: false,
+        code: 'RBAC_FORBIDDEN',
+        requiredPermission: permission,
+        actorRole: actor.actorRole,
+        error: reason,
+      });
+      return null;
+    }
+
+    return actor;
   }
 
   function sanitizeAdminProfile(p: AdminPanelProfile, isSuperAdmin: boolean) {
@@ -5946,6 +6244,66 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   });
 
   // 0a2. SMTP Hosting Integration, Auto-Provisioning, Registration Approval Emails & Payment Gateway Config
+  const INTEGRATION_ENC_PREFIX = 'enc:v1:';
+
+  function getIntegrationsEncryptionKey(): Buffer {
+    const status = validateIntegrationsEncryptionKey();
+    if (!status.validFormat || !status.keyBuffer) {
+      throw new Error(status.error || 'INTEGRATIONS_ENCRYPTION_KEY tidak valid atau belum dikonfigurasi.');
+    }
+    return status.keyBuffer;
+  }
+
+  function isEncryptedIntegrationValue(val?: string): boolean {
+    return typeof val === 'string' && val.startsWith(INTEGRATION_ENC_PREFIX);
+  }
+
+  function encryptIntegrationSecret(plainRaw?: string): string {
+    const val = String(plainRaw || '').trim();
+    if (!val) return '';
+    if (isEncryptedIntegrationValue(val)) {
+      const dec = decryptIntegrationSecret(val);
+      if (dec) return val;
+      return '';
+    }
+    if (isPlaceholderPaymentKey(val)) return '';
+    const key = getIntegrationsEncryptionKey();
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const encrypted = Buffer.concat([cipher.update(Buffer.from(val, 'utf8')), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `${INTEGRATION_ENC_PREFIX}${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('base64')}`;
+  }
+
+  function decryptIntegrationSecret(storedRaw?: string): string {
+    const val = String(storedRaw || '').trim();
+    if (!val) return '';
+    if (!isEncryptedIntegrationValue(val)) {
+      return isPlaceholderPaymentKey(val) ? '' : val;
+    }
+    try {
+      const keyStatus = validateIntegrationsEncryptionKey();
+      if (!keyStatus.validFormat || !keyStatus.keyBuffer) {
+        console.warn(`[integrations] Cannot decrypt stored secret: ${keyStatus.error || 'encryption key invalid'}`);
+        return '';
+      }
+      const body = val.slice(INTEGRATION_ENC_PREFIX.length);
+      const parts = body.split(':');
+      if (parts.length !== 3) return '';
+      const iv = Buffer.from(parts[0], 'hex');
+      const tag = Buffer.from(parts[1], 'hex');
+      const ciphertext = Buffer.from(parts[2], 'base64');
+      if (iv.length !== 12 || tag.length !== 16) return '';
+      const decipher = crypto.createDecipheriv('aes-256-gcm', keyStatus.keyBuffer, iv);
+      decipher.setAuthTag(tag);
+      const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+      return isPlaceholderPaymentKey(plain) ? '' : plain;
+    } catch {
+      console.warn('[integrations] Failed to decrypt stored gateway/SMTP secret (encryption key mismatch or corrupted payload).');
+      return '';
+    }
+  }
+
   function getDefaultIntegrationsConfig(): PlatformIntegrationsConfig {
     const now = new Date().toISOString();
     const baseUrl = resolveAppBaseUrl();
@@ -5965,24 +6323,24 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       },
       paymentGateways: {
         midtrans: {
-          enabled: true,
+          enabled: false,
           environment: 'sandbox',
-          merchantId: 'G-SHORTLINKU-DEMO',
-          clientKey: 'SB-Mid-client-ShortlinkuDemoKey01',
-          serverKey: 'SB-Mid-server-ShortlinkuDemoKey01',
+          merchantId: '',
+          clientKey: '',
+          serverKey: '',
         },
         xendit: {
-          enabled: true,
+          enabled: false,
           environment: 'sandbox',
-          publicKey: 'xnd_public_development_shortlinku_demo_01',
-          secretKey: 'xnd_development_shortlinku_demo_01',
-          webhookToken: 'xnd_webhook_shortlinku_demo_01',
+          publicKey: '',
+          secretKey: '',
+          webhookToken: '',
         },
         paypal: {
-          enabled: true,
+          enabled: false,
           environment: 'sandbox',
-          clientId: 'AZ-Shortlinku-PayPal-Sandbox-ClientId-Demo01',
-          clientSecret: 'EL-Shortlinku-PayPal-Sandbox-Secret-Demo01',
+          clientId: '',
+          clientSecret: '',
           businessEmail: 'billing@shortlinku.app',
         },
         updatedAt: now,
@@ -6251,14 +6609,38 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         midtrans: {
           ...defaults.paymentGateways.midtrans,
           ...(current.paymentGateways?.midtrans || {}),
+          merchantId: isPlaceholderPaymentKey(current.paymentGateways?.midtrans?.merchantId)
+            ? ''
+            : String(current.paymentGateways?.midtrans?.merchantId || ''),
+          clientKey: isPlaceholderPaymentKey(current.paymentGateways?.midtrans?.clientKey)
+            ? ''
+            : String(current.paymentGateways?.midtrans?.clientKey || ''),
+          serverKey: isPlaceholderPaymentKey(current.paymentGateways?.midtrans?.serverKey)
+            ? ''
+            : String(current.paymentGateways?.midtrans?.serverKey || ''),
         },
         xendit: {
           ...defaults.paymentGateways.xendit,
           ...(current.paymentGateways?.xendit || {}),
+          publicKey: isPlaceholderPaymentKey(current.paymentGateways?.xendit?.publicKey)
+            ? ''
+            : String(current.paymentGateways?.xendit?.publicKey || ''),
+          secretKey: isPlaceholderPaymentKey(current.paymentGateways?.xendit?.secretKey)
+            ? ''
+            : String(current.paymentGateways?.xendit?.secretKey || ''),
+          webhookToken: isPlaceholderPaymentKey(current.paymentGateways?.xendit?.webhookToken)
+            ? ''
+            : String(current.paymentGateways?.xendit?.webhookToken || ''),
         },
         paypal: {
           ...defaults.paymentGateways.paypal,
           ...(current.paymentGateways?.paypal || {}),
+          clientId: isPlaceholderPaymentKey(current.paymentGateways?.paypal?.clientId)
+            ? ''
+            : String(current.paymentGateways?.paypal?.clientId || ''),
+          clientSecret: isPlaceholderPaymentKey(current.paymentGateways?.paypal?.clientSecret)
+            ? ''
+            : String(current.paymentGateways?.paypal?.clientSecret || ''),
         },
         updatedAt: current.paymentGateways?.updatedAt || defaults.paymentGateways.updatedAt,
       },
@@ -6267,6 +6649,86 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     };
     platformStore.integrations = merged;
     return merged;
+  }
+
+  function encryptIntegrationsForStorage(integ: PlatformIntegrationsConfig): PlatformIntegrationsConfig {
+    return {
+      ...integ,
+      smtp: {
+        ...integ.smtp,
+        pass: encryptIntegrationSecret(integ.smtp?.pass),
+      },
+      paymentGateways: {
+        ...integ.paymentGateways,
+        midtrans: {
+          ...integ.paymentGateways.midtrans,
+          serverKey: encryptIntegrationSecret(integ.paymentGateways.midtrans?.serverKey),
+        },
+        xendit: {
+          ...integ.paymentGateways.xendit,
+          secretKey: encryptIntegrationSecret(integ.paymentGateways.xendit?.secretKey),
+          webhookToken: encryptIntegrationSecret(integ.paymentGateways.xendit?.webhookToken),
+        },
+        paypal: {
+          ...integ.paymentGateways.paypal,
+          clientSecret: encryptIntegrationSecret(integ.paymentGateways.paypal?.clientSecret),
+        },
+        updatedAt: integ.paymentGateways?.updatedAt || new Date().toISOString(),
+      },
+    };
+  }
+
+  function decryptIntegrationsForServer(integ: PlatformIntegrationsConfig): PlatformIntegrationsConfig {
+    return {
+      ...integ,
+      smtp: {
+        ...integ.smtp,
+        pass: decryptIntegrationSecret(integ.smtp?.pass),
+      },
+      paymentGateways: {
+        ...integ.paymentGateways,
+        midtrans: {
+          ...integ.paymentGateways.midtrans,
+          serverKey: decryptIntegrationSecret(integ.paymentGateways.midtrans?.serverKey),
+        },
+        xendit: {
+          ...integ.paymentGateways.xendit,
+          secretKey: decryptIntegrationSecret(integ.paymentGateways.xendit?.secretKey),
+          webhookToken: decryptIntegrationSecret(integ.paymentGateways.xendit?.webhookToken),
+        },
+        paypal: {
+          ...integ.paymentGateways.paypal,
+          clientSecret: decryptIntegrationSecret(integ.paymentGateways.paypal?.clientSecret),
+        },
+        updatedAt: integ.paymentGateways?.updatedAt || '',
+      },
+    };
+  }
+
+  async function syncIntegrationsStoreFromDb(): Promise<PlatformIntegrationsConfig> {
+    if (hasDatabaseUrl()) {
+      const pgInteg = await pgGetKv<PlatformIntegrationsConfig>('integrations').catch(() => null);
+      if (pgInteg && typeof pgInteg === 'object') {
+        const cur = platformStore.integrations;
+        platformStore.integrations = {
+          ...(cur || {}),
+          ...pgInteg,
+          smtp: {
+            ...(cur?.smtp || {}),
+            ...(pgInteg.smtp || {}),
+          },
+          paymentGateways: pgInteg.paymentGateways || cur?.paymentGateways,
+          emailTemplates: pgInteg.emailTemplates || cur?.emailTemplates,
+          emailBranding: pgInteg.emailBranding || cur?.emailBranding,
+        };
+      }
+    }
+    return ensureIntegrationsStore();
+  }
+
+  async function loadFreshDecryptedIntegrations(): Promise<PlatformIntegrationsConfig> {
+    const stored = await syncIntegrationsStoreFromDb();
+    return decryptIntegrationsForServer(stored);
   }
 
   async function syncEmailTemplatesWithPostgres() {
@@ -6298,7 +6760,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       const pgRows = Object.fromEntries(
         pgRowsList.map((row) => [row.templateKey, row])
       ) as Record<string, (typeof pgRowsList)[number]>;
-      const integ = ensureIntegrationsStore();
+      const integ = await syncIntegrationsStoreFromDb();
 
       const pgWelcomeDesign = pgRows.welcome?.designConfig as Partial<EmailTemplateConfig['designConfig']> | undefined;
       const storeWelcomeDesign = integ.emailTemplates?.welcome?.designConfig;
@@ -6406,8 +6868,9 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       }
 
       integ.emailTemplates = merged;
-      platformStore.integrations = integ;
-      await pgUpsertKv('integrations', integ).catch(() => {});
+      const encryptedInteg = encryptIntegrationsForStorage(integ);
+      platformStore.integrations = encryptedInteg;
+      await pgUpsertKv('integrations', encryptedInteg).catch(() => {});
       console.log(
         `[email-templates] Synced ${ALL_EMAIL_TEMPLATE_KEYS.length} templates with PostgreSQL (seeded/upgraded=${upgradedCount}).`
       );
@@ -6479,7 +6942,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   const adminErrorEmailCooldown = new Map<string, number>();
 
   const emailService = createSystemEmailService({
-    getCustomConfig: () => ensureIntegrationsStore().smtp,
+    getCustomConfig: () => decryptIntegrationsForServer(ensureIntegrationsStore()).smtp,
     getAutoConfig: () => platformStore.autoSmtp,
     setAutoConfig: (cfg) => {
       platformStore.autoSmtp = cfg;
@@ -6901,6 +7364,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   }
 
   function sanitizeSmtpConfigForClient(smtp: AdminSmtpIntegrationConfig) {
+    const decryptedPass = decryptIntegrationSecret(smtp.pass);
     return {
       mode: smtp.mode,
       host: smtp.host,
@@ -6909,7 +7373,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       security: smtp.security,
       user: smtp.user,
       pass: '',
-      hasSavedPass: Boolean(smtp.pass),
+      hasSavedPass: Boolean(decryptedPass),
       fromName: smtp.fromName,
       fromEmail: smtp.fromEmail,
       updatedAt: smtp.updatedAt,
@@ -6917,87 +7381,95 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   }
 
   function maskGatewaySecretValue(raw?: string): string {
-    const val = String(raw || '').trim();
+    const val = decryptIntegrationSecret(raw);
     if (!val || isPlaceholderPaymentKey(val)) return '';
     if (val.length <= 6) return '••••••';
     return `••••••••${val.slice(-4)}`;
   }
 
   function sanitizePaymentGatewaysForClient(pg: AdminPaymentGatewaysConfig) {
-    const midServer = String(pg?.midtrans?.serverKey || '');
-    const xenSecret = String(pg?.xendit?.secretKey || '');
-    const xenWebhook = String(pg?.xendit?.webhookToken || '');
-    const ppSecret = String(pg?.paypal?.clientSecret || '');
+    const midServer = decryptIntegrationSecret(pg?.midtrans?.serverKey);
+    const xenSecret = decryptIntegrationSecret(pg?.xendit?.secretKey);
+    const xenWebhook = decryptIntegrationSecret(pg?.xendit?.webhookToken);
+    const ppSecret = decryptIntegrationSecret(pg?.paypal?.clientSecret);
+    const midMerchant = isPlaceholderPaymentKey(pg?.midtrans?.merchantId) ? '' : String(pg?.midtrans?.merchantId || '');
+    const midClient = isPlaceholderPaymentKey(pg?.midtrans?.clientKey) ? '' : String(pg?.midtrans?.clientKey || '');
+    const xenPub = isPlaceholderPaymentKey(pg?.xendit?.publicKey) ? '' : String(pg?.xendit?.publicKey || '');
+    const ppClient = isPlaceholderPaymentKey(pg?.paypal?.clientId) ? '' : String(pg?.paypal?.clientId || '');
     return {
       midtrans: {
         enabled: Boolean(pg?.midtrans?.enabled),
         environment: pg?.midtrans?.environment === 'production' ? 'production' : 'sandbox',
-        merchantId: String(pg?.midtrans?.merchantId || ''),
-        clientKey: String(pg?.midtrans?.clientKey || ''),
+        merchantId: midMerchant,
+        clientKey: midClient,
         serverKey: maskGatewaySecretValue(midServer),
         hasServerKey: Boolean(midServer && !isPlaceholderPaymentKey(midServer)),
-        isPlaceholder: isPlaceholderPaymentKey(midServer),
+        isPlaceholder: !midServer || isPlaceholderPaymentKey(midServer),
       },
       xendit: {
         enabled: Boolean(pg?.xendit?.enabled),
         environment: pg?.xendit?.environment === 'production' ? 'production' : 'sandbox',
-        publicKey: String(pg?.xendit?.publicKey || ''),
+        publicKey: xenPub,
         secretKey: maskGatewaySecretValue(xenSecret),
         webhookToken: maskGatewaySecretValue(xenWebhook),
         hasSecretKey: Boolean(xenSecret && !isPlaceholderPaymentKey(xenSecret)),
         hasWebhookToken: Boolean(xenWebhook && !isPlaceholderPaymentKey(xenWebhook)),
-        isPlaceholder: isPlaceholderPaymentKey(xenSecret),
+        isPlaceholder: !xenSecret || isPlaceholderPaymentKey(xenSecret),
       },
       paypal: {
         enabled: Boolean(pg?.paypal?.enabled),
         environment: pg?.paypal?.environment === 'live' ? 'live' : 'sandbox',
-        clientId: String(pg?.paypal?.clientId || ''),
+        clientId: ppClient,
         clientSecret: maskGatewaySecretValue(ppSecret),
         businessEmail: String(pg?.paypal?.businessEmail || 'billing@shortlinku.app'),
         hasClientSecret: Boolean(ppSecret && !isPlaceholderPaymentKey(ppSecret)),
-        isPlaceholder: isPlaceholderPaymentKey(ppSecret),
+        isPlaceholder: !ppClient || !ppSecret || isPlaceholderPaymentKey(ppClient) || isPlaceholderPaymentKey(ppSecret),
       },
       updatedAt: pg?.updatedAt || '',
     };
   }
 
-  function preserveOrUpdateSecret(incoming: unknown, existing: string, allowClear = false): string {
+  function preserveOrUpdateSecret(incoming: unknown, existingDecrypted: string, allowClear = false): string {
     const raw = String(incoming ?? '').trim();
     if (allowClear && raw === '__CLEAR__') return '';
-    if (!raw || raw.startsWith('••••') || /^\*+$/.test(raw)) {
-      return String(existing || '');
+    if (!raw || raw.startsWith('••••') || /^\*+$/.test(raw) || isPlaceholderPaymentKey(raw)) {
+      return isPlaceholderPaymentKey(existingDecrypted) ? '' : String(existingDecrypted || '');
     }
-    return raw.slice(0, 256);
+    return raw.slice(0, 512);
   }
 
   // Admin Integrations Config Endpoints (SMTP Hosting & Midtrans/Xendit/PayPal API Keys)
   app.get('/api/admin/integrations-config', async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(403).json({ error: 'Akses ditolak. Hanya Admin yang dapat mengakses konfigurasi integrasi.' });
-    if (hasDatabaseUrl()) {
-      const pgInteg = await pgGetKv<PlatformIntegrationsConfig>('integrations').catch(() => null);
-      if (pgInteg && typeof pgInteg === 'object') {
-        platformStore.integrations = {
-          ...(platformStore.integrations || {}),
-          ...pgInteg,
-        };
-      }
-    }
-    const integ = ensureIntegrationsStore();
+    if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid. Silakan login ulang.' });
+    const integ = await loadFreshDecryptedIntegrations();
+    res.setHeader('Cache-Control', 'no-store');
     return res.json({
       smtp: sanitizeSmtpConfigForClient(integ.smtp),
       paymentGateways: sanitizePaymentGatewaysForClient(integ.paymentGateways),
       emailBranding: integ.emailBranding,
       smtpStatus: getPublicSmtpStatus(),
       isSuperAdmin: actor.isSuperAdmin,
+      encryptedAtRest: true,
+      encryptionStatus: getIntegrationsEncryptionStatus(),
     });
   });
 
   app.put('/api/admin/integrations-config', async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(403).json({ error: 'Akses ditolak. Hanya Admin yang dapat mengubah konfigurasi integrasi.' });
+    if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid. Silakan login ulang.' });
 
-    const integ = ensureIntegrationsStore();
+    const keyValidation = validateIntegrationsEncryptionKey();
+    if (!keyValidation.validFormat) {
+      return res.status(503).json({
+        error: keyValidation.error || 'INTEGRATIONS_ENCRYPTION_KEY tidak valid.',
+        code: 'INTEGRATIONS_ENCRYPTION_KEY_INVALID',
+        encryptionStatus: getIntegrationsEncryptionStatus(),
+      });
+    }
+
+    // Load fresh decrypted state from active DB first so unrelated updates never overwrite secrets
+    const integ = await loadFreshDecryptedIntegrations();
     const body = req.body || {};
     const now = new Date().toISOString();
 
@@ -7038,28 +7510,32 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       }
       const pg = body.paymentGateways;
       if (pg.midtrans && typeof pg.midtrans === 'object') {
+        const incMerchant = String(pg.midtrans.merchantId ?? integ.paymentGateways.midtrans.merchantId).trim().slice(0, 128);
+        const incClientKey = String(pg.midtrans.clientKey ?? integ.paymentGateways.midtrans.clientKey).trim().slice(0, 256);
         integ.paymentGateways.midtrans = {
           enabled: Boolean(pg.midtrans.enabled ?? integ.paymentGateways.midtrans.enabled),
           environment: pg.midtrans.environment === 'production' ? 'production' : 'sandbox',
-          merchantId: String(pg.midtrans.merchantId ?? integ.paymentGateways.midtrans.merchantId).trim().slice(0, 128),
-          clientKey: String(pg.midtrans.clientKey ?? integ.paymentGateways.midtrans.clientKey).trim().slice(0, 256),
+          merchantId: isPlaceholderPaymentKey(incMerchant) ? integ.paymentGateways.midtrans.merchantId : incMerchant,
+          clientKey: isPlaceholderPaymentKey(incClientKey) ? integ.paymentGateways.midtrans.clientKey : incClientKey,
           serverKey: preserveOrUpdateSecret(pg.midtrans.serverKey, integ.paymentGateways.midtrans.serverKey, true),
         };
       }
       if (pg.xendit && typeof pg.xendit === 'object') {
+        const incPub = String(pg.xendit.publicKey ?? integ.paymentGateways.xendit.publicKey).trim().slice(0, 256);
         integ.paymentGateways.xendit = {
           enabled: Boolean(pg.xendit.enabled ?? integ.paymentGateways.xendit.enabled),
           environment: pg.xendit.environment === 'production' ? 'production' : 'sandbox',
-          publicKey: String(pg.xendit.publicKey ?? integ.paymentGateways.xendit.publicKey).trim().slice(0, 256),
+          publicKey: isPlaceholderPaymentKey(incPub) ? integ.paymentGateways.xendit.publicKey : incPub,
           secretKey: preserveOrUpdateSecret(pg.xendit.secretKey, integ.paymentGateways.xendit.secretKey, true),
           webhookToken: preserveOrUpdateSecret(pg.xendit.webhookToken, integ.paymentGateways.xendit.webhookToken, true),
         };
       }
       if (pg.paypal && typeof pg.paypal === 'object') {
+        const incCid = String(pg.paypal.clientId ?? integ.paymentGateways.paypal.clientId).trim().slice(0, 256);
         integ.paymentGateways.paypal = {
           enabled: Boolean(pg.paypal.enabled ?? integ.paymentGateways.paypal.enabled),
           environment: pg.paypal.environment === 'live' ? 'live' : 'sandbox',
-          clientId: String(pg.paypal.clientId ?? integ.paymentGateways.paypal.clientId).trim().slice(0, 256),
+          clientId: isPlaceholderPaymentKey(incCid) ? integ.paymentGateways.paypal.clientId : incCid,
           clientSecret: preserveOrUpdateSecret(pg.paypal.clientSecret, integ.paymentGateways.paypal.clientSecret, true),
           businessEmail: String(pg.paypal.businessEmail ?? integ.paymentGateways.paypal.businessEmail ?? 'billing@shortlinku.app').trim().slice(0, 200),
         };
@@ -7077,7 +7553,9 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       }
     }
 
-    platformStore.integrations = integ;
+    // Always store AES-256-GCM encrypted secrets in memory store, DB, and disk JSON
+    const encryptedForStorage = encryptIntegrationsForStorage(integ);
+    platformStore.integrations = encryptedForStorage;
     const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const auditEntry = {
       id: auditId,
@@ -7086,16 +7564,16 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       action: body.paymentGateways ? 'PAYMENT_GATEWAY_KEYS_UPDATED' : 'SMTP_INTEGRATION_UPDATED',
       targetType: 'integrations',
       targetId: 'platform',
-      details: `smtpMode=${integ.smtp.mode} midtrans=${integ.paymentGateways.midtrans.environment} xendit=${integ.paymentGateways.xendit.environment} paypal=${integ.paymentGateways.paypal.environment}`,
+      details: `encrypted=aes-256-gcm smtpMode=${integ.smtp.mode} midtrans=${integ.paymentGateways.midtrans.environment} xendit=${integ.paymentGateways.xendit.environment} paypal=${integ.paymentGateways.paypal.environment}`,
       createdAt: now,
     };
     platformStore.auditLogs[auditId] = auditEntry;
     if (hasDatabaseUrl()) {
       try {
-        await pgUpsertKv('integrations', integ);
+        await pgUpsertKv('integrations', encryptedForStorage);
         await pgInsertAuditLog(auditEntry).catch(() => {});
       } catch (err: any) {
-        return res.status(500).json({ error: `Gagal menyimpan konfigurasi integrasi ke Neon PostgreSQL: ${err?.message || 'DB error'}` });
+        return res.status(500).json({ error: `Gagal menyimpan konfigurasi integrasi ke database aktif: ${err?.message || 'DB error'}` });
       }
     }
     saveStoreNow();
@@ -7104,6 +7582,8 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       smtp: sanitizeSmtpConfigForClient(integ.smtp),
       paymentGateways: sanitizePaymentGatewaysForClient(integ.paymentGateways),
       smtpStatus: getPublicSmtpStatus(),
+      encryptedAtRest: true,
+      encryptionStatus: getIntegrationsEncryptionStatus(),
     });
   });
 
@@ -7187,7 +7667,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     const actor = await resolveAdminActor(req);
     if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
     const baseUrl = toPublicEmailBaseUrl(resolveAppBaseUrl(req));
-    const integ = ensureIntegrationsStore();
+    const integ = await syncIntegrationsStoreFromDb();
     const prevBranding = integ.emailBranding || getDefaultEmailBrandingConfig(baseUrl);
     const body = req.body || {};
 
@@ -7277,9 +7757,10 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         integ.emailTemplates = current;
       }
 
-      platformStore.integrations = integ;
+      const encryptedInteg = encryptIntegrationsForStorage(integ);
+      platformStore.integrations = encryptedInteg;
       if (hasDatabaseUrl()) {
-        await pgUpsertKv('integrations', integ);
+        await pgUpsertKv('integrations', encryptedInteg);
       }
       saveStoreNow();
       return res.json({
@@ -7396,7 +7877,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     const actor = await resolveAdminActor(req);
     if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
 
-    const integ = ensureIntegrationsStore();
+    const integ = await syncIntegrationsStoreFromDb();
     const incoming = req.body?.emailTemplates || req.body || {};
     const now = new Date().toISOString();
     const baseUrl = toPublicEmailBaseUrl(resolveAppBaseUrl(req));
@@ -7497,12 +7978,13 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         }
         integ.emailBranding = nextBranding;
         integ.emailTemplates = current;
-        platformStore.integrations = integ;
-        await pgUpsertKv('integrations', integ);
+        const encryptedInteg = encryptIntegrationsForStorage(integ);
+        platformStore.integrations = encryptedInteg;
+        await pgUpsertKv('integrations', encryptedInteg);
       } else {
         integ.emailBranding = nextBranding;
         integ.emailTemplates = current;
-        platformStore.integrations = integ;
+        platformStore.integrations = encryptIntegrationsForStorage(integ);
       }
     } catch (err: any) {
       console.error('[PUT /api/admin/email-templates] Neon PG save failed:', err?.message || err);
@@ -7578,7 +8060,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
 
     const baseUrl = toPublicEmailBaseUrl(resolveAppBaseUrl(req));
-    const integ = ensureIntegrationsStore();
+    const integ = await syncIntegrationsStoreFromDb();
     const activeBranding =
       req.body?.resetBranding === true || integ.emailBranding?.applyGlobally === false
         ? undefined
@@ -7614,9 +8096,10 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       }
 
       integ.emailTemplates = current;
-      platformStore.integrations = integ;
+      const encryptedInteg = encryptIntegrationsForStorage(integ);
+      platformStore.integrations = encryptedInteg;
       if (hasDatabaseUrl()) {
-        await pgUpsertKv('integrations', integ);
+        await pgUpsertKv('integrations', encryptedInteg);
       }
       saveStoreNow();
       return res.json({
@@ -7716,7 +8199,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
 
     const baseUrl = toPublicEmailBaseUrl(resolveAppBaseUrl(req));
-    const integ = ensureIntegrationsStore();
+    const integ = await syncIntegrationsStoreFromDb();
     const now = new Date().toISOString();
 
     const ensureOfficialAsset = async (
@@ -7819,9 +8302,10 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
 
       integ.emailBranding = nextBranding;
       integ.emailTemplates = current;
-      platformStore.integrations = integ;
+      const encryptedInteg = encryptIntegrationsForStorage(integ);
+      platformStore.integrations = encryptedInteg;
       if (hasDatabaseUrl()) {
-        await pgUpsertKv('integrations', integ);
+        await pgUpsertKv('integrations', encryptedInteg);
       }
       saveStoreNow();
 
@@ -8166,7 +8650,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   });
 
   app.get('/api/public/payment-methods-status', async (_req: Request, res: Response) => {
-    const integ = ensureIntegrationsStore();
+    const integ = await loadFreshDecryptedIntegrations();
     const liveSettings = await getLivePlatformSettings();
     const { midtrans, xendit, paypal } = integ.paymentGateways;
     const midtransLive = !isPlaceholderPaymentKey(midtrans.serverKey) || Boolean(process.env.MIDTRANS_SERVER_KEY);
@@ -13204,22 +13688,38 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
 
   // --- DATABASE MANAGEMENT CENTER (3-DATABASE ARCHITECTURE: NEON + SUPABASE + PRISMA POSTGRES) ---
   app.get('/api/admin/database-management/overview', async (req: Request, res: Response) => {
-    const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    const actor = await requireDatabaseManagementPermission(req, res, 'db_center:read', 'DB_CENTER_OVERVIEW');
+    if (!actor) return;
     try {
       const overview = await getDatabaseManagementOverview();
       res.setHeader('Cache-Control', 'no-store');
-      return res.json(overview);
+      return res.json({
+        ...overview,
+        actorContext: {
+          uid: actor.uid,
+          username: actor.username,
+          role: actor.actorRole,
+          isSuperAdmin: actor.isSuperAdmin,
+          permissions: actor.permissions,
+        },
+      });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Gagal memuat Database Management Overview.' });
     }
   });
 
   app.post('/api/admin/database-management/health-check', async (req: Request, res: Response) => {
-    const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    const actor = await requireDatabaseManagementPermission(req, res, 'db_center:probe', 'DB_CENTER_HEALTH_CHECK');
+    if (!actor) return;
     try {
       const result = await checkDualDatabaseHealth();
+      recordDbManagementAudit({
+        actorId: actor.uid || actor.username,
+        actorRole: actor.actorRole,
+        action: 'DB_CENTER_HEALTH_CHECK',
+        targetId: '3db',
+        details: `neon=${result.neon?.status} supabase=${result.supabase?.status} prisma=${result.prismaPostgres?.status}`,
+      });
       return res.json(result);
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Gagal menjalankan health check.' });
@@ -13227,12 +13727,23 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   });
 
   app.post('/api/admin/database-management/failover', async (req: Request, res: Response) => {
-    const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    const actor = await requireDatabaseManagementPermission(req, res, 'db_center:control', 'DB_CENTER_FAILOVER');
+    if (!actor) return;
     try {
       const reason = String(req.body?.reason || 'Manual trigger from Database Management Center');
-      const targetProvider = req.body?.targetProvider as 'NEON' | 'SUPABASE' | 'PRISMA_POSTGRES' | undefined;
-      const success = await triggerManualFailover(reason, actor.uid || 'Admin', targetProvider);
+      const rawTarget = String(req.body?.targetProvider || '').trim().toUpperCase();
+      if (rawTarget && !['NEON', 'SUPABASE', 'PRISMA_POSTGRES'].includes(rawTarget)) {
+        return res.status(400).json({ ok: false, code: 'INVALID_TARGET_PROVIDER', error: 'Target database failover tidak valid.' });
+      }
+      const targetProvider = (rawTarget || undefined) as 'NEON' | 'SUPABASE' | 'PRISMA_POSTGRES' | undefined;
+      const success = await triggerManualFailover(reason, actor.uid || actor.username || 'Super Admin', targetProvider);
+      recordDbManagementAudit({
+        actorId: actor.uid || actor.username,
+        actorRole: actor.actorRole,
+        action: 'DB_CENTER_FAILOVER',
+        targetId: targetProvider || 'AUTO',
+        details: `ok=${success} reason=${reason}`,
+      });
       return res.json({ ok: success });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Gagal menjalankan failover.' });
@@ -13240,19 +13751,26 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   });
 
   app.post('/api/admin/database-management/failback', async (req: Request, res: Response) => {
-    const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    const actor = await requireDatabaseManagementPermission(req, res, 'db_center:control', 'DB_CENTER_CONTROLLED_FAILBACK');
+    if (!actor) return;
     try {
-      const result = await executeControlledFailback(actor.uid || 'Admin');
-      return res.json(result);
+      const result = await executeControlledFailback(actor.uid || actor.username || 'Super Admin');
+      recordDbManagementAudit({
+        actorId: actor.uid || actor.username,
+        actorRole: actor.actorRole,
+        action: 'DB_CENTER_CONTROLLED_FAILBACK',
+        targetId: 'NEON_PRIMARY',
+        details: `ok=${result.ok} reconciled=${result.reconciledCount} msg=${result.message}`,
+      });
+      return res.status(result.ok ? 200 : 409).json(result);
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Gagal menjalankan failback.' });
     }
   });
 
   app.get('/api/admin/database-management/replication-overview', async (req: Request, res: Response) => {
-    const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    const actor = await requireDatabaseManagementPermission(req, res, 'db_center:read', 'DB_CENTER_REPLICATION_OVERVIEW');
+    if (!actor) return;
     try {
       const overview = await getContinuousReplicationOverview();
       res.setHeader('Cache-Control', 'no-store');
@@ -13263,10 +13781,17 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   });
 
   app.get('/api/admin/database-management/audit-3db', async (req: Request, res: Response) => {
-    const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    const actor = await requireDatabaseManagementPermission(req, res, 'db_center:read', 'DB_CENTER_AUDIT_3DB');
+    if (!actor) return;
     try {
       const audit = await runComprehensiveThreeDbAudit();
+      recordDbManagementAudit({
+        actorId: actor.uid || actor.username,
+        actorRole: actor.actorRole,
+        action: 'DB_CENTER_AUDIT_3DB',
+        targetId: '3db',
+        details: `tables=${(audit.tableParity || []).length} dryRunReady=${Boolean(audit.previewMigrationReadiness?.readyForPreviewDryRun)}`,
+      });
       res.setHeader('Cache-Control', 'no-store');
       return res.json(audit);
     } catch (err: any) {
@@ -13275,10 +13800,17 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   });
 
   app.post('/api/admin/database-management/outbox/flush', async (req: Request, res: Response) => {
-    const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    const actor = await requireDatabaseManagementPermission(req, res, 'db_center:control', 'DB_CENTER_OUTBOX_FLUSH');
+    if (!actor) return;
     try {
       const result = await flushOutboxToReplicas({ limit: 50 });
+      recordDbManagementAudit({
+        actorId: actor.uid || actor.username,
+        actorRole: actor.actorRole,
+        action: 'DB_CENTER_OUTBOX_FLUSH',
+        targetId: 'outbox',
+        details: `syncWritesEnabled=${result.syncWritesEnabled} pending=${result.pending}`,
+      });
       return res.json(result);
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Gagal memproses antrean outbox.' });
@@ -13286,10 +13818,18 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   });
 
   app.post('/api/admin/database-management/dlq/:id/retry', async (req: Request, res: Response) => {
-    const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    const actor = await requireDatabaseManagementPermission(req, res, 'db_center:control', 'DB_CENTER_DLQ_RETRY');
+    if (!actor) return;
     try {
-      const result = await retryDeadLetterEvent(String(req.params.id || ''));
+      const dlqId = String(req.params.id || '');
+      const result = await retryDeadLetterEvent(dlqId);
+      recordDbManagementAudit({
+        actorId: actor.uid || actor.username,
+        actorRole: actor.actorRole,
+        action: 'DB_CENTER_DLQ_RETRY',
+        targetId: dlqId,
+        details: `ok=${result.ok} msg=${result.message}`,
+      });
       return res.json(result);
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Gagal memproses ulang dead-letter event.' });
@@ -13297,10 +13837,17 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   });
 
   app.post('/api/admin/database-management/reconcile', async (req: Request, res: Response) => {
-    const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    const actor = await requireDatabaseManagementPermission(req, res, 'db_center:control', 'DB_CENTER_RECONCILE');
+    if (!actor) return;
     try {
       const result = await runScheduledReconciliation();
+      recordDbManagementAudit({
+        actorId: actor.uid || actor.username,
+        actorRole: actor.actorRole,
+        action: 'DB_CENTER_RECONCILE',
+        targetId: '3db',
+        details: `syncedTables=${result.syncedTables}/${result.totalTables} drifted=${result.driftedTables?.length || 0}`,
+      });
       return res.json(result);
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Gagal menjalankan rekonsiliasi 3-database.' });
@@ -13308,12 +13855,19 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   });
 
   app.post('/api/admin/database-management/migrate-preview', async (req: Request, res: Response) => {
-    const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    const actor = await requireDatabaseManagementPermission(req, res, 'db_center:control', 'DB_CENTER_MIGRATE_PREVIEW');
+    if (!actor) return;
     try {
       const target = req.body?.target === 'PRISMA_POSTGRES' ? 'PRISMA_POSTGRES' : 'SUPABASE';
       const dryRun = req.body?.dryRun !== false;
       const result = await migrateNeonToTarget({ target, dryRun });
+      recordDbManagementAudit({
+        actorId: actor.uid || actor.username,
+        actorRole: actor.actorRole,
+        action: 'DB_CENTER_MIGRATE_PREVIEW',
+        targetId: target,
+        details: `dryRun=${dryRun} ok=${result.ok}`,
+      });
       return res.json(result);
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Gagal menjalankan migrasi non-destruktif.' });
@@ -20442,7 +20996,7 @@ Tugas evaluasi:
     }
 
     const cleanOrderId = String(orderId || `top_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`);
-    const integ = ensureIntegrationsStore();
+    const integ = await loadFreshDecryptedIntegrations();
 
     if (method === 'midtrans') {
       if (!integ.paymentGateways.midtrans.enabled || liveSettings?.midtransEnabled === false) {
@@ -20656,7 +21210,7 @@ Tugas evaluasi:
 
   // Payment Gateway Webhooks (Midtrans, Xendit, PayPal)
   app.post('/api/webhooks/midtrans', async (req: Request, res: Response) => {
-    const integ = ensureIntegrationsStore();
+    const integ = await loadFreshDecryptedIntegrations();
     const serverKey = integ.paymentGateways.midtrans.serverKey || process.env.MIDTRANS_SERVER_KEY || '';
     const body = req.body || {};
     const orderId = String(body.order_id || body.invoiceId || '');
@@ -20802,7 +21356,7 @@ Tugas evaluasi:
   });
 
   app.post('/api/webhooks/xendit', async (req: Request, res: Response) => {
-    const integ = ensureIntegrationsStore();
+    const integ = await loadFreshDecryptedIntegrations();
     const webhookToken = integ.paymentGateways.xendit.webhookToken || process.env.XENDIT_WEBHOOK_TOKEN || '';
     const incomingToken = String(req.headers['x-callback-token'] || req.body?.webhook_token || '');
     const body = req.body || {};
@@ -22071,9 +22625,9 @@ Tugas evaluasi:
 
   app.post('/api/admin/payments/test-gateway', async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid. Silakan login ulang.' });
     const provider = String(req.body?.provider || '').toLowerCase();
-    const integ = ensureIntegrationsStore();
+    const integ = await loadFreshDecryptedIntegrations();
 
     if (provider === 'midtrans') {
       const m = integ.paymentGateways.midtrans;
@@ -22272,7 +22826,7 @@ Tugas evaluasi:
 
     const smtpCheck = await emailService.verifyConnection().catch((e: any) => ({ ok: false, detail: e?.message || 'Error' }));
     const pubSmtp = getPublicSmtpStatus();
-    const integ = ensureIntegrationsStore();
+    const integ = await loadFreshDecryptedIntegrations();
     const liveSettings = await getLivePlatformSettings().catch(() => platformStore.settings || {});
 
     const adRows = await pgQuery(
@@ -22678,8 +23232,15 @@ Tugas evaluasi:
   });
 
   // Ensure unmatched /api/* routes return clean JSON 404 instead of SPA HTML
-  app.use('/api', (_req: Request, res: Response) => {
-    return res.status(404).json({ ok: false, code: 'API_NOT_FOUND', error: 'Endpoint API tidak ditemukan.' });
+  app.use('/api', (req: Request, res: Response) => {
+    const cleanPath = String(req.originalUrl || req.url || req.path || '/api').split('?')[0];
+    return res.status(404).json({
+      ok: false,
+      code: 'API_NOT_FOUND',
+      error: 'Endpoint API tidak ditemukan.',
+      method: req.method,
+      path: cleanPath,
+    });
   });
 
   // Global Express error middleware so API errors return clean JSON instead of hanging

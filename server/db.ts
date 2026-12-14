@@ -331,21 +331,18 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
     };
   }
 
+  const isPreviewContext = runtimeEnv === 'preview' || vercelEnv === 'preview';
   const devCandidates: Array<{
     key: 'DATABASE_URL_DEVELOPMENT' | 'DATABASE_URL_PREVIEW' | 'DEV_DATABASE_URL';
     val: string;
-  }> =
-    vercelEnv === 'preview'
-      ? [
-          { key: 'DATABASE_URL_PREVIEW', val: String(process.env.DATABASE_URL_PREVIEW || '').trim() },
-          { key: 'DATABASE_URL_DEVELOPMENT', val: String(process.env.DATABASE_URL_DEVELOPMENT || '').trim() },
-          { key: 'DEV_DATABASE_URL', val: String(process.env.DEV_DATABASE_URL || '').trim() },
-        ]
-      : [
-          { key: 'DATABASE_URL_DEVELOPMENT', val: String(process.env.DATABASE_URL_DEVELOPMENT || '').trim() },
-          { key: 'DATABASE_URL_PREVIEW', val: String(process.env.DATABASE_URL_PREVIEW || '').trim() },
-          { key: 'DEV_DATABASE_URL', val: String(process.env.DEV_DATABASE_URL || '').trim() },
-        ];
+  }> = isPreviewContext
+    ? [
+        { key: 'DATABASE_URL_PREVIEW', val: String(process.env.DATABASE_URL_PREVIEW || '').trim() },
+      ]
+    : [
+        { key: 'DATABASE_URL_DEVELOPMENT', val: String(process.env.DATABASE_URL_DEVELOPMENT || '').trim() },
+        { key: 'DEV_DATABASE_URL', val: String(process.env.DEV_DATABASE_URL || '').trim() },
+      ];
   const chosen = devCandidates.find((c) => Boolean(c.val));
 
   if (!chosen) {
@@ -355,10 +352,9 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
       envVarUsed: 'none',
       connectionString: '',
       isolatedFromProduction: true,
-      blockedReason:
-        vercelEnv === 'preview'
-          ? 'DATABASE_URL_PREVIEW atau DATABASE_URL_DEVELOPMENT belum dikonfigurasi untuk Vercel Preview. Koneksi ke DATABASE_URL Production diblokir otomatis.'
-          : 'DATABASE_URL_DEVELOPMENT belum dikonfigurasi untuk AI Studio Preview / Local. Koneksi ke DATABASE_URL Production diblokir otomatis.',
+      blockedReason: isPreviewContext
+        ? 'DATABASE_URL_PREVIEW belum dikonfigurasi untuk environment Preview. Koneksi ke DATABASE_URL Production maupun DATABASE_URL_DEVELOPMENT diblokir otomatis.'
+        : 'DATABASE_URL_DEVELOPMENT belum dikonfigurasi untuk environment Development/Local. Koneksi ke DATABASE_URL_PREVIEW dan DATABASE_URL Production diblokir otomatis.',
     };
   }
 
@@ -431,11 +427,7 @@ export function normalizePostgresConnectionString(rawUrl: string): string {
         }
       }
       if (/^prisma\+postgres:\/\//i.test(connectionString) && parsed.hostname.includes('accelerate.prisma-data.net') && !parsed.username) {
-        const directFallback = String(
-          process.env.POSTGRES_URL_NON_POOLING ||
-            process.env.POSTGRES_URL ||
-            ''
-        ).trim();
+        const directFallback = String(process.env.PRISMA_DIRECT_URL || '').trim();
         if (/^postgres(ql)?:\/\//i.test(directFallback)) {
           connectionString = directFallback;
         }
