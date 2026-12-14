@@ -3,7 +3,10 @@ import path from 'path';
 import tls from 'tls';
 import crypto from 'crypto';
 import { Pool, type PoolClient, type QueryResultRow } from 'pg';
-import { getServiceDatabaseUrl } from './serviceBinding.ts';
+
+function getServiceDatabaseUrl(): string | null {
+  return null;
+}
 import {
   resolveRegistrationValidationPolicy,
   validateRegistrationFields,
