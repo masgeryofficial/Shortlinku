@@ -6103,16 +6103,71 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     return typeof val === 'string' && val.startsWith('enc:v1:');
   }
 
+  function getIntegrationEncryptionKey(): Buffer {
+    const secret = String(process.env.INTEGRATIONS_ENCRYPTION_KEY || '').trim();
+    if (!secret) {
+      throw new Error('INTEGRATIONS_ENCRYPTION_KEY belum dikonfigurasi pada environment server.');
+    }
+    return crypto.createHash('sha256').update(`${secret}:integration-secrets-aes-256-gcm-v1`).digest();
+  }
+
+  function encryptIntegrationSecret(plainText: string): string {
+    const val = String(plainText || '').trim();
+    if (!val || isPlaceholderPaymentKey(val)) return '';
+    if (val.startsWith('enc:v1:')) return val;
+    const key = getIntegrationEncryptionKey();
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const plainBuf = Buffer.from(val, 'utf8');
+    const encrypted = Buffer.concat([cipher.update(plainBuf), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    const combined = Buffer.concat([iv, tag, encrypted]);
+    return `enc:v1:${combined.toString('base64')}`;
+  }
+
+  function decryptIntegrationSecret(storedVal: string): string {
+    const val = String(storedVal || '').trim();
+    if (!val || isPlaceholderPaymentKey(val)) return '';
+    if (!val.startsWith('enc:v1:')) {
+      return val;
+    }
+    const cipherTextBase64 = val.slice(7);
+    const combined = Buffer.from(cipherTextBase64, 'base64');
+    if (combined.length < 12 + 16) return '';
+    const iv = combined.subarray(0, 12);
+    const tag = combined.subarray(12, 28);
+    const ciphertext = combined.subarray(28);
+    try {
+      const key = getIntegrationEncryptionKey();
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(tag);
+      const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+      return decrypted.toString('utf8');
+    } catch {
+      // Fail secure on missing INTEGRATIONS_ENCRYPTION_KEY, wrong key, invalid auth tag, or corrupt ciphertext
+      return '';
+    }
+  }
+
   function normalizeStoredIntegrationSecret(plainRaw?: string): string {
     const val = String(plainRaw || '').trim();
     if (!val || isPlaceholderPaymentKey(val)) return '';
-    return val;
+    if (val.startsWith('enc:v1:')) return val;
+    return encryptIntegrationSecret(val);
   }
 
   function readRuntimeIntegrationSecret(storedRaw?: string): string {
     const val = String(storedRaw || '').trim();
-    if (!val || isLegacyCipherIntegrationValue(val) || isPlaceholderPaymentKey(val)) {
+    if (!val || isPlaceholderPaymentKey(val)) {
       return '';
+    }
+    if (val.startsWith('enc:v1:')) {
+      try {
+        return decryptIntegrationSecret(val);
+      } catch {
+        // Fail secure: if INTEGRATIONS_ENCRYPTION_KEY missing or invalid, return '' without altering stored ciphertext
+        return '';
+      }
     }
     return val;
   }
@@ -7359,7 +7414,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     if (!raw || raw.startsWith('••••') || /^\*+$/.test(raw) || isPlaceholderPaymentKey(raw)) {
       return isPlaceholderPaymentKey(existingStored) ? '' : String(existingStored || '');
     }
-    return raw.slice(0, 512);
+    return normalizeStoredIntegrationSecret(raw);
   }
 
   // Admin Integrations Config Endpoints (SMTP Hosting & Midtrans/Xendit/PayPal API Keys)
@@ -23240,7 +23295,7 @@ Tugas evaluasi:
   // Vite / Static SPA Middleware
   const builtSpaIndexPath = path.resolve(__dirname, 'dist', 'index.html');
   const hasBuiltSpa = fs.existsSync(builtSpaIndexPath);
-  if (!IS_SERVERLESS_RUNTIME && !hasBuiltSpa && process.env.NODE_ENV !== 'production') {
+  if (!IS_SERVERLESS_RUNTIME && process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const disableHmr = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
