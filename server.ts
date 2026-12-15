@@ -4917,7 +4917,9 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     if (idToken) {
       const tokenUser = await verifyFirebaseTokenDetails(idToken);
       if (tokenUser && tokenUser.emailVerified) {
-        if (tokenUser.email === SUPER_ADMIN_EMAIL) {
+        const tokenEmailClean = String(tokenUser.email || '').trim().toLowerCase();
+        const superAdminEmailClean = SUPER_ADMIN_EMAIL.trim().toLowerCase();
+        if (tokenEmailClean === superAdminEmailClean) {
           return {
             authorized: true,
             actorRole: 'super_admin',
@@ -6103,10 +6105,17 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     return typeof val === 'string' && val.startsWith('enc:v1:');
   }
 
+  function isIntegrationEncryptionKeyConfigured(): boolean {
+    const key = String(process.env.INTEGRATIONS_ENCRYPTION_KEY || '').trim();
+    return Boolean(key && key.length >= 16);
+  }
+
   function getIntegrationEncryptionKey(): Buffer {
     const secret = String(process.env.INTEGRATIONS_ENCRYPTION_KEY || '').trim();
-    if (!secret) {
-      throw new Error('INTEGRATIONS_ENCRYPTION_KEY belum dikonfigurasi pada environment server.');
+    if (!secret || secret.length < 16) {
+      throw new Error(
+        'INTEGRATIONS_ENCRYPTION_KEY belum dikonfigurasi di Environment Variables Vercel. Jalankan "openssl rand -hex 32" di terminal, lalu pasang nilai 64-karakter hex tersebut pada Vercel Settings -> Environment Variables dengan nama INTEGRATIONS_ENCRYPTION_KEY, kemudian redeploy.'
+      );
     }
     return crypto.createHash('sha256').update(`${secret}:integration-secrets-aes-256-gcm-v1`).digest();
   }
@@ -7429,130 +7438,146 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       emailBranding: integ.emailBranding,
       smtpStatus: getPublicSmtpStatus(),
       isSuperAdmin: actor.isSuperAdmin,
+      superAdminEmail: SUPER_ADMIN_EMAIL,
+      encryptionKeyConfigured: isIntegrationEncryptionKeyConfigured(),
     });
   });
 
   app.put('/api/admin/integrations-config', async (req: Request, res: Response) => {
-    const actor = await resolveAdminActor(req);
-    if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid. Silakan login ulang.' });
+    try {
+      const actor = await resolveAdminActor(req);
+      if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid. Silakan login ulang.' });
 
-    // Load raw state from active DB first so unrelated updates never overwrite existing stored values
-    const integ = await syncIntegrationsStoreFromDb();
-    const body = req.body || {};
-    const now = new Date().toISOString();
+      // Load raw state from active DB first so unrelated updates never overwrite existing stored values
+      const integ = await syncIntegrationsStoreFromDb();
+      const body = req.body || {};
+      const now = new Date().toISOString();
 
-    if (body.smtp && typeof body.smtp === 'object') {
-      const s = body.smtp;
-      const nextMode = s.mode === 'custom' ? 'custom' : 'auto';
-      const nextPort = Math.max(1, Math.min(65535, Number(s.port ?? integ.smtp.port ?? 587) || 587));
-      const nextSecurity = normalizeSmtpSecurity(
-        s.security ?? integ.smtp.security,
-        s.secure ?? integ.smtp.secure,
-        nextPort
-      );
-      const rawPass = String(s.pass ?? '').trim();
-      const existingRuntimePass = readRuntimeIntegrationSecret(integ.smtp?.pass);
-      const nextPass =
-        !rawPass || rawPass.startsWith('••••') || /^\*+$/.test(rawPass)
-          ? String(integ.smtp?.pass || '')
-          : rawPass.slice(0, 300);
-      integ.smtp = {
-        mode: nextMode,
-        host: String(s.host ?? integ.smtp.host ?? '').trim().slice(0, 200),
-        port: nextPort,
-        security: nextSecurity,
-        secure: nextSecurity === 'ssl',
-        user: String(s.user ?? integ.smtp.user ?? '').trim().slice(0, 200),
-        pass: nextPass,
-        fromName: String(s.fromName ?? integ.smtp.fromName ?? 'Shortlinku').trim().slice(0, 120) || 'Shortlinku',
-        fromEmail: String(s.fromEmail ?? integ.smtp.fromEmail ?? '').trim().slice(0, 200),
-        updatedAt: now,
+      if (body.smtp && typeof body.smtp === 'object') {
+        const s = body.smtp;
+        const nextMode = s.mode === 'custom' ? 'custom' : 'auto';
+        const nextPort = Math.max(1, Math.min(65535, Number(s.port ?? integ.smtp.port ?? 587) || 587));
+        const nextSecurity = normalizeSmtpSecurity(
+          s.security ?? integ.smtp.security,
+          s.secure ?? integ.smtp.secure,
+          nextPort
+        );
+        const rawPass = String(s.pass ?? '').trim();
+        const existingRuntimePass = readRuntimeIntegrationSecret(integ.smtp?.pass);
+        const nextPass =
+          !rawPass || rawPass.startsWith('••••') || /^\*+$/.test(rawPass)
+            ? String(integ.smtp?.pass || '')
+            : rawPass.slice(0, 300);
+        integ.smtp = {
+          mode: nextMode,
+          host: String(s.host ?? integ.smtp.host ?? '').trim().slice(0, 200),
+          port: nextPort,
+          security: nextSecurity,
+          secure: nextSecurity === 'ssl',
+          user: String(s.user ?? integ.smtp.user ?? '').trim().slice(0, 200),
+          pass: nextPass,
+          fromName: String(s.fromName ?? integ.smtp.fromName ?? 'Shortlinku').trim().slice(0, 120) || 'Shortlinku',
+          fromEmail: String(s.fromEmail ?? integ.smtp.fromEmail ?? '').trim().slice(0, 200),
+          updatedAt: now,
+        };
+        if (integ.smtp.mode === 'custom' && (!integ.smtp.host || !integ.smtp.user || (!existingRuntimePass && !readRuntimeIntegrationSecret(nextPass)))) {
+          return res.status(400).json({ error: 'Pada mode Custom Hosting SMTP, kolom Host, Username, dan Password wajib diisi.' });
+        }
+      }
+
+      if (body.paymentGateways && typeof body.paymentGateways === 'object') {
+        if (!actor.isSuperAdmin) {
+          return res.status(403).json({
+            error: `Hanya akun Google Super Admin terverifikasi (${SUPER_ADMIN_EMAIL}) yang berwenang mengubah API Key & Secret Payment Gateway. Silakan masuk menggunakan akun Google Super Admin terlebih dahulu.`,
+          });
+        }
+        if (!isIntegrationEncryptionKeyConfigured()) {
+          return res.status(400).json({
+            error: 'INTEGRATIONS_ENCRYPTION_KEY belum dikonfigurasi di Environment Variables Vercel. Jalankan "openssl rand -hex 32" di terminal lokal Anda, lalu pasang nilai 64-karakter hex tersebut di Vercel Dashboard (Settings -> Environment Variables) dengan nama INTEGRATIONS_ENCRYPTION_KEY, lalu lakukan Redeploy.',
+          });
+        }
+        const pg = body.paymentGateways;
+        if (pg.midtrans && typeof pg.midtrans === 'object') {
+          const incMerchant = String(pg.midtrans.merchantId ?? integ.paymentGateways.midtrans.merchantId).trim().slice(0, 128);
+          const incClientKey = String(pg.midtrans.clientKey ?? integ.paymentGateways.midtrans.clientKey).trim().slice(0, 256);
+          integ.paymentGateways.midtrans = {
+            enabled: Boolean(pg.midtrans.enabled ?? integ.paymentGateways.midtrans.enabled),
+            environment: pg.midtrans.environment === 'production' ? 'production' : 'sandbox',
+            merchantId: isPlaceholderPaymentKey(incMerchant) ? integ.paymentGateways.midtrans.merchantId : incMerchant,
+            clientKey: isPlaceholderPaymentKey(incClientKey) ? integ.paymentGateways.midtrans.clientKey : incClientKey,
+            serverKey: preserveOrUpdateSecret(pg.midtrans.serverKey, integ.paymentGateways.midtrans.serverKey, true),
+          };
+        }
+        if (pg.xendit && typeof pg.xendit === 'object') {
+          const incPub = String(pg.xendit.publicKey ?? integ.paymentGateways.xendit.publicKey).trim().slice(0, 256);
+          integ.paymentGateways.xendit = {
+            enabled: Boolean(pg.xendit.enabled ?? integ.paymentGateways.xendit.enabled),
+            environment: pg.xendit.environment === 'production' ? 'production' : 'sandbox',
+            publicKey: isPlaceholderPaymentKey(incPub) ? integ.paymentGateways.xendit.publicKey : incPub,
+            secretKey: preserveOrUpdateSecret(pg.xendit.secretKey, integ.paymentGateways.xendit.secretKey, true),
+            webhookToken: preserveOrUpdateSecret(pg.xendit.webhookToken, integ.paymentGateways.xendit.webhookToken, true),
+          };
+        }
+        if (pg.paypal && typeof pg.paypal === 'object') {
+          const incCid = String(pg.paypal.clientId ?? integ.paymentGateways.paypal.clientId).trim().slice(0, 256);
+          const incWebhookId = String(pg.paypal.webhookId ?? integ.paymentGateways.paypal.webhookId ?? '').trim().slice(0, 256);
+          integ.paymentGateways.paypal = {
+            enabled: Boolean(pg.paypal.enabled ?? integ.paymentGateways.paypal.enabled),
+            environment: pg.paypal.environment === 'live' ? 'live' : 'sandbox',
+            clientId: isPlaceholderPaymentKey(incCid) ? integ.paymentGateways.paypal.clientId : incCid,
+            clientSecret: preserveOrUpdateSecret(pg.paypal.clientSecret, integ.paymentGateways.paypal.clientSecret, true),
+            webhookId: isPlaceholderPaymentKey(incWebhookId) ? String(integ.paymentGateways.paypal.webhookId || '') : incWebhookId,
+            businessEmail: String(pg.paypal.businessEmail ?? integ.paymentGateways.paypal.businessEmail ?? 'billing@shortlinku.app').trim().slice(0, 200),
+          };
+        }
+        integ.paymentGateways.updatedAt = now;
+
+        if (!platformStore.settings) platformStore.settings = {};
+        platformStore.settings.midtransEnabled = integ.paymentGateways.midtrans.enabled;
+        platformStore.settings.xenditEnabled = integ.paymentGateways.xendit.enabled;
+        platformStore.settings.paypalEnabled = integ.paymentGateways.paypal.enabled;
+        platformStore.settings.updatedAt = now;
+        cachedLiveSettingsEntry = null;
+        if (hasDatabaseUrl()) {
+          await pgUpsertSettings(platformStore.settings).catch(() => {});
+        }
+      }
+
+      const storedConfig = normalizeIntegrationsForStorage(integ);
+      platformStore.integrations = storedConfig;
+      const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const auditEntry = {
+        id: auditId,
+        actorId: actor.uid || actor.username,
+        actorRole: actor.actorRole,
+        action: body.paymentGateways ? 'PAYMENT_GATEWAY_KEYS_UPDATED' : 'SMTP_INTEGRATION_UPDATED',
+        targetType: 'integrations',
+        targetId: 'platform',
+        details: `smtpMode=${integ.smtp.mode} midtrans=${integ.paymentGateways.midtrans.environment} xendit=${integ.paymentGateways.xendit.environment} paypal=${integ.paymentGateways.paypal.environment}`,
+        createdAt: now,
       };
-      if (integ.smtp.mode === 'custom' && (!integ.smtp.host || !integ.smtp.user || (!existingRuntimePass && !readRuntimeIntegrationSecret(nextPass)))) {
-        return res.status(400).json({ error: 'Pada mode Custom Hosting SMTP, kolom Host, Username, dan Password wajib diisi.' });
-      }
-    }
-
-    if (body.paymentGateways && typeof body.paymentGateways === 'object') {
-      if (!actor.isSuperAdmin) {
-        return res.status(403).json({ error: 'Hanya Super Admin yang berwenang mengubah API Key & Secret Payment Gateway.' });
-      }
-      const pg = body.paymentGateways;
-      if (pg.midtrans && typeof pg.midtrans === 'object') {
-        const incMerchant = String(pg.midtrans.merchantId ?? integ.paymentGateways.midtrans.merchantId).trim().slice(0, 128);
-        const incClientKey = String(pg.midtrans.clientKey ?? integ.paymentGateways.midtrans.clientKey).trim().slice(0, 256);
-        integ.paymentGateways.midtrans = {
-          enabled: Boolean(pg.midtrans.enabled ?? integ.paymentGateways.midtrans.enabled),
-          environment: pg.midtrans.environment === 'production' ? 'production' : 'sandbox',
-          merchantId: isPlaceholderPaymentKey(incMerchant) ? integ.paymentGateways.midtrans.merchantId : incMerchant,
-          clientKey: isPlaceholderPaymentKey(incClientKey) ? integ.paymentGateways.midtrans.clientKey : incClientKey,
-          serverKey: preserveOrUpdateSecret(pg.midtrans.serverKey, integ.paymentGateways.midtrans.serverKey, true),
-        };
-      }
-      if (pg.xendit && typeof pg.xendit === 'object') {
-        const incPub = String(pg.xendit.publicKey ?? integ.paymentGateways.xendit.publicKey).trim().slice(0, 256);
-        integ.paymentGateways.xendit = {
-          enabled: Boolean(pg.xendit.enabled ?? integ.paymentGateways.xendit.enabled),
-          environment: pg.xendit.environment === 'production' ? 'production' : 'sandbox',
-          publicKey: isPlaceholderPaymentKey(incPub) ? integ.paymentGateways.xendit.publicKey : incPub,
-          secretKey: preserveOrUpdateSecret(pg.xendit.secretKey, integ.paymentGateways.xendit.secretKey, true),
-          webhookToken: preserveOrUpdateSecret(pg.xendit.webhookToken, integ.paymentGateways.xendit.webhookToken, true),
-        };
-      }
-      if (pg.paypal && typeof pg.paypal === 'object') {
-        const incCid = String(pg.paypal.clientId ?? integ.paymentGateways.paypal.clientId).trim().slice(0, 256);
-        const incWebhookId = String(pg.paypal.webhookId ?? integ.paymentGateways.paypal.webhookId ?? '').trim().slice(0, 256);
-        integ.paymentGateways.paypal = {
-          enabled: Boolean(pg.paypal.enabled ?? integ.paymentGateways.paypal.enabled),
-          environment: pg.paypal.environment === 'live' ? 'live' : 'sandbox',
-          clientId: isPlaceholderPaymentKey(incCid) ? integ.paymentGateways.paypal.clientId : incCid,
-          clientSecret: preserveOrUpdateSecret(pg.paypal.clientSecret, integ.paymentGateways.paypal.clientSecret, true),
-          webhookId: isPlaceholderPaymentKey(incWebhookId) ? String(integ.paymentGateways.paypal.webhookId || '') : incWebhookId,
-          businessEmail: String(pg.paypal.businessEmail ?? integ.paymentGateways.paypal.businessEmail ?? 'billing@shortlinku.app').trim().slice(0, 200),
-        };
-      }
-      integ.paymentGateways.updatedAt = now;
-
-      if (!platformStore.settings) platformStore.settings = {};
-      platformStore.settings.midtransEnabled = integ.paymentGateways.midtrans.enabled;
-      platformStore.settings.xenditEnabled = integ.paymentGateways.xendit.enabled;
-      platformStore.settings.paypalEnabled = integ.paymentGateways.paypal.enabled;
-      platformStore.settings.updatedAt = now;
-      cachedLiveSettingsEntry = null;
+      platformStore.auditLogs[auditId] = auditEntry;
       if (hasDatabaseUrl()) {
-        await pgUpsertSettings(platformStore.settings).catch(() => {});
+        try {
+          await pgUpsertKv('integrations', storedConfig);
+          await pgInsertAuditLog(auditEntry).catch(() => {});
+        } catch (err: any) {
+          console.error('[integrations] pgUpsertKv error:', err?.message || err);
+          return res.status(500).json({ error: `Gagal menyimpan konfigurasi integrasi ke database Neon: ${err?.message || 'DB error'}` });
+        }
       }
+      saveStoreNow();
+      return res.json({
+        ok: true,
+        smtp: sanitizeSmtpConfigForClient(integ.smtp),
+        paymentGateways: sanitizePaymentGatewaysForClient(integ.paymentGateways, actor.isSuperAdmin),
+        smtpStatus: getPublicSmtpStatus(),
+        encryptionKeyConfigured: isIntegrationEncryptionKeyConfigured(),
+      });
+    } catch (err: any) {
+      console.error('[integrations] PUT error:', err?.message || err);
+      return res.status(500).json({ error: err?.message || 'Terjadi kesalahan saat memproses penyimpanan konfigurasi.' });
     }
-
-    const storedConfig = normalizeIntegrationsForStorage(integ);
-    platformStore.integrations = storedConfig;
-    const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
-    const auditEntry = {
-      id: auditId,
-      actorId: actor.uid || actor.username,
-      actorRole: actor.actorRole,
-      action: body.paymentGateways ? 'PAYMENT_GATEWAY_KEYS_UPDATED' : 'SMTP_INTEGRATION_UPDATED',
-      targetType: 'integrations',
-      targetId: 'platform',
-      details: `smtpMode=${integ.smtp.mode} midtrans=${integ.paymentGateways.midtrans.environment} xendit=${integ.paymentGateways.xendit.environment} paypal=${integ.paymentGateways.paypal.environment}`,
-      createdAt: now,
-    };
-    platformStore.auditLogs[auditId] = auditEntry;
-    if (hasDatabaseUrl()) {
-      try {
-        await pgUpsertKv('integrations', storedConfig);
-        await pgInsertAuditLog(auditEntry).catch(() => {});
-      } catch (err: any) {
-        return res.status(500).json({ error: `Gagal menyimpan konfigurasi integrasi ke database aktif: ${err?.message || 'DB error'}` });
-      }
-    }
-    saveStoreNow();
-    return res.json({
-      ok: true,
-      smtp: sanitizeSmtpConfigForClient(integ.smtp),
-      paymentGateways: sanitizePaymentGatewaysForClient(integ.paymentGateways, actor.isSuperAdmin),
-      smtpStatus: getPublicSmtpStatus(),
-    });
   });
 
   app.post('/api/admin/integrations-config/test-smtp', async (req: Request, res: Response) => {
@@ -22660,11 +22685,23 @@ Tugas evaluasi:
 
     if (provider === 'midtrans') {
       const m = resolved.midtrans;
-      const key = m.serverKey;
+      const rawIncoming = String(req.body?.serverKey || '').trim();
+      const isIncomingValid = Boolean(rawIncoming && !rawIncoming.startsWith('••••') && !/^\*+$/.test(rawIncoming) && !isPlaceholderPaymentKey(rawIncoming));
+      const key = isIncomingValid ? rawIncoming : m.serverKey;
+      const env = (req.body?.environment === 'production' || (!isIncomingValid && m.environment === 'production')) ? 'production' : 'sandbox';
+      const source = isIncomingValid ? 'form_input' : m.credentialSource;
+
       if (!key || isPlaceholderPaymentKey(key)) {
-        return res.json({ ok: false, status: 'not_configured', detail: 'Midtrans Server Key belum dikonfigurasi (Env Vars maupun Neon DB masih kosong/placeholder).' });
+        const hint = !isIntegrationEncryptionKeyConfigured()
+          ? ' (INTEGRATIONS_ENCRYPTION_KEY belum dipasang di Vercel untuk mendekripsi kredensial database)'
+          : '';
+        return res.json({
+          ok: false,
+          status: 'not_configured',
+          detail: `Midtrans Server Key belum tersimpan di database. Silakan klik tombol hijau "Simpan API Key Payment Gateway" di bagian bawah terlebih dahulu.${hint}`,
+        });
       }
-      const snapBase = m.environment === 'production' ? 'https://app.midtrans.com' : 'https://app.sandbox.midtrans.com';
+      const snapBase = env === 'production' ? 'https://app.midtrans.com' : 'https://app.sandbox.midtrans.com';
       try {
         const resp = await fetch(`${snapBase}/v2/status/test-probe-check`, {
           headers: { Authorization: `Basic ${Buffer.from(`${key}:`).toString('base64')}` },
@@ -22672,11 +22709,11 @@ Tugas evaluasi:
         const authOk = resp.status !== 401;
         return res.json({
           ok: authOk,
-          status: authOk ? m.environment : 'invalid_credentials',
-          credentialSource: m.credentialSource,
+          status: authOk ? env : 'invalid_credentials',
+          credentialSource: source,
           detail: authOk
-            ? `Kredensial Midtrans (${m.environment} · ${m.credentialSource === 'env' ? 'Env Server' : 'DB Fallback'}) terhubung ke ${snapBase} (HTTP ${resp.status}).`
-            : `Midtrans menolak otorisasi Server Key (HTTP 401). Periksa kembali key & environment (${m.environment}).`,
+            ? `Kredensial Midtrans (${env} · ${source === 'form_input' ? 'Input Form' : (source === 'env' ? 'Env Server' : 'DB Tersimpan')}) terhubung ke ${snapBase} (HTTP ${resp.status}).`
+            : `Midtrans menolak otorisasi Server Key (HTTP 401). Periksa kembali Server Key & environment (${env}).`,
         });
       } catch (err: any) {
         return res.json({ ok: false, status: 'network_error', detail: `Gagal menghubungi Midtrans: ${err?.message || 'Timeout'}` });
@@ -22685,9 +22722,21 @@ Tugas evaluasi:
 
     if (provider === 'xendit') {
       const x = resolved.xendit;
-      const key = x.secretKey;
+      const rawIncoming = String(req.body?.secretKey || '').trim();
+      const isIncomingValid = Boolean(rawIncoming && !rawIncoming.startsWith('••••') && !/^\*+$/.test(rawIncoming) && !isPlaceholderPaymentKey(rawIncoming));
+      const key = isIncomingValid ? rawIncoming : x.secretKey;
+      const env = (req.body?.environment === 'production' || (!isIncomingValid && x.environment === 'production')) ? 'production' : 'sandbox';
+      const source = isIncomingValid ? 'form_input' : x.credentialSource;
+
       if (!key || isPlaceholderPaymentKey(key)) {
-        return res.json({ ok: false, status: 'not_configured', detail: 'Xendit Secret Key belum dikonfigurasi (Env Vars maupun Neon DB masih kosong).' });
+        const hint = !isIntegrationEncryptionKeyConfigured()
+          ? ' (INTEGRATIONS_ENCRYPTION_KEY belum dipasang di Vercel untuk mendekripsi kredensial database)'
+          : '';
+        return res.json({
+          ok: false,
+          status: 'not_configured',
+          detail: `Xendit Secret Key belum tersimpan di database. Silakan klik tombol hijau "Simpan API Key Payment Gateway" di bagian bawah terlebih dahulu.${hint}`,
+        });
       }
       try {
         const resp = await fetch('https://api.xendit.co/balance', {
@@ -22695,10 +22744,10 @@ Tugas evaluasi:
         });
         return res.json({
           ok: resp.ok,
-          status: resp.ok ? x.environment : 'invalid_credentials',
-          credentialSource: x.credentialSource,
+          status: resp.ok ? env : 'invalid_credentials',
+          credentialSource: source,
           detail: resp.ok
-            ? `Koneksi Xendit (${x.environment} · ${x.credentialSource === 'env' ? 'Env Server' : 'DB Fallback'}) terverifikasi aktif (HTTP ${resp.status}).`
+            ? `Koneksi Xendit (${env} · ${source === 'form_input' ? 'Input Form' : (source === 'env' ? 'Env Server' : 'DB Tersimpan')}) terverifikasi aktif (HTTP ${resp.status}).`
             : `Xendit merespons HTTP ${resp.status}. Periksa Secret Key.`,
         });
       } catch (err: any) {
@@ -22708,12 +22757,26 @@ Tugas evaluasi:
 
     if (provider === 'paypal') {
       const p = resolved.paypal;
-      const cid = p.clientId;
-      const csec = p.clientSecret;
+      const rawCid = String(req.body?.clientId || '').trim();
+      const rawSec = String(req.body?.clientSecret || '').trim();
+      const isIncomingCidValid = Boolean(rawCid && !isPlaceholderPaymentKey(rawCid));
+      const isIncomingSecValid = Boolean(rawSec && !rawSec.startsWith('••••') && !/^\*+$/.test(rawSec) && !isPlaceholderPaymentKey(rawSec));
+      const cid = isIncomingCidValid ? rawCid : p.clientId;
+      const csec = isIncomingSecValid ? rawSec : p.clientSecret;
+      const env = (req.body?.environment === 'live' || (!isIncomingCidValid && p.environment === 'live')) ? 'live' : 'sandbox';
+      const source = (isIncomingCidValid && isIncomingSecValid) ? 'form_input' : p.credentialSource;
+
       if (!cid || !csec || isPlaceholderPaymentKey(cid) || isPlaceholderPaymentKey(csec)) {
-        return res.json({ ok: false, status: 'not_configured', detail: 'PayPal Client ID atau Client Secret belum dikonfigurasi.' });
+        const hint = !isIntegrationEncryptionKeyConfigured()
+          ? ' (INTEGRATIONS_ENCRYPTION_KEY belum dipasang di Vercel untuk mendekripsi kredensial database)'
+          : '';
+        return res.json({
+          ok: false,
+          status: 'not_configured',
+          detail: `PayPal Client ID atau Secret belum tersimpan di database. Silakan klik tombol hijau "Simpan API Key Payment Gateway" di bagian bawah terlebih dahulu.${hint}`,
+        });
       }
-      const ppBase = p.environment === 'live' ? 'https://api-m.paypal.com' : 'https://api-m.sandbox.paypal.com';
+      const ppBase = env === 'live' ? 'https://api-m.paypal.com' : 'https://api-m.sandbox.paypal.com';
       try {
         const resp = await fetch(`${ppBase}/v1/oauth2/token`, {
           method: 'POST',
@@ -22725,11 +22788,11 @@ Tugas evaluasi:
         });
         return res.json({
           ok: resp.ok,
-          status: resp.ok ? p.environment : 'invalid_credentials',
-          credentialSource: p.credentialSource,
+          status: resp.ok ? env : 'invalid_credentials',
+          credentialSource: source,
           detail: resp.ok
-            ? `Token OAuth PayPal (${p.environment} · ${p.credentialSource === 'env' ? 'Env Server' : 'DB Fallback'}) berhasil diperoleh dari ${ppBase}.`
-            : `PayPal menolak otentikasi OAuth (HTTP ${resp.status}).`,
+            ? `Token OAuth PayPal (${env} · ${source === 'form_input' ? 'Input Form' : (source === 'env' ? 'Env Server' : 'DB Tersimpan')}) berhasil diperoleh dari ${ppBase}.`
+            : `PayPal menolak otentikasi OAuth (HTTP ${resp.status}). Periksa Client ID & Secret.`,
         });
       } catch (err: any) {
         return res.json({ ok: false, status: 'network_error', detail: `Gagal menghubungi PayPal: ${err?.message || 'Timeout'}` });

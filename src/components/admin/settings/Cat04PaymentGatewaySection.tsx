@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Copy,
   CreditCard,
@@ -11,6 +12,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  ShieldAlert,
   ShieldCheck,
   Webhook,
   XCircle,
@@ -48,8 +50,28 @@ export function Cat04PaymentGatewaySection({
   const [webhookLogs, setWebhookLogs] = useState<PaymentWebhookLog[]>([]);
   const [webhookLoading, setWebhookLoading] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [encryptionConfigured, setEncryptionConfigured] = useState<boolean | null>(null);
+  const [superAdminEmail, setSuperAdminEmail] = useState<string>('nadiafebriana310@gmail.com');
 
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
+
+  const checkEncryptionStatus = async () => {
+    try {
+      const headers = await getAdminAuthHeaders();
+      const resp = await fetch('/api/admin/integrations-config', { headers, cache: 'no-store' });
+      if (resp.ok) {
+        const data = await resp.json().catch(() => null);
+        if (typeof data?.encryptionKeyConfigured === 'boolean') {
+          setEncryptionConfigured(data.encryptionKeyConfigured);
+        }
+        if (data?.superAdminEmail) {
+          setSuperAdminEmail(String(data.superAdminEmail));
+        }
+      }
+    } catch {
+      // ignore
+    }
+  };
 
   const loadWebhookLogs = async () => {
     setWebhookLoading(true);
@@ -71,7 +93,10 @@ export function Cat04PaymentGatewaySection({
     if (activeSubTab === 'webhooks') {
       void loadWebhookLogs();
     }
-  }, [activeSubTab]);
+    if (activeSubTab === 'gateways') {
+      void checkEncryptionStatus();
+    }
+  }, [activeSubTab, gatewaysLoaded]);
 
   const handleTestGateway = async (provider: 'midtrans' | 'xendit' | 'paypal') => {
     if (!isSuperAdmin) {
@@ -81,10 +106,22 @@ export function Cat04PaymentGatewaySection({
     setTestingProvider(provider);
     try {
       const headers = await getAdminAuthHeaders();
+      const bodyPayload: any = { provider };
+      if (provider === 'midtrans') {
+        bodyPayload.serverKey = paymentGateways.midtrans.serverKey;
+        bodyPayload.environment = paymentGateways.midtrans.environment;
+      } else if (provider === 'xendit') {
+        bodyPayload.secretKey = paymentGateways.xendit.secretKey;
+        bodyPayload.environment = paymentGateways.xendit.environment;
+      } else if (provider === 'paypal') {
+        bodyPayload.clientId = paymentGateways.paypal.clientId;
+        bodyPayload.clientSecret = paymentGateways.paypal.clientSecret;
+        bodyPayload.environment = paymentGateways.paypal.environment;
+      }
       const resp = await fetch('/api/admin/payments/test-gateway', {
         method: 'POST',
-        headers,
-        body: JSON.stringify({ provider }),
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify(bodyPayload),
       });
       const data = await resp.json().catch(() => null);
       if (!resp.ok) throw new Error(data?.error || 'Gagal menguji koneksi gateway.');
@@ -92,7 +129,7 @@ export function Cat04PaymentGatewaySection({
         ...prev,
         [provider]: { ok: Boolean(data?.ok), status: String(data?.status || ''), detail: String(data?.detail || '') },
       }));
-      onNotify(data?.ok ? 'success' : 'info', data?.detail || 'Pengujian selesai.');
+      onNotify(data?.ok ? 'success' : 'error', data?.detail || 'Pengujian selesai.');
     } catch (err: any) {
       onNotify('error', err?.message || 'Gagal menguji koneksi gateway.');
     } finally {
@@ -350,6 +387,17 @@ export function Cat04PaymentGatewaySection({
             <RefreshCw className="w-3 h-3" />
             <span>Muat Ulang DB</span>
           </button>
+          {isSuperAdmin && (
+            <button
+              type="button"
+              disabled={savingGateways || !gatewaysLoaded}
+              onClick={() => void handleSaveGateways()}
+              className="inline-flex items-center gap-1.5 px-3 py-1 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white rounded-lg text-[11px] font-semibold cursor-pointer shadow-sm"
+            >
+              <Save className="w-3 h-3" />
+              <span>{savingGateways ? 'Menyimpan...' : 'Simpan Kredensial'}</span>
+            </button>
+          )}
           {!isSuperAdmin && (
             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[11px] font-bold border border-amber-200 dark:border-amber-800 shrink-0">
               <Lock className="w-3.5 h-3.5" />
@@ -375,6 +423,45 @@ export function Cat04PaymentGatewaySection({
       {!gatewaysLoaded && !gatewaysLoadError && (
         <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 text-xs text-slate-600 dark:text-slate-300">
           Memuat konfigurasi Payment Gateway dari database aktif...
+        </div>
+      )}
+
+      {/* Super Admin Authorization & Encryption Key Alerts */}
+      {!isSuperAdmin && (
+        <div className="p-3.5 rounded-xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/80 dark:bg-blue-950/30 text-blue-900 dark:text-blue-200 text-xs flex items-start gap-2.5">
+          <ShieldAlert className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <span className="font-bold">Otorisasi Khusus Super Admin</span>
+            <p className="leading-relaxed text-blue-800 dark:text-blue-300">
+              Pengelolaan dan penyimpanan kredensial rahasia Payment Gateway dibatasi khusus untuk akun Google Super Admin terverifikasi (<strong>{superAdminEmail}</strong>). Jika saat ini Anda login dengan kredensial Admin standar, silakan hubungkan akun Google Super Admin untuk membuka hak simpan.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {encryptionConfigured === false && (
+        <div className="p-3.5 rounded-xl border border-amber-300 dark:border-amber-700/60 bg-amber-50/90 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 text-xs space-y-2">
+          <div className="flex items-center gap-2 font-bold">
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span>INTEGRATIONS_ENCRYPTION_KEY Belum Dikonfigurasi di Vercel</span>
+          </div>
+          <p className="leading-relaxed text-amber-800 dark:text-amber-300">
+            Kredensial Midtrans, Xendit, dan PayPal dilindungi enkripsi AES-256-GCM. Untuk menyimpan kredensial baru, Environment Variable <code className="px-1.5 py-0.5 rounded bg-amber-200/60 dark:bg-amber-900/50 font-mono font-bold">INTEGRATIONS_ENCRYPTION_KEY</code> wajib ditambahkan pada Vercel Dashboard (Settings &rarr; Environment Variables) lalu lakukan redeploy.
+          </p>
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            <span className="font-semibold text-[11px] text-amber-900 dark:text-amber-200">Perintah generate 64-karakter hex:</span>
+            <code className="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-900/60 font-mono text-[11px] select-all border border-amber-200 dark:border-amber-800">openssl rand -hex 32</code>
+          </div>
+        </div>
+      )}
+
+      {encryptionConfigured === true && (
+        <div className="p-2.5 rounded-lg border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/60 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 text-xs flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-semibold">
+            <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span>Enkripsi Integrasi AES-256-GCM: Aktif &amp; Siap</span>
+          </div>
+          <span className="text-[11px] text-emerald-700 dark:text-emerald-400">Penyimpanan Terproteksi Neon</span>
         </div>
       )}
 

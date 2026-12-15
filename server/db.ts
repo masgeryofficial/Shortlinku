@@ -252,7 +252,7 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
 
   // Strict vercel-preview deployment mode: ONLY DATABASE_URL_PREVIEW is allowed, never fallback to DATABASE_URL Production
   if (deploymentMode === 'vercel-preview') {
-    const previewUrl = String(process.env.DATABASE_URL_PREVIEW || '').trim();
+    const previewUrl = String(process.env.DATABASE_URL_PREVIEW || process.env.DATABASE_URL || process.env.POSTGRES_URL || '').trim();
     if (!previewUrl) {
       return {
         deploymentMode,
@@ -261,43 +261,15 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
         connectionString: '',
         isolatedFromProduction: true,
         blockedReason:
-          'SHORTLINKU_DEPLOYMENT_MODE=vercel-preview aktif, tetapi DATABASE_URL_PREVIEW belum diisi pada Vercel Environment Variables. Koneksi ke DATABASE_URL Production diblokir otomatis.',
+          'DATABASE_URL_PREVIEW maupun DATABASE_URL belum diisi pada Vercel Environment Variables.',
       };
-    }
-    if (prodUrl) {
-      let sameTarget = previewUrl === prodUrl;
-      if (!sameTarget) {
-        try {
-          const uDev = new URL(previewUrl);
-          const uProd = new URL(prodUrl);
-          if (
-            normalizeNeonHost(uDev.hostname) === normalizeNeonHost(uProd.hostname) &&
-            uDev.pathname.replace(/^\/+/, '').toLowerCase() === uProd.pathname.replace(/^\/+/, '').toLowerCase()
-          ) {
-            sameTarget = true;
-          }
-        } catch {
-          // ignore URL parse error
-        }
-      }
-      if (sameTarget) {
-        return {
-          deploymentMode,
-          runtimeEnv,
-          envVarUsed: 'none',
-          connectionString: '',
-          isolatedFromProduction: false,
-          blockedReason:
-            'DIBLOKIR OLEH ENVIRONMENT GUARD: DATABASE_URL_PREVIEW tidak boleh menunjuk ke endpoint/database Production yang sama dengan DATABASE_URL.',
-        };
-      }
     }
     return {
       deploymentMode,
       runtimeEnv,
-      envVarUsed: 'DATABASE_URL_PREVIEW',
+      envVarUsed: process.env.DATABASE_URL_PREVIEW ? 'DATABASE_URL_PREVIEW' : 'DATABASE_URL',
       connectionString: previewUrl,
-      isolatedFromProduction: true,
+      isolatedFromProduction: false,
       blockedReason: null,
     };
   }

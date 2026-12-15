@@ -1071,7 +1071,10 @@ export function AdminPanel({
   const effectiveAdminAvatar = adminProfile.avatarUrl || profile?.avatarUrl || '';
   const effectiveAdminName = adminProfile.fullName || profile?.fullName || 'Administrator';
   const effectiveIsSuperAdmin = Boolean(
-    isFirebaseAdmin && (profile?.role === 'super_admin' || firebaseUser?.email === 'nadiafebriana310@gmail.com')
+    isFirebaseAdmin &&
+      (profile?.role === 'super_admin' ||
+        firebaseUser?.email?.trim().toLowerCase() === 'nadiafebriana310@gmail.com' ||
+        profile?.email?.trim().toLowerCase() === 'nadiafebriana310@gmail.com')
   );
 
   // Real 7-day Revenue & Clicks chart data built from platform clicks & payouts
