@@ -45,7 +45,6 @@ import { Cat09VisualBrandingSection } from './Cat09VisualBrandingSection';
 import { Cat10GeneralSystemSection } from './Cat10GeneralSystemSection';
 import { Cat11KycManagementSection } from './Cat11KycManagementSection';
 import {
-  IntegrationsEncryptionStatus,
   SettingsCategoryId,
   SettingsCategoryMeta,
   SettingsStatusLevel,
@@ -119,7 +118,6 @@ export interface AdminSettingsCenterProps {
   gatewaysLoaded: boolean;
   gatewaysLoadError: string | null;
   reloadGatewaysConfig: () => Promise<void>;
-  encryptionStatus?: IntegrationsEncryptionStatus | null;
   // Category 5
   currentBankAccounts: BankTransferAccount[];
   newBankName: string;

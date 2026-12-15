@@ -1,6 +1,5 @@
 /**
- * READ-ONLY Audit Script for Neon PostgreSQL (shortlinku-production + up to 5 branches)
- * and Target Prisma Postgres (DT_PRISMA_DATABASE_URL).
+ * READ-ONLY Audit Script for Neon PostgreSQL (shortlinku_production + up to 5 branches).
  * Never runs DDL, INSERT, UPDATE, DELETE, DROP, or TRUNCATE. Never prints credentials.
  */
 import 'dotenv/config';
@@ -52,10 +51,6 @@ function collectSources(): SourceTarget[] {
       add(`neon-branch-list-${idx + 1}`, 'NEON_BRANCH_URLS', entry);
     });
   }
-  add('supabase-direct', 'SUPABASE_DATABASE_URL', process.env.SUPABASE_DATABASE_URL);
-  add('supabase-pooled', 'SUPABASE_DATABASE_URL_POOLED', process.env.SUPABASE_DATABASE_URL_POOLED);
-  add('prisma-postgres-direct', 'PRISMA_DIRECT_URL', process.env.PRISMA_DIRECT_URL);
-  add('prisma-postgres-runtime', 'PRISMA_DATABASE_URL', process.env.PRISMA_DATABASE_URL);
   return list;
 }
 
@@ -166,15 +161,14 @@ async function auditEndpoint(target: SourceTarget) {
 }
 
 async function main() {
-  console.log('=== SHORTLINKU READ-ONLY NEON BRANCHES & PRISMA POSTGRES AUDIT ===');
+  console.log('=== SHORTLINKU READ-ONLY NEON BRANCHES AUDIT ===');
   const sources = collectSources();
   if (sources.length === 0) {
     console.error('[AUDIT BLOCKED] Tidak ada variabel koneksi database ditemukan di environment.');
     console.error('Silakan konfigurasi Secrets berikut di AI Studio sebelum menjalankan audit nyata:');
     console.error('  - DATABASE_URL (Neon primary branch shortlinku_production)');
     console.error('  - DATABASE_URL_PREVIEW (Neon preview branch terisolasi)');
-    console.error('  - SUPABASE_DATABASE_URL (Supabase shortlinku-production)');
-    console.error('  - PRISMA_DIRECT_URL / PRISMA_DATABASE_URL (Vercel Prisma Postgres prisma-postgres-emerald-compass)');
+    console.error('  - DATABASE_URL_DEVELOPMENT (Neon development branch terisolasi)');
     process.exitCode = 1;
     return;
   }

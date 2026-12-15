@@ -36,13 +36,4 @@ await build({
   outfile: path.join(outDir, 'server.mjs'),
 });
 
-// The service declaration and the emitted contract it reads, importable from
-// the build output.
-fs.cpSync(path.join(repoRoot, 'service.mjs'), path.join(outDir, 'service.mjs'));
-fs.mkdirSync(path.join(outDir, 'src', 'prisma'), { recursive: true });
-fs.cpSync(
-  path.join(repoRoot, 'src', 'prisma', 'contract.json'),
-  path.join(outDir, 'src', 'prisma', 'contract.json'),
-);
-
 console.log(`[assemble-build] wrote ${outDir}`);

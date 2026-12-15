@@ -1,12 +1,7 @@
 import fs from 'fs';
 import path from 'path';
-import tls from 'tls';
 import crypto from 'crypto';
 import { Pool, type PoolClient, type QueryResultRow } from 'pg';
-
-function getServiceDatabaseUrl(): string | null {
-  return null;
-}
 import {
   resolveRegistrationValidationPolicy,
   validateRegistrationFields,
@@ -73,7 +68,6 @@ export interface ActiveDbResolution {
     | 'DATABASE_URL_UNPOOLED'
     | 'POSTGRES_URL'
     | 'POSTGRES_URL_NON_POOLING'
-    | 'SERVICE_DB'
     | 'none';
   connectionString: string;
   isolatedFromProduction: boolean;
@@ -226,21 +220,6 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
   const deploymentMode = resolveDeploymentMode();
   const runtimeEnv = resolveRuntimeEnvironment();
 
-  // The database wired through the service declaration (module.mjs / service.mjs)
-  // always wins: on Prisma Compute the app gets its database from
-  // service.load(), never from DATABASE_URL (which is "-" there).
-  const serviceUrl = getServiceDatabaseUrl();
-  if (serviceUrl) {
-    return {
-      deploymentMode,
-      runtimeEnv,
-      envVarUsed: 'SERVICE_DB',
-      connectionString: serviceUrl,
-      isolatedFromProduction: true,
-      blockedReason: null,
-    };
-  }
-
   const prodUrl = String(
     process.env.DATABASE_URL ||
     process.env.POSTGRES_URL ||
@@ -330,7 +309,7 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
       envVarUsed: prodUrl ? prodVarUsed : 'none',
       connectionString: prodUrl,
       isolatedFromProduction: true,
-      blockedReason: prodUrl ? null : 'POSTGRES_PRISMA_URL / DATABASE_URL / POSTGRES_URL belum dikonfigurasi pada environment Production.',
+      blockedReason: prodUrl ? null : 'DATABASE_URL / DATABASE_URL_UNPOOLED / POSTGRES_URL belum dikonfigurasi pada environment Production.',
     };
   }
 
@@ -414,36 +393,6 @@ export function normalizePostgresConnectionString(rawUrl: string): string {
   let connectionString = String(rawUrl || '').trim();
   if (!connectionString) return '';
 
-  // Support Prisma Accelerate/Postgres token URLs if direct databaseUrl is embedded or fallback to direct Prisma URL env if needed
-  if (/^prisma\+postgres:\/\//i.test(connectionString)) {
-    try {
-      const parsed = new URL(connectionString);
-      const apiKey = parsed.searchParams.get('api_key');
-      if (apiKey && !parsed.username && !parsed.password) {
-        try {
-          const decoded = JSON.parse(Buffer.from(apiKey, 'base64').toString('utf8'));
-          if (decoded && typeof decoded.databaseUrl === 'string' && decoded.databaseUrl.trim()) {
-            connectionString = decoded.databaseUrl.trim();
-          }
-        } catch {
-          // Not a base64 JSON wrapper; fall through to direct TCP fallback check if available
-        }
-      }
-      if (/^prisma\+postgres:\/\//i.test(connectionString) && parsed.hostname.includes('accelerate.prisma-data.net') && !parsed.username) {
-        const directFallback = String(process.env.PRISMA_DIRECT_URL || '').trim();
-        if (/^postgres(ql)?:\/\//i.test(directFallback)) {
-          connectionString = directFallback;
-        }
-      }
-    } catch {
-      // ignore URL parse error
-    }
-  }
-
-  connectionString = connectionString
-    .replace(/^prisma\+postgres:\/\//i, 'postgresql://')
-    .replace(/^prisma:\/\//i, 'postgresql://');
-
   // Sanitize unsupported pg query params like channel_binding
   try {
     const u = new URL(connectionString);
@@ -457,20 +406,16 @@ export function normalizePostgresConnectionString(rawUrl: string): string {
 }
 
 export function getDatabaseProviderInfo(resolvedInput?: ActiveDbResolution): {
-  provider: 'prisma-postgres' | 'neon-postgres' | 'postgres' | 'none';
-  isPrismaPostgres: boolean;
+  provider: 'neon-postgres' | 'postgres' | 'none';
   isNeonPostgres: boolean;
   maskedHost: string;
-  neonFallbackActive: boolean;
 } {
   const resolved = resolvedInput || resolveActiveDatabaseConfig();
   if (!resolved.connectionString) {
     return {
       provider: 'none',
-      isPrismaPostgres: false,
       isNeonPostgres: false,
       maskedHost: 'unconfigured',
-      neonFallbackActive: false,
     };
   }
   const normalized = normalizePostgresConnectionString(resolved.connectionString);
@@ -480,16 +425,8 @@ export function getDatabaseProviderInfo(resolvedInput?: ActiveDbResolution): {
   } catch {
     hostname = '';
   }
-  const isPrismaTarget =
-    hostname.includes('prisma') ||
-    hostname.includes('db.prisma.io') ||
-    hostname.includes('prisma-data.net');
-  const isNeonTarget = !isPrismaTarget && hostname.includes('neon.tech');
-  const provider: 'prisma-postgres' | 'neon-postgres' | 'postgres' = isPrismaTarget
-    ? 'prisma-postgres'
-    : isNeonTarget
-    ? 'neon-postgres'
-    : 'postgres';
+  const isNeonTarget = hostname.includes('neon.tech');
+  const provider: 'neon-postgres' | 'postgres' = isNeonTarget ? 'neon-postgres' : 'postgres';
 
   let maskedHost = 'masked';
   if (hostname) {
@@ -499,63 +436,16 @@ export function getDatabaseProviderInfo(resolvedInput?: ActiveDbResolution): {
       .join('.');
   }
 
-  const neonFallbackActive = false;
-
   return {
     provider,
-    isPrismaPostgres: isPrismaTarget,
     isNeonPostgres: isNeonTarget,
     maskedHost,
-    neonFallbackActive,
   };
-}
-
-let cachedSupabaseCaPem: { pem: string; source: 'env_SUPABASE_CA_CERT' | 'bundled_prod_ca_2021' | 'unavailable' } | null = null;
-
-export function isSupabaseHostname(hostname: string): boolean {
-  const h = String(hostname || '').trim().toLowerCase();
-  return (
-    h.endsWith('.supabase.co') ||
-    h.endsWith('.pooler.supabase.com') ||
-    h.endsWith('.supabase.com')
-  );
-}
-
-export function getSupabaseCaStatus(): {
-  available: boolean;
-  source: 'env_SUPABASE_CA_CERT' | 'bundled_prod_ca_2021' | 'unavailable';
-  pem: string | null;
-} {
-  const envCert = String(process.env.SUPABASE_CA_CERT || process.env.SUPABASE_SSL_ROOT_CERT || '').trim();
-  if (envCert && envCert.includes('-----BEGIN CERTIFICATE-----')) {
-    return { available: true, source: 'env_SUPABASE_CA_CERT', pem: envCert.replace(/\\n/g, '\n') };
-  }
-  if (cachedSupabaseCaPem) {
-    return {
-      available: Boolean(cachedSupabaseCaPem.pem),
-      source: cachedSupabaseCaPem.source,
-      pem: cachedSupabaseCaPem.pem || null,
-    };
-  }
-  const certPath = path.resolve(process.cwd(), 'server/certs/supabase-prod-ca-2021.crt');
-  try {
-    if (fs.existsSync(certPath)) {
-      const pem = fs.readFileSync(certPath, 'utf8').trim();
-      if (pem.includes('-----BEGIN CERTIFICATE-----')) {
-        cachedSupabaseCaPem = { pem, source: 'bundled_prod_ca_2021' };
-        return { available: true, source: 'bundled_prod_ca_2021', pem };
-      }
-    }
-  } catch {
-    // ignore fs read errors
-  }
-  cachedSupabaseCaPem = { pem: '', source: 'unavailable' };
-  return { available: false, source: 'unavailable', pem: null };
 }
 
 export function resolvePostgresSslOptions(connectionString: string):
   | undefined
-  | { rejectUnauthorized: true; ca?: Array<string> } {
+  | { rejectUnauthorized: true } {
   const normalized = String(connectionString || '').trim();
   if (
     !normalized ||
@@ -564,23 +454,6 @@ export function resolvePostgresSslOptions(connectionString: string):
     normalized.includes('sslmode=disable')
   ) {
     return undefined;
-  }
-
-  let hostname = '';
-  try {
-    hostname = new URL(normalizePostgresConnectionString(normalized)).hostname.toLowerCase();
-  } catch {
-    hostname = '';
-  }
-
-  if (isSupabaseHostname(hostname)) {
-    const caStatus = getSupabaseCaStatus();
-    if (caStatus.available && caStatus.pem) {
-      return {
-        rejectUnauthorized: true,
-        ca: [...tls.rootCertificates, caStatus.pem],
-      };
-    }
   }
 
   return { rejectUnauthorized: true };

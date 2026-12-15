@@ -40,7 +40,6 @@ export function Cat04PaymentGatewaySection({
   gatewaysLoaded,
   gatewaysLoadError,
   reloadGatewaysConfig,
-  encryptionStatus,
 }: Props) {
   const [testingProvider, setTestingProvider] = useState<'midtrans' | 'xendit' | 'paypal' | null>(null);
   const [probeResults, setProbeResults] = useState<
@@ -75,6 +74,10 @@ export function Cat04PaymentGatewaySection({
   }, [activeSubTab]);
 
   const handleTestGateway = async (provider: 'midtrans' | 'xendit' | 'paypal') => {
+    if (!isSuperAdmin) {
+      onNotify('error', 'Hanya Super Admin yang dapat menguji koneksi Payment Gateway.');
+      return;
+    }
     setTestingProvider(provider);
     try {
       const headers = await getAdminAuthHeaders();
@@ -134,7 +137,7 @@ export function Cat04PaymentGatewaySection({
         `midtrans=${nextSettings.midtransEnabled} xendit=${nextSettings.xenditEnabled} paypal=${nextSettings.paypalEnabled}`
       );
       await Promise.all([reloadGatewaysConfig(), onRefresh()]);
-      onNotify('success', 'Konfigurasi Midtrans, Xendit & PayPal berhasil disimpan & dienkripsi di database.');
+      onNotify('success', 'Konfigurasi Midtrans, Xendit & PayPal berhasil disimpan ke Neon PostgreSQL.');
     } catch (err: any) {
       onNotify('error', err?.message || 'Gagal menyimpan Payment Gateway.');
     } finally {
@@ -143,6 +146,10 @@ export function Cat04PaymentGatewaySection({
   };
 
   const handleRetryWebhook = async (id: string) => {
+    if (!isSuperAdmin) {
+      onNotify('error', 'Hanya Super Admin yang dapat melakukan retry webhook.');
+      return;
+    }
     setRetryingId(id);
     try {
       const headers = await getAdminAuthHeaders();
@@ -166,7 +173,13 @@ export function Cat04PaymentGatewaySection({
     }
   };
 
-  const renderStatusPill = (enabled: boolean, secretVal?: string, isPlaceholderFlag?: boolean, hasKey?: boolean) => {
+  const renderStatusPill = (
+    enabled: boolean,
+    secretVal?: string,
+    isPlaceholderFlag?: boolean,
+    hasKey?: boolean,
+    credentialSource?: 'env' | 'db' | 'none'
+  ) => {
     if (!enabled) {
       return (
         <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
@@ -176,6 +189,7 @@ export function Cat04PaymentGatewaySection({
     }
     const configured = Boolean(hasKey) && !Boolean(isPlaceholderFlag);
     const maskedOrSet = configured || (!isPlaceholderFlag && !isMaskedOrPlaceholderSecret(secretVal, isPlaceholderFlag));
+    const sourceLabel = credentialSource === 'env' ? 'Env Server' : 'DB Fallback';
     return (
       <span
         className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase border ${
@@ -184,7 +198,7 @@ export function Cat04PaymentGatewaySection({
             : 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
         }`}
       >
-        {maskedOrSet ? 'Terkonfigurasi · Terenkripsi DB' : 'Belum Dikonfigurasi'}
+        {maskedOrSet ? `Terkonfigurasi · ${sourceLabel}` : 'Belum Dikonfigurasi'}
       </span>
     );
   };
@@ -287,7 +301,7 @@ export function Cat04PaymentGatewaySection({
                         {w.errorMessage && <div className="text-red-500">{w.errorMessage}</div>}
                       </td>
                       <td className="py-2.5 px-4 text-right">
-                        {w.signatureValid && (
+                        {w.signatureValid && isSuperAdmin && (
                           <button
                             type="button"
                             disabled={retryingId === w.id}
@@ -323,7 +337,7 @@ export function Cat04PaymentGatewaySection({
               Kredensial Payment Gateway (Midtrans, Xendit &amp; PayPal)
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Secret API Key tidak pernah dikirim mentah ke browser. Kosongkan atau biarkan nilai bertanda •••• agar secret server tetap aman.
+              Prioritas kredensial: Environment Variables Server terlebih dahulu, dengan fallback Neon PostgreSQL. Secret API Key selalu dimasking di browser.
             </p>
           </div>
         </div>
@@ -373,16 +387,17 @@ export function Cat04PaymentGatewaySection({
             {renderStatusPill(
               paymentGateways.midtrans.enabled,
               paymentGateways.midtrans.serverKey,
-              (paymentGateways.midtrans as any).isPlaceholder,
-              (paymentGateways.midtrans as any).hasServerKey
+              paymentGateways.midtrans.isPlaceholder,
+              paymentGateways.midtrans.hasServerKey,
+              paymentGateways.midtrans.credentialSource
             )}
           </div>
           <div className="flex items-center gap-2.5">
             <button
               type="button"
-              disabled={testingProvider === 'midtrans'}
+              disabled={!isSuperAdmin || testingProvider === 'midtrans'}
               onClick={() => void handleTestGateway('midtrans')}
-              className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 rounded text-[11px] font-semibold cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 rounded text-[11px] font-semibold cursor-pointer disabled:opacity-50"
             >
               <ShieldCheck className="w-3 h-3 text-blue-600" />
               <span>{testingProvider === 'midtrans' ? 'Menguji...' : 'Test Koneksi'}</span>
@@ -422,7 +437,7 @@ export function Cat04PaymentGatewaySection({
             disabled={!isSuperAdmin}
             value={paymentGateways.midtrans.merchantId}
             onChange={(e) => setPaymentGateways((p) => ({ ...p, midtrans: { ...p.midtrans, merchantId: e.target.value } }))}
-            placeholder="Merchant ID"
+            placeholder={isSuperAdmin ? 'Merchant ID' : 'Disembunyikan (Super Admin)'}
             className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono disabled:opacity-60"
           />
           <input
@@ -430,25 +445,27 @@ export function Cat04PaymentGatewaySection({
             disabled={!isSuperAdmin}
             value={paymentGateways.midtrans.clientKey}
             onChange={(e) => setPaymentGateways((p) => ({ ...p, midtrans: { ...p.midtrans, clientKey: e.target.value } }))}
-            placeholder="Midtrans Client Key"
+            placeholder={isSuperAdmin ? 'Midtrans Client Key' : 'Disembunyikan (Super Admin)'}
             className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono disabled:opacity-60"
           />
           <div className="relative">
             <input
-              type={showGatewaySecrets.midtrans ? 'text' : 'password'}
+              type={showGatewaySecrets.midtrans && isSuperAdmin ? 'text' : 'password'}
               disabled={!isSuperAdmin}
               value={paymentGateways.midtrans.serverKey}
               onChange={(e) => setPaymentGateways((p) => ({ ...p, midtrans: { ...p.midtrans, serverKey: e.target.value } }))}
-              placeholder="Server Key (isi baru untuk mengganti)"
+              placeholder={isSuperAdmin ? 'Server Key (isi baru untuk mengganti)' : 'Disembunyikan (Super Admin)'}
               className="w-full pl-3 pr-9 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono disabled:opacity-60"
             />
-            <button
-              type="button"
-              onClick={() => setShowGatewaySecrets((s) => ({ ...s, midtrans: !s.midtrans }))}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 cursor-pointer"
-            >
-              {showGatewaySecrets.midtrans ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-            </button>
+            {isSuperAdmin && (
+              <button
+                type="button"
+                onClick={() => setShowGatewaySecrets((s) => ({ ...s, midtrans: !s.midtrans }))}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 cursor-pointer"
+              >
+                {showGatewaySecrets.midtrans ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              </button>
+            )}
           </div>
         </div>
         {probeResults.midtrans && (
@@ -467,16 +484,17 @@ export function Cat04PaymentGatewaySection({
             {renderStatusPill(
               paymentGateways.xendit.enabled,
               paymentGateways.xendit.secretKey,
-              (paymentGateways.xendit as any).isPlaceholder,
-              (paymentGateways.xendit as any).hasSecretKey
+              paymentGateways.xendit.isPlaceholder,
+              paymentGateways.xendit.hasSecretKey,
+              paymentGateways.xendit.credentialSource
             )}
           </div>
           <div className="flex items-center gap-2.5">
             <button
               type="button"
-              disabled={testingProvider === 'xendit'}
+              disabled={!isSuperAdmin || testingProvider === 'xendit'}
               onClick={() => void handleTestGateway('xendit')}
-              className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 rounded text-[11px] font-semibold cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 rounded text-[11px] font-semibold cursor-pointer disabled:opacity-50"
             >
               <ShieldCheck className="w-3 h-3 text-indigo-600" />
               <span>{testingProvider === 'xendit' ? 'Menguji...' : 'Test Koneksi'}</span>
@@ -516,34 +534,38 @@ export function Cat04PaymentGatewaySection({
             disabled={!isSuperAdmin}
             value={paymentGateways.xendit.publicKey}
             onChange={(e) => setPaymentGateways((p) => ({ ...p, xendit: { ...p.xendit, publicKey: e.target.value } }))}
-            placeholder="Xendit Public Key"
+            placeholder={isSuperAdmin ? 'Xendit Public Key' : 'Disembunyikan (Super Admin)'}
             className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono disabled:opacity-60"
           />
           <div className="relative">
             <input
-              type={showGatewaySecrets.xendit ? 'text' : 'password'}
+              type={showGatewaySecrets.xendit && isSuperAdmin ? 'text' : 'password'}
               disabled={!isSuperAdmin}
               value={paymentGateways.xendit.secretKey}
               onChange={(e) => setPaymentGateways((p) => ({ ...p, xendit: { ...p.xendit, secretKey: e.target.value } }))}
-              placeholder="Secret Key"
+              placeholder={isSuperAdmin ? 'Secret Key (isi baru untuk mengganti)' : 'Disembunyikan (Super Admin)'}
               className="w-full pl-3 pr-9 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono disabled:opacity-60"
             />
-            <button
-              type="button"
-              onClick={() => setShowGatewaySecrets((s) => ({ ...s, xendit: !s.xendit }))}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 cursor-pointer"
-            >
-              {showGatewaySecrets.xendit ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-            </button>
+            {isSuperAdmin && (
+              <button
+                type="button"
+                onClick={() => setShowGatewaySecrets((s) => ({ ...s, xendit: !s.xendit }))}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 cursor-pointer"
+              >
+                {showGatewaySecrets.xendit ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              </button>
+            )}
           </div>
-          <input
-            type="text"
-            disabled={!isSuperAdmin}
-            value={paymentGateways.xendit.webhookToken}
-            onChange={(e) => setPaymentGateways((p) => ({ ...p, xendit: { ...p.xendit, webhookToken: e.target.value } }))}
-            placeholder="Webhook Verification Token"
-            className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono disabled:opacity-60"
-          />
+          <div className="relative">
+            <input
+              type={showGatewaySecrets.xendit && isSuperAdmin ? 'text' : 'password'}
+              disabled={!isSuperAdmin}
+              value={paymentGateways.xendit.webhookToken}
+              onChange={(e) => setPaymentGateways((p) => ({ ...p, xendit: { ...p.xendit, webhookToken: e.target.value } }))}
+              placeholder={isSuperAdmin ? 'Webhook Verification Token' : 'Disembunyikan (Super Admin)'}
+              className="w-full pl-3 pr-9 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono disabled:opacity-60"
+            />
+          </div>
         </div>
         {probeResults.xendit && (
           <p className={`text-[11px] font-medium ${probeResults.xendit.ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-300'}`}>
@@ -561,16 +583,17 @@ export function Cat04PaymentGatewaySection({
             {renderStatusPill(
               paymentGateways.paypal.enabled,
               paymentGateways.paypal.clientSecret,
-              (paymentGateways.paypal as any).isPlaceholder,
-              (paymentGateways.paypal as any).hasClientSecret
+              paymentGateways.paypal.isPlaceholder,
+              paymentGateways.paypal.hasClientSecret,
+              paymentGateways.paypal.credentialSource
             )}
           </div>
           <div className="flex items-center gap-2.5">
             <button
               type="button"
-              disabled={testingProvider === 'paypal'}
+              disabled={!isSuperAdmin || testingProvider === 'paypal'}
               onClick={() => void handleTestGateway('paypal')}
-              className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 rounded text-[11px] font-semibold cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 rounded text-[11px] font-semibold cursor-pointer disabled:opacity-50"
             >
               <ShieldCheck className="w-3 h-3 text-sky-600" />
               <span>{testingProvider === 'paypal' ? 'Menguji...' : 'Test Koneksi'}</span>
@@ -604,32 +627,42 @@ export function Cat04PaymentGatewaySection({
             </label>
           </div>
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           <input
             type="text"
             disabled={!isSuperAdmin}
             value={paymentGateways.paypal.clientId}
             onChange={(e) => setPaymentGateways((p) => ({ ...p, paypal: { ...p.paypal, clientId: e.target.value } }))}
-            placeholder="PayPal Client ID"
+            placeholder={isSuperAdmin ? 'PayPal Client ID' : 'Disembunyikan (Super Admin)'}
             className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono disabled:opacity-60"
           />
           <div className="relative">
             <input
-              type={showGatewaySecrets.paypal ? 'text' : 'password'}
+              type={showGatewaySecrets.paypal && isSuperAdmin ? 'text' : 'password'}
               disabled={!isSuperAdmin}
               value={paymentGateways.paypal.clientSecret}
               onChange={(e) => setPaymentGateways((p) => ({ ...p, paypal: { ...p.paypal, clientSecret: e.target.value } }))}
-              placeholder="PayPal Client Secret"
+              placeholder={isSuperAdmin ? 'PayPal Client Secret' : 'Disembunyikan (Super Admin)'}
               className="w-full pl-3 pr-9 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono disabled:opacity-60"
             />
-            <button
-              type="button"
-              onClick={() => setShowGatewaySecrets((s) => ({ ...s, paypal: !s.paypal }))}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 cursor-pointer"
-            >
-              {showGatewaySecrets.paypal ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-            </button>
+            {isSuperAdmin && (
+              <button
+                type="button"
+                onClick={() => setShowGatewaySecrets((s) => ({ ...s, paypal: !s.paypal }))}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 cursor-pointer"
+              >
+                {showGatewaySecrets.paypal ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              </button>
+            )}
           </div>
+          <input
+            type="text"
+            disabled={!isSuperAdmin}
+            value={paymentGateways.paypal.webhookId || ''}
+            onChange={(e) => setPaymentGateways((p) => ({ ...p, paypal: { ...p.paypal, webhookId: e.target.value } }))}
+            placeholder={isSuperAdmin ? 'PayPal Webhook ID' : 'Disembunyikan (Super Admin)'}
+            className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-mono disabled:opacity-60"
+          />
           <input
             type="email"
             disabled={!isSuperAdmin}

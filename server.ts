@@ -513,6 +513,7 @@ interface AdminPaymentGatewaysConfig {
     environment: 'sandbox' | 'live';
     clientId: string;
     clientSecret: string;
+    webhookId?: string;
     businessEmail: string;
   };
   updatedAt?: string;
@@ -3702,20 +3703,6 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     };
   }
 
-  function getIntegrationsEncryptionStatus() {
-    const activeDb = resolveActiveDatabaseConfig();
-    return {
-      configured: false,
-      validFormat: true,
-      format: 'not_required',
-      keyBits: 0,
-      cipher: 'none',
-      diagnosticHint: 'none',
-      activeDatabaseEnvVar: activeDb.envVarUsed,
-      error: null,
-    };
-  }
-
   async function buildHealthStatusPayload() {
     const activeDb = resolveActiveDatabaseConfig();
     let pgAuthFail = getPostgresAuthFailure();
@@ -3733,6 +3720,8 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     }
 
     let select1 = false;
+    let latencyMs: number | null = null;
+    let tableCount: number | null = null;
     let sslEnabled = false;
     let usersSyncSchemaOk = false;
     let usersMissingColumns: string[] = [];
@@ -3740,24 +3729,39 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
 
     if (dbConfigured && !pgAuthFail) {
       try {
+        const probeT0 = Date.now();
         const probe = await Promise.race([
           pgQuery<{ ok: number }>('SELECT 1 AS ok'),
           new Promise<never>((_, reject) =>
             setTimeout(() => reject(new Error('PostgreSQL SELECT 1 probe timeout (4000ms)')), 4000)
           ),
         ]);
+        latencyMs = Date.now() - probeT0;
         select1 = Number(probe.rows[0]?.ok) === 1;
         const connStr = activeDb.connectionString;
         sslEnabled = !(connStr.includes('localhost') || connStr.includes('127.0.0.1') || connStr.includes('sslmode=disable'));
         if (select1) {
-          const uSchema = await Promise.race([
-            getUsersSyncSchemaStatus().catch(() => ({ ok: false, missingColumns: ['QUERY_ERR'], indexes: [] })),
-            new Promise<{ ok: boolean; missingColumns: string[]; indexes: string[] }>((resolve) =>
-              setTimeout(() => resolve({ ok: false, missingColumns: ['TIMEOUT'], indexes: [] }), 3000)
-            ),
+          const [uSchema, tblRes] = await Promise.all([
+            Promise.race([
+              getUsersSyncSchemaStatus().catch(() => ({ ok: false, missingColumns: ['QUERY_ERR'], indexes: [] })),
+              new Promise<{ ok: boolean; missingColumns: string[]; indexes: string[] }>((resolve) =>
+                setTimeout(() => resolve({ ok: false, missingColumns: ['TIMEOUT'], indexes: [] }), 3000)
+              ),
+            ]),
+            Promise.race([
+              pgQuery<{ cnt: number }>(
+                `SELECT COUNT(*)::int AS cnt FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`
+              ).catch(() => ({ rows: [{ cnt: null }] })),
+              new Promise<{ rows: Array<{ cnt: number | null }> }>((resolve) =>
+                setTimeout(() => resolve({ rows: [{ cnt: null }] }), 2500)
+              ),
+            ]),
           ]);
           usersSyncSchemaOk = uSchema.ok;
           usersMissingColumns = uSchema.missingColumns;
+          if (tblRes?.rows?.[0]?.cnt !== null && tblRes?.rows?.[0]?.cnt !== undefined) {
+            tableCount = Number(tblRes.rows[0].cnt);
+          }
         }
       } catch (err: any) {
         select1 = false;
@@ -3771,48 +3775,28 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     const dbReady = Boolean(pgInitDone && select1);
     const deploymentMode = resolveDeploymentMode();
     const providerInfo = getDatabaseProviderInfo(activeDb);
-    const prismaProbe = { connected: false, select1Ok: false };
     const authBlockedReason = pgAuthFail
       ? `Kredensial ${pgAuthFail.envVarUsed} ditolak server PostgreSQL (${pgAuthFail.code}: ${pgAuthFail.message}). Perbarui password / connection string yang valid.`
       : null;
     const effectiveInitError = pgStartupInitError || select1Error || null;
     const databaseConnection = select1 ? 'CONNECTED' : activeDb.blockedReason ? 'BLOCKED' : 'DISCONNECTED';
+    const activeHealthProbeEnabled =
+      String(process.env.SHORTLINKU_ACTIVE_HEALTH_PROBE || 'false').trim().toLowerCase() === 'true';
 
-    const threeDbArchitecture = {
-      neon: {
-        project: 'shortlinku_production',
-        configured: Boolean(String(process.env.DATABASE_URL || '').trim()),
-        previewConfigured: Boolean(String(process.env.DATABASE_URL_PREVIEW || '').trim()),
-      },
-      supabase: {
-        project: 'disabled',
-        configured: false,
-      },
-      prismaPostgres: {
-        project: 'disabled',
-        configured: false,
-      },
-      prismaOrm: {
-        version: 'disabled',
-        connected: false,
-      },
-      syncWritesEnabled: false,
-      neonPreviewOptimization: {
-        runtimeEnvironment: runtimeEnv,
-        activeEnvVar: activeDb.envVarUsed,
-        usesPoolerEndpoint: true,
-        isolatedFromProduction: activeDb.isolatedFromProduction,
-        poolMaxConnections: 5,
-        poolIdleTimeoutMs: 8000,
-        allowExitOnIdle: true,
-        backgroundProbesEnabled: true,
-        recommendations: ['Neon PostgreSQL connected as primary active database.'],
-      },
+    const neonArchitecture = {
+      engine: 'neon_postgresql',
+      project: 'shortlinku_production',
+      runtimeEnvironment: runtimeEnv,
+      activeEnvVar: activeDb.envVarUsed,
+      isolatedFromProduction: activeDb.isolatedFromProduction,
+      usesPoolerEndpoint: activeDb.connectionString.includes('-pooler.'),
+      backgroundJobsEnabled,
+      activeHealthProbeEnabled,
     };
 
     if (runtimeEnv === 'production') {
       return {
-        ok: true,
+        ok: dbHealthy,
         status: dbHealthy
           ? 'healthy'
           : pgAuthFail
@@ -3821,25 +3805,25 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
           ? 'db_connection_failed'
           : dbConfigured
           ? 'initializing'
-          : 'degraded',
+          : 'unconfigured',
         runtimeEnvironment: 'production',
         deploymentMode,
         databaseProvider: providerInfo.provider,
         databaseConnection,
         dbSourceVar: activeDb.envVarUsed,
         maskedHost: providerInfo.maskedHost,
-        neonFallbackActive: providerInfo.neonFallbackActive,
         isolatedFromProduction: activeDb.isolatedFromProduction,
         dbReady,
         schemaReady: isSchemaReady(),
-        prismaConnection: prismaProbe.connected,
-        threeDatabaseArchitecture: threeDbArchitecture,
+        ...(latencyMs !== null ? { latencyMs } : {}),
+        ...(tableCount !== null ? { tableCount } : {}),
+        expectedTableCount: EXPECTED_SHORTLINKU_TABLES.length,
+        neonArchitecture,
         ...(effectiveInitError ? { startupInitError: effectiveInitError } : {}),
         usersSyncSchemaOk,
         usersMissingColumns,
         select1,
         sslEnabled,
-        integrationsEncryption: getIntegrationsEncryptionStatus(),
         production: {
           configured: dbConfigured,
           healthy: dbHealthy,
@@ -3848,7 +3832,6 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
           maskedHost: providerInfo.maskedHost,
           dbReady,
           schemaReady: isSchemaReady(),
-          prismaConnection: prismaProbe.connected,
           select1,
           sslEnabled,
           ...(authBlockedReason ? { blockedReason: authBlockedReason } : {}),
@@ -3857,17 +3840,12 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     }
 
     const configuredDbVars = {
-      POSTGRES_URL_NON_POOLING: Boolean(String(process.env.POSTGRES_URL_NON_POOLING || '').trim()),
-      POSTGRES_URL: Boolean(String(process.env.POSTGRES_URL || '').trim()),
       DATABASE_URL: Boolean(String(process.env.DATABASE_URL || '').trim()),
       DATABASE_URL_UNPOOLED: Boolean(String(process.env.DATABASE_URL_UNPOOLED || '').trim()),
       DATABASE_URL_PREVIEW: Boolean(String(process.env.DATABASE_URL_PREVIEW || '').trim()),
       DATABASE_URL_DEVELOPMENT: Boolean(String(process.env.DATABASE_URL_DEVELOPMENT || '').trim()),
-      SUPABASE_DATABASE_URL: Boolean(String(process.env.SUPABASE_DATABASE_URL || '').trim()),
-      SUPABASE_DATABASE_URL_POOLED: Boolean(String(process.env.SUPABASE_DATABASE_URL_POOLED || '').trim()),
-      SUPABASE_URL: Boolean(String(process.env.SUPABASE_URL || '').trim()),
-      PRISMA_DATABASE_URL: Boolean(String(process.env.PRISMA_DATABASE_URL || '').trim()),
-      PRISMA_DIRECT_URL: Boolean(String(process.env.PRISMA_DIRECT_URL || '').trim()),
+      POSTGRES_URL: Boolean(String(process.env.POSTGRES_URL || '').trim()),
+      POSTGRES_URL_NON_POOLING: Boolean(String(process.env.POSTGRES_URL_NON_POOLING || '').trim()),
     };
 
     const previewSection =
@@ -3882,7 +3860,6 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
               isolatedFromProduction: activeDb.isolatedFromProduction,
               dbReady,
               schemaReady: isSchemaReady(),
-              prismaConnection: prismaProbe.connected,
               select1,
               sslEnabled,
               backgroundJobsEnabled,
@@ -3908,7 +3885,6 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
               isolatedFromProduction: activeDb.isolatedFromProduction,
               dbReady,
               schemaReady: isSchemaReady(),
-              prismaConnection: prismaProbe.connected,
               select1,
               sslEnabled,
               backgroundJobsEnabled,
@@ -3917,7 +3893,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
           };
 
     return {
-      ok: true,
+      ok: dbHealthy,
       status: dbHealthy
         ? 'healthy'
         : pgAuthFail
@@ -3928,6 +3904,8 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         ? 'db_connection_failed'
         : dbConfigured
         ? 'initializing'
+        : runtimeEnv === 'preview'
+        ? 'isolated_waiting_for_preview_db'
         : 'isolated_waiting_for_development_db',
       runtimeEnvironment: runtimeEnv,
       deploymentMode,
@@ -3936,18 +3914,18 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       databaseConnection,
       dbSourceVar: activeDb.envVarUsed,
       maskedHost: providerInfo.maskedHost,
-      neonFallbackActive: providerInfo.neonFallbackActive,
       isolatedFromProduction: activeDb.isolatedFromProduction,
       dbReady,
       schemaReady: isSchemaReady(),
-      prismaConnection: prismaProbe.connected,
-      threeDatabaseArchitecture: threeDbArchitecture,
+      ...(latencyMs !== null ? { latencyMs } : {}),
+      ...(tableCount !== null ? { tableCount } : {}),
+      expectedTableCount: EXPECTED_SHORTLINKU_TABLES.length,
+      neonArchitecture,
       startupInitError: effectiveInitError,
       usersSyncSchemaOk,
       usersMissingColumns,
       select1,
       sslEnabled,
-      integrationsEncryption: getIntegrationsEncryptionStatus(),
       configuredDbVars,
       ...previewSection,
     };
@@ -6121,25 +6099,126 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   });
 
   // 0a2. SMTP Hosting Integration, Auto-Provisioning, Registration Approval Emails & Payment Gateway Config
-  const INTEGRATION_ENC_PREFIX = 'enc:v1:';
-
-  function isEncryptedIntegrationValue(val?: string): boolean {
-    return typeof val === 'string' && val.startsWith(INTEGRATION_ENC_PREFIX);
+  function isLegacyCipherIntegrationValue(val?: string): boolean {
+    return typeof val === 'string' && val.startsWith('enc:v1:');
   }
 
-  function encryptIntegrationSecret(plainRaw?: string): string {
+  function normalizeStoredIntegrationSecret(plainRaw?: string): string {
     const val = String(plainRaw || '').trim();
     if (!val || isPlaceholderPaymentKey(val)) return '';
     return val;
   }
 
-  function decryptIntegrationSecret(storedRaw?: string): string {
+  function readRuntimeIntegrationSecret(storedRaw?: string): string {
     const val = String(storedRaw || '').trim();
-    if (!val) return '';
-    if (isEncryptedIntegrationValue(val)) {
+    if (!val || isLegacyCipherIntegrationValue(val) || isPlaceholderPaymentKey(val)) {
       return '';
     }
-    return isPlaceholderPaymentKey(val) ? '' : val;
+    return val;
+  }
+
+  function pickGatewayCredential(
+    envCandidates: Array<string | undefined>,
+    dbRaw?: string
+  ): { value: string; source: 'env' | 'db' | 'none'; fromEnv: boolean } {
+    for (const candidate of envCandidates) {
+      const envVal = String(candidate || '').trim();
+      if (envVal && !isPlaceholderPaymentKey(envVal) && !isLegacyCipherIntegrationValue(envVal)) {
+        return { value: envVal, source: 'env', fromEnv: true };
+      }
+    }
+    const dbVal = readRuntimeIntegrationSecret(dbRaw);
+    if (dbVal) {
+      return { value: dbVal, source: 'db', fromEnv: false };
+    }
+    return { value: '', source: 'none', fromEnv: false };
+  }
+
+  function resolvePaymentGatewayCredentials(pg?: Partial<AdminPaymentGatewaysConfig> | null) {
+    const midMerchant = pickGatewayCredential([process.env.MIDTRANS_MERCHANT_ID], pg?.midtrans?.merchantId);
+    const midClientKey = pickGatewayCredential([process.env.MIDTRANS_CLIENT_KEY], pg?.midtrans?.clientKey);
+    const midServerKey = pickGatewayCredential([process.env.MIDTRANS_SERVER_KEY], pg?.midtrans?.serverKey);
+    const envMidMode = String(process.env.MIDTRANS_ENVIRONMENT || '').trim().toLowerCase();
+    const midEnvironment: 'sandbox' | 'production' =
+      envMidMode === 'sandbox'
+        ? 'sandbox'
+        : envMidMode === 'production'
+          ? 'production'
+          : midServerKey.value.startsWith('SB-')
+            ? 'sandbox'
+            : pg?.midtrans?.environment === 'sandbox'
+              ? 'sandbox'
+              : 'production';
+
+    const xenPublicKey = pickGatewayCredential([process.env.XENDIT_PUBLIC_KEY], pg?.xendit?.publicKey);
+    const xenSecretKey = pickGatewayCredential([process.env.XENDIT_SECRET_KEY], pg?.xendit?.secretKey);
+    const xenWebhookToken = pickGatewayCredential(
+      [process.env.XENDIT_WEBHOOK_TOKEN, process.env.XENDIT_CALLBACK_TOKEN],
+      pg?.xendit?.webhookToken
+    );
+    const xenEnvironment: 'sandbox' | 'production' = 'production';
+
+    const ppClientId = pickGatewayCredential([process.env.PAYPAL_CLIENT_ID], pg?.paypal?.clientId);
+    const ppClientSecret = pickGatewayCredential([process.env.PAYPAL_CLIENT_SECRET], pg?.paypal?.clientSecret);
+    const ppWebhookId = pickGatewayCredential([process.env.PAYPAL_WEBHOOK_ID], pg?.paypal?.webhookId);
+    const envPpMode = String(process.env.PAYPAL_ENVIRONMENT || '').trim().toLowerCase();
+    const ppEnvironment: 'sandbox' | 'live' =
+      envPpMode === 'sandbox'
+        ? 'sandbox'
+        : envPpMode === 'live' || envPpMode === 'production'
+          ? 'live'
+          : pg?.paypal?.environment === 'sandbox'
+            ? 'sandbox'
+            : 'live';
+    const ppEmail =
+      String(process.env.PAYPAL_BUSINESS_EMAIL || pg?.paypal?.businessEmail || 'billing@shortlinku.app').trim() ||
+      'billing@shortlinku.app';
+
+    const xenditActive = Boolean(xenSecretKey.value || xenWebhookToken.value || xenPublicKey.value);
+
+    return {
+      midtrans: {
+        enabled: Boolean(pg?.midtrans?.enabled),
+        environment: midEnvironment,
+        merchantId: midMerchant.value,
+        clientKey: midClientKey.value,
+        serverKey: midServerKey.value,
+        hasServerKey: Boolean(midServerKey.value),
+        credentialSource: midServerKey.source,
+        envConfigured: midServerKey.fromEnv,
+      },
+      xendit: {
+        enabled: Boolean(pg?.xendit?.enabled && xenditActive),
+        environment: xenEnvironment,
+        publicKey: xenPublicKey.value,
+        secretKey: xenSecretKey.value,
+        webhookToken: xenWebhookToken.value,
+        hasSecretKey: Boolean(xenSecretKey.value),
+        hasWebhookToken: Boolean(xenWebhookToken.value),
+        credentialSource:
+          xenSecretKey.source !== 'none' ? xenSecretKey.source : xenWebhookToken.source,
+        envConfigured: xenSecretKey.fromEnv || xenWebhookToken.fromEnv,
+      },
+      paypal: {
+        enabled: Boolean(pg?.paypal?.enabled),
+        environment: ppEnvironment,
+        clientId: ppClientId.value,
+        clientSecret: ppClientSecret.value,
+        webhookId: ppWebhookId.value,
+        businessEmail: ppEmail,
+        hasClientSecret: Boolean(ppClientSecret.value),
+        hasWebhookId: Boolean(ppWebhookId.value),
+        credentialSource:
+          ppClientSecret.fromEnv && ppClientId.fromEnv
+            ? ('env' as const)
+            : ppClientSecret.value && ppClientId.value
+              ? ppClientSecret.fromEnv || ppClientId.fromEnv
+                ? ('env' as const)
+                : ('db' as const)
+              : ('none' as const),
+        envConfigured: ppClientId.fromEnv || ppClientSecret.fromEnv || ppWebhookId.fromEnv,
+      },
+    };
   }
 
   function getDefaultIntegrationsConfig(): PlatformIntegrationsConfig {
@@ -6179,6 +6258,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
           environment: 'sandbox',
           clientId: '',
           clientSecret: '',
+          webhookId: '',
           businessEmail: 'billing@shortlinku.app',
         },
         updatedAt: now,
@@ -6479,6 +6559,9 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
           clientSecret: isPlaceholderPaymentKey(current.paymentGateways?.paypal?.clientSecret)
             ? ''
             : String(current.paymentGateways?.paypal?.clientSecret || ''),
+          webhookId: isPlaceholderPaymentKey(current.paymentGateways?.paypal?.webhookId)
+            ? ''
+            : String(current.paymentGateways?.paypal?.webhookId || ''),
         },
         updatedAt: current.paymentGateways?.updatedAt || defaults.paymentGateways.updatedAt,
       },
@@ -6489,54 +6572,56 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     return merged;
   }
 
-  function encryptIntegrationsForStorage(integ: PlatformIntegrationsConfig): PlatformIntegrationsConfig {
+  function normalizeIntegrationsForStorage(integ: PlatformIntegrationsConfig): PlatformIntegrationsConfig {
     return {
       ...integ,
       smtp: {
         ...integ.smtp,
-        pass: encryptIntegrationSecret(integ.smtp?.pass),
+        pass: normalizeStoredIntegrationSecret(integ.smtp?.pass),
       },
       paymentGateways: {
         ...integ.paymentGateways,
         midtrans: {
           ...integ.paymentGateways.midtrans,
-          serverKey: encryptIntegrationSecret(integ.paymentGateways.midtrans?.serverKey),
+          serverKey: normalizeStoredIntegrationSecret(integ.paymentGateways.midtrans?.serverKey),
         },
         xendit: {
           ...integ.paymentGateways.xendit,
-          secretKey: encryptIntegrationSecret(integ.paymentGateways.xendit?.secretKey),
-          webhookToken: encryptIntegrationSecret(integ.paymentGateways.xendit?.webhookToken),
+          secretKey: normalizeStoredIntegrationSecret(integ.paymentGateways.xendit?.secretKey),
+          webhookToken: normalizeStoredIntegrationSecret(integ.paymentGateways.xendit?.webhookToken),
         },
         paypal: {
           ...integ.paymentGateways.paypal,
-          clientSecret: encryptIntegrationSecret(integ.paymentGateways.paypal?.clientSecret),
+          clientSecret: normalizeStoredIntegrationSecret(integ.paymentGateways.paypal?.clientSecret),
+          webhookId: normalizeStoredIntegrationSecret(integ.paymentGateways.paypal?.webhookId),
         },
         updatedAt: integ.paymentGateways?.updatedAt || new Date().toISOString(),
       },
     };
   }
 
-  function decryptIntegrationsForServer(integ: PlatformIntegrationsConfig): PlatformIntegrationsConfig {
+  function readStoredIntegrationsForServer(integ: PlatformIntegrationsConfig): PlatformIntegrationsConfig {
     return {
       ...integ,
       smtp: {
         ...integ.smtp,
-        pass: decryptIntegrationSecret(integ.smtp?.pass),
+        pass: readRuntimeIntegrationSecret(integ.smtp?.pass),
       },
       paymentGateways: {
         ...integ.paymentGateways,
         midtrans: {
           ...integ.paymentGateways.midtrans,
-          serverKey: decryptIntegrationSecret(integ.paymentGateways.midtrans?.serverKey),
+          serverKey: readRuntimeIntegrationSecret(integ.paymentGateways.midtrans?.serverKey),
         },
         xendit: {
           ...integ.paymentGateways.xendit,
-          secretKey: decryptIntegrationSecret(integ.paymentGateways.xendit?.secretKey),
-          webhookToken: decryptIntegrationSecret(integ.paymentGateways.xendit?.webhookToken),
+          secretKey: readRuntimeIntegrationSecret(integ.paymentGateways.xendit?.secretKey),
+          webhookToken: readRuntimeIntegrationSecret(integ.paymentGateways.xendit?.webhookToken),
         },
         paypal: {
           ...integ.paymentGateways.paypal,
-          clientSecret: decryptIntegrationSecret(integ.paymentGateways.paypal?.clientSecret),
+          clientSecret: readRuntimeIntegrationSecret(integ.paymentGateways.paypal?.clientSecret),
+          webhookId: readRuntimeIntegrationSecret(integ.paymentGateways.paypal?.webhookId),
         },
         updatedAt: integ.paymentGateways?.updatedAt || '',
       },
@@ -6564,9 +6649,9 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     return ensureIntegrationsStore();
   }
 
-  async function loadFreshDecryptedIntegrations(): Promise<PlatformIntegrationsConfig> {
+  async function loadFreshIntegrations(): Promise<PlatformIntegrationsConfig> {
     const stored = await syncIntegrationsStoreFromDb();
-    return decryptIntegrationsForServer(stored);
+    return readStoredIntegrationsForServer(stored);
   }
 
   async function syncEmailTemplatesWithPostgres() {
@@ -6706,9 +6791,9 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       }
 
       integ.emailTemplates = merged;
-      const encryptedInteg = encryptIntegrationsForStorage(integ);
-      platformStore.integrations = encryptedInteg;
-      await pgUpsertKv('integrations', encryptedInteg).catch(() => {});
+      const normalizedInteg = normalizeIntegrationsForStorage(integ);
+      platformStore.integrations = normalizedInteg;
+      await pgUpsertKv('integrations', normalizedInteg).catch(() => {});
       console.log(
         `[email-templates] Synced ${ALL_EMAIL_TEMPLATE_KEYS.length} templates with PostgreSQL (seeded/upgraded=${upgradedCount}).`
       );
@@ -6780,7 +6865,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   const adminErrorEmailCooldown = new Map<string, number>();
 
   const emailService = createSystemEmailService({
-    getCustomConfig: () => decryptIntegrationsForServer(ensureIntegrationsStore()).smtp,
+    getCustomConfig: () => readStoredIntegrationsForServer(ensureIntegrationsStore()).smtp,
     getAutoConfig: () => platformStore.autoSmtp,
     setAutoConfig: (cfg) => {
       platformStore.autoSmtp = cfg;
@@ -7202,7 +7287,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   }
 
   function sanitizeSmtpConfigForClient(smtp: AdminSmtpIntegrationConfig) {
-    const decryptedPass = decryptIntegrationSecret(smtp.pass);
+    const runtimePass = readRuntimeIntegrationSecret(smtp.pass);
     return {
       mode: smtp.mode,
       host: smtp.host,
@@ -7211,7 +7296,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       security: smtp.security,
       user: smtp.user,
       pass: '',
-      hasSavedPass: Boolean(decryptedPass),
+      hasSavedPass: Boolean(runtimePass),
       fromName: smtp.fromName,
       fromEmail: smtp.fromEmail,
       updatedAt: smtp.updatedAt,
@@ -7219,59 +7304,60 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   }
 
   function maskGatewaySecretValue(raw?: string): string {
-    const val = decryptIntegrationSecret(raw);
+    const val = readRuntimeIntegrationSecret(raw);
     if (!val || isPlaceholderPaymentKey(val)) return '';
     if (val.length <= 6) return '••••••';
     return `••••••••${val.slice(-4)}`;
   }
 
-  function sanitizePaymentGatewaysForClient(pg: AdminPaymentGatewaysConfig) {
-    const midServer = decryptIntegrationSecret(pg?.midtrans?.serverKey);
-    const xenSecret = decryptIntegrationSecret(pg?.xendit?.secretKey);
-    const xenWebhook = decryptIntegrationSecret(pg?.xendit?.webhookToken);
-    const ppSecret = decryptIntegrationSecret(pg?.paypal?.clientSecret);
-    const midMerchant = isPlaceholderPaymentKey(pg?.midtrans?.merchantId) ? '' : String(pg?.midtrans?.merchantId || '');
-    const midClient = isPlaceholderPaymentKey(pg?.midtrans?.clientKey) ? '' : String(pg?.midtrans?.clientKey || '');
-    const xenPub = isPlaceholderPaymentKey(pg?.xendit?.publicKey) ? '' : String(pg?.xendit?.publicKey || '');
-    const ppClient = isPlaceholderPaymentKey(pg?.paypal?.clientId) ? '' : String(pg?.paypal?.clientId || '');
+  function sanitizePaymentGatewaysForClient(pg: AdminPaymentGatewaysConfig, isSuperAdmin: boolean) {
+    const resolved = resolvePaymentGatewayCredentials(pg);
     return {
       midtrans: {
-        enabled: Boolean(pg?.midtrans?.enabled),
-        environment: pg?.midtrans?.environment === 'production' ? 'production' : 'sandbox',
-        merchantId: midMerchant,
-        clientKey: midClient,
-        serverKey: maskGatewaySecretValue(midServer),
-        hasServerKey: Boolean(midServer && !isPlaceholderPaymentKey(midServer)),
-        isPlaceholder: !midServer || isPlaceholderPaymentKey(midServer),
+        enabled: resolved.midtrans.enabled,
+        environment: resolved.midtrans.environment,
+        merchantId: isSuperAdmin ? resolved.midtrans.merchantId : '',
+        clientKey: isSuperAdmin ? resolved.midtrans.clientKey : '',
+        serverKey: isSuperAdmin ? maskGatewaySecretValue(resolved.midtrans.serverKey) : '',
+        hasServerKey: resolved.midtrans.hasServerKey,
+        credentialSource: resolved.midtrans.credentialSource,
+        envConfigured: resolved.midtrans.envConfigured,
+        isPlaceholder: !resolved.midtrans.hasServerKey,
       },
       xendit: {
-        enabled: Boolean(pg?.xendit?.enabled),
-        environment: pg?.xendit?.environment === 'production' ? 'production' : 'sandbox',
-        publicKey: xenPub,
-        secretKey: maskGatewaySecretValue(xenSecret),
-        webhookToken: maskGatewaySecretValue(xenWebhook),
-        hasSecretKey: Boolean(xenSecret && !isPlaceholderPaymentKey(xenSecret)),
-        hasWebhookToken: Boolean(xenWebhook && !isPlaceholderPaymentKey(xenWebhook)),
-        isPlaceholder: !xenSecret || isPlaceholderPaymentKey(xenSecret),
+        enabled: resolved.xendit.enabled,
+        environment: resolved.xendit.environment,
+        publicKey: isSuperAdmin ? resolved.xendit.publicKey : '',
+        secretKey: isSuperAdmin ? maskGatewaySecretValue(resolved.xendit.secretKey) : '',
+        webhookToken: isSuperAdmin ? maskGatewaySecretValue(resolved.xendit.webhookToken) : '',
+        hasSecretKey: resolved.xendit.hasSecretKey,
+        hasWebhookToken: resolved.xendit.hasWebhookToken,
+        credentialSource: resolved.xendit.credentialSource,
+        envConfigured: resolved.xendit.envConfigured,
+        isPlaceholder: !resolved.xendit.hasSecretKey,
       },
       paypal: {
-        enabled: Boolean(pg?.paypal?.enabled),
-        environment: pg?.paypal?.environment === 'live' ? 'live' : 'sandbox',
-        clientId: ppClient,
-        clientSecret: maskGatewaySecretValue(ppSecret),
-        businessEmail: String(pg?.paypal?.businessEmail || 'billing@shortlinku.app'),
-        hasClientSecret: Boolean(ppSecret && !isPlaceholderPaymentKey(ppSecret)),
-        isPlaceholder: !ppClient || !ppSecret || isPlaceholderPaymentKey(ppClient) || isPlaceholderPaymentKey(ppSecret),
+        enabled: resolved.paypal.enabled,
+        environment: resolved.paypal.environment,
+        clientId: isSuperAdmin ? resolved.paypal.clientId : '',
+        clientSecret: isSuperAdmin ? maskGatewaySecretValue(resolved.paypal.clientSecret) : '',
+        webhookId: isSuperAdmin ? resolved.paypal.webhookId : '',
+        businessEmail: isSuperAdmin ? resolved.paypal.businessEmail : '',
+        hasClientSecret: resolved.paypal.hasClientSecret,
+        hasWebhookId: resolved.paypal.hasWebhookId,
+        credentialSource: resolved.paypal.credentialSource,
+        envConfigured: resolved.paypal.envConfigured,
+        isPlaceholder: !resolved.paypal.clientId || !resolved.paypal.hasClientSecret,
       },
       updatedAt: pg?.updatedAt || '',
     };
   }
 
-  function preserveOrUpdateSecret(incoming: unknown, existingDecrypted: string, allowClear = false): string {
+  function preserveOrUpdateSecret(incoming: unknown, existingStored: string, allowClear = false): string {
     const raw = String(incoming ?? '').trim();
     if (allowClear && raw === '__CLEAR__') return '';
     if (!raw || raw.startsWith('••••') || /^\*+$/.test(raw) || isPlaceholderPaymentKey(raw)) {
-      return isPlaceholderPaymentKey(existingDecrypted) ? '' : String(existingDecrypted || '');
+      return isPlaceholderPaymentKey(existingStored) ? '' : String(existingStored || '');
     }
     return raw.slice(0, 512);
   }
@@ -7280,16 +7366,14 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   app.get('/api/admin/integrations-config', async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
     if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid. Silakan login ulang.' });
-    const integ = await loadFreshDecryptedIntegrations();
+    const integ = await loadFreshIntegrations();
     res.setHeader('Cache-Control', 'no-store');
     return res.json({
       smtp: sanitizeSmtpConfigForClient(integ.smtp),
-      paymentGateways: sanitizePaymentGatewaysForClient(integ.paymentGateways),
+      paymentGateways: sanitizePaymentGatewaysForClient(integ.paymentGateways, actor.isSuperAdmin),
       emailBranding: integ.emailBranding,
       smtpStatus: getPublicSmtpStatus(),
       isSuperAdmin: actor.isSuperAdmin,
-      encryptedAtRest: false,
-      encryptionStatus: getIntegrationsEncryptionStatus(),
     });
   });
 
@@ -7297,8 +7381,8 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     const actor = await resolveAdminActor(req);
     if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid. Silakan login ulang.' });
 
-    // Load fresh state from active DB first so unrelated updates never overwrite secrets
-    const integ = await loadFreshDecryptedIntegrations();
+    // Load raw state from active DB first so unrelated updates never overwrite existing stored values
+    const integ = await syncIntegrationsStoreFromDb();
     const body = req.body || {};
     const now = new Date().toISOString();
 
@@ -7312,9 +7396,10 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         nextPort
       );
       const rawPass = String(s.pass ?? '').trim();
+      const existingRuntimePass = readRuntimeIntegrationSecret(integ.smtp?.pass);
       const nextPass =
         !rawPass || rawPass.startsWith('••••') || /^\*+$/.test(rawPass)
-          ? String(integ.smtp.pass || '')
+          ? String(integ.smtp?.pass || '')
           : rawPass.slice(0, 300);
       integ.smtp = {
         mode: nextMode,
@@ -7328,7 +7413,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         fromEmail: String(s.fromEmail ?? integ.smtp.fromEmail ?? '').trim().slice(0, 200),
         updatedAt: now,
       };
-      if (integ.smtp.mode === 'custom' && (!integ.smtp.host || !integ.smtp.user || !integ.smtp.pass)) {
+      if (integ.smtp.mode === 'custom' && (!integ.smtp.host || !integ.smtp.user || (!existingRuntimePass && !readRuntimeIntegrationSecret(nextPass)))) {
         return res.status(400).json({ error: 'Pada mode Custom Hosting SMTP, kolom Host, Username, dan Password wajib diisi.' });
       }
     }
@@ -7361,11 +7446,13 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       }
       if (pg.paypal && typeof pg.paypal === 'object') {
         const incCid = String(pg.paypal.clientId ?? integ.paymentGateways.paypal.clientId).trim().slice(0, 256);
+        const incWebhookId = String(pg.paypal.webhookId ?? integ.paymentGateways.paypal.webhookId ?? '').trim().slice(0, 256);
         integ.paymentGateways.paypal = {
           enabled: Boolean(pg.paypal.enabled ?? integ.paymentGateways.paypal.enabled),
           environment: pg.paypal.environment === 'live' ? 'live' : 'sandbox',
           clientId: isPlaceholderPaymentKey(incCid) ? integ.paymentGateways.paypal.clientId : incCid,
           clientSecret: preserveOrUpdateSecret(pg.paypal.clientSecret, integ.paymentGateways.paypal.clientSecret, true),
+          webhookId: isPlaceholderPaymentKey(incWebhookId) ? String(integ.paymentGateways.paypal.webhookId || '') : incWebhookId,
           businessEmail: String(pg.paypal.businessEmail ?? integ.paymentGateways.paypal.businessEmail ?? 'billing@shortlinku.app').trim().slice(0, 200),
         };
       }
@@ -7382,7 +7469,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       }
     }
 
-    const storedConfig = encryptIntegrationsForStorage(integ);
+    const storedConfig = normalizeIntegrationsForStorage(integ);
     platformStore.integrations = storedConfig;
     const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const auditEntry = {
@@ -7408,10 +7495,8 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     return res.json({
       ok: true,
       smtp: sanitizeSmtpConfigForClient(integ.smtp),
-      paymentGateways: sanitizePaymentGatewaysForClient(integ.paymentGateways),
+      paymentGateways: sanitizePaymentGatewaysForClient(integ.paymentGateways, actor.isSuperAdmin),
       smtpStatus: getPublicSmtpStatus(),
-      encryptedAtRest: false,
-      encryptionStatus: getIntegrationsEncryptionStatus(),
     });
   });
 
@@ -7585,10 +7670,10 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         integ.emailTemplates = current;
       }
 
-      const encryptedInteg = encryptIntegrationsForStorage(integ);
-      platformStore.integrations = encryptedInteg;
+      const normalizedInteg = normalizeIntegrationsForStorage(integ);
+      platformStore.integrations = normalizedInteg;
       if (hasDatabaseUrl()) {
-        await pgUpsertKv('integrations', encryptedInteg);
+        await pgUpsertKv('integrations', normalizedInteg);
       }
       saveStoreNow();
       return res.json({
@@ -7806,13 +7891,13 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         }
         integ.emailBranding = nextBranding;
         integ.emailTemplates = current;
-        const encryptedInteg = encryptIntegrationsForStorage(integ);
-        platformStore.integrations = encryptedInteg;
-        await pgUpsertKv('integrations', encryptedInteg);
+        const normalizedInteg = normalizeIntegrationsForStorage(integ);
+        platformStore.integrations = normalizedInteg;
+        await pgUpsertKv('integrations', normalizedInteg);
       } else {
         integ.emailBranding = nextBranding;
         integ.emailTemplates = current;
-        platformStore.integrations = encryptIntegrationsForStorage(integ);
+        platformStore.integrations = normalizeIntegrationsForStorage(integ);
       }
     } catch (err: any) {
       console.error('[PUT /api/admin/email-templates] Neon PG save failed:', err?.message || err);
@@ -7924,10 +8009,10 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       }
 
       integ.emailTemplates = current;
-      const encryptedInteg = encryptIntegrationsForStorage(integ);
-      platformStore.integrations = encryptedInteg;
+      const normalizedInteg = normalizeIntegrationsForStorage(integ);
+      platformStore.integrations = normalizedInteg;
       if (hasDatabaseUrl()) {
-        await pgUpsertKv('integrations', encryptedInteg);
+        await pgUpsertKv('integrations', normalizedInteg);
       }
       saveStoreNow();
       return res.json({
@@ -8130,10 +8215,10 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
 
       integ.emailBranding = nextBranding;
       integ.emailTemplates = current;
-      const encryptedInteg = encryptIntegrationsForStorage(integ);
-      platformStore.integrations = encryptedInteg;
+      const normalizedInteg = normalizeIntegrationsForStorage(integ);
+      platformStore.integrations = normalizedInteg;
       if (hasDatabaseUrl()) {
-        await pgUpsertKv('integrations', encryptedInteg);
+        await pgUpsertKv('integrations', normalizedInteg);
       }
       saveStoreNow();
 
@@ -8478,31 +8563,26 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   });
 
   app.get('/api/public/payment-methods-status', async (_req: Request, res: Response) => {
-    const integ = await loadFreshDecryptedIntegrations();
+    const integ = await loadFreshIntegrations();
     const liveSettings = await getLivePlatformSettings();
-    const { midtrans, xendit, paypal } = integ.paymentGateways;
-    const midtransLive = !isPlaceholderPaymentKey(midtrans.serverKey) || Boolean(process.env.MIDTRANS_SERVER_KEY);
-    const xenditLive = !isPlaceholderPaymentKey(xendit.secretKey) || Boolean(process.env.XENDIT_SECRET_KEY);
-    const paypalLive =
-      (!isPlaceholderPaymentKey(paypal.clientId) && !isPlaceholderPaymentKey(paypal.clientSecret)) ||
-      Boolean(process.env.PAYPAL_CLIENT_ID && process.env.PAYPAL_CLIENT_SECRET);
+    const resolved = resolvePaymentGatewayCredentials(integ.paymentGateways);
 
     return res.json({
       midtrans: {
-        enabled: Boolean(midtrans.enabled && liveSettings?.midtransEnabled !== false),
-        environment: midtrans.environment,
-        configuredLive: midtransLive,
+        enabled: Boolean(resolved.midtrans.enabled && liveSettings?.midtransEnabled !== false),
+        environment: resolved.midtrans.environment,
+        configuredLive: resolved.midtrans.hasServerKey,
       },
       xendit: {
-        enabled: Boolean(xendit.enabled && liveSettings?.xenditEnabled !== false),
-        environment: xendit.environment,
-        configuredLive: xenditLive,
+        enabled: Boolean(resolved.xendit.enabled && liveSettings?.xenditEnabled !== false),
+        environment: resolved.xendit.environment,
+        configuredLive: resolved.xendit.hasSecretKey,
       },
       paypal: {
-        enabled: Boolean(paypal.enabled && liveSettings?.paypalEnabled !== false),
-        environment: paypal.environment,
-        configuredLive: paypalLive,
-        businessEmail: paypal.businessEmail || 'billing@shortlinku.app',
+        enabled: Boolean(resolved.paypal.enabled && liveSettings?.paypalEnabled !== false),
+        environment: resolved.paypal.environment,
+        configuredLive: Boolean(resolved.paypal.clientId && resolved.paypal.hasClientSecret),
+        businessEmail: resolved.paypal.businessEmail,
       },
       smtp: getPublicSmtpStatus(),
       requireEmailSmtpVerification: Boolean(liveSettings?.requireEmailSmtpVerification),
@@ -13505,163 +13585,77 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     }
   });
 
-  // --- DATABASE MANAGEMENT CENTER (NEON POSTGRESQL PRIMARY) ---
+  // --- DATABASE MANAGEMENT CENTER (NEON POSTGRESQL ONLY) ---
   app.get('/api/admin/database-management/overview', async (req: Request, res: Response) => {
     const actor = await requireDatabaseManagementPermission(req, res, 'db_center:read', 'DB_CENTER_OVERVIEW');
     if (!actor) return;
     try {
+      const activeDb = resolveActiveDatabaseConfig();
+      const providerInfo = getDatabaseProviderInfo(activeDb);
+      const t0 = Date.now();
+      let connected = false;
+      let dbName = 'neondb';
+      let pgVersion = 'PostgreSQL';
+      let tableCount = 0;
+      let totalRecords = 0;
+      let latencyMs = 0;
+      let errorMsg: string | null = activeDb.blockedReason;
+
+      if (activeDb.connectionString) {
+        try {
+          const probe = await pgQuery<{ ok: number; db: string; ver: string }>(
+            'SELECT 1 AS ok, current_database() AS db, version() AS ver'
+          );
+          latencyMs = Date.now() - t0;
+          connected = Number(probe.rows[0]?.ok) === 1;
+          dbName = String(probe.rows[0]?.db || 'neondb');
+          pgVersion = String(probe.rows[0]?.ver || '').split(',')[0] || 'PostgreSQL';
+          const counts = await getPostgresTableCounts().catch(() => ({}));
+          tableCount = Object.keys(counts).length || EXPECTED_SHORTLINKU_TABLES.length;
+          totalRecords = Object.values(counts).reduce((sum, n) => sum + Math.max(0, Number(n || 0)), 0);
+        } catch (err: any) {
+          latencyMs = Date.now() - t0;
+          errorMsg = err?.message || 'Koneksi Neon PostgreSQL gagal';
+        }
+      }
+
       res.setHeader('Cache-Control', 'no-store');
       return res.json({
-        primaryStatus: 'HEALTHY',
-        secondaryStatus: 'UNCONFIGURED',
+        primaryStatus: connected ? 'HEALTHY' : activeDb.connectionString ? 'DEGRADED' : 'UNCONFIGURED',
         activeDatabase: 'shortlinku_production',
         activeProvider: 'NEON',
-        replicationStatus: 'STANDBY',
-        replicationLagMs: 0,
-        lastSuccessfulSync: new Date().toISOString(),
-        totalSyncedTables: 55,
-        totalSyncedRecords: 0,
-        failedReplicationEvents: 0,
-        failoverState: 'IDLE',
-        failoverHistory: [],
+        totalTables: tableCount,
+        totalRecords,
         lastHealthCheck: new Date().toISOString(),
         healthMetrics: {
-          primary: {
-            provider: 'NEON',
-            label: 'Neon PostgreSQL Production/Preview',
-            projectName: 'shortlinku_production',
-            branchOrTier: 'preview',
-            envVarUsed: 'DATABASE_URL_PREVIEW',
-            configured: true,
-            connected: true,
-            status: 'HEALTHY',
-            latencyMs: 12,
-            error: null,
-            maskedHost: 'neondb.neon.tech',
-            database: 'neondb',
-            pgVersion: 'PostgreSQL 16.x',
-            tableCount: 55,
-            sslEnabled: true,
-            pooled: true,
-            lastCheckedAt: new Date().toISOString(),
-            consecutiveFailures: 0,
-          },
-          secondary: {
-            provider: 'SUPABASE',
-            label: 'Supabase (Disabled)',
-            projectName: 'disabled',
-            branchOrTier: 'disabled',
-            envVarUsed: 'none',
-            configured: false,
-            connected: false,
-            status: 'UNCONFIGURED',
-            latencyMs: 0,
-            error: null,
-            maskedHost: 'disabled',
-            database: null,
-            pgVersion: null,
-            tableCount: 0,
-            sslEnabled: false,
-            pooled: false,
-            lastCheckedAt: null,
-            consecutiveFailures: 0,
-          },
           neon: {
             provider: 'NEON',
             label: 'Neon PostgreSQL',
             projectName: 'shortlinku_production',
-            branchOrTier: 'preview',
-            envVarUsed: 'DATABASE_URL_PREVIEW',
-            configured: true,
-            connected: true,
-            status: 'HEALTHY',
-            latencyMs: 12,
-            error: null,
-            maskedHost: 'neondb.neon.tech',
-            database: 'neondb',
-            pgVersion: 'PostgreSQL 16.x',
-            tableCount: 55,
-            sslEnabled: true,
-            pooled: true,
+            branchOrTier: runtimeEnv,
+            envVarUsed: activeDb.envVarUsed,
+            configured: Boolean(activeDb.connectionString),
+            connected,
+            status: connected ? 'HEALTHY' : activeDb.connectionString ? 'DEGRADED' : 'UNCONFIGURED',
+            latencyMs,
+            error: errorMsg,
+            maskedHost: providerInfo.maskedHost,
+            database: dbName,
+            pgVersion,
+            tableCount,
+            sslEnabled: !(activeDb.connectionString.includes('localhost') || activeDb.connectionString.includes('sslmode=disable')),
+            pooled: activeDb.connectionString.includes('-pooler.'),
             lastCheckedAt: new Date().toISOString(),
-            consecutiveFailures: 0,
-          },
-          supabase: {
-            provider: 'SUPABASE',
-            label: 'Supabase',
-            projectName: 'disabled',
-            branchOrTier: 'disabled',
-            envVarUsed: 'none',
-            configured: false,
-            connected: false,
-            status: 'UNCONFIGURED',
-            latencyMs: 0,
-            error: null,
-            maskedHost: 'disabled',
-            database: null,
-            pgVersion: null,
-            tableCount: 0,
-            sslEnabled: false,
-            pooled: false,
-            lastCheckedAt: null,
-            consecutiveFailures: 0,
-          },
-          prismaPostgres: {
-            provider: 'PRISMA_POSTGRES',
-            label: 'Prisma Postgres',
-            projectName: 'disabled',
-            branchOrTier: 'disabled',
-            envVarUsed: 'none',
-            configured: false,
-            connected: false,
-            status: 'UNCONFIGURED',
-            latencyMs: 0,
-            error: null,
-            maskedHost: 'disabled',
-            database: null,
-            pgVersion: null,
-            tableCount: 0,
-            sslEnabled: false,
-            pooled: false,
-            lastCheckedAt: null,
-            consecutiveFailures: 0,
           },
         },
-        prismaOrm: {
-          version: 'disabled',
-          modelCount: 0,
-          connected: false,
-          adapter: 'pg-pool',
-          error: null,
-        },
-        outboxTelemetry: {
-          syncWritesEnabled: false,
-          pendingCount: 0,
-          appliedCount: 0,
-          failedCount: 0,
-          deadLetterCount: 0,
-          recentEvents: [],
-          openDeadLetters: [],
-        },
-        secretsChecklist: [],
-        neonPreviewOptimization: {
+        neonOptimization: {
           runtimeEnvironment: runtimeEnv,
-          activeEnvVar: 'DATABASE_URL_PREVIEW',
-          usesPoolerEndpoint: true,
-          isolatedFromProduction: true,
-          poolMaxConnections: 5,
-          poolIdleTimeoutMs: 8000,
-          allowExitOnIdle: true,
-          backgroundProbesEnabled: true,
-          recommendations: ['Neon PostgreSQL connected successfully as sole primary active database.'],
-        },
-        config: {
-          failoverThreshold: 3,
-          consecutiveFailures: 0,
-          failoverEnabled: false,
-          replicationEnabled: false,
-          syncWritesEnabled: false,
-          activeHealthProbeEnabled: true,
+          activeEnvVar: activeDb.envVarUsed,
+          usesPoolerEndpoint: activeDb.connectionString.includes('-pooler.'),
+          isolatedFromProduction: activeDb.isolatedFromProduction,
+          backgroundJobsEnabled,
+          activeHealthProbeEnabled:
+            String(process.env.SHORTLINKU_ACTIVE_HEALTH_PROBE || 'false').trim().toLowerCase() === 'true',
         },
         actorContext: {
           uid: actor.uid,
@@ -13680,68 +13674,16 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     const actor = await requireDatabaseManagementPermission(req, res, 'db_center:probe', 'DB_CENTER_HEALTH_CHECK');
     if (!actor) return;
     try {
+      const t0 = Date.now();
       const probe = await pgQuery('SELECT 1 AS ok');
+      const latencyMs = Date.now() - t0;
       const ok = Number(probe.rows[0]?.ok) === 1;
       return res.json({
-        neon: { status: ok ? 'HEALTHY' : 'DEGRADED', latencyMs: 12 },
-        supabase: { status: 'UNCONFIGURED' },
-        prismaPostgres: { status: 'UNCONFIGURED' },
+        neon: { status: ok ? 'HEALTHY' : 'DEGRADED', latencyMs },
       });
     } catch (err: any) {
-      return res.status(500).json({ error: err?.message || 'Gagal menjalankan health check.' });
+      return res.status(500).json({ error: err?.message || 'Gagal menjalankan health check Neon PostgreSQL.' });
     }
-  });
-
-  app.post('/api/admin/database-management/failover', async (req: Request, res: Response) => {
-    const actor = await requireDatabaseManagementPermission(req, res, 'db_center:control', 'DB_CENTER_FAILOVER');
-    if (!actor) return;
-    return res.status(400).json({ ok: false, error: 'Failover dinonaktifkan karena Supabase dan Prisma telah dihapus.' });
-  });
-
-  app.post('/api/admin/database-management/failback', async (req: Request, res: Response) => {
-    const actor = await requireDatabaseManagementPermission(req, res, 'db_center:control', 'DB_CENTER_CONTROLLED_FAILBACK');
-    if (!actor) return;
-    return res.json({ ok: true, message: 'Neon PostgreSQL adalah database aktif utama.' });
-  });
-
-  app.get('/api/admin/database-management/replication-overview', async (req: Request, res: Response) => {
-    const actor = await requireDatabaseManagementPermission(req, res, 'db_center:read', 'DB_CENTER_REPLICATION_OVERVIEW');
-    if (!actor) return;
-    return res.json({ replicationEnabled: false, status: 'STANDBY' });
-  });
-
-  app.get('/api/admin/database-management/audit-3db', async (req: Request, res: Response) => {
-    const actor = await requireDatabaseManagementPermission(req, res, 'db_center:read', 'DB_CENTER_AUDIT_3DB');
-    if (!actor) return;
-    return res.json({
-      auditedAt: new Date().toISOString(),
-      tableParity: [],
-      previewMigrationReadiness: { readyForPreviewDryRun: true, readyForPreviewExecute: true, blockers: [], warnings: [] },
-    });
-  });
-
-  app.post('/api/admin/database-management/outbox/flush', async (req: Request, res: Response) => {
-    const actor = await requireDatabaseManagementPermission(req, res, 'db_center:control', 'DB_CENTER_OUTBOX_FLUSH');
-    if (!actor) return;
-    return res.json({ ok: true, pending: 0, appliedSupabase: 0, appliedPrisma: 0 });
-  });
-
-  app.post('/api/admin/database-management/dlq/:id/retry', async (req: Request, res: Response) => {
-    const actor = await requireDatabaseManagementPermission(req, res, 'db_center:control', 'DB_CENTER_DLQ_RETRY');
-    if (!actor) return;
-    return res.json({ ok: true, message: 'No dead letters.' });
-  });
-
-  app.post('/api/admin/database-management/reconcile', async (req: Request, res: Response) => {
-    const actor = await requireDatabaseManagementPermission(req, res, 'db_center:control', 'DB_CENTER_RECONCILE');
-    if (!actor) return;
-    return res.json({ syncedTables: 55, totalTables: 55, driftedTables: [] });
-  });
-
-  app.post('/api/admin/database-management/migrate-preview', async (req: Request, res: Response) => {
-    const actor = await requireDatabaseManagementPermission(req, res, 'db_center:control', 'DB_CENTER_MIGRATE_PREVIEW');
-    if (!actor) return;
-    return res.json({ ok: true, message: 'Migration endpoint deprecated.' });
   });
 
   app.get('/api/admin/firestore-backup/sessions', async (req: Request, res: Response) => {
@@ -20140,7 +20082,6 @@ Tugas evaluasi:
         runtimeEnvironment: activeDb.runtimeEnv,
         deploymentMode: activeDb.deploymentMode,
         isolatedFromProduction: activeDb.isolatedFromProduction,
-        neonFallbackActive: providerInfo.neonFallbackActive,
         dbReady: Boolean(pgInitDone && hasDatabaseUrl() && !pgStartupInitError),
         schemaReady: isSchemaReady(),
       },
@@ -20866,20 +20807,18 @@ Tugas evaluasi:
     }
 
     const cleanOrderId = String(orderId || `top_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`);
-    const integ = await loadFreshDecryptedIntegrations();
+    const integ = await loadFreshIntegrations();
+    const resolvedGateways = resolvePaymentGatewayCredentials(integ.paymentGateways);
 
     if (method === 'midtrans') {
-      if (!integ.paymentGateways.midtrans.enabled || liveSettings?.midtransEnabled === false) {
+      if (!resolvedGateways.midtrans.enabled || liveSettings?.midtransEnabled === false) {
         return res.status(400).json({ error: 'Metode pembayaran Midtrans saat ini dinonaktifkan oleh Admin.' });
       }
-      const adminServerKey = integ.paymentGateways.midtrans.serverKey;
-      const effectiveServerKey = !isPlaceholderPaymentKey(adminServerKey)
-        ? adminServerKey
-        : String(process.env.MIDTRANS_SERVER_KEY || '').trim();
+      const effectiveServerKey = resolvedGateways.midtrans.serverKey;
       if (effectiveServerKey && !isPlaceholderPaymentKey(effectiveServerKey)) {
         try {
           const isSandbox =
-            integ.paymentGateways.midtrans.environment === 'sandbox' || effectiveServerKey.startsWith('SB-');
+            resolvedGateways.midtrans.environment === 'sandbox' || effectiveServerKey.startsWith('SB-');
           const snapUrl = isSandbox
             ? 'https://app.sandbox.midtrans.com/snap/v1/transactions'
             : 'https://app.midtrans.com/snap/v1/transactions';
@@ -20911,13 +20850,10 @@ Tugas evaluasi:
     }
 
     if (method === 'xendit') {
-      if (!integ.paymentGateways.xendit.enabled || liveSettings?.xenditEnabled === false) {
+      if (!resolvedGateways.xendit.enabled || liveSettings?.xenditEnabled === false) {
         return res.status(400).json({ error: 'Metode pembayaran Xendit saat ini dinonaktifkan oleh Admin.' });
       }
-      const adminSecretKey = integ.paymentGateways.xendit.secretKey;
-      const effectiveSecretKey = !isPlaceholderPaymentKey(adminSecretKey)
-        ? adminSecretKey
-        : String(process.env.XENDIT_SECRET_KEY || '').trim();
+      const effectiveSecretKey = resolvedGateways.xendit.secretKey;
       if (effectiveSecretKey && !isPlaceholderPaymentKey(effectiveSecretKey)) {
         try {
           const xenditAuth = Buffer.from(`${effectiveSecretKey}:`).toString('base64');
@@ -20951,15 +20887,11 @@ Tugas evaluasi:
     }
 
     if (method === 'paypal') {
-      if (!integ.paymentGateways.paypal.enabled || liveSettings?.paypalEnabled === false) {
+      if (!resolvedGateways.paypal.enabled || liveSettings?.paypalEnabled === false) {
         return res.status(400).json({ error: 'Metode pembayaran PayPal saat ini dinonaktifkan oleh Admin.' });
       }
-      const ppClientId = !isPlaceholderPaymentKey(integ.paymentGateways.paypal.clientId)
-        ? integ.paymentGateways.paypal.clientId
-        : String(process.env.PAYPAL_CLIENT_ID || '').trim();
-      const ppClientSecret = !isPlaceholderPaymentKey(integ.paymentGateways.paypal.clientSecret)
-        ? integ.paymentGateways.paypal.clientSecret
-        : String(process.env.PAYPAL_CLIENT_SECRET || '').trim();
+      const ppClientId = resolvedGateways.paypal.clientId;
+      const ppClientSecret = resolvedGateways.paypal.clientSecret;
       if (
         ppClientId &&
         ppClientSecret &&
@@ -20968,7 +20900,7 @@ Tugas evaluasi:
       ) {
         try {
           const paypalBase =
-            integ.paymentGateways.paypal.environment === 'live'
+            resolvedGateways.paypal.environment === 'live'
               ? 'https://api-m.paypal.com'
               : 'https://api-m.sandbox.paypal.com';
           const ppAuth = Buffer.from(`${ppClientId}:${ppClientSecret}`).toString('base64');
@@ -21066,7 +20998,7 @@ Tugas evaluasi:
         paymentCode = match ? match[1] : '8820194810';
       }
     } else {
-      const ppEmail = integ.paymentGateways.paypal.businessEmail || 'billing@shortlinku.app';
+      const ppEmail = resolvedGateways.paypal.businessEmail || 'billing@shortlinku.app';
       paymentCode = `${ppEmail} (Ref: ${cleanOrderId} / $${Number(amountUsd || 0).toFixed(2)})`;
     }
 
@@ -21078,40 +21010,58 @@ Tugas evaluasi:
     });
   });
 
-  // Payment Gateway Webhooks (Midtrans, Xendit, PayPal)
+  // Payment Gateway Webhooks (Midtrans, Xendit, PayPal) — Strict Fail-Closed HTTP 401
   app.post('/api/webhooks/midtrans', async (req: Request, res: Response) => {
-    const integ = await loadFreshDecryptedIntegrations();
-    const serverKey = integ.paymentGateways.midtrans.serverKey || process.env.MIDTRANS_SERVER_KEY || '';
+    const integ = await loadFreshIntegrations();
+    const resolved = resolvePaymentGatewayCredentials(integ.paymentGateways);
+    const serverKey = resolved.midtrans.serverKey;
     const body = req.body || {};
     const orderId = String(body.order_id || body.invoiceId || '');
     const statusCode = String(body.status_code || '');
     const grossAmount = String(body.gross_amount || '');
-    const signatureKey = String(body.signature_key || req.headers['x-midtrans-signature'] || '');
+    const signatureKey = String(body.signature_key || req.headers['x-midtrans-signature'] || '').trim().toLowerCase();
     const transactionStatus = String(body.transaction_status || body.status || '').toLowerCase();
     const txId = String(body.transaction_id || '');
-    let signatureValid = !(serverKey && !isPlaceholderPaymentKey(serverKey));
 
-    if (serverKey && !isPlaceholderPaymentKey(serverKey)) {
-      const computedSig = crypto.createHash('sha512').update(`${orderId}${statusCode}${grossAmount}${serverKey}`).digest('hex');
-      try {
-        const sigBuf = Buffer.from(signatureKey);
-        const compBuf = Buffer.from(computedSig);
-        if (sigBuf.length !== compBuf.length || !crypto.timingSafeEqual(sigBuf, compBuf)) {
-          await pgUpsertPaymentWebhookLog({
-            provider: 'midtrans',
-            orderId,
-            transactionId: txId,
-            eventType: transactionStatus || 'notification',
-            httpStatus: 401,
-            signatureValid: false,
-            processStatus: 'rejected_signature',
-            errorMessage: 'Signature Midtrans tidak valid.',
-            payloadSummary: { statusCode, grossAmount, transactionStatus },
-          }).catch(() => {});
-          return res.status(401).json({ error: 'Signature Midtrans tidak valid.' });
-        }
-        signatureValid = true;
-      } catch {
+    if (!serverKey || isPlaceholderPaymentKey(serverKey)) {
+      await pgUpsertPaymentWebhookLog({
+        provider: 'midtrans',
+        orderId,
+        transactionId: txId,
+        eventType: transactionStatus || 'notification',
+        httpStatus: 401,
+        signatureValid: false,
+        processStatus: 'rejected_missing_secret',
+        errorMessage: 'Midtrans Server Key belum dikonfigurasi.',
+        payloadSummary: { statusCode, grossAmount, transactionStatus },
+      }).catch(() => {});
+      return res.status(401).json({ error: 'Unauthorized: Midtrans Server Key belum dikonfigurasi.' });
+    }
+
+    if (!signatureKey) {
+      await pgUpsertPaymentWebhookLog({
+        provider: 'midtrans',
+        orderId,
+        transactionId: txId,
+        eventType: transactionStatus || 'notification',
+        httpStatus: 401,
+        signatureValid: false,
+        processStatus: 'rejected_signature',
+        errorMessage: 'Signature Midtrans tidak disertakan.',
+        payloadSummary: { statusCode, grossAmount, transactionStatus },
+      }).catch(() => {});
+      return res.status(401).json({ error: 'Signature Midtrans tidak valid.' });
+    }
+
+    const computedSig = crypto
+      .createHash('sha512')
+      .update(`${orderId}${statusCode}${grossAmount}${serverKey}`)
+      .digest('hex')
+      .toLowerCase();
+    try {
+      const sigBuf = Buffer.from(signatureKey, 'utf8');
+      const compBuf = Buffer.from(computedSig, 'utf8');
+      if (sigBuf.length !== compBuf.length || !crypto.timingSafeEqual(sigBuf, compBuf)) {
         await pgUpsertPaymentWebhookLog({
           provider: 'midtrans',
           orderId,
@@ -21120,11 +21070,24 @@ Tugas evaluasi:
           httpStatus: 401,
           signatureValid: false,
           processStatus: 'rejected_signature',
-          errorMessage: 'Validasi signature Midtrans gagal.',
+          errorMessage: 'Signature Midtrans tidak valid.',
           payloadSummary: { statusCode, grossAmount, transactionStatus },
         }).catch(() => {});
-        return res.status(401).json({ error: 'Validasi signature Midtrans gagal.' });
+        return res.status(401).json({ error: 'Signature Midtrans tidak valid.' });
       }
+    } catch {
+      await pgUpsertPaymentWebhookLog({
+        provider: 'midtrans',
+        orderId,
+        transactionId: txId,
+        eventType: transactionStatus || 'notification',
+        httpStatus: 401,
+        signatureValid: false,
+        processStatus: 'rejected_signature',
+        errorMessage: 'Validasi signature Midtrans gagal.',
+        payloadSummary: { statusCode, grossAmount, transactionStatus },
+      }).catch(() => {});
+      return res.status(401).json({ error: 'Validasi signature Midtrans gagal.' });
     }
 
     const isPaid = ['capture', 'settlement', 'success', 'paid'].includes(transactionStatus);
@@ -21217,7 +21180,7 @@ Tugas evaluasi:
       transactionId: txId,
       eventType: transactionStatus || 'notification',
       httpStatus: 200,
-      signatureValid,
+      signatureValid: true,
       processStatus,
       errorMessage,
       payloadSummary: { statusCode, grossAmount, transactionStatus, paymentType: body.payment_type },
@@ -21226,35 +21189,74 @@ Tugas evaluasi:
   });
 
   app.post('/api/webhooks/xendit', async (req: Request, res: Response) => {
-    const integ = await loadFreshDecryptedIntegrations();
-    const webhookToken = integ.paymentGateways.xendit.webhookToken || process.env.XENDIT_WEBHOOK_TOKEN || '';
-    const incomingToken = String(req.headers['x-callback-token'] || req.body?.webhook_token || '');
+    const integ = await loadFreshIntegrations();
+    const resolved = resolvePaymentGatewayCredentials(integ.paymentGateways);
+    const webhookToken = resolved.xendit.webhookToken;
+    const incomingToken = String(req.headers['x-callback-token'] || '').trim();
     const body = req.body || {};
     const externalId = String(body.external_id || body.id || '');
     const status = String(body.status || '').toUpperCase();
-    let signatureValid = !(webhookToken && !isPlaceholderPaymentKey(webhookToken));
-    if (webhookToken && !isPlaceholderPaymentKey(webhookToken)) {
-      try {
-        const t1 = Buffer.from(incomingToken);
-        const t2 = Buffer.from(webhookToken);
-        if (t1.length !== t2.length || !crypto.timingSafeEqual(t1, t2)) {
-          await pgUpsertPaymentWebhookLog({
-            provider: 'xendit',
-            orderId: externalId,
-            transactionId: String(body.id || ''),
-            eventType: status || 'invoice_callback',
-            httpStatus: 401,
-            signatureValid: false,
-            processStatus: 'rejected_signature',
-            errorMessage: 'Xendit callback token tidak valid.',
-            payloadSummary: { status, paymentChannel: body.payment_channel },
-          }).catch(() => {});
-          return res.status(401).json({ error: 'Xendit callback token tidak valid.' });
-        }
-        signatureValid = true;
-      } catch {
-        return res.status(401).json({ error: 'Validasi Xendit token gagal.' });
+
+    if (!webhookToken || isPlaceholderPaymentKey(webhookToken)) {
+      await pgUpsertPaymentWebhookLog({
+        provider: 'xendit',
+        orderId: externalId,
+        transactionId: String(body.id || ''),
+        eventType: status || 'invoice_callback',
+        httpStatus: 401,
+        signatureValid: false,
+        processStatus: 'rejected_missing_secret',
+        errorMessage: 'Xendit webhook verification token belum dikonfigurasi.',
+        payloadSummary: { status, paymentChannel: body.payment_channel },
+      }).catch(() => {});
+      return res.status(401).json({ error: 'Unauthorized: Xendit callback token belum dikonfigurasi.' });
+    }
+
+    if (!incomingToken) {
+      await pgUpsertPaymentWebhookLog({
+        provider: 'xendit',
+        orderId: externalId,
+        transactionId: String(body.id || ''),
+        eventType: status || 'invoice_callback',
+        httpStatus: 401,
+        signatureValid: false,
+        processStatus: 'rejected_signature',
+        errorMessage: 'Header x-callback-token Xendit tidak disertakan.',
+        payloadSummary: { status, paymentChannel: body.payment_channel },
+      }).catch(() => {});
+      return res.status(401).json({ error: 'Xendit callback token tidak valid.' });
+    }
+
+    try {
+      const t1 = Buffer.from(incomingToken, 'utf8');
+      const t2 = Buffer.from(webhookToken, 'utf8');
+      if (t1.length !== t2.length || !crypto.timingSafeEqual(t1, t2)) {
+        await pgUpsertPaymentWebhookLog({
+          provider: 'xendit',
+          orderId: externalId,
+          transactionId: String(body.id || ''),
+          eventType: status || 'invoice_callback',
+          httpStatus: 401,
+          signatureValid: false,
+          processStatus: 'rejected_signature',
+          errorMessage: 'Xendit callback token tidak valid.',
+          payloadSummary: { status, paymentChannel: body.payment_channel },
+        }).catch(() => {});
+        return res.status(401).json({ error: 'Xendit callback token tidak valid.' });
       }
+    } catch {
+      await pgUpsertPaymentWebhookLog({
+        provider: 'xendit',
+        orderId: externalId,
+        transactionId: String(body.id || ''),
+        eventType: status || 'invoice_callback',
+        httpStatus: 401,
+        signatureValid: false,
+        processStatus: 'rejected_signature',
+        errorMessage: 'Validasi Xendit token gagal.',
+        payloadSummary: { status, paymentChannel: body.payment_channel },
+      }).catch(() => {});
+      return res.status(401).json({ error: 'Validasi Xendit token gagal.' });
     }
 
     const isPaid = ['PAID', 'SETTLED'].includes(status);
@@ -21347,7 +21349,7 @@ Tugas evaluasi:
       transactionId: String(body.id || ''),
       eventType: status || 'invoice_callback',
       httpStatus: 200,
-      signatureValid,
+      signatureValid: true,
       processStatus,
       errorMessage,
       payloadSummary: { status, paymentChannel: body.payment_channel, amount: body.amount },
@@ -21356,10 +21358,108 @@ Tugas evaluasi:
   });
 
   app.post('/api/webhooks/paypal', async (req: Request, res: Response) => {
+    const integ = await loadFreshIntegrations();
+    const resolved = resolvePaymentGatewayCredentials(integ.paymentGateways);
+    const ppClientId = resolved.paypal.clientId;
+    const ppClientSecret = resolved.paypal.clientSecret;
+    const ppWebhookId = resolved.paypal.webhookId;
+
     const body = req.body || {};
     const resource = body.resource || {};
     const eventType = String(body.event_type || '');
     const orderId = String(resource.id || resource.purchase_units?.[0]?.reference_id || '');
+
+    if (!ppClientId || !ppClientSecret || !ppWebhookId) {
+      await pgUpsertPaymentWebhookLog({
+        provider: 'paypal',
+        orderId,
+        transactionId: String(resource.id || ''),
+        eventType: eventType || 'paypal_event',
+        httpStatus: 401,
+        signatureValid: false,
+        processStatus: 'rejected_missing_secret',
+        errorMessage: 'Kredensial atau PayPal Webhook ID belum dikonfigurasi.',
+        payloadSummary: { eventType, resourceStatus: resource.status },
+      }).catch(() => {});
+      return res.status(401).json({ error: 'Unauthorized: Kredensial atau PayPal Webhook ID belum dikonfigurasi.' });
+    }
+
+    const transmissionId = String(req.headers['paypal-transmission-id'] || '').trim();
+    const transmissionTime = String(req.headers['paypal-transmission-time'] || '').trim();
+    const transmissionSig = String(req.headers['paypal-transmission-sig'] || '').trim();
+    const certUrl = String(req.headers['paypal-cert-url'] || '').trim();
+    const authAlgo = String(req.headers['paypal-auth-algo'] || '').trim();
+
+    if (!transmissionId || !transmissionTime || !transmissionSig || !certUrl || !authAlgo) {
+      await pgUpsertPaymentWebhookLog({
+        provider: 'paypal',
+        orderId,
+        transactionId: String(resource.id || ''),
+        eventType: eventType || 'paypal_event',
+        httpStatus: 401,
+        signatureValid: false,
+        processStatus: 'rejected_signature',
+        errorMessage: 'Header signature webhook PayPal tidak lengkap.',
+        payloadSummary: { eventType, resourceStatus: resource.status },
+      }).catch(() => {});
+      return res.status(401).json({ error: 'Header signature webhook PayPal tidak valid.' });
+    }
+
+    let paypalVerified = false;
+    try {
+      const paypalBase =
+        resolved.paypal.environment === 'live'
+          ? 'https://api-m.paypal.com'
+          : 'https://api-m.sandbox.paypal.com';
+      const ppAuth = Buffer.from(`${ppClientId}:${ppClientSecret}`).toString('base64');
+      const tokenResp = await fetch(`${paypalBase}/v1/oauth2/token`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Authorization: `Basic ${ppAuth}`,
+        },
+        body: 'grant_type=client_credentials',
+      });
+      const tokenJson: any = await tokenResp.json().catch(() => null);
+      if (tokenResp.ok && tokenJson?.access_token) {
+        const verifyResp = await fetch(`${paypalBase}/v1/notifications/verify-webhook-signature`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${tokenJson.access_token}`,
+          },
+          body: JSON.stringify({
+            auth_algo: authAlgo,
+            cert_url: certUrl,
+            transmission_id: transmissionId,
+            transmission_sig: transmissionSig,
+            transmission_time: transmissionTime,
+            webhook_id: ppWebhookId,
+            webhook_event: body,
+          }),
+        });
+        const verifyJson: any = await verifyResp.json().catch(() => null);
+        paypalVerified = verifyResp.ok && String(verifyJson?.verification_status || '').toUpperCase() === 'SUCCESS';
+      }
+    } catch {
+      paypalVerified = false;
+    }
+
+    if (!paypalVerified) {
+      await pgUpsertPaymentWebhookLog({
+        provider: 'paypal',
+        orderId,
+        transactionId: String(resource.id || ''),
+        eventType: eventType || 'paypal_event',
+        httpStatus: 401,
+        signatureValid: false,
+        processStatus: 'rejected_signature',
+        errorMessage: 'Verifikasi signature PayPal gagal atau ditolak.',
+        payloadSummary: { eventType, resourceStatus: resource.status },
+      }).catch(() => {});
+      return res.status(401).json({ error: 'Signature webhook PayPal tidak valid.' });
+    }
+
     const isPaid = eventType.includes('COMPLETED') || String(resource.status || '').toUpperCase() === 'COMPLETED';
     const isFailed = eventType.includes('DENIED') || eventType.includes('DECLINED') || eventType.includes('CANCELLED');
     let processStatus = 'ignored';
@@ -21451,7 +21551,7 @@ Tugas evaluasi:
       transactionId: String(resource.id || ''),
       eventType: eventType || 'paypal_event',
       httpStatus: 200,
-      signatureValid: Boolean(req.headers['paypal-transmission-sig']),
+      signatureValid: true,
       processStatus,
       errorMessage,
       payloadSummary: { eventType, resourceStatus: resource.status },
@@ -22496,14 +22596,18 @@ Tugas evaluasi:
   app.post('/api/admin/payments/test-gateway', async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
     if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid. Silakan login ulang.' });
+    if (!actor.isSuperAdmin) {
+      return res.status(403).json({ error: 'Hanya Super Admin yang berwenang menguji koneksi Payment Gateway.' });
+    }
     const provider = String(req.body?.provider || '').toLowerCase();
-    const integ = await loadFreshDecryptedIntegrations();
+    const integ = await loadFreshIntegrations();
+    const resolved = resolvePaymentGatewayCredentials(integ.paymentGateways);
 
     if (provider === 'midtrans') {
-      const m = integ.paymentGateways.midtrans;
-      const key = !isPlaceholderPaymentKey(m.serverKey) ? m.serverKey : String(process.env.MIDTRANS_SERVER_KEY || '');
+      const m = resolved.midtrans;
+      const key = m.serverKey;
       if (!key || isPlaceholderPaymentKey(key)) {
-        return res.json({ ok: false, status: 'not_configured', detail: 'Midtrans Server Key belum dikonfigurasi (masih kosong atau placeholder).' });
+        return res.json({ ok: false, status: 'not_configured', detail: 'Midtrans Server Key belum dikonfigurasi (Env Vars maupun Neon DB masih kosong/placeholder).' });
       }
       const snapBase = m.environment === 'production' ? 'https://app.midtrans.com' : 'https://app.sandbox.midtrans.com';
       try {
@@ -22514,8 +22618,9 @@ Tugas evaluasi:
         return res.json({
           ok: authOk,
           status: authOk ? m.environment : 'invalid_credentials',
+          credentialSource: m.credentialSource,
           detail: authOk
-            ? `Kredensial Midtrans (${m.environment}) terhubung ke endpoint ${snapBase} (HTTP ${resp.status}).`
+            ? `Kredensial Midtrans (${m.environment} · ${m.credentialSource === 'env' ? 'Env Server' : 'DB Fallback'}) terhubung ke ${snapBase} (HTTP ${resp.status}).`
             : `Midtrans menolak otorisasi Server Key (HTTP 401). Periksa kembali key & environment (${m.environment}).`,
         });
       } catch (err: any) {
@@ -22524,10 +22629,10 @@ Tugas evaluasi:
     }
 
     if (provider === 'xendit') {
-      const x = integ.paymentGateways.xendit;
-      const key = !isPlaceholderPaymentKey(x.secretKey) ? x.secretKey : String(process.env.XENDIT_SECRET_KEY || '');
+      const x = resolved.xendit;
+      const key = x.secretKey;
       if (!key || isPlaceholderPaymentKey(key)) {
-        return res.json({ ok: false, status: 'not_configured', detail: 'Xendit Secret Key belum dikonfigurasi.' });
+        return res.json({ ok: false, status: 'not_configured', detail: 'Xendit Secret Key belum dikonfigurasi (Env Vars maupun Neon DB masih kosong).' });
       }
       try {
         const resp = await fetch('https://api.xendit.co/balance', {
@@ -22536,8 +22641,9 @@ Tugas evaluasi:
         return res.json({
           ok: resp.ok,
           status: resp.ok ? x.environment : 'invalid_credentials',
+          credentialSource: x.credentialSource,
           detail: resp.ok
-            ? `Koneksi Xendit (${x.environment}) terverifikasi aktif (HTTP ${resp.status}).`
+            ? `Koneksi Xendit (${x.environment} · ${x.credentialSource === 'env' ? 'Env Server' : 'DB Fallback'}) terverifikasi aktif (HTTP ${resp.status}).`
             : `Xendit merespons HTTP ${resp.status}. Periksa Secret Key.`,
         });
       } catch (err: any) {
@@ -22546,9 +22652,9 @@ Tugas evaluasi:
     }
 
     if (provider === 'paypal') {
-      const p = integ.paymentGateways.paypal;
-      const cid = !isPlaceholderPaymentKey(p.clientId) ? p.clientId : String(process.env.PAYPAL_CLIENT_ID || '');
-      const csec = !isPlaceholderPaymentKey(p.clientSecret) ? p.clientSecret : String(process.env.PAYPAL_CLIENT_SECRET || '');
+      const p = resolved.paypal;
+      const cid = p.clientId;
+      const csec = p.clientSecret;
       if (!cid || !csec || isPlaceholderPaymentKey(cid) || isPlaceholderPaymentKey(csec)) {
         return res.json({ ok: false, status: 'not_configured', detail: 'PayPal Client ID atau Client Secret belum dikonfigurasi.' });
       }
@@ -22565,8 +22671,9 @@ Tugas evaluasi:
         return res.json({
           ok: resp.ok,
           status: resp.ok ? p.environment : 'invalid_credentials',
+          credentialSource: p.credentialSource,
           detail: resp.ok
-            ? `Token OAuth PayPal (${p.environment}) berhasil diperoleh dari ${ppBase}.`
+            ? `Token OAuth PayPal (${p.environment} · ${p.credentialSource === 'env' ? 'Env Server' : 'DB Fallback'}) berhasil diperoleh dari ${ppBase}.`
             : `PayPal menolak otentikasi OAuth (HTTP ${resp.status}).`,
         });
       } catch (err: any) {
@@ -22587,6 +22694,9 @@ Tugas evaluasi:
   app.post('/api/admin/payments/webhook-logs/:id/retry', async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
     if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    if (!actor.isSuperAdmin) {
+      return res.status(403).json({ error: 'Hanya Super Admin yang berwenang melakukan retry webhook.' });
+    }
     const id = String(req.params.id || '').trim();
     const logItem = await pgGetPaymentWebhookLogById(id).catch(() => null);
     if (!logItem) return res.status(404).json({ error: 'Log webhook tidak ditemukan.' });
@@ -22696,7 +22806,8 @@ Tugas evaluasi:
 
     const smtpCheck = await emailService.verifyConnection().catch((e: any) => ({ ok: false, detail: e?.message || 'Error' }));
     const pubSmtp = getPublicSmtpStatus();
-    const integ = await loadFreshDecryptedIntegrations();
+    const integ = await loadFreshIntegrations();
+    const resolvedGateways = resolvePaymentGatewayCredentials(integ.paymentGateways);
     const liveSettings = await getLivePlatformSettings().catch(() => platformStore.settings || {});
 
     const adRows = await pgQuery(
@@ -22732,21 +22843,22 @@ Tugas evaluasi:
       },
       paymentGateways: {
         midtrans: {
-          enabled: Boolean(integ.paymentGateways.midtrans.enabled),
-          configured: !isPlaceholderPaymentKey(integ.paymentGateways.midtrans.serverKey) || Boolean(process.env.MIDTRANS_SERVER_KEY),
-          environment: integ.paymentGateways.midtrans.environment,
+          enabled: resolvedGateways.midtrans.enabled,
+          configured: resolvedGateways.midtrans.hasServerKey,
+          environment: resolvedGateways.midtrans.environment,
+          credentialSource: resolvedGateways.midtrans.credentialSource,
         },
         xendit: {
-          enabled: Boolean(integ.paymentGateways.xendit.enabled),
-          configured: !isPlaceholderPaymentKey(integ.paymentGateways.xendit.secretKey) || Boolean(process.env.XENDIT_SECRET_KEY),
-          environment: integ.paymentGateways.xendit.environment,
+          enabled: resolvedGateways.xendit.enabled,
+          configured: resolvedGateways.xendit.hasSecretKey,
+          environment: resolvedGateways.xendit.environment,
+          credentialSource: resolvedGateways.xendit.credentialSource,
         },
         paypal: {
-          enabled: Boolean(integ.paymentGateways.paypal.enabled),
-          configured:
-            (!isPlaceholderPaymentKey(integ.paymentGateways.paypal.clientId) && !isPlaceholderPaymentKey(integ.paymentGateways.paypal.clientSecret)) ||
-            Boolean(process.env.PAYPAL_CLIENT_ID),
-          environment: integ.paymentGateways.paypal.environment,
+          enabled: resolvedGateways.paypal.enabled,
+          configured: Boolean(resolvedGateways.paypal.clientId && resolvedGateways.paypal.hasClientSecret),
+          environment: resolvedGateways.paypal.environment,
+          credentialSource: resolvedGateways.paypal.credentialSource,
         },
       },
       ads: {

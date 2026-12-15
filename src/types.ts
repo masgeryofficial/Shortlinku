@@ -1462,6 +1462,10 @@ export interface AdminPaymentGatewaysConfig {
     merchantId: string;
     clientKey: string;
     serverKey: string;
+    hasServerKey?: boolean;
+    credentialSource?: 'env' | 'db' | 'none';
+    envConfigured?: boolean;
+    isPlaceholder?: boolean;
   };
   xendit: {
     enabled: boolean;
@@ -1469,13 +1473,24 @@ export interface AdminPaymentGatewaysConfig {
     publicKey: string;
     secretKey: string;
     webhookToken: string;
+    hasSecretKey?: boolean;
+    hasWebhookToken?: boolean;
+    credentialSource?: 'env' | 'db' | 'none';
+    envConfigured?: boolean;
+    isPlaceholder?: boolean;
   };
   paypal: {
     enabled: boolean;
     environment: 'sandbox' | 'live';
     clientId: string;
     clientSecret: string;
+    webhookId?: string;
     businessEmail: string;
+    hasClientSecret?: boolean;
+    hasWebhookId?: boolean;
+    credentialSource?: 'env' | 'db' | 'none';
+    envConfigured?: boolean;
+    isPlaceholder?: boolean;
   };
   updatedAt?: string;
 }

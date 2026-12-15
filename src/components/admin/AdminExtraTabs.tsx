@@ -242,20 +242,12 @@ export function AdminExtraTabs({
       environment: 'sandbox',
       clientId: '',
       clientSecret: '',
+      webhookId: '',
       businessEmail: '',
     },
   });
   const [gatewaysLoaded, setGatewaysLoaded] = useState(false);
   const [gatewaysLoadError, setGatewaysLoadError] = useState<string | null>(null);
-  const [encryptionStatus, setEncryptionStatus] = useState<{
-    configured: boolean;
-    validFormat: boolean;
-    format: 'hex64' | 'base64_32b' | 'invalid' | 'missing';
-    keyBits: number;
-    cipher: string;
-    activeDatabaseEnvVar?: string;
-    error: string | null;
-  } | null>(null);
   const [savingGateways, setSavingGateways] = useState(false);
   const [showGatewaySecrets, setShowGatewaySecrets] = useState({
     midtrans: false,
@@ -418,7 +410,6 @@ export function AdminExtraTabs({
       if (data?.paymentGateways) {
         setPaymentGateways(data.paymentGateways);
       }
-      if (data?.encryptionStatus) setEncryptionStatus(data.encryptionStatus);
       if (data?.smtpStatus) setSmtpStatus(data.smtpStatus);
       if (data?.emailBranding) {
         setEmailBranding((prev) => ({ ...prev, ...data.emailBranding }));
@@ -454,7 +445,6 @@ export function AdminExtraTabs({
               setSmtpConfig({ ...integData.smtp, pass: '', security: loadedSecurity });
             }
             if (integData?.paymentGateways) setPaymentGateways(integData.paymentGateways);
-            if (integData?.encryptionStatus) setEncryptionStatus(integData.encryptionStatus);
             if (integData?.smtpStatus) setSmtpStatus(integData.smtpStatus);
             if (integData?.emailBranding) {
               setEmailBranding((prev) => ({ ...prev, ...integData.emailBranding }));
@@ -3549,7 +3539,6 @@ export function AdminExtraTabs({
         gatewaysLoaded={gatewaysLoaded}
         gatewaysLoadError={gatewaysLoadError}
         reloadGatewaysConfig={reloadGatewaysConfig}
-        encryptionStatus={encryptionStatus}
         currentBankAccounts={currentBankAccounts}
         newBankName={newBankName}
         setNewBankName={setNewBankName}

@@ -111,16 +111,6 @@ export interface Cat03Props extends SharedSettingsProps {
   renderEmailLogsSection: () => React.ReactNode;
 }
 
-export interface IntegrationsEncryptionStatus {
-  configured: boolean;
-  validFormat: boolean;
-  format: 'hex64' | 'base64_32b' | 'invalid' | 'missing';
-  keyBits: number;
-  cipher: string;
-  activeDatabaseEnvVar?: string;
-  error: string | null;
-}
-
 export interface Cat04Props extends SharedSettingsProps {
   paymentGateways: AdminPaymentGatewaysConfig;
   setPaymentGateways: React.Dispatch<React.SetStateAction<AdminPaymentGatewaysConfig>>;
@@ -133,7 +123,6 @@ export interface Cat04Props extends SharedSettingsProps {
   gatewaysLoaded: boolean;
   gatewaysLoadError: string | null;
   reloadGatewaysConfig: () => Promise<void>;
-  encryptionStatus?: IntegrationsEncryptionStatus | null;
 }
 
 export interface Cat05Props extends SharedSettingsProps {
