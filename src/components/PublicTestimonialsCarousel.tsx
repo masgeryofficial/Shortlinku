@@ -53,8 +53,20 @@ export function PublicTestimonialsCarousel({
   const [fetchedConfig, setFetchedConfig] = useState<TestimonialCarouselSettings | null>(null);
   const [fetchedItems, setFetchedItems] = useState<PublicTestimonial[] | null>(null);
 
+  const hasPopulatedPropTestimonials = useMemo(() => {
+    return (
+      Array.isArray(testimonials) &&
+      testimonials.some(
+        (item) =>
+          item &&
+          item.enabled !== false &&
+          (String(item.name || '').trim().length > 0 || String(item.quote || '').trim().length > 0)
+      )
+    );
+  }, [testimonials]);
+
   useEffect(() => {
-    if (carouselSettings) return;
+    if (carouselSettings && hasPopulatedPropTestimonials) return;
     let active = true;
     fetch('/api/public/testimonials', { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
@@ -67,7 +79,7 @@ export function PublicTestimonialsCarousel({
     return () => {
       active = false;
     };
-  }, [carouselSettings]);
+  }, [carouselSettings, hasPopulatedPropTestimonials]);
 
   const effectiveConfig: Required<TestimonialCarouselSettings> = {
     autoplayEnabled: Boolean(carouselSettings?.autoplayEnabled ?? fetchedConfig?.autoplayEnabled),
@@ -87,10 +99,10 @@ export function PublicTestimonialsCarousel({
   };
 
   const sourceList = useMemo(() => {
-    if (Array.isArray(testimonials) && testimonials.length > 0) return testimonials;
-    if (Array.isArray(fetchedItems)) return fetchedItems;
+    if (hasPopulatedPropTestimonials && Array.isArray(testimonials)) return testimonials;
+    if (Array.isArray(fetchedItems) && fetchedItems.length > 0) return fetchedItems;
     return Array.isArray(testimonials) ? testimonials : [];
-  }, [testimonials, fetchedItems]);
+  }, [testimonials, fetchedItems, hasPopulatedPropTestimonials]);
 
   const activeItems = useMemo(() => {
     return sourceList
@@ -98,8 +110,7 @@ export function PublicTestimonialsCarousel({
         (item) =>
           item &&
           item.enabled !== false &&
-          String(item.name || '').trim().length > 0 &&
-          String(item.quote || '').trim().length > 0
+          (String(item.name || '').trim().length > 0 || String(item.quote || '').trim().length > 0)
       )
       .slice(0, 5);
   }, [sourceList]);
@@ -272,7 +283,8 @@ export function PublicTestimonialsCarousel({
           {activeItems.map((item) => {
             const rating = Math.min(5, Math.max(1, Math.round(Number(item.rating) || 5)));
             const avatarUrl = String(item.avatarUrl || '').trim();
-            const showImage = Boolean(avatarUrl) && !brokenAvatarIds[item.id];
+            const avatarKey = `${item.id}:${avatarUrl}`;
+            const showImage = Boolean(avatarUrl) && !brokenAvatarIds[avatarKey];
             const subtitle = [String(item.role || '').trim(), String(item.company || '').trim()]
               .filter(Boolean)
               .join(' · ');
@@ -320,7 +332,7 @@ export function PublicTestimonialsCarousel({
                       onError={() =>
                         setBrokenAvatarIds((prev) => ({
                           ...prev,
-                          [item.id]: true,
+                          [avatarKey]: true,
                         }))
                       }
                       className="w-12 h-12 rounded-full object-cover ring-2 ring-[#2563EB]/20 border border-[#E2E8F0] dark:border-slate-700 shrink-0 bg-slate-100 dark:bg-slate-800"

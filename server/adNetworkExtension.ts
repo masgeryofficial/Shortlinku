@@ -1601,8 +1601,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       }
     }
     for (const ad of Object.values(platformStore.campaigns || {})) {
-      if (ad && (ad as any).id && (ad as any).status === 'active') {
-        merged.set(String((ad as any).id), ad as Record<string, any>);
+      const aid = ad ? String((ad as any).id || '') : '';
+      if (aid && (ad as any).status === 'active' && !merged.has(aid)) {
+        merged.set(aid, ad as Record<string, any>);
       }
     }
 
@@ -9370,6 +9371,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   });
 
   app.get('/api/advertiser/campaigns', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const authUser = await requireVerifiedUser(req, res);
     if (!authUser) return;
     const pgRows = await pgDb
@@ -9398,6 +9400,17 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       }
     }
 
+    const pickNewestIso = (a: unknown, b: unknown): string | undefined => {
+      const aStr = typeof a === 'string' ? a.trim() : '';
+      const bStr = typeof b === 'string' ? b.trim() : '';
+      const aMs = aStr ? Date.parse(aStr) : NaN;
+      const bMs = bStr ? Date.parse(bStr) : NaN;
+      if (Number.isFinite(aMs) && Number.isFinite(bMs)) return aMs >= bMs ? aStr : bStr;
+      if (Number.isFinite(aMs)) return aStr;
+      if (Number.isFinite(bMs)) return bStr;
+      return undefined;
+    };
+
     const pgById = new Map<string, Record<string, any>>();
     const merged = new Map<string, Record<string, any>>();
     for (const c of pgItems) {
@@ -9415,24 +9428,37 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       const impFloor = eventImpByCampaign.get(id) || 0;
       const clickFloor = eventClickByCampaign.get(id) || 0;
       if (!prev) {
-        merged.set(id, {
-          ...c,
-          impressions: Math.max(Number(c.impressions || 0), impFloor),
-          validClicks: Math.max(Number(c.validClicks || 0), clickFloor),
-          conversions: Math.max(Number(c.conversions || 0), convFloor),
-          spentBudget: Number(c.spentBudget || 0),
-        });
+        // When PG is configured and loaded rows successfully, treat deleted PG campaigns carefully only if no DB URL exists
+        if (!hasDatabaseUrl()) {
+          merged.set(id, {
+            ...c,
+            impressions: Math.max(Number(c.impressions || 0), impFloor),
+            validClicks: Math.max(Number(c.validClicks || 0), clickFloor),
+            conversions: Math.max(Number(c.conversions || 0), convFloor),
+            spentBudget: Number(c.spentBudget || 0),
+          });
+        }
       } else {
-        merged.set(id, {
-          ...prev,
-          ...c,
+        const pgUpdatedMs = Date.parse(String(prev.updatedAt || '')) || 0;
+        const memUpdatedMs = Date.parse(String(c.updatedAt || '')) || 0;
+        const pgWins = pgUpdatedMs >= memUpdatedMs;
+        const older = pgWins ? c : prev;
+        const newer = pgWins ? prev : c;
+        const bestCpcIso = pickNewestIso(prev.cpcLastUpdatedAt, c.cpcLastUpdatedAt);
+        const nextMerged: Record<string, any> = {
+          ...older,
+          ...newer,
+          ...(bestCpcIso ? { cpcLastUpdatedAt: bestCpcIso } : {}),
           impressions: Math.max(Number(prev.impressions || 0), Number(c.impressions || 0), impFloor),
           validClicks: Math.max(Number(prev.validClicks || 0), Number(c.validClicks || 0), clickFloor),
           conversions: Math.max(Number(prev.conversions || 0), Number(c.conversions || 0), convFloor),
           spentBudget: Math.max(Number(prev.spentBudget || 0), Number(c.spentBudget || 0)),
-          updatedAt:
-            String(c.updatedAt || '') > String(prev.updatedAt || '') ? c.updatedAt : prev.updatedAt,
-        });
+          updatedAt: pgWins ? prev.updatedAt || c.updatedAt : c.updatedAt || prev.updatedAt,
+        };
+        if (pgWins && (prev.maxBidCap === undefined || prev.maxBidCap === null)) {
+          delete nextMerged.maxBidCap;
+        }
+        merged.set(id, nextMerged);
       }
     }
 
@@ -9448,14 +9474,24 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       merged.set(id, normalized);
 
       const inStore = platformStore.campaigns?.[id];
+      const normUpdatedMs = Date.parse(String(normalized.updatedAt || '')) || 0;
+      const storeUpdatedMs = Date.parse(String(inStore?.updatedAt || '')) || 0;
       if (
         !inStore ||
+        normUpdatedMs > storeUpdatedMs ||
+        String(normalized.cpcLastUpdatedAt || '') !== String(inStore.cpcLastUpdatedAt || '') ||
+        Number(normalized.bidRate || 0) !== Number(inStore.bidRate || 0) ||
+        String(normalized.status || '') !== String(inStore.status || '') ||
         normalized.impressions > Number(inStore.impressions || 0) ||
         normalized.validClicks > Number(inStore.validClicks || 0) ||
         normalized.conversions > Number(inStore.conversions || 0) ||
         normalized.spentBudget > Number(inStore.spentBudget || 0)
       ) {
-        platformStore.campaigns[id] = { ...(inStore || {}), ...normalized };
+        const nextStoreCmp = { ...(inStore || {}), ...normalized };
+        if (normalized.maxBidCap === undefined || normalized.maxBidCap === null) {
+          delete nextStoreCmp.maxBidCap;
+        }
+        platformStore.campaigns[id] = nextStoreCmp;
         storeDirty = true;
       }
 

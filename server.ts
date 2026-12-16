@@ -64,6 +64,8 @@ import {
   pgUpsertIdentityVerification,
   pgUpsertKv,
   pgUpsertNotification,
+  pgResolveCampaignHealthNotifications,
+  evaluateCampaignCpcHealth,
   pgDeleteNotification,
   pgListAdminNotifications,
   pgGetNotificationReadCounts,
@@ -73,6 +75,9 @@ import {
   pgUpsertPublisherEvent,
   pgDeletePublisherEvent,
   pgUpsertSettings,
+  hasPopulatedTestimonials,
+  hydrateSettingsWithNeonTestimonials,
+  pgSyncTestimonialsToDedicatedTable,
   pgUpsertShortLink,
   pgUpsertUser,
   pgUpsertUserProfileSafe,
@@ -805,14 +810,23 @@ function upsertCampaignItems(items: any[]) {
       }
       platformStore.campaigns[key] = nextItem;
     } else {
-      const prevUpdated = String(prev.updatedAt || '');
-      const nextUpdated = String(item.updatedAt || '');
-      const itemIsNewer = !prevUpdated || nextUpdated >= prevUpdated;
+      const prevUpdatedMs = Date.parse(String(prev.updatedAt || '')) || 0;
+      const nextUpdatedMs = Date.parse(String(item.updatedAt || '')) || 0;
+      const itemIsNewer = !prevUpdatedMs || nextUpdatedMs >= prevUpdatedMs;
       const base = itemIsNewer ? prev : item;
       const newer = itemIsNewer ? item : prev;
+      const prevCpcMs = Date.parse(String(prev.cpcLastUpdatedAt || '')) || 0;
+      const nextCpcMs = Date.parse(String(item.cpcLastUpdatedAt || '')) || 0;
+      const bestCpcIso =
+        prevCpcMs || nextCpcMs
+          ? nextCpcMs >= prevCpcMs
+            ? item.cpcLastUpdatedAt
+            : prev.cpcLastUpdatedAt
+          : undefined;
       const merged: Record<string, any> = {
         ...base,
         ...newer,
+        ...(bestCpcIso ? { cpcLastUpdatedAt: bestCpcIso } : {}),
         impressions: Math.max(Number(prev.impressions || 0), Number(item.impressions || 0)),
         validClicks: Math.max(Number(prev.validClicks || 0), Number(item.validClicks || 0)),
         conversions: Math.max(Number(prev.conversions || 0), Number(item.conversions || 0)),
@@ -2370,7 +2384,6 @@ async function getLivePlatformSettings(): Promise<Record<string, any>> {
       const res = await pgQuery(`SELECT data FROM settings WHERE id = 'public' LIMIT 1`);
       if (res.rows.length > 0 && res.rows[0].data) {
         pgSettings = res.rows[0].data;
-        platformStore.settings = pgSettings;
       }
     } catch (err: any) {
       if (isPostgresAuthFailure(err)) {
@@ -2380,7 +2393,20 @@ async function getLivePlatformSettings(): Promise<Record<string, any>> {
       }
     }
   }
-  const resolved = { ...getEffectiveSettings(), ...(pgSettings || platformStore.settings || {}) };
+  let resolved: Record<string, any> = {
+    ...getEffectiveSettings(),
+    ...(pgSettings || platformStore.settings || {}),
+  };
+  if (hasDatabaseUrl() && !getPostgresAuthFailure()) {
+    try {
+      resolved = await hydrateSettingsWithNeonTestimonials(resolved);
+    } catch (err: any) {
+      console.warn('[pg] hydrateSettingsWithNeonTestimonials warning:', err?.message || err);
+    }
+    if (pgSettings || hasPopulatedTestimonials(resolved.testimonials)) {
+      platformStore.settings = resolved;
+    }
+  }
   cachedLiveSettingsEntry = { value: resolved, expiresAt: now + 30_000 };
   return resolved;
 }
@@ -13015,6 +13041,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       qualityScore: Number(body.qualityScore || 85),
       geoTargetingMode: String(body.geoTargetingMode || 'all'),
       geoTargetCountries: Array.isArray(body.geoTargetCountries) ? body.geoTargetCountries : [],
+      cpcLastUpdatedAt: now,
       createdAt: now,
       updatedAt: now,
     };
@@ -13087,6 +13114,357 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     }
   });
 
+  const resolveInMemoryCampaignHealthNotifications = (
+    uid: string,
+    campaignIds: string[],
+    resolvedAt: string
+  ) => {
+    const idSet = new Set(campaignIds.map((x) => String(x || '').trim()).filter(Boolean));
+    if (!uid || idSet.size === 0) return;
+    platformStore.notifications = platformStore.notifications || {};
+    platformStore.userNotificationReads = platformStore.userNotificationReads || {};
+    platformStore.userNotificationReads[uid] = platformStore.userNotificationReads[uid] || {};
+    platformStore.userNotificationReadAt = platformStore.userNotificationReadAt || {};
+    platformStore.userNotificationReadAt[uid] = platformStore.userNotificationReadAt[uid] || {};
+    platformStore.userNotificationReadRoles = platformStore.userNotificationReadRoles || {};
+    platformStore.userNotificationReadRoles[uid] = platformStore.userNotificationReadRoles[uid] || {};
+    platformStore.userNotificationReadRoles[uid].advertiser =
+      platformStore.userNotificationReadRoles[uid].advertiser || {};
+
+    for (const [nid, notif] of Object.entries(platformStore.notifications)) {
+      if (!notif || typeof notif !== 'object') continue;
+      if (String(notif.userId || '') !== uid) continue;
+      const relatedId = String(notif.relatedId || '');
+      const title = String(notif.title || '');
+      if (
+        idSet.has(relatedId) &&
+        (nid.startsWith('hlt_') || title.startsWith('Campaign Health Alert:'))
+      ) {
+        notif.isRead = true;
+        notif.readAt = notif.readAt || resolvedAt;
+        notif.resolvedAt = resolvedAt;
+        notif.status = 'archived';
+        platformStore.userNotificationReads[uid][nid] = true;
+        platformStore.userNotificationReadAt[uid][nid] =
+          platformStore.userNotificationReadAt[uid][nid] || resolvedAt;
+        platformStore.userNotificationReadRoles[uid].advertiser![nid] =
+          platformStore.userNotificationReadRoles[uid].advertiser![nid] || resolvedAt;
+      }
+    }
+    notifFsFetchCache.delete(uid);
+  };
+
+  const getMinBidFloorForPricingModel = (
+    settings: Record<string, any> | null | undefined,
+    pricingModel: string
+  ): number => {
+    const model = String(pricingModel || 'cpm').toLowerCase();
+    if (model === 'cpc') {
+      return Math.max(0.01, Number(settings?.minCpcFloorUsd ?? 0.01) || 0.01);
+    }
+    if (model === 'cpm' || model === 'vcpm') {
+      return Math.max(0.01, Number(settings?.minCpmFloorUsd ?? 0.4) || 0.4);
+    }
+    return 0.01;
+  };
+
+  app.get('/api/advertiser/campaigns/health-alerts', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      let campaignsList: Record<string, any>[] = [];
+      if (hasDatabaseUrl()) {
+        const rows = (
+          await pgQuery(
+            'SELECT * FROM ad_campaigns WHERE advertiser_id = $1 ORDER BY created_at DESC LIMIT 250',
+            [uid]
+          )
+        ).rows;
+        campaignsList = rows.map(mapCampaignRow);
+      } else {
+        campaignsList = Object.values(platformStore.campaigns || {}).filter(
+          (c: any) => c && String(c.advertiserId || '') === uid
+        );
+      }
+      const nowMs = Date.now();
+      const evaluations = campaignsList.map((cmp) => {
+        const evalRes = evaluateCampaignCpcHealth(cmp, nowMs, 7);
+        return {
+          ...evalRes,
+          name: String(cmp.name || ''),
+          pricingModel: String(cmp.pricingModel || 'cpm'),
+          biddingStrategy: String(cmp.biddingStrategy || 'manual_cpc'),
+          bidRate: Number(cmp.bidRate || 0),
+          maxBidCap: cmp.maxBidCap !== undefined ? Number(cmp.maxBidCap) : undefined,
+          bidAdjustmentPct: Number(cmp.bidAdjustmentPct ?? 0),
+          campaign: cmp,
+        };
+      });
+      const staleItems = evaluations.filter((e) => e.isStale);
+      return res.json({
+        ok: true,
+        thresholdDays: 7,
+        evaluatedAt: new Date(nowMs).toISOString(),
+        staleCount: staleItems.length,
+        items: staleItems,
+        evaluations,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal mengevaluasi Campaign Health Alert.' });
+    }
+  });
+
+  app.post('/api/advertiser/campaigns/bulk-optimize-cpc', async (req: Request, res: Response) => {
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const body = req.body || {};
+      const rawUpdates: any[] = Array.isArray(body.updates) ? body.updates : [];
+      if (rawUpdates.length === 0) {
+        return res.status(400).json({ error: 'Pilih minimal 1 kampanye untuk dioptimalkan.' });
+      }
+      if (rawUpdates.length > 100) {
+        return res.status(400).json({ error: 'Maksimal 100 kampanye dapat dioptimalkan dalam satu permintaan.' });
+      }
+
+      const settings = await getLivePlatformSettings();
+      const dbEnabled = hasDatabaseUrl();
+      const actorRole = String(platformStore.users?.[uid]?.role || 'advertiser');
+      const source = String(body.source || 'bulk_optimize_cpc').trim().slice(0, 64) || 'bulk_optimize_cpc';
+
+      const results: Array<{
+        campaignId: string;
+        campaignName?: string;
+        ok: boolean;
+        previousBidRate?: number;
+        newBidRate?: number;
+        pricingModel?: string;
+        cpcLastUpdatedAt?: string;
+        dbSaved?: boolean;
+        healthStatus?: 'healthy' | 'stale';
+        campaign?: Record<string, any>;
+        error?: string;
+      }> = [];
+      const updatedCampaigns: Record<string, any>[] = [];
+      const succeededIds: string[] = [];
+
+      for (const entry of rawUpdates) {
+        const cid = String(entry?.campaignId || entry?.id || '').trim();
+        if (!cid) {
+          results.push({ campaignId: '', ok: false, dbSaved: false, error: 'ID kampanye tidak valid.' });
+          continue;
+        }
+
+        const now = new Date().toISOString();
+        try {
+          const processSingleCampaign = async (
+            runner?: any
+          ): Promise<{ updated: Record<string, any>; previousBidRate: number }> => {
+            let existing: Record<string, any> | null = null;
+            if (runner) {
+              const existingRes = await runner.query(
+                'SELECT * FROM ad_campaigns WHERE id = $1 LIMIT 1 FOR UPDATE',
+                [cid]
+              );
+              if (existingRes.rows.length > 0) {
+                existing = mapCampaignRow(existingRes.rows[0]);
+              }
+            } else {
+              existing = platformStore.campaigns[cid] || null;
+            }
+
+            if (!existing) {
+              throw new Error('Kampanye tidak ditemukan.');
+            }
+            if (String(existing.advertiserId || '') !== uid) {
+              throw new Error('Akses ditolak untuk kampanye ini.');
+            }
+
+            const prevBid = Number(existing.bidRate ?? 0);
+            const nextPricingModel =
+              entry.pricingModel !== undefined ? String(entry.pricingModel).trim() : String(existing.pricingModel || 'cpm');
+            const nextBiddingStrategy =
+              entry.biddingStrategy !== undefined
+                ? String(entry.biddingStrategy).trim()
+                : String(existing.biddingStrategy || 'manual_cpc');
+
+            let computedBid: number;
+            if (entry.bidRate !== undefined && entry.bidRate !== null && entry.bidRate !== '') {
+              computedBid = Number(entry.bidRate);
+            } else if (
+              entry.percentageDelta !== undefined &&
+              entry.percentageDelta !== null &&
+              entry.percentageDelta !== ''
+            ) {
+              const pct = Number(entry.percentageDelta);
+              if (!Number.isFinite(pct) || pct <= -99 || pct > 1000) {
+                throw new Error('Persentase penyesuaian CPC tidak valid.');
+              }
+              computedBid = prevBid * (1 + pct / 100);
+            } else {
+              throw new Error('Nilai CPC/Bid baru wajib diisi.');
+            }
+
+            if (!Number.isFinite(computedBid) || computedBid <= 0) {
+              throw new Error('Bid Rate harus berupa angka valid lebih besar dari $0.00.');
+            }
+            const roundedBid = Math.round(computedBid * 10000) / 10000;
+            const minFloor = getMinBidFloorForPricingModel(settings, nextPricingModel);
+            if (roundedBid < minFloor) {
+              throw new Error(
+                `Bid Rate minimal untuk ${nextPricingModel.toUpperCase()} adalah $${minFloor.toFixed(2)}.`
+              );
+            }
+
+            let nextMaxBidCap = existing.maxBidCap;
+            if (entry.clearMaxBidCap || entry.maxBidCap === null || entry.maxBidCap === '') {
+              nextMaxBidCap = undefined;
+            } else if (entry.maxBidCap !== undefined) {
+              const parsedCap = Number(entry.maxBidCap);
+              if (!Number.isFinite(parsedCap) || parsedCap <= 0) {
+                throw new Error('Max Bid Cap harus lebih besar dari $0.00.');
+              }
+              nextMaxBidCap = Math.round(parsedCap * 10000) / 10000;
+            }
+
+            const nextBidAdj =
+              entry.bidAdjustmentPct !== undefined
+                ? Math.max(-90, Math.min(300, Number(entry.bidAdjustmentPct) || 0))
+                : existing.bidAdjustmentPct;
+
+            const updated: Record<string, any> = {
+              ...existing,
+              pricingModel: nextPricingModel,
+              biddingStrategy: nextBiddingStrategy,
+              bidRate: roundedBid,
+              ...(nextBidAdj !== undefined ? { bidAdjustmentPct: nextBidAdj } : {}),
+              cpcLastUpdatedAt: now,
+              updatedAt: now,
+            };
+            if (nextMaxBidCap === undefined) {
+              delete updated.maxBidCap;
+            } else {
+              updated.maxBidCap = nextMaxBidCap;
+            }
+
+            if (runner) {
+              await pgUpsertCampaign(updated, runner);
+              await pgResolveCampaignHealthNotifications(uid, [cid], now, runner);
+            }
+
+            const healthEval = evaluateCampaignCpcHealth(updated, Date.parse(now));
+            await pgInsertAuditLog(
+              {
+                id: `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+                actorId: uid,
+                actorRole,
+                action: 'BULK_CPC_OPTIMIZED',
+                targetType: 'ad_campaign',
+                targetId: cid,
+                details: JSON.stringify({
+                  campaignId: cid,
+                  previousBidRate: prevBid,
+                  newBidRate: roundedBid,
+                  pricingModel: nextPricingModel,
+                  cpcLastUpdatedAt: now,
+                  source,
+                  dbSaved: Boolean(runner),
+                  healthStatus: healthEval.isStale ? 'stale' : 'healthy',
+                }),
+                createdAt: now,
+              },
+              runner
+            );
+
+            return { updated, previousBidRate: prevBid };
+          };
+
+          const { updated: savedCampaign, previousBidRate } = dbEnabled
+            ? await withTransaction(async (client) => processSingleCampaign(client))
+            : await processSingleCampaign(undefined);
+
+          platformStore.campaigns[cid] = savedCampaign;
+          resolveInMemoryCampaignHealthNotifications(uid, [cid], now);
+          succeededIds.push(cid);
+          updatedCampaigns.push(savedCampaign);
+          const healthEval = evaluateCampaignCpcHealth(savedCampaign, Date.parse(now));
+          results.push({
+            campaignId: cid,
+            campaignName: String(savedCampaign.name || ''),
+            ok: true,
+            previousBidRate,
+            newBidRate: Number(savedCampaign.bidRate ?? 0),
+            pricingModel: String(savedCampaign.pricingModel || 'cpm'),
+            cpcLastUpdatedAt: String(savedCampaign.cpcLastUpdatedAt || now),
+            dbSaved: true,
+            healthStatus: healthEval.isStale ? 'stale' : 'healthy',
+            campaign: savedCampaign,
+          });
+        } catch (itemErr: any) {
+          const errMsg = itemErr?.message || 'Gagal menyimpan optimasi CPC.';
+          results.push({
+            campaignId: cid,
+            campaignName: String(platformStore.campaigns?.[cid]?.name || ''),
+            ok: false,
+            dbSaved: false,
+            error: errMsg,
+          });
+          await pgInsertAuditLog({
+            id: `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+            actorId: uid,
+            actorRole,
+            action: 'CPC_OPTIMIZE_FAILED',
+            targetType: 'ad_campaign',
+            targetId: cid,
+            details: JSON.stringify({
+              campaignId: cid,
+              source,
+              dbSaved: false,
+              error: errMsg,
+            }),
+            createdAt: now,
+          }).catch(() => {});
+        }
+      }
+
+      if (succeededIds.length > 0) {
+        cachedFsCampaignsEntry = null;
+        evaluateCampaignBudgetAlertsForUser(uid);
+        saveStoreNow();
+      }
+
+      const failedCount = results.filter((r) => !r.ok).length;
+      if (succeededIds.length === 0) {
+        const firstErr = results.find((r) => !r.ok)?.error || 'Gagal mengoptimalkan CPC kampanye.';
+        const statusCode = /database|postgres|connect|timeout|econn|57p01/i.test(firstErr) ? 500 : 400;
+        return res.status(statusCode).json({
+          ok: false,
+          error: firstErr,
+          total: results.length,
+          succeededCount: 0,
+          failedCount,
+          results,
+          updatedCampaigns: [],
+        });
+      }
+
+      return res.json({
+        ok: failedCount === 0,
+        partial: failedCount > 0,
+        total: results.length,
+        succeededCount: succeededIds.length,
+        failedCount,
+        results,
+        updatedCampaigns,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menjalankan optimasi CPC massal.' });
+    }
+  });
+
   app.put('/api/advertiser/campaigns/:id', async (req: Request, res: Response) => {
     try {
       const tokenUser = await resolveOperationalUser(req, res);
@@ -13101,126 +13479,241 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       if (!existing) return res.status(404).json({ error: 'Kampanye tidak ditemukan.' });
       if (existing.advertiserId !== uid) return res.status(403).json({ error: 'Akses ditolak.' });
 
-    const body = req.body || {};
-    const now = new Date().toISOString();
-    let nextDest = existing.destinationUrl;
-    if (body.destinationUrl) {
-      nextDest = /^https?:\/\//i.test(String(body.destinationUrl).trim())
-        ? String(body.destinationUrl).trim()
-        : `https://${String(body.destinationUrl).trim()}`;
+      const body = req.body || {};
+      const now = new Date().toISOString();
       const settings = await getLivePlatformSettings();
-      const safety = isUrlSafe(nextDest, settings?.blockedDomains || '');
-      if (!safety.safe) return res.status(400).json({ error: safety.reason || 'URL tujuan kampanye tidak aman.' });
-    }
 
-    let nextStatus = existing.status;
-    if (body.status === 'paused' || body.status === 'active') {
-      if (existing.status === 'rejected' || existing.status === 'pending_review') {
-        nextStatus = existing.status;
-      } else {
-        nextStatus = body.status;
+      let nextDest = existing.destinationUrl;
+      if (body.destinationUrl) {
+        nextDest = /^https?:\/\//i.test(String(body.destinationUrl).trim())
+          ? String(body.destinationUrl).trim()
+          : `https://${String(body.destinationUrl).trim()}`;
+        const safety = isUrlSafe(nextDest, settings?.blockedDomains || '');
+        if (!safety.safe) return res.status(400).json({ error: safety.reason || 'URL tujuan kampanye tidak aman.' });
       }
-    }
 
-    const updated: Record<string, any> = {
-      ...existing,
-      ...(body.name !== undefined ? { name: String(body.name).trim().slice(0, 140) } : {}),
-      ...(body.title !== undefined ? { title: String(body.title).trim().slice(0, 140) } : {}),
-      ...(body.description !== undefined ? { description: String(body.description).trim().slice(0, 600) } : {}),
-      ...(body.callToAction !== undefined ? { callToAction: String(body.callToAction).trim().slice(0, 60) } : {}),
-      destinationUrl: nextDest,
-      ...(body.imageUrl !== undefined ? { imageUrl: String(body.imageUrl).trim() } : {}),
-      ...(body.videoUrl !== undefined ? { videoUrl: String(body.videoUrl).trim() } : {}),
-      ...(body.campaignObjective !== undefined ? { campaignObjective: String(body.campaignObjective) } : {}),
-      ...(body.adType !== undefined ? { adType: String(body.adType) } : {}),
-      ...(body.bannerSize !== undefined ? { bannerSize: String(body.bannerSize) } : {}),
-      ...(body.pricingModel !== undefined ? { pricingModel: String(body.pricingModel) } : {}),
-      ...(body.biddingStrategy !== undefined ? { biddingStrategy: String(body.biddingStrategy) } : {}),
-      ...(body.cpcLastUpdatedAt !== undefined ? { cpcLastUpdatedAt: String(body.cpcLastUpdatedAt) } : {}),
-      ...(body.bidRate !== undefined ? { bidRate: Math.max(0.01, Number(body.bidRate) || existing.bidRate) } : {}),
-      ...(body.maxBidCap !== undefined ? { maxBidCap: Number(body.maxBidCap) } : {}),
-      ...(body.dailyBudget !== undefined ? { dailyBudget: Math.max(0, Number(body.dailyBudget) || 0) } : {}),
-      ...(body.totalBudget !== undefined ? { totalBudget: Math.max(0, Number(body.totalBudget) || 0) } : {}),
-      ...(body.geoTargetingMode !== undefined ? { geoTargetingMode: String(body.geoTargetingMode) } : {}),
-      ...(Array.isArray(body.geoTargetCountries) ? { geoTargetCountries: body.geoTargetCountries } : {}),
-      ...(Array.isArray(body.targetCategories) ? { targetCategories: body.targetCategories } : {}),
-      ...(Array.isArray(body.targetDevices) ? { targetDevices: body.targetDevices } : {}),
-      ...(Array.isArray(body.targetOS) ? { targetOS: body.targetOS } : {}),
-      ...(Array.isArray(body.targetBrowsers) ? { targetBrowsers: body.targetBrowsers } : {}),
-      ...(Array.isArray(body.targetLanguages) ? { targetLanguages: body.targetLanguages } : {}),
-      ...(Array.isArray(body.audienceSegments) ? { audienceSegments: body.audienceSegments } : {}),
-      ...(body.startDate !== undefined ? { startDate: String(body.startDate) } : {}),
-      ...(body.endDate !== undefined ? { endDate: String(body.endDate) } : {}),
-      status: nextStatus,
-      updatedAt: now,
-    };
-    if (body.clearMaxBidCap) {
-      delete updated.maxBidCap;
-    }
+      let nextStatus = existing.status;
+      if (body.status === 'paused' || body.status === 'active') {
+        if (existing.status === 'rejected' || existing.status === 'pending_review') {
+          nextStatus = existing.status;
+        } else {
+          nextStatus = body.status;
+        }
+      }
 
-    const previousVideoUrl = String(existing.videoUrl || '').trim();
-    await pgUpsertCampaign(updated);
-    platformStore.campaigns[id] = updated;
-    cachedFsCampaignsEntry = null;
-    const nextVideoUrl = String(updated.videoUrl || '').trim();
-    if (nextVideoUrl && isOwnedVercelBlobVideoUrl(nextVideoUrl, uid)) {
-      void pgLinkAdvertiserVideoAssetToCampaign(uid, nextVideoUrl, id).catch(() => {});
-    }
-    if (previousVideoUrl && previousVideoUrl !== nextVideoUrl && isOwnedVercelBlobVideoUrl(previousVideoUrl, uid)) {
-      try {
-        const refCount = hasDatabaseUrl()
-          ? await pgCountCampaignsUsingVideoUrl(uid, previousVideoUrl, id)
-          : Object.values(platformStore.campaigns || {}).filter(
-              (c: any) => c && c.id !== id && c.advertiserId === uid && String(c.videoUrl || '').trim() === previousVideoUrl
-            ).length;
-        if (refCount === 0) {
-          const blobToken = String(process.env.BLOB_READ_WRITE_TOKEN || '').trim();
-          if (blobToken) {
-            await del(previousVideoUrl, { token: blobToken });
-          }
-          if (hasDatabaseUrl()) {
-            await pgDeleteAdvertiserVideoAssetByUrl(uid, previousVideoUrl);
-          } else {
-            const memList = memoryAdvertiserVideoAssets.get(uid) || [];
-            memoryAdvertiserVideoAssets.set(
-              uid,
-              memList.filter((x) => x.blobUrl !== previousVideoUrl)
+      const nextPricingModel =
+        body.pricingModel !== undefined ? String(body.pricingModel) : String(existing.pricingModel || 'cpm');
+      const nextBiddingStrategy =
+        body.biddingStrategy !== undefined
+          ? String(body.biddingStrategy)
+          : String(existing.biddingStrategy || 'manual_cpc');
+
+      let nextBidRate = Number(existing.bidRate ?? 1);
+      if (body.bidRate !== undefined) {
+        const parsedBid = Number(body.bidRate);
+        if (!Number.isFinite(parsedBid) || parsedBid <= 0) {
+          return res.status(400).json({ error: 'Bid Rate harus berupa angka valid lebih besar dari $0.00.' });
+        }
+        nextBidRate = Math.round(parsedBid * 10000) / 10000;
+      }
+
+      const bidChanged =
+        body.bidRate !== undefined &&
+        Math.abs(nextBidRate - Number(existing.bidRate ?? 0)) > 0.000001;
+      const pricingChanged =
+        body.pricingModel !== undefined && nextPricingModel !== String(existing.pricingModel || 'cpm');
+      const strategyChanged =
+        body.biddingStrategy !== undefined &&
+        nextBiddingStrategy !== String(existing.biddingStrategy || 'manual_cpc');
+      const capChanged =
+        Boolean(body.clearMaxBidCap && existing.maxBidCap !== undefined) ||
+        (body.maxBidCap !== undefined &&
+          Number(body.maxBidCap) !== Number(existing.maxBidCap ?? NaN));
+      const nextBidAdj =
+        body.bidAdjustmentPct !== undefined
+          ? Math.max(-90, Math.min(300, Number(body.bidAdjustmentPct) || 0))
+          : existing.bidAdjustmentPct;
+      const adjChanged =
+        body.bidAdjustmentPct !== undefined &&
+        Number(nextBidAdj ?? 0) !== Number(existing.bidAdjustmentPct ?? 0);
+      const explicitOptimize = Boolean(body.optimizeCpc);
+      const cpcChanged =
+        bidChanged || pricingChanged || strategyChanged || capChanged || adjChanged || explicitOptimize;
+
+      if (bidChanged || pricingChanged || explicitOptimize) {
+        const minFloor = getMinBidFloorForPricingModel(settings, nextPricingModel);
+        if (nextBidRate < minFloor) {
+          return res.status(400).json({
+            error: `Minimum Bid Rate untuk model ${nextPricingModel.toUpperCase()} adalah $${minFloor.toFixed(2)}.`,
+          });
+        }
+      }
+
+      const updated: Record<string, any> = {
+        ...existing,
+        ...(body.name !== undefined ? { name: String(body.name).trim().slice(0, 140) } : {}),
+        ...(body.title !== undefined ? { title: String(body.title).trim().slice(0, 140) } : {}),
+        ...(body.description !== undefined ? { description: String(body.description).trim().slice(0, 600) } : {}),
+        ...(body.callToAction !== undefined ? { callToAction: String(body.callToAction).trim().slice(0, 60) } : {}),
+        destinationUrl: nextDest,
+        ...(body.imageUrl !== undefined ? { imageUrl: String(body.imageUrl).trim() } : {}),
+        ...(body.videoUrl !== undefined ? { videoUrl: String(body.videoUrl).trim() } : {}),
+        ...(body.campaignObjective !== undefined ? { campaignObjective: String(body.campaignObjective) } : {}),
+        ...(body.adType !== undefined ? { adType: String(body.adType) } : {}),
+        ...(body.bannerSize !== undefined ? { bannerSize: String(body.bannerSize) } : {}),
+        pricingModel: nextPricingModel,
+        biddingStrategy: nextBiddingStrategy,
+        bidRate: nextBidRate,
+        ...(nextBidAdj !== undefined ? { bidAdjustmentPct: nextBidAdj } : {}),
+        ...(body.maxBidCap !== undefined && !body.clearMaxBidCap ? { maxBidCap: Number(body.maxBidCap) } : {}),
+        ...(body.dailyBudget !== undefined ? { dailyBudget: Math.max(0, Number(body.dailyBudget) || 0) } : {}),
+        ...(body.totalBudget !== undefined ? { totalBudget: Math.max(0, Number(body.totalBudget) || 0) } : {}),
+        ...(body.geoTargetingMode !== undefined ? { geoTargetingMode: String(body.geoTargetingMode) } : {}),
+        ...(Array.isArray(body.geoTargetCountries) ? { geoTargetCountries: body.geoTargetCountries } : {}),
+        ...(Array.isArray(body.targetCategories) ? { targetCategories: body.targetCategories } : {}),
+        ...(Array.isArray(body.targetDevices) ? { targetDevices: body.targetDevices } : {}),
+        ...(Array.isArray(body.targetOS) ? { targetOS: body.targetOS } : {}),
+        ...(Array.isArray(body.targetBrowsers) ? { targetBrowsers: body.targetBrowsers } : {}),
+        ...(Array.isArray(body.targetLanguages) ? { targetLanguages: body.targetLanguages } : {}),
+        ...(Array.isArray(body.audienceSegments) ? { audienceSegments: body.audienceSegments } : {}),
+        ...(body.startDate !== undefined ? { startDate: String(body.startDate) } : {}),
+        ...(body.endDate !== undefined ? { endDate: String(body.endDate) } : {}),
+        status: nextStatus,
+        ...(cpcChanged
+          ? { cpcLastUpdatedAt: now }
+          : existing.cpcLastUpdatedAt
+          ? { cpcLastUpdatedAt: String(existing.cpcLastUpdatedAt) }
+          : {}),
+        updatedAt: now,
+      };
+      if (body.clearMaxBidCap) {
+        delete updated.maxBidCap;
+      }
+
+      const previousVideoUrl = String(existing.videoUrl || '').trim();
+      const actorRole = String(platformStore.users?.[uid]?.role || 'advertiser');
+      const healthAfterSave = evaluateCampaignCpcHealth(updated, Date.parse(now));
+
+      if (hasDatabaseUrl()) {
+        await withTransaction(async (client) => {
+          await pgUpsertCampaign(updated, client);
+          if (cpcChanged) {
+            await pgResolveCampaignHealthNotifications(uid, [id], now, client);
+            await pgInsertAuditLog(
+              {
+                id: `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+                actorId: uid,
+                actorRole,
+                action: explicitOptimize ? 'CPC_OPTIMIZED' : 'CAMPAIGN_BID_UPDATED',
+                targetType: 'ad_campaign',
+                targetId: id,
+                details: JSON.stringify({
+                  campaignId: id,
+                  previousBidRate: Number(existing?.bidRate ?? 0),
+                  newBidRate: nextBidRate,
+                  previousPricingModel: String(existing?.pricingModel || 'cpm'),
+                  newPricingModel: nextPricingModel,
+                  cpcLastUpdatedAt: now,
+                  source: explicitOptimize ? 'optimize_cpc' : 'manual',
+                  dbSaved: true,
+                  healthStatus: healthAfterSave.isStale ? 'stale' : 'healthy',
+                }),
+                createdAt: now,
+              },
+              client
             );
           }
+        });
+      } else if (cpcChanged) {
+        await pgInsertAuditLog({
+          id: `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+          actorId: uid,
+          actorRole,
+          action: explicitOptimize ? 'CPC_OPTIMIZED' : 'CAMPAIGN_BID_UPDATED',
+          targetType: 'ad_campaign',
+          targetId: id,
+          details: JSON.stringify({
+            campaignId: id,
+            previousBidRate: Number(existing?.bidRate ?? 0),
+            newBidRate: nextBidRate,
+            cpcLastUpdatedAt: now,
+            source: explicitOptimize ? 'optimize_cpc' : 'manual',
+            dbSaved: false,
+            healthStatus: healthAfterSave.isStale ? 'stale' : 'healthy',
+          }),
+          createdAt: now,
+        }).catch(() => {});
+      }
+
+      platformStore.campaigns[id] = updated;
+      if (cpcChanged) {
+        resolveInMemoryCampaignHealthNotifications(uid, [id], now);
+      }
+      cachedFsCampaignsEntry = null;
+      const nextVideoUrl = String(updated.videoUrl || '').trim();
+      if (nextVideoUrl && isOwnedVercelBlobVideoUrl(nextVideoUrl, uid)) {
+        void pgLinkAdvertiserVideoAssetToCampaign(uid, nextVideoUrl, id).catch(() => {});
+      }
+      if (previousVideoUrl && previousVideoUrl !== nextVideoUrl && isOwnedVercelBlobVideoUrl(previousVideoUrl, uid)) {
+        try {
+          const refCount = hasDatabaseUrl()
+            ? await pgCountCampaignsUsingVideoUrl(uid, previousVideoUrl, id)
+            : Object.values(platformStore.campaigns || {}).filter(
+                (c: any) => c && c.id !== id && c.advertiserId === uid && String(c.videoUrl || '').trim() === previousVideoUrl
+              ).length;
+          if (refCount === 0) {
+            const blobToken = String(process.env.BLOB_READ_WRITE_TOKEN || '').trim();
+            if (blobToken) {
+              await del(previousVideoUrl, { token: blobToken });
+            }
+            if (hasDatabaseUrl()) {
+              await pgDeleteAdvertiserVideoAssetByUrl(uid, previousVideoUrl);
+            } else {
+              const memList = memoryAdvertiserVideoAssets.get(uid) || [];
+              memoryAdvertiserVideoAssets.set(
+                uid,
+                memList.filter((x) => x.blobUrl !== previousVideoUrl)
+              );
+            }
+          }
+        } catch (cleanupErr: any) {
+          console.warn('[vercel-blob] Non-fatal old video cleanup warning:', cleanupErr?.message || cleanupErr);
         }
-      } catch (cleanupErr: any) {
-        console.warn('[vercel-blob] Non-fatal old video cleanup warning:', cleanupErr?.message || cleanupErr);
       }
-    }
-    evaluateCampaignBudgetAlertsForUser(uid);
-    saveStoreNow();
-    if (existing.status !== nextStatus) {
-      if (nextStatus === 'paused') {
-        void sendUserTemplatedEmail(
-          uid,
-          'adv_campaign_paused',
-          {
-            campaignId: id,
-            campaignName: String(updated.name || id),
-            pauseReason: 'Dijeda langsung oleh Advertiser melalui dashboard.',
-            pausedAt: new Date().toLocaleString('id-ID'),
-          },
-          { req, toEmail: tokenUser.email }
-        ).catch(() => {});
-      } else if (nextStatus === 'active' && existing.status === 'paused') {
-        void sendUserTemplatedEmail(
-          uid,
-          'adv_campaign_resumed',
-          {
-            campaignId: id,
-            campaignName: String(updated.name || id),
-            resumedAt: new Date().toLocaleString('id-ID'),
-          },
-          { req, toEmail: tokenUser.email }
-        ).catch(() => {});
+      evaluateCampaignBudgetAlertsForUser(uid);
+      saveStoreNow();
+      if (existing.status !== nextStatus) {
+        if (nextStatus === 'paused') {
+          void sendUserTemplatedEmail(
+            uid,
+            'adv_campaign_paused',
+            {
+              campaignId: id,
+              campaignName: String(updated.name || id),
+              pauseReason: 'Dijeda langsung oleh Advertiser melalui dashboard.',
+              pausedAt: new Date().toLocaleString('id-ID'),
+            },
+            { req, toEmail: tokenUser.email }
+          ).catch(() => {});
+        } else if (nextStatus === 'active' && existing.status === 'paused') {
+          void sendUserTemplatedEmail(
+            uid,
+            'adv_campaign_resumed',
+            {
+              campaignId: id,
+              campaignName: String(updated.name || id),
+              resumedAt: new Date().toLocaleString('id-ID'),
+            },
+            { req, toEmail: tokenUser.email }
+          ).catch(() => {});
+        }
       }
-    }
-    return res.json({ ok: true, campaign: updated });
+      return res.json({
+        ok: true,
+        campaign: updated,
+        cpcUpdated: cpcChanged,
+        healthEvaluation: healthAfterSave,
+      });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Gagal memperbarui kampanye.' });
     }
@@ -18550,6 +19043,11 @@ Tugas evaluasi:
       };
       cachedLiveSettingsEntry = null;
       await pgUpsertSettings(platformStore.settings!);
+      if (Array.isArray(sanitizedPayload.testimonials)) {
+        await pgSyncTestimonialsToDedicatedTable(sanitizedPayload.testimonials).catch((syncErr: any) => {
+          console.warn('[pg] pgSyncTestimonialsToDedicatedTable non-fatal warning:', syncErr?.message || syncErr);
+        });
+      }
       realtimeBroadcaster?.('all', 'settings:updated', { updatedAt: now });
       logAudit('admin_settings', 'public', 'Updated platform settings center');
       void sendAdminTemplatedEmail(
@@ -20171,11 +20669,14 @@ Tugas evaluasi:
   app.get('/api/public/testimonials', async (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
-      const settings = await getLivePlatformSettings();
+      let settings = await getLivePlatformSettings();
+      if (!hasPopulatedTestimonials(settings?.testimonials) && hasDatabaseUrl() && !getPostgresAuthFailure()) {
+        settings = await hydrateSettingsWithNeonTestimonials(settings);
+      }
       const raw = Array.isArray(settings?.testimonials) ? settings.testimonials : [];
       const items = raw
         .slice(0, 5)
-        .filter((t: any) => t && t.enabled !== false && String(t.name || '').trim() && String(t.quote || '').trim());
+        .filter((t: any) => t && t.enabled !== false && (String(t.name || '').trim() || String(t.quote || '').trim()));
       res.json({
         items,
         carouselSettings: {

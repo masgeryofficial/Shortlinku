@@ -53,7 +53,6 @@ import {
   ChevronDown,
   ArrowLeftRight,
   UserPlus,
-  Plus,
   PanelsTopLeft,
   CalendarDays,
   Trophy,
@@ -141,7 +140,7 @@ import { PublisherOverviewTab } from './publisher/PublisherOverviewTab';
 import { PublisherEventsTab } from './publisher/PublisherEventsTab';
 import { PublisherSummaryCards } from './publisher/PublisherSummaryCards';
 import { TrafficSourcesWidget } from './publisher/TrafficSourcesWidget';
-import { BulkShortenerTool, SeoAuditTool } from './publisher/BulkShortenerAndSeoTools';
+import { BulkShortenerTool } from './publisher/BulkShortenerAndSeoTools';
 import { PublisherDashboardSkeleton } from './DashboardSkeleton';
 import { QuickHelpWidget } from './QuickHelpWidget';
 import { SEEDED_HELP_ARTICLES } from '../lib/helpCenterSeeds';
@@ -3129,8 +3128,8 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                     onClick={() => setTab('create_link')}
                     className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>+ Buat Short Link Baru</span>
+                    <Link2 className="w-3.5 h-3.5" />
+                    <span>Buat Short Link Baru</span>
                   </button>
                 </div>
               </div>
@@ -3233,8 +3232,6 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                   </div>
                 )}
               </div>
-
-              <SeoAuditTool shortLinks={shortLinks} />
             </div>
           )}
 

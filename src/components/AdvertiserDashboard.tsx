@@ -68,6 +68,7 @@ import { useCurrency } from '../context/CurrencyContext';
 import { auth } from '../lib/firebase';
 import { useRealtimeSocket } from '../lib/useRealtimeSocket';
 import {
+  bulkOptimizeCampaignCpc,
   confirmAdvertiserTopupPaymentDoc,
   createAdCampaignDoc,
   createAdvertiserTopupDoc,
@@ -343,6 +344,13 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
   // Create / Clone / Edit campaign form + live preview
   const [editingCampaignId, setEditingCampaignId] = useState<string | null>(null);
   const [optimizingCpcCampaignId, setOptimizingCpcCampaignId] = useState<string | null>(null);
+  const [selectedHealthCampaignIds, setSelectedHealthCampaignIds] = useState<Record<string, boolean>>({});
+  const [bulkHealthBids, setBulkHealthBids] = useState<Record<string, string>>({});
+  const [bulkPercentDelta, setBulkPercentDelta] = useState<string>('10');
+  const [bulkOptimizingBusy, setBulkOptimizingBusy] = useState(false);
+  const [bulkHealthRowResults, setBulkHealthRowResults] = useState<
+    Record<string, { ok: boolean; message: string }>
+  >({});
   const bidOptimizationSectionRef = useRef<HTMLDivElement | null>(null);
   const [cloningFromName, setCloningFromName] = useState<string | null>(null);
   const [name, setName] = useState('');
@@ -456,8 +464,16 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
         return list.map((c) => {
           const old = prevMap.get(c.id);
           if (!old) return c;
+          const serverUpdatedMs = Date.parse(String(c.updatedAt || '')) || 0;
+          const localUpdatedMs = Date.parse(String(old.updatedAt || '')) || 0;
+          const preferLocal = localUpdatedMs > serverUpdatedMs;
+          const serverCpcMs = Date.parse(String(c.cpcLastUpdatedAt || '')) || 0;
+          const localCpcMs = Date.parse(String(old.cpcLastUpdatedAt || '')) || 0;
+          const authoritativeCpc =
+            localCpcMs > serverCpcMs ? old.cpcLastUpdatedAt : c.cpcLastUpdatedAt;
           return {
-            ...c,
+            ...(preferLocal ? { ...c, ...old } : { ...old, ...c }),
+            ...(authoritativeCpc ? { cpcLastUpdatedAt: authoritativeCpc } : {}),
             impressions: Math.max(Number(old.impressions || 0), Number(c.impressions || 0)),
             validClicks: Math.max(Number(old.validClicks || 0), Number(c.validClicks || 0)),
             invalidClicks: Math.max(Number(old.invalidClicks || 0), Number(c.invalidClicks || 0)),
@@ -469,16 +485,18 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       setTopups(topupList);
       setTickets(ticketList);
       const nextReadMap: Record<string, boolean> = {};
-      const syncedNotifs = notifList.map((n) => {
-        const optReadAt = n?.id ? optimisticReadIdsRef.current[n.id] : undefined;
-        const isRead = Boolean(n?.isRead || optReadAt);
-        if (n?.id && isRead) nextReadMap[n.id] = true;
-        return {
-          ...n,
-          isRead,
-          ...(isRead ? { readAt: n.readAt || optReadAt } : {}),
-        };
-      });
+      const syncedNotifs = notifList
+        .filter((n) => (n as any)?.status !== 'archived' && !(n as any)?.resolvedAt)
+        .map((n) => {
+          const optReadAt = n?.id ? optimisticReadIdsRef.current[n.id] : undefined;
+          const isRead = Boolean(n?.isRead || optReadAt);
+          if (n?.id && isRead) nextReadMap[n.id] = true;
+          return {
+            ...n,
+            isRead,
+            ...(isRead ? { readAt: n.readAt || optReadAt } : {}),
+          };
+        });
       readNotifMapRef.current = nextReadMap;
       notificationsLoadedRef.current = true;
       setNotifications(syncedNotifs);
@@ -1313,7 +1331,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     const now = new Date().toISOString();
     setUpdatingBiddingId(campaign.id);
     try {
-      await updateAdCampaignDoc(
+      const savedCampaign = await updateAdCampaignDoc(
         campaign.id,
         {
           biddingStrategy: nextStrategy,
@@ -1321,6 +1339,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
           updatedAt: now,
         },
         {
+          optimizeCpc: true,
           syncedCampaign: {
             ...campaign,
             biddingStrategy: nextStrategy,
@@ -1329,7 +1348,22 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
           },
         }
       );
+      if (savedCampaign) {
+        setCampaigns((prev) =>
+          prev.map((c) => (c.id === campaign.id ? savedCampaign : c))
+        );
+      }
       notifiedHealthCampaignIdsRef.current.delete(campaign.id);
+      setNotifications((prev) =>
+        prev.filter(
+          (n) =>
+            !(
+              n.relatedId === campaign.id &&
+              (String(n.id || '').startsWith('hlt_') ||
+                String(n.title || '').startsWith('Campaign Health Alert:'))
+            )
+        )
+      );
       const label =
         nextStrategy === 'auto_optimize_conversions'
           ? 'Auto-Optimize for Conversions'
@@ -1341,7 +1375,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
         status: campaign.status,
         relatedId: campaign.id,
       });
-      await loadCampaigns();
+      await loadCampaigns({ silent: true });
       onNotify('success', `Strategi bidding "${campaign.name}" diubah ke ${label}.`);
     } catch (err: any) {
       onNotify('error', err?.message || 'Gagal mengubah strategi bidding.');
@@ -2020,14 +2054,16 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
           delete syncedCampaign.maxBidCap;
         }
 
-        await updateAdCampaignDoc(editingCampaignId, updatePayload, {
+        const serverCampaign = await updateAdCampaignDoc(editingCampaignId, updatePayload, {
           clearMaxBidCap,
           syncedCampaign,
+          optimizeCpc: bidChanged,
         });
 
-        if (syncedCampaign) {
+        const authoritativeCampaign = serverCampaign || syncedCampaign;
+        if (authoritativeCampaign) {
           setCampaigns((prev) =>
-            prev.map((c) => (c.id === editingCampaignId ? syncedCampaign : c))
+            prev.map((c) => (c.id === editingCampaignId ? authoritativeCampaign : c))
           );
         }
         if (bidChanged) {
@@ -2038,6 +2074,34 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
             delete next[editingCampaignId];
             return next;
           });
+          setSelectedHealthCampaignIds((prev) => {
+            if (!prev[editingCampaignId]) return prev;
+            const next = { ...prev };
+            delete next[editingCampaignId];
+            return next;
+          });
+          setBulkHealthBids((prev) => {
+            if (!(editingCampaignId in prev)) return prev;
+            const next = { ...prev };
+            delete next[editingCampaignId];
+            return next;
+          });
+          setBulkHealthRowResults((prev) => {
+            if (!(editingCampaignId in prev)) return prev;
+            const next = { ...prev };
+            delete next[editingCampaignId];
+            return next;
+          });
+          setNotifications((prev) =>
+            prev.filter(
+              (n) =>
+                !(
+                  n.relatedId === editingCampaignId &&
+                  (String(n.id || '').startsWith('hlt_') ||
+                    String(n.title || '').startsWith('Campaign Health Alert:'))
+                )
+            )
+          );
         }
 
         await writeAuditLog(
@@ -2068,7 +2132,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
             category: 'campaign',
             targetTab: 'campaigns',
             relatedId: editingCampaignId,
-            createdAt: now,
+            createdAt: authoritativeCampaign?.cpcLastUpdatedAt || now,
           });
         }
         resetCampaignForm();
@@ -2077,7 +2141,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
         onNotify(
           'success',
           bidChanged
-            ? `CPC/Bid (${pricingModel.toUpperCase()} $${numericBid.toFixed(2)}) & perubahan kampanye berhasil disimpan.`
+            ? `CPC/Bid (${pricingModel.toUpperCase()} $${numericBid.toFixed(2)}) & perubahan kampanye berhasil disimpan ke database.`
             : 'Perubahan kampanye iklan berhasil disimpan.'
         );
       } else {
@@ -2163,6 +2227,193 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
   const visibleHealthCampaigns = staleCpcCampaigns.filter(
     (item) => !dismissedHealthIds[item.campaign.id]
   );
+
+  const selectedVisibleHealthIds = visibleHealthCampaigns
+    .map((item) => item.campaign.id)
+    .filter((id) => Boolean(selectedHealthCampaignIds[id]));
+
+  const allVisibleHealthSelected =
+    visibleHealthCampaigns.length > 0 &&
+    selectedVisibleHealthIds.length === visibleHealthCampaigns.length;
+
+  const handleToggleSelectAllHealth = () => {
+    if (allVisibleHealthSelected) {
+      setSelectedHealthCampaignIds({});
+      return;
+    }
+    const nextSel: Record<string, boolean> = {};
+    const nextBids: Record<string, string> = { ...bulkHealthBids };
+    for (const { campaign: c } of visibleHealthCampaigns) {
+      nextSel[c.id] = true;
+      if (!(c.id in nextBids)) {
+        nextBids[c.id] = Number(c.bidRate || 0).toFixed(2);
+      }
+    }
+    setSelectedHealthCampaignIds(nextSel);
+    setBulkHealthBids(nextBids);
+  };
+
+  const handleApplyBatchPercentageToSelected = () => {
+    const pct = Number(bulkPercentDelta);
+    if (!Number.isFinite(pct) || pct <= -99 || pct > 1000) {
+      onNotify('error', 'Masukkan persentase penyesuaian yang valid (misalnya +10 atau -5).');
+      return;
+    }
+    const targetIds =
+      selectedVisibleHealthIds.length > 0
+        ? selectedVisibleHealthIds
+        : visibleHealthCampaigns.map((item) => item.campaign.id);
+    if (targetIds.length === 0) return;
+
+    const nextSel: Record<string, boolean> = { ...selectedHealthCampaignIds };
+    const nextBids: Record<string, string> = { ...bulkHealthBids };
+    const nextRes: Record<string, { ok: boolean; message: string }> = { ...bulkHealthRowResults };
+
+    for (const cid of targetIds) {
+      const found = visibleHealthCampaigns.find((item) => item.campaign.id === cid)?.campaign;
+      if (!found) continue;
+      const baseVal = Number(found.bidRate || 0);
+      const minFloor = getMinBidFloor(found.pricingModel);
+      const adjusted = Math.max(minFloor, Math.round(baseVal * (1 + pct / 100) * 10000) / 10000);
+      nextSel[cid] = true;
+      nextBids[cid] = adjusted.toFixed(4).replace(/\.?0+$/, (m) => (m.includes('.') ? '' : m));
+      if (!nextBids[cid].includes('.')) nextBids[cid] = adjusted.toFixed(2);
+      delete nextRes[cid];
+    }
+    setSelectedHealthCampaignIds(nextSel);
+    setBulkHealthBids(nextBids);
+    setBulkHealthRowResults(nextRes);
+    onNotify(
+      'info',
+      `Pratinjau penyesuaian ${pct >= 0 ? `+${pct}` : pct}% diterapkan pada ${targetIds.length} kampanye. Klik "Simpan Optimasi Massal" untuk menyimpan ke database.`
+    );
+  };
+
+  const handleBulkOptimizeHealthCampaigns = async () => {
+    if (selectedVisibleHealthIds.length === 0) {
+      onNotify('error', 'Pilih minimal 1 kampanye yang ingin dioptimalkan.');
+      return;
+    }
+
+    const updatesPayload: Array<{ campaignId: string; bidRate: number }> = [];
+    const clientErrors: Record<string, { ok: boolean; message: string }> = {};
+
+    for (const cid of selectedVisibleHealthIds) {
+      const cmp = visibleHealthCampaigns.find((x) => x.campaign.id === cid)?.campaign;
+      if (!cmp) continue;
+      const rawVal = bulkHealthBids[cid] ?? String(cmp.bidRate ?? '');
+      const parsed = Number(String(rawVal).trim());
+      const minFloor = getMinBidFloor(cmp.pricingModel);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        clientErrors[cid] = { ok: false, message: 'Bid harus berupa angka > $0.00' };
+        continue;
+      }
+      if (parsed < minFloor) {
+        clientErrors[cid] = {
+          ok: false,
+          message: `Minimal ${cmp.pricingModel.toUpperCase()} adalah $${minFloor.toFixed(2)}`,
+        };
+        continue;
+      }
+      updatesPayload.push({
+        campaignId: cid,
+        bidRate: Math.round(parsed * 10000) / 10000,
+      });
+    }
+
+    if (Object.keys(clientErrors).length > 0 && updatesPayload.length === 0) {
+      setBulkHealthRowResults((prev) => ({ ...prev, ...clientErrors }));
+      onNotify('error', 'Periksa kembali nilai CPC/Bid yang berwarna merah sebelum menyimpan.');
+      return;
+    }
+
+    setBulkOptimizingBusy(true);
+    try {
+      const resp = await bulkOptimizeCampaignCpc(updatesPayload, 'bulk_optimize_cpc');
+      const nextRowResults: Record<string, { ok: boolean; message: string }> = {
+        ...clientErrors,
+      };
+      const succeededMap = new Map<string, AdCampaign>();
+      const succeededIds = new Set<string>();
+
+      for (const item of resp.results || []) {
+        if (item.ok && item.campaign) {
+          succeededMap.set(item.campaignId, item.campaign);
+          succeededIds.add(item.campaignId);
+          notifiedHealthCampaignIdsRef.current.delete(item.campaignId);
+        } else if (!item.ok && item.campaignId) {
+          nextRowResults[item.campaignId] = {
+            ok: false,
+            message: item.error || 'Gagal menyimpan ke database.',
+          };
+        }
+      }
+
+      if (succeededMap.size > 0) {
+        setCampaigns((prev) =>
+          prev.map((c) => succeededMap.get(c.id) || c)
+        );
+        setSelectedHealthCampaignIds((prev) => {
+          const next = { ...prev };
+          for (const cid of succeededIds) delete next[cid];
+          return next;
+        });
+        setBulkHealthBids((prev) => {
+          const next = { ...prev };
+          for (const cid of succeededIds) delete next[cid];
+          return next;
+        });
+        setNotifications((prev) =>
+          prev.filter(
+            (n) =>
+              !(
+                n.relatedId &&
+                succeededIds.has(n.relatedId) &&
+                (String(n.id || '').startsWith('hlt_') ||
+                  String(n.title || '').startsWith('Campaign Health Alert:'))
+              )
+          )
+        );
+        void recordActivityLog({
+          type: 'campaign_status',
+          title: `Optimasi CPC Massal (${succeededMap.size} Kampanye)`,
+          description: `${succeededMap.size} kampanye berhasil diperbarui CPC/Bid dan disimpan ke database.`,
+          status: 'active',
+          relatedId: Array.from(succeededIds)[0],
+        });
+      }
+
+      setBulkHealthRowResults(nextRowResults);
+      await loadCampaigns({ silent: true });
+
+      const failedCount = (resp.failedCount || 0) + Object.keys(clientErrors).length;
+      if (failedCount > 0) {
+        onNotify(
+          succeededMap.size > 0 ? 'info' : 'error',
+          `${succeededMap.size} kampanye berhasil disimpan, ${failedCount} kampanye gagal. Periksa pesan di tiap baris.`
+        );
+      } else {
+        onNotify(
+          'success',
+          `${succeededMap.size} kampanye berhasil dioptimalkan CPC-nya dan tersimpan permanen di database.`
+        );
+      }
+    } catch (err: any) {
+      const respResults = err?.response?.results;
+      if (Array.isArray(respResults)) {
+        const mappedErrs: Record<string, { ok: boolean; message: string }> = { ...clientErrors };
+        for (const r of respResults) {
+          if (!r.ok && r.campaignId) {
+            mappedErrs[r.campaignId] = { ok: false, message: r.error || 'Gagal disimpan.' };
+          }
+        }
+        setBulkHealthRowResults(mappedErrs);
+      }
+      onNotify('error', err?.message || 'Gagal menyimpan optimasi CPC massal ke database.');
+    } finally {
+      setBulkOptimizingBusy(false);
+    }
+  };
 
   const hasActiveSearchFilter = Boolean(
     searchQuery.trim() || statusFilter !== 'all' || dateFrom || dateTo
@@ -3497,50 +3748,172 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
               )}
 
               {visibleHealthCampaigns.length > 0 && (
-                <div className="bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-2xl p-4 space-y-2.5">
-                  <div className="flex items-center gap-2 text-xs text-amber-950 dark:text-amber-100">
-                    <Activity className="w-4 h-4 text-[#F59E0B] shrink-0" />
-                    <span className="font-bold">
-                      Campaign Health Alert: Bid / CPC Tidak Berubah &gt; 7 Hari ({visibleHealthCampaigns.length} Kampanye)
-                    </span>
-                  </div>
-                  <div className="space-y-2">
-                    {visibleHealthCampaigns.map(({ campaign: c, daysSince }) => (
-                      <div
-                        key={c.id}
-                        className="bg-white dark:bg-slate-900 border border-amber-200/80 dark:border-slate-800 rounded-xl px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
-                      >
-                        <div className="min-w-0">
-                          <p className="font-bold text-[#14264B] dark:text-white truncate">
-                            {c.name}{' '}
-                            <span className="font-mono tabular-nums text-[#F59E0B]">
-                              ({daysSince} hari tanpa perubahan CPC)
-                            </span>
-                          </p>
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                            Bid saat ini: {c.pricingModel.toUpperCase()} {formatMoney(Number(c.bidRate || 0))}. Lakukan evaluasi &amp; optimasi manual untuk menjaga performa konversi.
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => handleEditCampaign(c, { focusCpc: true })}
-                            className="px-3 py-1.5 bg-[#F59E0B] hover:bg-amber-600 text-white text-[11px] font-semibold rounded-lg cursor-pointer"
-                          >
-                            Optimalkan CPC
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setDismissedHealthIds((prev) => ({ ...prev, [c.id]: true }))
-                            }
-                            className="px-2 py-1.5 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white text-[11px] font-medium cursor-pointer"
-                          >
-                            Tutup
-                          </button>
-                        </div>
+                <div className="bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-2xl p-4 space-y-3">
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 text-xs text-amber-950 dark:text-amber-100">
+                      <Activity className="w-4 h-4 text-[#F59E0B] shrink-0" />
+                      <span className="font-bold">
+                        Campaign Health Alert: Bid / CPC Tidak Berubah &gt; 7 Hari ({visibleHealthCampaigns.length} Kampanye)
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-amber-200 dark:border-slate-700 rounded-lg cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={allVisibleHealthSelected}
+                          onChange={handleToggleSelectAllHealth}
+                          className="accent-amber-600"
+                        />
+                        <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                          Pilih Semua ({visibleHealthCampaigns.length})
+                        </span>
+                      </label>
+
+                      <div className="inline-flex items-center gap-1 bg-white dark:bg-slate-900 border border-amber-200 dark:border-slate-700 rounded-lg px-2 py-1">
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">Ubah %:</span>
+                        <input
+                          type="number"
+                          step="1"
+                          min={-90}
+                          max={500}
+                          value={bulkPercentDelta}
+                          onChange={(e) => setBulkPercentDelta(e.target.value)}
+                          aria-label="Persentase penyesuaian CPC massal"
+                          className="w-14 px-1.5 py-0.5 text-[11px] font-mono tabular-nums bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded text-slate-900 dark:text-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleApplyBatchPercentageToSelected}
+                          disabled={bulkOptimizingBusy}
+                          className="px-2 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-[11px] font-semibold rounded cursor-pointer whitespace-nowrap"
+                        >
+                          Terapkan %
+                        </button>
                       </div>
-                    ))}
+
+                      <button
+                        type="button"
+                        disabled={bulkOptimizingBusy || selectedVisibleHealthIds.length === 0}
+                        onClick={handleBulkOptimizeHealthCampaigns}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-[11px] font-semibold rounded-lg cursor-pointer whitespace-nowrap"
+                      >
+                        <CheckCheck className="w-3.5 h-3.5" />
+                        <span>
+                          {bulkOptimizingBusy
+                            ? 'Menyimpan...'
+                            : `Simpan Optimasi Massal (${selectedVisibleHealthIds.length})`}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    {visibleHealthCampaigns.map(({ campaign: c, daysSince }) => {
+                      const isSelected = Boolean(selectedHealthCampaignIds[c.id]);
+                      const rowBidValue =
+                        bulkHealthBids[c.id] !== undefined
+                          ? bulkHealthBids[c.id]
+                          : Number(c.bidRate || 0).toFixed(2);
+                      const rowResult = bulkHealthRowResults[c.id];
+                      const minFloor = getMinBidFloor(c.pricingModel);
+                      return (
+                        <div
+                          key={c.id}
+                          className={`bg-white dark:bg-slate-900 border rounded-xl px-3.5 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs transition-colors ${
+                            rowResult && !rowResult.ok
+                              ? 'border-red-300 dark:border-red-800'
+                              : isSelected
+                              ? 'border-blue-400 dark:border-blue-700'
+                              : 'border-amber-200/80 dark:border-slate-800'
+                          }`}
+                        >
+                          <div className="flex items-start gap-2.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                setSelectedHealthCampaignIds((prev) => ({
+                                  ...prev,
+                                  [c.id]: checked,
+                                }));
+                                if (checked && bulkHealthBids[c.id] === undefined) {
+                                  setBulkHealthBids((prev) => ({
+                                    ...prev,
+                                    [c.id]: Number(c.bidRate || 0).toFixed(2),
+                                  }));
+                                }
+                              }}
+                              aria-label={`Pilih kampanye ${c.name}`}
+                              className="mt-1 accent-blue-600 shrink-0 cursor-pointer"
+                            />
+                            <div className="min-w-0">
+                              <p className="font-bold text-[#14264B] dark:text-white truncate">
+                                {c.name}{' '}
+                                <span className="font-mono tabular-nums text-[#F59E0B]">
+                                  ({daysSince} hari tanpa perubahan CPC)
+                                </span>
+                              </p>
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono tabular-nums">
+                                Bid saat ini: {c.pricingModel.toUpperCase()} {formatMoney(Number(c.bidRate || 0))} · Min ${minFloor.toFixed(2)}
+                              </p>
+                              {rowResult && !rowResult.ok && (
+                                <p className="text-[11px] font-medium text-red-600 dark:text-red-400 mt-1">
+                                  {rowResult.message}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 shrink-0 pl-6 lg:pl-0">
+                            <div className="inline-flex items-center gap-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1">
+                              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                                {c.pricingModel.toUpperCase()} $
+                              </span>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min={minFloor}
+                                value={rowBidValue}
+                                disabled={bulkOptimizingBusy}
+                                onChange={(e) => {
+                                  const nextVal = e.target.value;
+                                  setBulkHealthBids((prev) => ({ ...prev, [c.id]: nextVal }));
+                                  setSelectedHealthCampaignIds((prev) =>
+                                    prev[c.id] ? prev : { ...prev, [c.id]: true }
+                                  );
+                                  setBulkHealthRowResults((prev) => {
+                                    if (!(c.id in prev)) return prev;
+                                    const next = { ...prev };
+                                    delete next[c.id];
+                                    return next;
+                                  });
+                                }}
+                                aria-label={`Bid CPC baru untuk ${c.name}`}
+                                className="w-20 px-1.5 py-0.5 text-[11px] font-mono tabular-nums bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded text-slate-900 dark:text-white"
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleEditCampaign(c, { focusCpc: true })}
+                              className="px-3 py-1.5 bg-[#F59E0B] hover:bg-amber-600 text-white text-[11px] font-semibold rounded-lg cursor-pointer whitespace-nowrap"
+                            >
+                              Optimalkan CPC
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDismissedHealthIds((prev) => ({ ...prev, [c.id]: true }))
+                              }
+                              className="px-2 py-1.5 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white text-[11px] font-medium cursor-pointer"
+                            >
+                              Tutup
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               )}

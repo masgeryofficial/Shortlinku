@@ -29,6 +29,7 @@ export function Cat07HomepageTestimonialsSection({
   setSavingTestimonials,
 }: Props) {
   const [savingDisplay, setSavingDisplay] = useState(false);
+  const [brokenSlotAvatars, setBrokenSlotAvatars] = useState<Record<string, boolean>>({});
 
   const slots = getTestimonialSlots(formSettings.testimonials);
   const activeCount = slots.filter(
@@ -292,11 +293,17 @@ export function Cat07HomepageTestimonialsSection({
               <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
                 <div className="md:col-span-4 space-y-2">
                   <div className="flex items-center gap-3">
-                    {slot.avatarUrl ? (
+                    {slot.avatarUrl && !brokenSlotAvatars[`${idx}:${slot.avatarUrl}`] ? (
                       <img
                         src={slot.avatarUrl}
                         alt={slot.name || `Avatar ${idx + 1}`}
                         referrerPolicy="no-referrer"
+                        onError={() =>
+                          setBrokenSlotAvatars((prev) => ({
+                            ...prev,
+                            [`${idx}:${slot.avatarUrl}`]: true,
+                          }))
+                        }
                         className="w-12 h-12 rounded-full object-cover border border-slate-300 dark:border-slate-700 shrink-0 bg-white"
                       />
                     ) : (

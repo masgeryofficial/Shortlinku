@@ -2219,7 +2219,22 @@ export function mapAdUnitRow(row: QueryResultRow): Record<string, any> {
 }
 
 export function mapCampaignRow(row: QueryResultRow): Record<string, any> {
-  return mergeExtra(row, {
+  const extra = row?.extra_data && typeof row.extra_data === 'object' ? row.extra_data : {};
+  const cpcCandidates = [
+    row.cpc_last_updated_at,
+    row.cpc_updated_at,
+    row.bid_updated_at,
+    row.last_bid_change_at,
+    extra.cpcLastUpdatedAt,
+    extra.bidUpdatedAt,
+    extra.lastBidChangeAt,
+  ]
+    .map((raw) => toTimestampOrNull(raw))
+    .filter((iso): iso is string => Boolean(iso))
+    .sort((a, b) => Date.parse(b) - Date.parse(a));
+  const resolvedCpcIso: string | undefined = cpcCandidates[0];
+
+  const mapped = mergeExtra(row, {
     id: String(row.id),
     advertiserId: String(row.advertiser_id),
     name: String(row.name || ''),
@@ -2251,9 +2266,14 @@ export function mapCampaignRow(row: QueryResultRow): Record<string, any> {
     geoTargetCountries: Array.isArray(row.geo_target_countries) ? row.geo_target_countries : [],
     ...(row.start_date ? { startDate: String(row.start_date) } : {}),
     ...(row.end_date ? { endDate: String(row.end_date) } : {}),
+    ...(resolvedCpcIso ? { cpcLastUpdatedAt: resolvedCpcIso } : {}),
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
     updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
   });
+  if (row.max_bid_cap === null && 'maxBidCap' in mapped) {
+    delete mapped.maxBidCap;
+  }
+  return mapped;
 }
 
 export function mapWithdrawalRow(row: QueryResultRow): Record<string, any> {
@@ -3632,7 +3652,7 @@ export async function pgUpsertCampaign(item: Record<string, any>, runner?: SqlRu
       geo_target_countries = EXCLUDED.geo_target_countries,
       start_date = EXCLUDED.start_date,
       end_date = EXCLUDED.end_date,
-      extra_data = ad_campaigns.extra_data || EXCLUDED.extra_data,
+      extra_data = (COALESCE(ad_campaigns.extra_data, '{}'::jsonb) - 'maxBidCap') || EXCLUDED.extra_data,
       updated_at = EXCLUDED.updated_at`,
     [
       String(item.id),
@@ -3743,6 +3763,82 @@ export async function pgUpsertNotification(item: Record<string, any>, runner?: S
   );
 }
 
+export function evaluateCampaignCpcHealth(
+  campaign: Record<string, any>,
+  nowMs = Date.now(),
+  thresholdDays = 7
+): {
+  campaignId: string;
+  status: string;
+  cpcLastUpdatedAt: string | null;
+  baselineIso: string | null;
+  baselineSource: 'cpc_last_updated_at' | 'created_at' | 'none';
+  daysSince: number;
+  isStale: boolean;
+} {
+  const campaignId = String(campaign?.id || '');
+  const status = String(campaign?.status || '');
+  const cpcIso = toTimestampOrNull(campaign?.cpcLastUpdatedAt);
+  const createdIso = toTimestampOrNull(campaign?.createdAt);
+  const baselineIso = cpcIso || createdIso || null;
+  const baselineSource: 'cpc_last_updated_at' | 'created_at' | 'none' = cpcIso
+    ? 'cpc_last_updated_at'
+    : createdIso
+    ? 'created_at'
+    : 'none';
+  const refMs = baselineIso ? Date.parse(baselineIso) : NaN;
+  const daysSince = Number.isFinite(refMs)
+    ? Math.max(0, Math.floor((nowMs - refMs) / 86400000))
+    : 0;
+  const isStale = status === 'active' && Number.isFinite(refMs) && daysSince > thresholdDays;
+  return {
+    campaignId,
+    status,
+    cpcLastUpdatedAt: cpcIso,
+    baselineIso,
+    baselineSource,
+    daysSince,
+    isStale,
+  };
+}
+
+export async function pgResolveCampaignHealthNotifications(
+  userId: string,
+  campaignIds: string[],
+  resolvedAt: string,
+  runner?: SqlRunner
+): Promise<string[]> {
+  const cleanIds = Array.from(new Set(campaignIds.map((x) => String(x || '').trim()).filter(Boolean)));
+  if (!userId || cleanIds.length === 0) return [];
+  if (!runner && !hasDatabaseUrl()) return [];
+  const sqlRunner = runner || getPool();
+  const safeIso = toTimestampOrNull(resolvedAt) || new Date().toISOString();
+  const res = await sqlRunner.query(
+    `UPDATE notifications
+     SET extra_data = COALESCE(extra_data, '{}'::jsonb) || jsonb_build_object(
+       'isRead', true,
+       'readAt', $3::text,
+       'resolvedAt', $3::text,
+       'status', 'archived'
+     )
+     WHERE user_id = $1
+       AND related_id = ANY($2::text[])
+       AND (id LIKE 'hlt_%' OR title ILIKE 'Campaign Health Alert:%')
+     RETURNING id`,
+    [String(userId), cleanIds, safeIso]
+  );
+  const resolvedIds = res.rows.map((r: any) => String(r.id)).filter(Boolean);
+  for (const nid of resolvedIds) {
+    await sqlRunner.query(
+      `INSERT INTO notification_reads (user_id, notification_id, role_context, read_at)
+       VALUES ($1, $2, 'advertiser', $3), ($1, $2, 'both', $3)
+       ON CONFLICT (user_id, notification_id, role_context) DO NOTHING`,
+      [String(userId), nid, safeIso]
+    );
+  }
+  return resolvedIds;
+}
+
 export async function pgInsertAuditLog(entry: Record<string, any>, runner?: SqlRunner): Promise<void> {
   if (!entry?.id || !entry?.action) return;
   if (!runner && !hasDatabaseUrl()) return;
@@ -3846,6 +3942,427 @@ export async function pgUpsertSettings(settingsObj: Record<string, any>, runner?
       updatedAt,
     ]
   );
+}
+
+export interface NeonTestimonialItem {
+  id: string;
+  name: string;
+  role: string;
+  company: string;
+  quote: string;
+  avatarUrl: string;
+  rating: number;
+  enabled: boolean;
+  slotOrder?: number;
+  updatedAt: string;
+}
+
+export function hasPopulatedTestimonials(rawList: unknown): boolean {
+  if (!Array.isArray(rawList) || rawList.length === 0) return false;
+  return rawList.some(
+    (item: any) =>
+      item &&
+      typeof item === 'object' &&
+      (String(item.name || '').trim().length > 0 || String(item.quote || '').trim().length > 0)
+  );
+}
+
+export function mapDedicatedTestimonialRow(
+  row: Record<string, any>,
+  idx = 0
+): NeonTestimonialItem & { slotOrder: number } {
+  const extra = row?.extra_data && typeof row.extra_data === 'object' ? row.extra_data : {};
+  const src = { ...extra, ...row };
+
+  const pickFirstStr = (keys: string[]): string => {
+    for (const k of keys) {
+      if (src[k] !== undefined && src[k] !== null && String(src[k]).trim() !== '') {
+        return String(src[k]).trim();
+      }
+    }
+    return '';
+  };
+
+  const pickBool = (keys: string[], fallback = true): boolean => {
+    for (const k of keys) {
+      if (src[k] !== undefined && src[k] !== null) {
+        const v = src[k];
+        if (typeof v === 'boolean') return v;
+        const s = String(v).trim().toLowerCase();
+        if (s === 'false' || s === '0' || s === 'no' || s === 'inactive' || s === 'draft') return false;
+        if (s === 'true' || s === '1' || s === 'yes' || s === 'active' || s === 'published') return true;
+      }
+    }
+    return fallback;
+  };
+
+  const id = pickFirstStr(['id', 'testimonial_id', 'testimonialId']) || `tst_slot_${idx + 1}`;
+  const name = pickFirstStr([
+    'name',
+    'fullName',
+    'full_name',
+    'authorName',
+    'author_name',
+    'author',
+    'userName',
+    'user_name',
+    'displayName',
+    'display_name',
+  ]);
+  const role = pickFirstStr([
+    'role',
+    'userRole',
+    'user_role',
+    'title',
+    'jobTitle',
+    'job_title',
+    'positionLabel',
+    'position_label',
+    'subtitle',
+  ]);
+  const company = pickFirstStr([
+    'company',
+    'organization',
+    'media',
+    'brand',
+    'institution',
+    'affiliation',
+  ]);
+  const quote = pickFirstStr([
+    'quote',
+    'content',
+    'message',
+    'testimonial',
+    'text',
+    'comment',
+    'review',
+    'description',
+    'body',
+  ]);
+  const avatarUrl = pickFirstStr([
+    'avatarUrl',
+    'avatar_url',
+    'photoUrl',
+    'photo_url',
+    'photo',
+    'imageUrl',
+    'image_url',
+    'image',
+    'avatar',
+    'profilePhoto',
+    'profile_photo',
+    'profileImage',
+    'profile_image',
+    'picture',
+  ]);
+
+  const rawRating = Number(src.rating ?? src.stars ?? src.score ?? 5);
+  const rating = Number.isFinite(rawRating) ? Math.min(5, Math.max(1, Math.round(rawRating))) : 5;
+  const enabled = pickBool(
+    ['enabled', 'isActive', 'is_active', 'isPublished', 'is_published', 'published', 'active', 'visible'],
+    true
+  );
+
+  let slotOrder = idx + 1;
+  for (const ok of ['slot', 'slot_index', 'slotIndex', 'sort_order', 'sortOrder', 'order_index', 'orderIndex', 'order', 'position']) {
+    if (src[ok] !== undefined && src[ok] !== null && Number.isFinite(Number(src[ok]))) {
+      slotOrder = Number(src[ok]);
+      break;
+    }
+  }
+
+  const updatedAt =
+    toTimestampOrNull(src.updatedAt ?? src.updated_at ?? src.createdAt ?? src.created_at) ||
+    new Date().toISOString();
+
+  return {
+    id: id.slice(0, 64),
+    name: name.slice(0, 120),
+    role: role.slice(0, 120),
+    company: company.slice(0, 120),
+    quote: quote.slice(0, 1000),
+    avatarUrl: avatarUrl.slice(0, 120000),
+    rating,
+    enabled,
+    slotOrder,
+    updatedAt,
+  };
+}
+
+interface DiscoveredColumnMeta {
+  columnName: string;
+  dataType: string;
+  isNullable: boolean;
+  hasDefault: boolean;
+}
+
+export async function pgDiscoverTestimonialTable(runner?: SqlRunner): Promise<{
+  tableName: string | null;
+  columns: DiscoveredColumnMeta[];
+}> {
+  if (!runner && !hasDatabaseUrl()) return { tableName: null, columns: [] };
+  const sqlRunner = runner || getPool();
+  const tRes = await sqlRunner.query(
+    `SELECT table_name
+     FROM information_schema.tables
+     WHERE table_schema = 'public'
+       AND LOWER(table_name) IN ('testimonial', 'testimonials', 'public_testimonial', 'public_testimonials')`
+  );
+  const names = tRes.rows
+    .map((r: any) => String(r.table_name || '').trim())
+    .filter((t: string) => /^[a-zA-Z0-9_]+$/.test(t));
+
+  if (names.length === 0) return { tableName: null, columns: [] };
+
+  const priority = ['Testimonial', 'testimonial', 'testimonials', 'public_testimonial', 'public_testimonials'];
+  names.sort((a: string, b: string) => {
+    const ia = priority.indexOf(a);
+    const ib = priority.indexOf(b);
+    const pa = ia >= 0 ? ia : priority.findIndex((p) => p.toLowerCase() === a.toLowerCase());
+    const pb = ib >= 0 ? ib : priority.findIndex((p) => p.toLowerCase() === b.toLowerCase());
+    return (pa >= 0 ? pa : 99) - (pb >= 0 ? pb : 99);
+  });
+
+  const chosen = names[0];
+  const cRes = await sqlRunner.query(
+    `SELECT column_name, data_type, is_nullable, column_default
+     FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = $1
+     ORDER BY ordinal_position ASC`,
+    [chosen]
+  );
+
+  const columns: DiscoveredColumnMeta[] = cRes.rows
+    .map((r: any) => ({
+      columnName: String(r.column_name || '').trim(),
+      dataType: String(r.data_type || '').toLowerCase(),
+      isNullable: String(r.is_nullable || '').toUpperCase() === 'YES',
+      hasDefault: r.column_default !== null && r.column_default !== undefined,
+    }))
+    .filter((c: DiscoveredColumnMeta) => /^[a-zA-Z0-9_]+$/.test(c.columnName));
+
+  return { tableName: chosen, columns };
+}
+
+export async function pgLoadTestimonialsFromDedicatedTable(runner?: SqlRunner): Promise<{
+  tableName: string | null;
+  items: NeonTestimonialItem[];
+}> {
+  if (!runner && !hasDatabaseUrl()) return { tableName: null, items: [] };
+  const sqlRunner = runner || getPool();
+  try {
+    const { tableName, columns } = await pgDiscoverTestimonialTable(sqlRunner);
+    if (!tableName) return { tableName: null, items: [] };
+
+    const colNames = columns.map((c) => c.columnName);
+    const orderCandidates = [
+      'slot',
+      'slot_index',
+      'slotIndex',
+      'sort_order',
+      'sortOrder',
+      'order_index',
+      'orderIndex',
+      'order',
+      'position',
+      'created_at',
+      'createdAt',
+      'id',
+    ];
+    const orderCol = orderCandidates.find((cand) => colNames.includes(cand));
+    const orderClause = orderCol ? `ORDER BY "${orderCol}" ASC NULLS LAST` : '';
+
+    const dataRes = await sqlRunner.query(
+      `SELECT * FROM "${tableName}" ${orderClause} LIMIT 25`
+    );
+
+    const mapped = dataRes.rows
+      .map((row: Record<string, any>, idx: number) => mapDedicatedTestimonialRow(row, idx))
+      .filter((item) => item.name.length > 0 || item.quote.length > 0 || item.avatarUrl.length > 0)
+      .sort((a, b) => a.slotOrder - b.slotOrder)
+      .slice(0, 5)
+      .map(({ slotOrder: _slotOrder, ...rest }) => rest);
+
+    return { tableName, items: mapped };
+  } catch (err: any) {
+    console.warn('[pg] Non-fatal pgLoadTestimonialsFromDedicatedTable warning:', err?.message || err);
+    return { tableName: null, items: [] };
+  }
+}
+
+export async function hydrateSettingsWithNeonTestimonials(
+  rawSettings: Record<string, any> | null | undefined,
+  runner?: SqlRunner
+): Promise<Record<string, any>> {
+  const base = rawSettings && typeof rawSettings === 'object' ? { ...rawSettings } : {};
+  if (!runner && !hasDatabaseUrl()) return base;
+
+  const existingList: any[] = Array.isArray(base.testimonials) ? base.testimonials : [];
+  const hasSettingsPopulated = hasPopulatedTestimonials(existingList);
+  const hasMissingAvatar =
+    hasSettingsPopulated &&
+    existingList.some(
+      (t) => t && (String(t.name || '').trim() || String(t.quote || '').trim()) && !String(t.avatarUrl || '').trim()
+    );
+
+  if (hasSettingsPopulated && !hasMissingAvatar) {
+    return base;
+  }
+
+  const { tableName, items } = await pgLoadTestimonialsFromDedicatedTable(runner);
+  if (items.length === 0) {
+    return base;
+  }
+
+  if (!hasSettingsPopulated) {
+    return {
+      ...base,
+      testimonials: items.slice(0, 5),
+      ...(tableName ? { testimonialsSourceTable: tableName } : {}),
+    };
+  }
+
+  // Enrich any missing avatarUrl in existing settings slots using matching Neon Testimonial rows
+  const byId = new Map(items.map((it) => [it.id, it]));
+  const byName = new Map(
+    items.filter((it) => it.name).map((it) => [it.name.trim().toLowerCase(), it])
+  );
+  const enriched = existingList.slice(0, 5).map((slot: any) => {
+    if (!slot || typeof slot !== 'object') return slot;
+    if (String(slot.avatarUrl || '').trim()) return slot;
+    const match =
+      byId.get(String(slot.id || '')) ||
+      byName.get(String(slot.name || '').trim().toLowerCase());
+    if (match && match.avatarUrl) {
+      return { ...slot, avatarUrl: match.avatarUrl };
+    }
+    return slot;
+  });
+
+  return {
+    ...base,
+    testimonials: enriched,
+  };
+}
+
+export async function pgSyncTestimonialsToDedicatedTable(
+  testimonials: Record<string, any>[],
+  runner?: SqlRunner
+): Promise<{ synced: boolean; tableName: string | null; count: number }> {
+  if (!Array.isArray(testimonials)) return { synced: false, tableName: null, count: 0 };
+  if (!runner && !hasDatabaseUrl()) return { synced: false, tableName: null, count: 0 };
+  const sqlRunner = runner || getPool();
+
+  try {
+    const { tableName, columns } = await pgDiscoverTestimonialTable(sqlRunner);
+    if (!tableName || columns.length === 0) {
+      return { synced: false, tableName: null, count: 0 };
+    }
+
+    const colMap = new Map(columns.map((c) => [c.columnName.toLowerCase(), c]));
+    const findCol = (candidates: string[]): DiscoveredColumnMeta | undefined => {
+      for (const c of candidates) {
+        const exact = columns.find((col) => col.columnName === c);
+        if (exact) return exact;
+      }
+      for (const c of candidates) {
+        const lower = colMap.get(c.toLowerCase());
+        if (lower) return lower;
+      }
+      return undefined;
+    };
+
+    const idCol = findCol(['id', 'testimonial_id', 'testimonialId']);
+    if (!idCol) {
+      return { synced: false, tableName, count: 0 };
+    }
+
+    const nameCol = findCol(['name', 'fullName', 'full_name', 'authorName', 'author_name', 'author', 'userName', 'user_name']);
+    const roleCol = findCol(['role', 'userRole', 'user_role', 'title', 'jobTitle', 'job_title', 'positionLabel', 'position_label']);
+    const companyCol = findCol(['company', 'organization', 'media', 'brand', 'institution']);
+    const quoteCol = findCol(['quote', 'content', 'message', 'testimonial', 'text', 'comment', 'review', 'description']);
+    const avatarCol = findCol(['avatarUrl', 'avatar_url', 'photoUrl', 'photo_url', 'photo', 'imageUrl', 'image_url', 'image', 'avatar', 'profilePhoto', 'profile_photo']);
+    const ratingCol = findCol(['rating', 'stars', 'score']);
+    const enabledCol = findCol(['enabled', 'isActive', 'is_active', 'isPublished', 'is_published', 'published', 'active', 'visible']);
+    const orderCol = findCol(['slot', 'slot_index', 'slotIndex', 'sort_order', 'sortOrder', 'order_index', 'orderIndex', 'order', 'position']);
+    const updatedAtCol = findCol(['updatedAt', 'updated_at']);
+    const createdAtCol = findCol(['createdAt', 'created_at']);
+
+    let syncedCount = 0;
+    const nowIso = new Date().toISOString();
+
+    for (let idx = 0; idx < Math.min(5, testimonials.length); idx += 1) {
+      const slot = testimonials[idx] || {};
+      const slotId = String(slot.id || `tst_slot_${idx + 1}`).trim();
+      const hasContent =
+        String(slot.name || '').trim().length > 0 ||
+        String(slot.quote || '').trim().length > 0;
+      if (!slotId) continue;
+
+      const assignCols: Array<{ col: DiscoveredColumnMeta; val: any }> = [];
+      if (nameCol) assignCols.push({ col: nameCol, val: String(slot.name || '').trim() });
+      if (roleCol) assignCols.push({ col: roleCol, val: String(slot.role || '').trim() });
+      if (companyCol) assignCols.push({ col: companyCol, val: String(slot.company || '').trim() });
+      if (quoteCol) assignCols.push({ col: quoteCol, val: String(slot.quote || '').trim() });
+      if (avatarCol) assignCols.push({ col: avatarCol, val: String(slot.avatarUrl || '').trim() });
+      if (ratingCol) assignCols.push({ col: ratingCol, val: Math.min(5, Math.max(1, Math.round(Number(slot.rating) || 5))) });
+      if (enabledCol) assignCols.push({ col: enabledCol, val: slot.enabled !== false && hasContent });
+      if (orderCol) assignCols.push({ col: orderCol, val: idx + 1 });
+      if (updatedAtCol) assignCols.push({ col: updatedAtCol, val: String(slot.updatedAt || nowIso) });
+
+      if (assignCols.length === 0) continue;
+
+      const setClause = assignCols
+        .map((entry, i) => `"${entry.col.columnName}" = $${i + 2}`)
+        .join(', ');
+      const updateVals = [slotId, ...assignCols.map((e) => e.val)];
+
+      const updRes = await sqlRunner.query(
+        `UPDATE "${tableName}" SET ${setClause} WHERE "${idCol.columnName}"::text = $1`,
+        updateVals
+      );
+
+      if ((updRes.rowCount || 0) > 0) {
+        syncedCount += 1;
+        continue;
+      }
+
+      if (!hasContent) continue;
+
+      // Only insert if all required NOT NULL columns without default are covered
+      const insertEntries: Array<{ colName: string; val: any }> = [
+        ...(idCol.hasDefault ? [] : [{ colName: idCol.columnName, val: slotId }]),
+        ...assignCols.map((e) => ({ colName: e.col.columnName, val: e.val })),
+        ...(createdAtCol && !createdAtCol.hasDefault
+          ? [{ colName: createdAtCol.columnName, val: nowIso }]
+          : []),
+      ];
+      if (!idCol.hasDefault || idCol.dataType.includes('text') || idCol.dataType.includes('char')) {
+        if (!insertEntries.some((e) => e.colName === idCol.columnName)) {
+          insertEntries.unshift({ colName: idCol.columnName, val: slotId });
+        }
+      }
+
+      const covered = new Set(insertEntries.map((e) => e.colName));
+      const missingRequired = columns.some(
+        (c) => !c.isNullable && !c.hasDefault && !covered.has(c.columnName)
+      );
+      if (missingRequired) continue;
+
+      const colSql = insertEntries.map((e) => `"${e.colName}"`).join(', ');
+      const placeholders = insertEntries.map((_, i) => `$${i + 1}`).join(', ');
+      await sqlRunner.query(
+        `INSERT INTO "${tableName}" (${colSql}) VALUES (${placeholders})`,
+        insertEntries.map((e) => e.val)
+      );
+      syncedCount += 1;
+    }
+
+    return { synced: true, tableName, count: syncedCount };
+  } catch (err: any) {
+    console.warn('[pg] Non-fatal pgSyncTestimonialsToDedicatedTable warning:', err?.message || err);
+    return { synced: false, tableName: null, count: 0 };
+  }
 }
 
 export async function pgUpsertKv(key: string, value: unknown, runner?: SqlRunner): Promise<void> {

@@ -926,7 +926,10 @@ export function LandingPage({ onNavigate, onNotify }: LandingPageProps) {
       {/* Testimonials */}
       <PublicTestimonialsCarousel
         testimonials={
-          Array.isArray(platformSettings.testimonials) && platformSettings.testimonials.length > 0
+          Array.isArray(platformSettings.testimonials) &&
+          platformSettings.testimonials.some(
+            (t) => t && (String(t.name || '').trim().length > 0 || String(t.quote || '').trim().length > 0)
+          )
             ? platformSettings.testimonials
             : serverTestimonials || []
         }

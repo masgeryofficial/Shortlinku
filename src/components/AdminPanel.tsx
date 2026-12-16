@@ -343,7 +343,7 @@ export function AdminPanel({
         const [data, sum] = await Promise.all([
           adminFetchAllData(),
           Object.keys(summaryHeaders).length > 0
-            ? fetch('/api/admin/summary', { headers: summaryHeaders })
+            ? fetch('/api/admin/summary', { headers: summaryHeaders, cache: 'no-store' })
                 .then((r) => (r.ok ? r.json() : null))
                 .catch(() => null)
             : Promise.resolve(null),
@@ -418,7 +418,20 @@ export function AdminPanel({
         );
         setAuditLogs(data.auditLogs);
         setCpmRates(data.cpmRates);
-        setSettings({ ...DEFAULT_PLATFORM_SETTINGS, ...data.settings });
+        const hasPopulatedTst = (arr: any) =>
+          Array.isArray(arr) &&
+          arr.some((t) => t && (String(t.name || '').trim() || String(t.quote || '').trim()));
+        const primaryTestimonials = hasPopulatedTst(sum?.settings?.testimonials)
+          ? sum.settings.testimonials
+          : hasPopulatedTst(data.settings?.testimonials)
+          ? data.settings.testimonials
+          : sum?.settings?.testimonials || data.settings?.testimonials || [];
+        setSettings({
+          ...DEFAULT_PLATFORM_SETTINGS,
+          ...(data.settings || {}),
+          ...(sum?.settings || {}),
+          testimonials: primaryTestimonials,
+        });
         if (sum?.guestLinks) setGuestLinks(sum.guestLinks);
         // Gabungkan permintaan verifikasi dari Firestore dan mirror server, sambil menjaga data gambar inline
         const kycMap = new Map<string, IdentityVerification>();
@@ -447,9 +460,10 @@ export function AdminPanel({
         setHelpArticles(loadedHelp.length > 0 ? loadedHelp : SEEDED_HELP_ARTICLES);
       } else if (adminPanelSession?.token) {
         const [summaryResp, rates, platSettings, loadedArts, loadedHelp] = await Promise.all([
-          fetch('/api/admin/summary', { headers: { 'x-admin-token': adminPanelSession.token } }).then((r) =>
-            r.ok ? r.json() : null
-          ),
+          fetch('/api/admin/summary', {
+            headers: { 'x-admin-token': adminPanelSession.token },
+            cache: 'no-store',
+          }).then((r) => (r.ok ? r.json() : null)),
           getCountryCpmRates(),
           getPlatformSettings(),
           fetchArticles(true).catch(() => SEEDED_ARTICLES),

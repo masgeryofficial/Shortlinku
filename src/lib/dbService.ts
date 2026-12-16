@@ -1547,25 +1547,116 @@ export async function createAdCampaignDoc(
   return campaign;
 }
 
+export interface BulkCpcOptimizationItemInput {
+  campaignId: string;
+  bidRate?: number;
+  percentageDelta?: number;
+  pricingModel?: AdCampaign['pricingModel'];
+  biddingStrategy?: AdCampaign['biddingStrategy'];
+  maxBidCap?: number | null;
+  clearMaxBidCap?: boolean;
+  bidAdjustmentPct?: number;
+}
+
+export interface BulkCpcOptimizationItemResult {
+  campaignId: string;
+  campaignName?: string;
+  ok: boolean;
+  previousBidRate?: number;
+  newBidRate?: number;
+  pricingModel?: string;
+  cpcLastUpdatedAt?: string;
+  dbSaved?: boolean;
+  healthStatus?: 'healthy' | 'stale';
+  campaign?: AdCampaign;
+  error?: string;
+}
+
+export interface BulkCpcOptimizationResponse {
+  ok: boolean;
+  partial?: boolean;
+  total: number;
+  succeededCount: number;
+  failedCount: number;
+  results: BulkCpcOptimizationItemResult[];
+  updatedCampaigns: AdCampaign[];
+  error?: string;
+}
+
 export async function updateAdCampaignDoc(
   campaignId: string,
   updates: Record<string, any>,
-  opts?: { clearMaxBidCap?: boolean; syncedCampaign?: AdCampaign }
-): Promise<void> {
+  opts?: { clearMaxBidCap?: boolean; syncedCampaign?: AdCampaign; optimizeCpc?: boolean }
+): Promise<AdCampaign | null> {
   const headers = await getUserBearerHeaders();
   const resp = await fetch(`/api/advertiser/campaigns/${encodeURIComponent(campaignId)}`, {
     method: 'PUT',
     headers,
+    cache: 'no-store',
     body: JSON.stringify(
       stripUndefined({
         ...updates,
         ...(opts?.clearMaxBidCap ? { clearMaxBidCap: true } : {}),
+        ...(opts?.optimizeCpc ? { optimizeCpc: true } : {}),
       })
     ),
   });
+  const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    const data = await resp.json().catch(() => ({}));
     throw new Error(data?.error || 'Gagal memperbarui kampanye iklan.');
+  }
+  return (data?.campaign as AdCampaign) || opts?.syncedCampaign || null;
+}
+
+export async function bulkOptimizeCampaignCpc(
+  updates: BulkCpcOptimizationItemInput[],
+  source: 'bulk_optimize_cpc' | 'manual' = 'bulk_optimize_cpc'
+): Promise<BulkCpcOptimizationResponse> {
+  const headers = await getUserBearerHeaders();
+  const resp = await fetch('/api/advertiser/campaigns/bulk-optimize-cpc', {
+    method: 'POST',
+    headers,
+    cache: 'no-store',
+    body: JSON.stringify({ updates, source }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    const err = new Error(data?.error || 'Gagal mengoptimalkan CPC kampanye.') as Error & {
+      response?: BulkCpcOptimizationResponse;
+    };
+    if (data && Array.isArray(data.results)) {
+      err.response = data as BulkCpcOptimizationResponse;
+    }
+    throw err;
+  }
+  return data as BulkCpcOptimizationResponse;
+}
+
+export async function fetchCampaignHealthAlerts(): Promise<{
+  ok: boolean;
+  thresholdDays: number;
+  staleCount: number;
+  items: Array<{
+    campaignId: string;
+    daysSince: number;
+    isStale: boolean;
+    cpcLastUpdatedAt: string | null;
+    baselineIso: string | null;
+    baselineSource: string;
+    campaign: AdCampaign;
+  }>;
+} | null> {
+  try {
+    const headers = await getUserBearerHeaders();
+    if (!headers.Authorization) return null;
+    const resp = await fetch('/api/advertiser/campaigns/health-alerts', {
+      headers,
+      cache: 'no-store',
+    });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
   }
 }
 
