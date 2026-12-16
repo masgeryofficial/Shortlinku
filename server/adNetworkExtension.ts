@@ -4776,25 +4776,32 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const pgRes = await pgDb
       .query(`SELECT * FROM ad_units WHERE user_id = $1 ORDER BY created_at DESC`, [uid])
       .catch(() => ({ rows: [] }));
-    const mergedMap = new Map<string, Record<string, any>>();
+    const dbIds = new Set<string>();
 
     for (const row of pgRes.rows) {
       const dbU = pgDb.mapAdUnitRow(row);
       if (!dbU?.id) continue;
-      mergedMap.set(dbU.id, dbU);
+      dbIds.add(dbU.id);
       platformStore.publisherAdUnits[dbU.id] = dbU;
     }
 
-    for (const memU of Object.values(platformStore.publisherAdUnits || {}) as any[]) {
-      if (memU?.id && memU.userId === uid && !mergedMap.has(memU.id)) {
-        mergedMap.set(memU.id, memU);
+    for (const [id, memU] of Object.entries(platformStore.publisherAdUnits || {})) {
+      const uObj = memU as any;
+      if (uObj?.userId === uid && !dbIds.has(id)) {
+        const createdMs = new Date(uObj.createdAt || 0).getTime();
+        const isVeryRecent = Date.now() - createdMs < 5000;
+        if (!isVeryRecent) {
+          delete platformStore.publisherAdUnits[id];
+        } else {
+          dbIds.add(id);
+        }
       }
     }
 
     scheduleSaveStore();
-    return Array.from(mergedMap.values()).sort((a, b) =>
-      String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
-    );
+    return Object.values(platformStore.publisherAdUnits || {})
+      .filter((u: any) => u.userId === uid)
+      .sort((a: any, b: any) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
   }
 
   app.get('/api/sdk/unit-status', async (req: Request, res: Response) => {

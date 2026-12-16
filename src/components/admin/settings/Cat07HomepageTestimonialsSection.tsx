@@ -970,11 +970,6 @@ export function Cat07HomepageTestimonialsSection({
                           <Star key={sIdx} className="w-4 h-4 text-amber-400 fill-amber-400" />
                         ))}
                       </div>
-                      <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                        {slot.verificationStatus === 'verified_real' && !slot.isSampleIllustration
-                          ? 'Ulasan Terverifikasi'
-                          : 'Contoh Ilustrasi'}
-                      </span>
                     </div>
                     <p className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
                       &ldquo;{slot.quote || 'Isi testimoni akan tampil di sini.'}&rdquo;
