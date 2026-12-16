@@ -30,6 +30,7 @@ import { writeAuditLog } from '../../lib/dbService';
 import { AdminNeonAuditSection } from './AdminNeonAuditSection';
 import { AdminFirestoreBackupSection } from './AdminFirestoreBackupSection';
 import { AdminSettingsCenter } from './settings/AdminSettingsCenter';
+import { mergeTestimonialSlotsNonDestructively } from '../../lib/testimonialsModel';
 import {
   DEFAULT_BANK_TRANSFER_ACCOUNTS,
   DEFAULT_PLATFORM_SETTINGS,
@@ -723,21 +724,7 @@ export function AdminExtraTabs({
     });
 
   const getTestimonialSlots = (raw?: PublicTestimonial[]): PublicTestimonial[] => {
-    const existing = Array.isArray(raw) ? raw : [];
-    return Array.from({ length: 5 }, (_, idx) => {
-      const found = existing[idx];
-      return {
-        id: found?.id || `tst_slot_${idx + 1}`,
-        name: found?.name || '',
-        role: found?.role || '',
-        company: found?.company || '',
-        quote: found?.quote || '',
-        avatarUrl: found?.avatarUrl || '',
-        rating: Math.min(5, Math.max(1, Math.round(Number(found?.rating) || 5))),
-        enabled: found ? found.enabled !== false : true,
-        updatedAt: found?.updatedAt || '',
-      };
-    });
+    return mergeTestimonialSlotsNonDestructively(raw);
   };
 
   // --- G. CPM & REVENUE MANAGEMENT ---

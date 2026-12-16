@@ -1,5 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, MessageSquareQuote, Star } from 'lucide-react';
+import {
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  MessageSquareQuote,
+  Star,
+} from 'lucide-react';
+import { fetchTestimonialsFromFirestorePublic } from '../lib/testimonialFirebaseSync';
+import { isPublicTestimonialVisible } from '../lib/testimonialsModel';
 import { PublicTestimonial } from '../types';
 
 export interface TestimonialCarouselSettings {
@@ -53,72 +61,90 @@ export function PublicTestimonialsCarousel({
   const [fetchedConfig, setFetchedConfig] = useState<TestimonialCarouselSettings | null>(null);
   const [fetchedItems, setFetchedItems] = useState<PublicTestimonial[] | null>(null);
 
-  const hasPopulatedPropTestimonials = useMemo(() => {
-    return (
-      Array.isArray(testimonials) &&
-      testimonials.some(
-        (item) =>
-          item &&
-          item.enabled !== false &&
-          (String(item.name || '').trim().length > 0 || String(item.quote || '').trim().length > 0)
-      )
-    );
-  }, [testimonials]);
+  const hasExplicitTestimonialsProp = Array.isArray(testimonials) && testimonials.length > 0;
 
   useEffect(() => {
-    if (carouselSettings && hasPopulatedPropTestimonials) return;
     let active = true;
-    fetch('/api/public/testimonials', { cache: 'no-store' })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (!active || !data) return;
-        if (data.carouselSettings) setFetchedConfig(data.carouselSettings);
-        if (Array.isArray(data.items)) setFetchedItems(data.items);
-      })
-      .catch(() => {});
+    if (carouselSettings && hasExplicitTestimonialsProp) {
+      return () => {
+        active = false;
+      };
+    }
+
+    const loadPublicTestimonials = async () => {
+      try {
+        const res = await fetch('/api/public/testimonials', { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          if (!active) return;
+          if (data?.carouselSettings) setFetchedConfig(data.carouselSettings);
+          if (Array.isArray(data?.items)) {
+            setFetchedItems(data.items);
+            return;
+          }
+        }
+      } catch {
+        // Fallback below to Firestore read-only
+      }
+
+      try {
+        const fbItems = await fetchTestimonialsFromFirestorePublic();
+        if (active && fbItems.length > 0) {
+          setFetchedItems(fbItems);
+        }
+      } catch {
+        // graceful empty
+      }
+    };
+
+    void loadPublicTestimonials();
     return () => {
       active = false;
     };
-  }, [carouselSettings, hasPopulatedPropTestimonials]);
+  }, [carouselSettings, hasExplicitTestimonialsProp]);
 
   const effectiveConfig: Required<TestimonialCarouselSettings> = {
     autoplayEnabled: Boolean(carouselSettings?.autoplayEnabled ?? fetchedConfig?.autoplayEnabled),
     autoplayIntervalMs: Math.max(
       2000,
-      Math.min(20000, Number(carouselSettings?.autoplayIntervalMs ?? fetchedConfig?.autoplayIntervalMs ?? 5000) || 5000)
+      Math.min(
+        20000,
+        Number(carouselSettings?.autoplayIntervalMs ?? fetchedConfig?.autoplayIntervalMs ?? 5000) || 5000
+      )
     ),
     animationMs: Math.max(
       150,
-      Math.min(1500, Number(carouselSettings?.animationMs ?? fetchedConfig?.animationMs ?? 450) || 450)
+      Math.min(
+        1500,
+        Number(carouselSettings?.animationMs ?? fetchedConfig?.animationMs ?? 450) || 450
+      )
     ),
     swipeEnabled: (carouselSettings?.swipeEnabled ?? fetchedConfig?.swipeEnabled) !== false,
     showArrows: Boolean(carouselSettings?.showArrows ?? fetchedConfig?.showArrows),
-    cardsDesktop: ([1, 2, 3].includes(Number(carouselSettings?.cardsDesktop ?? fetchedConfig?.cardsDesktop))
+    cardsDesktop: ([1, 2, 3].includes(
+      Number(carouselSettings?.cardsDesktop ?? fetchedConfig?.cardsDesktop)
+    )
       ? Number(carouselSettings?.cardsDesktop ?? fetchedConfig?.cardsDesktop)
       : 3) as 1 | 2 | 3,
   };
 
   const sourceList = useMemo(() => {
-    if (hasPopulatedPropTestimonials && Array.isArray(testimonials)) return testimonials;
-    if (Array.isArray(fetchedItems) && fetchedItems.length > 0) return fetchedItems;
+    if (hasExplicitTestimonialsProp && Array.isArray(testimonials)) return testimonials;
+    if (Array.isArray(fetchedItems)) return fetchedItems;
     return Array.isArray(testimonials) ? testimonials : [];
-  }, [testimonials, fetchedItems, hasPopulatedPropTestimonials]);
+  }, [testimonials, fetchedItems, hasExplicitTestimonialsProp]);
 
   const activeItems = useMemo(() => {
-    return sourceList
-      .filter(
-        (item) =>
-          item &&
-          item.enabled !== false &&
-          (String(item.name || '').trim().length > 0 || String(item.quote || '').trim().length > 0)
-      )
-      .slice(0, 5);
+    return sourceList.filter((item) => isPublicTestimonialVisible(item)).slice(0, 5);
   }, [sourceList]);
 
   const scrollTrackByStep = (direction: 1 | -1) => {
     const track = trackRef.current;
     if (!track) return;
-    const step = Math.max(280, Math.round(track.clientWidth / Math.max(1, effectiveConfig.cardsDesktop)));
+    const step = Math.max(
+      280,
+      Math.round(track.clientWidth / Math.max(1, effectiveConfig.cardsDesktop))
+    );
     const maxScroll = Math.max(0, track.scrollWidth - track.clientWidth);
     if (maxScroll <= 4) return;
     if (direction > 0 && track.scrollLeft >= maxScroll - 8) {
@@ -176,6 +202,11 @@ export function PublicTestimonialsCarousel({
     setIsDragging(false);
   };
 
+  // Sembunyikan seksi dari pengunjung publik apabila seluruh slot nonaktif / belum disetujui tayang
+  if (activeItems.length === 0 && !isAdmin) {
+    return null;
+  }
+
   const cardWidthClass =
     effectiveConfig.cardsDesktop === 1
       ? 'w-[92%] sm:w-[82%] md:w-full max-w-2xl'
@@ -222,7 +253,7 @@ export function PublicTestimonialsCarousel({
                 type="button"
                 aria-label="Testimoni sebelumnya"
                 onClick={() => scrollTrackByStep(-1)}
-                className="w-8 h-8 rounded-full border border-[#E2E8F0] dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center cursor-pointer transition-colors"
+                className="w-10 h-10 rounded-full border border-[#E2E8F0] dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center cursor-pointer transition-colors"
               >
                 <ChevronLeft className="w-4 h-4" />
               </button>
@@ -230,7 +261,7 @@ export function PublicTestimonialsCarousel({
                 type="button"
                 aria-label="Testimoni berikutnya"
                 onClick={() => scrollTrackByStep(1)}
-                className="w-8 h-8 rounded-full border border-[#E2E8F0] dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center cursor-pointer transition-colors"
+                className="w-10 h-10 rounded-full border border-[#E2E8F0] dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center cursor-pointer transition-colors"
               >
                 <ChevronRight className="w-4 h-4" />
               </button>
@@ -250,7 +281,7 @@ export function PublicTestimonialsCarousel({
                 Belum Ada Testimoni yang Diterbitkan
               </h3>
               <p className="text-xs sm:text-sm text-[#64748B] dark:text-slate-400 leading-relaxed max-w-2xl">
-                Ulasan resmi dari Publisher dan Advertiser dapat ditambahkan serta dikelola secara dinamis melalui Admin Panel (Website Settings → Homepage &amp; Testimonials).
+                Seluruh slot testimoni saat ini berstatus nonaktif atau belum disetujui tayang. Kelola 5 slot melalui Admin Panel → Setting → Homepage &amp; Testimonials Settings.
               </p>
             </div>
           </div>
@@ -258,7 +289,7 @@ export function PublicTestimonialsCarousel({
             <button
               type="button"
               onClick={onOpenAdminSettings}
-              className="px-4 py-2 bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-bold rounded-xl shrink-0 cursor-pointer transition-colors"
+              className="px-4 py-2.5 bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-bold rounded-xl shrink-0 cursor-pointer transition-colors"
             >
               Kelola di Admin Panel
             </button>
@@ -281,13 +312,15 @@ export function PublicTestimonialsCarousel({
           }`}
         >
           {activeItems.map((item) => {
-            const rating = Math.min(5, Math.max(1, Math.round(Number(item.rating) || 5)));
             const avatarUrl = String(item.avatarUrl || '').trim();
             const avatarKey = `${item.id}:${avatarUrl}`;
             const showImage = Boolean(avatarUrl) && !brokenAvatarIds[avatarKey];
-            const subtitle = [String(item.role || '').trim(), String(item.company || '').trim()]
+            const mediaPlatform = String(item.media || item.company || '').trim();
+            const subtitle = [String(item.role || '').trim(), mediaPlatform]
               .filter(Boolean)
               .join(' · ');
+            const isVerifiedReal =
+              item.verificationStatus === 'verified_real' && item.isSampleIllustration === false;
 
             return (
               <article
@@ -297,28 +330,32 @@ export function PublicTestimonialsCarousel({
               >
                 <div className="space-y-3.5">
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1" aria-label={`Rating ${rating} dari 5 bintang`}>
-                      {Array.from({ length: 5 }).map((_, starIdx) => {
-                        const filled = starIdx < rating;
-                        return (
-                          <Star
-                            key={starIdx}
-                            className={`w-4 h-4 ${
-                              filled
-                                ? 'text-amber-400 fill-amber-400'
-                                : 'text-slate-200 dark:text-slate-700'
-                            }`}
-                          />
-                        );
-                      })}
+                    <div
+                      className="flex items-center gap-1"
+                      aria-label="Rating 5 dari 5 bintang penuh"
+                    >
+                      {Array.from({ length: 5 }).map((_, starIdx) => (
+                        <Star
+                          key={starIdx}
+                          className="w-4 h-4 text-amber-400 fill-amber-400"
+                        />
+                      ))}
                     </div>
-                    <span className="w-7 h-7 rounded-lg bg-blue-50 dark:bg-blue-950/60 text-[#2563EB] dark:text-blue-400 flex items-center justify-center shrink-0">
-                      <MessageSquareQuote className="w-3.5 h-3.5" />
-                    </span>
+
+                    {isVerifiedReal ? (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 shrink-0">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Ulasan Terverifikasi</span>
+                      </span>
+                    ) : (
+                      <span className="text-[11px] font-medium text-[#64748B] dark:text-slate-400 shrink-0">
+                        Contoh Ilustrasi
+                      </span>
+                    )}
                   </div>
 
                   <p className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed whitespace-pre-line">
-                    &ldquo;{item.quote.trim()}&rdquo;
+                    &ldquo;{String(item.quote || '').trim()}&rdquo;
                   </p>
                 </div>
 
@@ -326,7 +363,7 @@ export function PublicTestimonialsCarousel({
                   {showImage ? (
                     <img
                       src={avatarUrl}
-                      alt={item.name}
+                      alt={`Foto profil ${item.name}`}
                       draggable={false}
                       referrerPolicy="no-referrer"
                       onError={() =>

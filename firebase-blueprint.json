@@ -589,18 +589,28 @@
         },
         "testimonials": {
           "type": "array",
-          "description": "Up to 5 customer testimonials managed via Admin Panel for the public landing page",
+          "description": "5 canonical customer testimonial slots managed via Admin Panel for the public landing page",
           "items": {
             "type": "object",
             "properties": {
               "id": { "type": "string", "maxLength": 64 },
+              "slotIndex": { "type": "number" },
               "name": { "type": "string", "maxLength": 120 },
               "role": { "type": "string", "maxLength": 120 },
+              "media": { "type": "string", "maxLength": 120 },
               "company": { "type": "string", "maxLength": 120 },
               "quote": { "type": "string", "maxLength": 1000 },
-              "avatarUrl": { "type": "string", "maxLength": 120000 },
+              "avatarUrl": { "type": "string", "maxLength": 250000 },
+              "avatarSource": { "type": "string", "enum": ["ai_generated_asset", "uploaded_vault", "external_url"] },
               "rating": { "type": "number" },
               "enabled": { "type": "boolean" },
+              "verificationStatus": { "type": "string", "enum": ["ai_sample", "pending_verification", "verified_real"] },
+              "publicationApproved": { "type": "boolean" },
+              "isSampleIllustration": { "type": "boolean" },
+              "version": { "type": "number" },
+              "syncStatus": { "type": "string", "enum": ["synced", "pending_firebase", "pending_neon", "sync_error"] },
+              "lastSyncedNeonAt": { "type": "string", "maxLength": 64 },
+              "lastSyncedFirebaseAt": { "type": "string", "maxLength": 64 },
               "updatedAt": { "type": "string", "maxLength": 64 }
             }
           }
@@ -853,6 +863,36 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "activeThemeId", "defaultThemeId", "updatedAt"]
+    },
+    "HomepageTestimonial": {
+      "title": "HomepageTestimonial",
+      "description": "Canonical 5-slot homepage user testimonial with independent edit/sync/verification/approval controls",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^tst_slot_[1-5]$", "maxLength": 32 },
+        "slotIndex": { "type": "number" },
+        "name": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "maxLength": 120 },
+        "media": { "type": "string", "maxLength": 120 },
+        "company": { "type": "string", "maxLength": 120 },
+        "quote": { "type": "string", "maxLength": 1000 },
+        "avatarUrl": { "type": "string", "maxLength": 250000 },
+        "avatarSource": { "type": "string", "enum": ["ai_generated_asset", "uploaded_vault", "external_url"] },
+        "rating": { "type": "number" },
+        "enabled": { "type": "boolean" },
+        "verificationStatus": { "type": "string", "enum": ["ai_sample", "pending_verification", "verified_real"] },
+        "publicationApproved": { "type": "boolean" },
+        "isSampleIllustration": { "type": "boolean" },
+        "version": { "type": "number" },
+        "syncStatus": { "type": "string", "enum": ["synced", "pending_firebase", "pending_neon", "sync_error"] },
+        "lastSyncedNeonAt": { "type": "string", "maxLength": 64 },
+        "lastSyncedFirebaseAt": { "type": "string", "maxLength": 64 },
+        "syncError": { "type": "string", "maxLength": 500 },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "slotIndex", "name", "role", "media", "quote", "rating", "enabled", "verificationStatus", "publicationApproved", "isSampleIllustration", "version", "updatedAt"]
     }
   },
   "firestore": {
@@ -987,6 +1027,10 @@
     "/website_theme_config/{configId}": {
       "schema": { "$ref": "#/entities/WebsiteThemeConfig" },
       "description": "Global active website theme pointer and custom design token overrides"
+    },
+    "/homepage_testimonials/{slotId}": {
+      "schema": { "$ref": "#/entities/HomepageTestimonial" },
+      "description": "Canonical 5-slot homepage user testimonials synced between Neon PostgreSQL and Firestore"
     }
   }
 }

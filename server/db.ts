@@ -7,6 +7,18 @@ import {
   validateRegistrationFields,
   validateUsernameInput,
 } from '../src/lib/registrationValidation.ts';
+import {
+  INITIAL_FIVE_TESTIMONIAL_SLOTS,
+  TESTIMONIAL_SLOT_IDS,
+  isTestimonialSlotEmpty,
+  mergeTestimonialSlotsNonDestructively,
+  normalizeAvatarSource,
+  normalizeSyncStatus,
+  normalizeTestimonialSlot,
+  normalizeVerificationStatus,
+  resolveSlotIndex,
+} from '../src/lib/testimonialsModel.ts';
+import type { PublicTestimonial } from '../src/types.ts';
 
 export interface DbHealthInfo {
   connected: boolean;
@@ -604,6 +616,9 @@ export const EXPECTED_SHORTLINKU_TABLES: readonly string[] = [
   'payment_webhook_logs',
   'publisher_events',
   'advertiser_video_assets',
+  'homepage_testimonials',
+  'testimonial_assets',
+  'testimonial_sync_outbox',
 ];
 
 export interface ReadOnlyPostgresInspection {
@@ -1745,9 +1760,70 @@ const MIGRATION_STATEMENTS: string[] = [
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_advertiser_video_assets_blob_url ON advertiser_video_assets (blob_url)`,
   `CREATE INDEX IF NOT EXISTS idx_advertiser_video_assets_uid ON advertiser_video_assets (advertiser_uid, created_at DESC)`,
+
+  // 56. homepage_testimonials (Canonical 5-slot homepage testimonials with verification, approval & sync state)
+  `CREATE TABLE IF NOT EXISTS homepage_testimonials (
+    id TEXT PRIMARY KEY,
+    slot_index INTEGER NOT NULL UNIQUE CHECK (slot_index >= 1 AND slot_index <= 5),
+    name TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT '',
+    media TEXT NOT NULL DEFAULT '',
+    company TEXT NOT NULL DEFAULT '',
+    quote TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    avatar_source TEXT NOT NULL DEFAULT 'ai_generated_asset',
+    rating INTEGER NOT NULL DEFAULT 5 CHECK (rating = 5),
+    enabled BOOLEAN NOT NULL DEFAULT true,
+    verification_status TEXT NOT NULL DEFAULT 'ai_sample',
+    publication_approved BOOLEAN NOT NULL DEFAULT true,
+    is_sample_illustration BOOLEAN NOT NULL DEFAULT true,
+    version BIGINT NOT NULL DEFAULT 1,
+    sync_status TEXT NOT NULL DEFAULT 'pending_firebase',
+    last_synced_neon_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_synced_firebase_at TIMESTAMPTZ NULL,
+    sync_error TEXT NOT NULL DEFAULT '',
+    updated_by TEXT NOT NULL DEFAULT 'system',
+    extra_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_homepage_testimonials_slot_idx ON homepage_testimonials (slot_index ASC)`,
+
+  // 57. testimonial_assets (Permanent uploaded profile photo vault per testimonial slot)
+  `CREATE TABLE IF NOT EXISTS testimonial_assets (
+    id TEXT PRIMARY KEY,
+    slot_id TEXT NOT NULL,
+    mime_type TEXT NOT NULL DEFAULT 'image/jpeg',
+    byte_size INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL DEFAULT '',
+    data_base64 TEXT NOT NULL,
+    created_by TEXT NOT NULL DEFAULT 'admin',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_testimonial_assets_slot ON testimonial_assets (slot_id, created_at DESC)`,
+
+  // 58. testimonial_sync_outbox (Transactional outbox + idempotency for Neon <-> Firebase sync)
+  `CREATE TABLE IF NOT EXISTS testimonial_sync_outbox (
+    id TEXT PRIMARY KEY,
+    slot_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    target TEXT NOT NULL DEFAULT 'firebase',
+    operation TEXT NOT NULL DEFAULT 'upsert',
+    version BIGINT NOT NULL DEFAULT 1,
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    next_retry_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    completed_at TIMESTAMPTZ NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_testimonial_sync_outbox_status ON testimonial_sync_outbox (status, next_retry_at ASC)`,
 ];
 
-export const POSTGRES_SCHEMA_VERSION = '2026_12_10_advertiser_video_assets_v1';
+export const POSTGRES_SCHEMA_VERSION = '2026_12_16_homepage_testimonials_sync_v2';
 
 export async function runPostgresMigrations(targetPool?: Pool): Promise<void> {
   const activePool = targetPool || getPool();
@@ -4199,6 +4275,36 @@ export async function hydrateSettingsWithNeonTestimonials(
 
   const existingList: any[] = Array.isArray(base.testimonials) ? base.testimonials : [];
   const hasSettingsPopulated = hasPopulatedTestimonials(existingList);
+  const allFiveComplete =
+    existingList.length === 5 &&
+    existingList.every(
+      (t) =>
+        t &&
+        String(t.name || '').trim().length > 0 &&
+        String(t.quote || '').trim().length > 0 &&
+        String(t.avatarUrl || '').trim().length > 0 &&
+        Number(t.rating) === 5 &&
+        Boolean(t.verificationStatus)
+    );
+
+  if (allFiveComplete) {
+    return base;
+  }
+
+  // First try canonical homepage_testimonials table (non-destructive 5-slot guarantee)
+  try {
+    const canonicalSlots = await pgEnsureFiveTestimonialSlots(runner);
+    if (Array.isArray(canonicalSlots) && canonicalSlots.length === 5 && hasPopulatedTestimonials(canonicalSlots)) {
+      return {
+        ...base,
+        testimonials: canonicalSlots,
+        testimonialsSourceTable: 'homepage_testimonials',
+      };
+    }
+  } catch {
+    // Fallback below if homepage_testimonials table isn't available yet (e.g. minimal mock runner)
+  }
+
   const hasMissingAvatar =
     hasSettingsPopulated &&
     existingList.some(
@@ -4206,18 +4312,26 @@ export async function hydrateSettingsWithNeonTestimonials(
     );
 
   if (hasSettingsPopulated && !hasMissingAvatar) {
-    return base;
+    return {
+      ...base,
+      testimonials: mergeTestimonialSlotsNonDestructively(existingList),
+    };
   }
 
   const { tableName, items } = await pgLoadTestimonialsFromDedicatedTable(runner);
   if (items.length === 0) {
-    return base;
+    return hasSettingsPopulated
+      ? base
+      : {
+          ...base,
+          testimonials: mergeTestimonialSlotsNonDestructively([]),
+        };
   }
 
   if (!hasSettingsPopulated) {
     return {
       ...base,
-      testimonials: items.slice(0, 5),
+      testimonials: mergeTestimonialSlotsNonDestructively(items.slice(0, 5)),
       ...(tableName ? { testimonialsSourceTable: tableName } : {}),
     };
   }
@@ -4241,7 +4355,7 @@ export async function hydrateSettingsWithNeonTestimonials(
 
   return {
     ...base,
-    testimonials: enriched,
+    testimonials: mergeTestimonialSlotsNonDestructively(enriched),
   };
 }
 
@@ -4363,6 +4477,621 @@ export async function pgSyncTestimonialsToDedicatedTable(
     console.warn('[pg] Non-fatal pgSyncTestimonialsToDedicatedTable warning:', err?.message || err);
     return { synced: false, tableName: null, count: 0 };
   }
+}
+
+export function mapHomepageTestimonialRow(row: Record<string, any>): PublicTestimonial {
+  const slotIndex = Math.min(5, Math.max(1, toInt(row.slot_index, resolveSlotIndex(String(row.id || ''), 0))));
+  const media = String(row.media || row.company || '').trim();
+  const avatarUrl = String(row.avatar_url || '').trim();
+  const verificationStatus = normalizeVerificationStatus(row.verification_status, 'ai_sample');
+  return {
+    id: `tst_slot_${slotIndex}`,
+    slotIndex,
+    name: String(row.name || '').trim(),
+    role: String(row.role || '').trim(),
+    media,
+    company: String(row.company || media).trim(),
+    quote: String(row.quote || '').trim(),
+    avatarUrl,
+    avatarSource: normalizeAvatarSource(row.avatar_source, avatarUrl),
+    rating: 5,
+    enabled: row.enabled !== false,
+    verificationStatus,
+    publicationApproved: row.publication_approved !== false,
+    isSampleIllustration:
+      typeof row.is_sample_illustration === 'boolean'
+        ? row.is_sample_illustration
+        : verificationStatus === 'ai_sample',
+    version: Math.max(1, toInt(row.version, 1)),
+    syncStatus: normalizeSyncStatus(row.sync_status, 'pending_firebase'),
+    ...(row.last_synced_neon_at ? { lastSyncedNeonAt: new Date(row.last_synced_neon_at).toISOString() } : {}),
+    ...(row.last_synced_firebase_at
+      ? { lastSyncedFirebaseAt: new Date(row.last_synced_firebase_at).toISOString() }
+      : {}),
+    ...(row.sync_error ? { syncError: String(row.sync_error) } : {}),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  };
+}
+
+async function pgSyncSettingsTestimonialsJsonb(
+  slots: PublicTestimonial[],
+  sqlRunner: SqlRunner
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const compact = slots.slice(0, 5).map((s, idx) => normalizeTestimonialSlot(s, idx, nowIso));
+  const res = await sqlRunner.query(`SELECT data FROM settings WHERE id = 'public' LIMIT 1`);
+  if (res.rows.length > 0 && res.rows[0]?.data && typeof res.rows[0].data === 'object') {
+    const nextData = {
+      ...res.rows[0].data,
+      testimonials: compact,
+      updatedAt: nowIso,
+    };
+    await sqlRunner.query(
+      `UPDATE settings SET data = $1::jsonb, updated_at = $2 WHERE id = 'public'`,
+      [JSON.stringify(nextData), nowIso]
+    );
+  }
+}
+
+export async function pgEnsureFiveTestimonialSlots(runner?: SqlRunner): Promise<PublicTestimonial[]> {
+  if (!runner && !hasDatabaseUrl()) {
+    return INITIAL_FIVE_TESTIMONIAL_SLOTS.map((s) => ({ ...s, updatedAt: new Date().toISOString() }));
+  }
+  const sqlRunner = runner || getPool();
+
+  const existingRes = await sqlRunner.query(
+    `SELECT * FROM homepage_testimonials ORDER BY slot_index ASC`
+  );
+  const bySlot = new Map<number, PublicTestimonial>();
+  for (const r of existingRes.rows) {
+    const mapped = mapHomepageTestimonialRow(r);
+    if (mapped.slotIndex && mapped.slotIndex >= 1 && mapped.slotIndex <= 5) {
+      bySlot.set(mapped.slotIndex, mapped);
+    }
+  }
+
+  // Check if all 5 slots already exist and are populated cleanly — fast return, zero auto-reset!
+  if (
+    bySlot.size === 5 &&
+    [1, 2, 3, 4, 5].every((idx) => !isTestimonialSlotEmpty(bySlot.get(idx)))
+  ) {
+    return [1, 2, 3, 4, 5].map((idx) => bySlot.get(idx)!);
+  }
+
+  // Harvest any pre-existing data from legacy "Testimonial" table and settings.testimonials JSONB
+  let legacyItems: any[] = [];
+  if (bySlot.size < 5) {
+    const legacy = await pgLoadTestimonialsFromDedicatedTable(sqlRunner).catch(() => ({
+      tableName: null,
+      items: [],
+    }));
+    if (Array.isArray(legacy.items)) legacyItems = legacy.items;
+  }
+  let settingsItems: any[] = [];
+  try {
+    const sRes = await sqlRunner.query(`SELECT data->'testimonials' AS t FROM settings WHERE id = 'public' LIMIT 1`);
+    if (Array.isArray(sRes.rows[0]?.t)) settingsItems = sRes.rows[0].t;
+  } catch {
+    // ignore
+  }
+
+  const nowIso = new Date().toISOString();
+  const candidates: PublicTestimonial[] = [1, 2, 3, 4, 5].map((slotIdx, zeroIdx) => {
+    const fromTable = bySlot.get(slotIdx);
+    if (fromTable && !isTestimonialSlotEmpty(fromTable)) {
+      return fromTable;
+    }
+    const fromLegacy = legacyItems[zeroIdx];
+    const fromSettings = settingsItems[zeroIdx];
+    const picked =
+      fromLegacy && !isTestimonialSlotEmpty(fromLegacy)
+        ? fromLegacy
+        : fromSettings && !isTestimonialSlotEmpty(fromSettings)
+        ? fromSettings
+        : null;
+    if (picked) {
+      const normalized = normalizeTestimonialSlot(
+        {
+          ...picked,
+          id: `tst_slot_${slotIdx}`,
+          slotIndex: slotIdx,
+          rating: 5,
+        },
+        zeroIdx,
+        nowIso
+      );
+      if (!normalized.avatarUrl) {
+        normalized.avatarUrl = INITIAL_FIVE_TESTIMONIAL_SLOTS[zeroIdx].avatarUrl;
+        normalized.avatarSource = 'ai_generated_asset';
+      }
+      return normalized;
+    }
+    return {
+      ...INITIAL_FIVE_TESTIMONIAL_SLOTS[zeroIdx],
+      updatedAt: nowIso,
+    };
+  });
+
+  const finalSlots = mergeTestimonialSlotsNonDestructively(candidates, nowIso);
+
+  // Persist ONLY missing or empty slots without ever overwriting populated edited slots
+  for (const slot of finalSlots) {
+    const slotNum = slot.slotIndex || resolveSlotIndex(slot.id, 0);
+    const existingRow = bySlot.get(slotNum);
+    if (existingRow && !isTestimonialSlotEmpty(existingRow)) {
+      continue;
+    }
+    await sqlRunner.query(
+      `INSERT INTO homepage_testimonials (
+         id, slot_index, name, role, media, company, quote, avatar_url, avatar_source,
+         rating, enabled, verification_status, publication_approved, is_sample_illustration,
+         version, sync_status, last_synced_neon_at, updated_by, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,5,$10,$11,$12,$13,$14,$15,$16,'auto_seed_once',$16,$16)
+       ON CONFLICT (id) DO UPDATE SET
+         name = CASE WHEN TRIM(homepage_testimonials.name) = '' AND TRIM(homepage_testimonials.quote) = '' THEN EXCLUDED.name ELSE homepage_testimonials.name END,
+         role = CASE WHEN TRIM(homepage_testimonials.name) = '' AND TRIM(homepage_testimonials.quote) = '' THEN EXCLUDED.role ELSE homepage_testimonials.role END,
+         media = CASE WHEN TRIM(homepage_testimonials.name) = '' AND TRIM(homepage_testimonials.quote) = '' THEN EXCLUDED.media ELSE homepage_testimonials.media END,
+         company = CASE WHEN TRIM(homepage_testimonials.name) = '' AND TRIM(homepage_testimonials.quote) = '' THEN EXCLUDED.company ELSE homepage_testimonials.company END,
+         quote = CASE WHEN TRIM(homepage_testimonials.name) = '' AND TRIM(homepage_testimonials.quote) = '' THEN EXCLUDED.quote ELSE homepage_testimonials.quote END,
+         avatar_url = CASE WHEN TRIM(homepage_testimonials.avatar_url) = '' THEN EXCLUDED.avatar_url ELSE homepage_testimonials.avatar_url END,
+         avatar_source = CASE WHEN TRIM(homepage_testimonials.avatar_url) = '' THEN EXCLUDED.avatar_source ELSE homepage_testimonials.avatar_source END,
+         rating = 5,
+         updated_at = EXCLUDED.updated_at`,
+      [
+        slot.id,
+        slotNum,
+        slot.name,
+        slot.role,
+        slot.media || slot.company || '',
+        slot.company || slot.media || '',
+        slot.quote,
+        slot.avatarUrl || '',
+        slot.avatarSource || 'ai_generated_asset',
+        slot.enabled !== false,
+        slot.verificationStatus || 'ai_sample',
+        slot.publicationApproved !== false,
+        slot.isSampleIllustration !== false,
+        slot.version || 1,
+        slot.syncStatus || 'pending_firebase',
+        nowIso,
+      ]
+    );
+  }
+
+  const refreshed = await sqlRunner.query(`SELECT * FROM homepage_testimonials ORDER BY slot_index ASC`);
+  const mappedAll = refreshed.rows.map(mapHomepageTestimonialRow);
+  await pgSyncSettingsTestimonialsJsonb(mappedAll, sqlRunner).catch(() => {});
+  await pgSyncTestimonialsToDedicatedTable(mappedAll, sqlRunner).catch(() => {});
+  return mappedAll;
+}
+
+export async function pgGetSingleTestimonialSlot(
+  slotId: string,
+  runner?: SqlRunner
+): Promise<PublicTestimonial | null> {
+  if (!/^tst_slot_[1-5]$/.test(String(slotId || '').trim())) return null;
+  if (!runner && !hasDatabaseUrl()) {
+    return INITIAL_FIVE_TESTIMONIAL_SLOTS.find((s) => s.id === slotId) || null;
+  }
+  const sqlRunner = runner || getPool();
+  await pgEnsureFiveTestimonialSlots(sqlRunner);
+  const res = await sqlRunner.query(
+    `SELECT * FROM homepage_testimonials WHERE id = $1 LIMIT 1`,
+    [slotId]
+  );
+  return res.rows.length > 0 ? mapHomepageTestimonialRow(res.rows[0]) : null;
+}
+
+export async function pgSaveSingleTestimonialSlot(
+  slotId: string,
+  patch: Partial<PublicTestimonial>,
+  opts: {
+    actorId?: string;
+    idempotencyKey?: string;
+  } = {}
+): Promise<{
+  slot: PublicTestimonial;
+  slots: PublicTestimonial[];
+  outboxId: string;
+  idempotentReplay: boolean;
+}> {
+  if (!/^tst_slot_[1-5]$/.test(String(slotId || '').trim())) {
+    throw new Error('ID slot testimoni tidak valid (harus tst_slot_1 s.d. tst_slot_5).');
+  }
+  const slotNum = resolveSlotIndex(slotId, 0);
+  const actorId = String(opts.actorId || 'admin').slice(0, 128);
+  const idemKey = String(opts.idempotencyKey || `${slotId}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`).slice(0, 128);
+
+  return withTransaction(async (client) => {
+    // Check idempotency key first so retries never duplicate mutations
+    const existingOutbox = await client.query(
+      `SELECT id, slot_id, payload FROM testimonial_sync_outbox WHERE idempotency_key = $1 LIMIT 1`,
+      [idemKey]
+    );
+    if (existingOutbox.rows.length > 0) {
+      const all = await pgEnsureFiveTestimonialSlots(client);
+      const found = all.find((s) => s.id === slotId) || all[slotNum - 1];
+      return {
+        slot: found,
+        slots: all,
+        outboxId: String(existingOutbox.rows[0].id),
+        idempotentReplay: true,
+      };
+    }
+
+    await pgEnsureFiveTestimonialSlots(client);
+    const curRes = await client.query(
+      `SELECT * FROM homepage_testimonials WHERE id = $1 FOR UPDATE`,
+      [slotId]
+    );
+    const current = curRes.rows.length > 0
+      ? mapHomepageTestimonialRow(curRes.rows[0])
+      : INITIAL_FIVE_TESTIMONIAL_SLOTS[slotNum - 1];
+
+    const nowIso = new Date().toISOString();
+    const nextMedia =
+      patch.media !== undefined
+        ? String(patch.media || '').trim().slice(0, 120)
+        : patch.company !== undefined
+        ? String(patch.company || '').trim().slice(0, 120)
+        : current.media || current.company || '';
+    const nextAvatar =
+      patch.avatarUrl !== undefined
+        ? String(patch.avatarUrl || '').trim().slice(0, 250000)
+        : current.avatarUrl || '';
+    const nextVerification =
+      patch.verificationStatus !== undefined
+        ? normalizeVerificationStatus(patch.verificationStatus, current.verificationStatus || 'ai_sample')
+        : current.verificationStatus || 'ai_sample';
+    const nextIsSample =
+      typeof patch.isSampleIllustration === 'boolean'
+        ? patch.isSampleIllustration
+        : nextVerification === 'ai_sample';
+    const nextVersion = Math.max(1, Number(current.version || 1) + 1);
+
+    const nextSlot: PublicTestimonial = {
+      id: slotId,
+      slotIndex: slotNum,
+      name: patch.name !== undefined ? String(patch.name || '').trim().slice(0, 120) : current.name,
+      role: patch.role !== undefined ? String(patch.role || '').trim().slice(0, 120) : current.role,
+      media: nextMedia,
+      company: nextMedia,
+      quote: patch.quote !== undefined ? String(patch.quote || '').trim().slice(0, 1000) : current.quote,
+      avatarUrl: nextAvatar,
+      avatarSource: normalizeAvatarSource(patch.avatarSource ?? current.avatarSource, nextAvatar),
+      rating: 5, // Wajib selalu 5 bintang penuh
+      enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : current.enabled !== false,
+      verificationStatus: nextVerification,
+      publicationApproved:
+        patch.publicationApproved !== undefined
+          ? Boolean(patch.publicationApproved)
+          : current.publicationApproved !== false,
+      isSampleIllustration: nextIsSample,
+      version: nextVersion,
+      syncStatus: 'pending_firebase',
+      lastSyncedNeonAt: nowIso,
+      ...(current.lastSyncedFirebaseAt ? { lastSyncedFirebaseAt: current.lastSyncedFirebaseAt } : {}),
+      syncError: '',
+      updatedAt: nowIso,
+    };
+
+    if (!nextSlot.name || !nextSlot.role || !nextSlot.media || !nextSlot.quote) {
+      throw new Error('Nama lengkap, peran, media, dan isi testimoni tidak boleh kosong.');
+    }
+
+    await client.query(
+      `UPDATE homepage_testimonials
+       SET name = $2,
+           role = $3,
+           media = $4,
+           company = $5,
+           quote = $6,
+           avatar_url = $7,
+           avatar_source = $8,
+           rating = 5,
+           enabled = $9,
+           verification_status = $10,
+           publication_approved = $11,
+           is_sample_illustration = $12,
+           version = $13,
+           sync_status = 'pending_firebase',
+           last_synced_neon_at = $14,
+           sync_error = '',
+           updated_by = $15,
+           updated_at = $14
+       WHERE id = $1`,
+      [
+        slotId,
+        nextSlot.name,
+        nextSlot.role,
+        nextSlot.media,
+        nextSlot.company,
+        nextSlot.quote,
+        nextSlot.avatarUrl || '',
+        nextSlot.avatarSource || 'external_url',
+        nextSlot.enabled !== false,
+        nextSlot.verificationStatus,
+        nextSlot.publicationApproved !== false,
+        nextSlot.isSampleIllustration !== false,
+        nextVersion,
+        nowIso,
+        actorId,
+      ]
+    );
+
+    const outboxId = genId('tso');
+    await client.query(
+      `INSERT INTO testimonial_sync_outbox (
+         id, slot_id, idempotency_key, target, operation, version, payload, status, created_at, updated_at
+       ) VALUES ($1,$2,$3,'firebase','upsert',$4,$5::jsonb,'pending',$6,$6)`,
+      [outboxId, slotId, idemKey, nextVersion, JSON.stringify(nextSlot), nowIso]
+    );
+
+    const allRes = await client.query(`SELECT * FROM homepage_testimonials ORDER BY slot_index ASC`);
+    const allSlots = allRes.rows.map(mapHomepageTestimonialRow);
+    await pgSyncSettingsTestimonialsJsonb(allSlots, client);
+    await pgSyncTestimonialsToDedicatedTable(allSlots, client).catch(() => {});
+
+    const updatedSlot = allSlots.find((s) => s.id === slotId) || nextSlot;
+    return {
+      slot: updatedSlot,
+      slots: allSlots,
+      outboxId,
+      idempotentReplay: false,
+    };
+  });
+}
+
+export async function pgSaveTestimonialAvatarAsset(params: {
+  slotId: string;
+  mimeType: string;
+  dataBase64: string;
+  actorId?: string;
+}): Promise<{ assetId: string; avatarUrl: string; slot: PublicTestimonial; slots: PublicTestimonial[]; outboxId: string }> {
+  const { slotId, mimeType, dataBase64, actorId = 'admin' } = params;
+  if (!/^tst_slot_[1-5]$/.test(slotId)) {
+    throw new Error('ID slot testimoni tidak valid.');
+  }
+  const cleanBase64 = String(dataBase64 || '').replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim();
+  const buf = Buffer.from(cleanBase64, 'base64');
+  if (!buf.length || buf.length > 2 * 1024 * 1024) {
+    throw new Error('Ukuran foto profil harus antara 1 byte hingga 2 MB.');
+  }
+  const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+  const assetId = `ta_${slotId}_${Date.now().toString(36)}_${sha256.slice(0, 8)}`;
+  const nowIso = new Date().toISOString();
+
+  await getPool().query(
+    `INSERT INTO testimonial_assets (id, slot_id, mime_type, byte_size, sha256, data_base64, created_by, created_at, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)`,
+    [assetId, slotId, mimeType, buf.length, sha256, cleanBase64, actorId, nowIso]
+  );
+
+  const avatarUrl = `/api/public/testimonials/assets/${assetId}`;
+  const saved = await pgSaveSingleTestimonialSlot(
+    slotId,
+    { avatarUrl, avatarSource: 'uploaded_vault' },
+    { actorId, idempotencyKey: `avatar_${assetId}` }
+  );
+
+  return {
+    assetId,
+    avatarUrl,
+    slot: saved.slot,
+    slots: saved.slots,
+    outboxId: saved.outboxId,
+  };
+}
+
+export async function pgGetTestimonialAvatarAsset(
+  assetId: string,
+  runner?: SqlRunner
+): Promise<{ id: string; mimeType: string; buffer: Buffer } | null> {
+  if (!/^[a-zA-Z0-9_.-]{4,128}$/.test(String(assetId || ''))) return null;
+  if (!runner && !hasDatabaseUrl()) return null;
+  const sqlRunner = runner || getPool();
+  const res = await sqlRunner.query(
+    `SELECT id, mime_type, data_base64 FROM testimonial_assets WHERE id = $1 LIMIT 1`,
+    [assetId]
+  );
+  if (res.rows.length === 0) return null;
+  const row = res.rows[0];
+  return {
+    id: String(row.id),
+    mimeType: String(row.mime_type || 'image/jpeg'),
+    buffer: Buffer.from(String(row.data_base64 || ''), 'base64'),
+  };
+}
+
+export async function pgAckTestimonialFirebaseSync(
+  results: Array<{
+    slotId: string;
+    version?: number;
+    ok: boolean;
+    error?: string;
+    syncedAt?: string;
+  }>,
+  runner?: SqlRunner
+): Promise<PublicTestimonial[]> {
+  if (!runner && !hasDatabaseUrl()) return [];
+  const sqlRunner = runner || getPool();
+  const nowIso = new Date().toISOString();
+
+  for (const item of results) {
+    if (!/^tst_slot_[1-5]$/.test(String(item.slotId || ''))) continue;
+    const syncedAt = toTimestampOrNull(item.syncedAt) || nowIso;
+    if (item.ok) {
+      await sqlRunner.query(
+        `UPDATE homepage_testimonials
+         SET sync_status = 'synced',
+             last_synced_firebase_at = $2,
+             sync_error = '',
+             updated_at = GREATEST(updated_at, $2::timestamptz)
+         WHERE id = $1`,
+        [item.slotId, syncedAt]
+      );
+      await sqlRunner.query(
+        `UPDATE testimonial_sync_outbox
+         SET status = 'completed',
+             last_error = '',
+             completed_at = $2,
+             updated_at = $2
+         WHERE slot_id = $1 AND status IN ('pending', 'failed')
+           AND ($3::bigint IS NULL OR version <= $3::bigint)`,
+        [item.slotId, syncedAt, item.version ? Math.trunc(item.version) : null]
+      );
+    } else {
+      const errMsg = String(item.error || 'Gagal menyinkronkan ke Firebase Firestore.').slice(0, 500);
+      await sqlRunner.query(
+        `UPDATE homepage_testimonials
+         SET sync_status = 'sync_error',
+             sync_error = $2
+         WHERE id = $1`,
+        [item.slotId, errMsg]
+      );
+      await sqlRunner.query(
+        `UPDATE testimonial_sync_outbox
+         SET status = 'failed',
+             attempts = attempts + 1,
+             last_error = $2,
+             next_retry_at = NOW() + INTERVAL '30 seconds',
+             updated_at = $3
+         WHERE slot_id = $1 AND status IN ('pending', 'failed')`,
+        [item.slotId, errMsg, nowIso]
+      );
+    }
+  }
+
+  const all = await sqlRunner.query(`SELECT * FROM homepage_testimonials ORDER BY slot_index ASC`);
+  return all.rows.map(mapHomepageTestimonialRow);
+}
+
+export async function pgGetTestimonialStorageHealth(runner?: SqlRunner): Promise<{
+  neonConnected: boolean;
+  slotCount: number;
+  syncedSlots: number;
+  pendingOutboxCount: number;
+  failedOutboxCount: number;
+  slots: PublicTestimonial[];
+  legacyTableName: string | null;
+}> {
+  if (!runner && !hasDatabaseUrl()) {
+    return {
+      neonConnected: false,
+      slotCount: 0,
+      syncedSlots: 0,
+      pendingOutboxCount: 0,
+      failedOutboxCount: 0,
+      slots: [],
+      legacyTableName: null,
+    };
+  }
+  const sqlRunner = runner || getPool();
+  const slots = await pgEnsureFiveTestimonialSlots(sqlRunner);
+  const outboxRes = await sqlRunner.query(
+    `SELECT
+       COUNT(*) FILTER (WHERE status = 'pending')::int AS pending_cnt,
+       COUNT(*) FILTER (WHERE status = 'failed')::int AS failed_cnt
+     FROM testimonial_sync_outbox`
+  );
+  const legacy = await pgDiscoverTestimonialTable(sqlRunner).catch(() => ({
+    tableName: null,
+    columns: [],
+  }));
+  return {
+    neonConnected: true,
+    slotCount: slots.length,
+    syncedSlots: slots.filter((s) => s.syncStatus === 'synced').length,
+    pendingOutboxCount: toInt(outboxRes.rows[0]?.pending_cnt, 0),
+    failedOutboxCount: toInt(outboxRes.rows[0]?.failed_cnt, 0),
+    slots,
+    legacyTableName: legacy.tableName,
+  };
+}
+
+export async function pgRecoverTestimonialsFromFirebaseSnapshot(
+  firebaseSlots: Record<string, any>[],
+  actorId = 'admin',
+  runner?: SqlRunner
+): Promise<{ recoveredSlots: string[]; slots: PublicTestimonial[] }> {
+  if (!Array.isArray(firebaseSlots) || firebaseSlots.length === 0) {
+    const slots = await pgEnsureFiveTestimonialSlots(runner);
+    return { recoveredSlots: [], slots };
+  }
+  const sqlRunner = runner || getPool();
+  const currentSlots = await pgEnsureFiveTestimonialSlots(sqlRunner);
+  const byId = new Map(currentSlots.map((s) => [s.id, s]));
+  const recoveredSlots: string[] = [];
+  const nowIso = new Date().toISOString();
+
+  for (let i = 0; i < firebaseSlots.length; i += 1) {
+    const raw = firebaseSlots[i];
+    if (!raw || typeof raw !== 'object') continue;
+    const norm = normalizeTestimonialSlot(raw, i, nowIso);
+    const cur = byId.get(norm.id);
+    const fbVer = Number(norm.version || 1);
+    const curVer = Number(cur?.version || 1);
+    const fbTs = Date.parse(String(norm.updatedAt || '')) || 0;
+    const curTs = Date.parse(String(cur?.updatedAt || '')) || 0;
+
+    if (!cur || isTestimonialSlotEmpty(cur) || fbVer > curVer || (fbVer === curVer && fbTs > curTs)) {
+      const slotNum = resolveSlotIndex(norm.id, i);
+      await sqlRunner.query(
+        `INSERT INTO homepage_testimonials (
+           id, slot_index, name, role, media, company, quote, avatar_url, avatar_source,
+           rating, enabled, verification_status, publication_approved, is_sample_illustration,
+           version, sync_status, last_synced_neon_at, last_synced_firebase_at, sync_error, updated_by, created_at, updated_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,5,$10,$11,$12,$13,$14,'synced',$15,$15,'',$16,$15,$15)
+         ON CONFLICT (id) DO UPDATE SET
+           name = EXCLUDED.name,
+           role = EXCLUDED.role,
+           media = EXCLUDED.media,
+           company = EXCLUDED.company,
+           quote = EXCLUDED.quote,
+           avatar_url = EXCLUDED.avatar_url,
+           avatar_source = EXCLUDED.avatar_source,
+           rating = 5,
+           enabled = EXCLUDED.enabled,
+           verification_status = EXCLUDED.verification_status,
+           publication_approved = EXCLUDED.publication_approved,
+           is_sample_illustration = EXCLUDED.is_sample_illustration,
+           version = GREATEST(homepage_testimonials.version, EXCLUDED.version),
+           sync_status = 'synced',
+           last_synced_neon_at = $15,
+           last_synced_firebase_at = $15,
+           sync_error = '',
+           updated_by = $16,
+           updated_at = $15`,
+        [
+          norm.id,
+          slotNum,
+          norm.name,
+          norm.role,
+          norm.media || norm.company || '',
+          norm.company || norm.media || '',
+          norm.quote,
+          norm.avatarUrl || INITIAL_FIVE_TESTIMONIAL_SLOTS[slotNum - 1].avatarUrl || '',
+          norm.avatarSource || 'ai_generated_asset',
+          norm.enabled !== false,
+          norm.verificationStatus || 'ai_sample',
+          norm.publicationApproved !== false,
+          norm.isSampleIllustration !== false,
+          Math.max(1, fbVer),
+          nowIso,
+          actorId,
+        ]
+      );
+      recoveredSlots.push(norm.id);
+    }
+  }
+
+  const finalRes = await sqlRunner.query(`SELECT * FROM homepage_testimonials ORDER BY slot_index ASC`);
+  const finalSlots = finalRes.rows.map(mapHomepageTestimonialRow);
+  if (recoveredSlots.length > 0) {
+    await pgSyncSettingsTestimonialsJsonb(finalSlots, sqlRunner).catch(() => {});
+    await pgSyncTestimonialsToDedicatedTable(finalSlots, sqlRunner).catch(() => {});
+  }
+  return { recoveredSlots, slots: finalSlots };
 }
 
 export async function pgUpsertKv(key: string, value: unknown, runner?: SqlRunner): Promise<void> {

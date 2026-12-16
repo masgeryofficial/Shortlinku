@@ -21,6 +21,13 @@ import {
   selectDirectLinkAdSlotsPayload,
 } from './server/adNetworkExtension.ts';
 import {
+  INITIAL_FIVE_TESTIMONIAL_SLOTS,
+  isPublicTestimonialVisible,
+  mergeTestimonialSlotsNonDestructively,
+  normalizeTestimonialSlot,
+  normalizeVerificationStatus,
+} from './src/lib/testimonialsModel.ts';
+import {
   getPool,
   getPostgresTableCounts,
   hasDatabaseUrl,
@@ -78,6 +85,14 @@ import {
   hasPopulatedTestimonials,
   hydrateSettingsWithNeonTestimonials,
   pgSyncTestimonialsToDedicatedTable,
+  pgEnsureFiveTestimonialSlots,
+  pgGetSingleTestimonialSlot,
+  pgSaveSingleTestimonialSlot,
+  pgSaveTestimonialAvatarAsset,
+  pgGetTestimonialAvatarAsset,
+  pgAckTestimonialFirebaseSync,
+  pgGetTestimonialStorageHealth,
+  pgRecoverTestimonialsFromFirebaseSnapshot,
   pgUpsertShortLink,
   pgUpsertUser,
   pgUpsertUserProfileSafe,
@@ -2406,6 +2421,8 @@ async function getLivePlatformSettings(): Promise<Record<string, any>> {
     if (pgSettings || hasPopulatedTestimonials(resolved.testimonials)) {
       platformStore.settings = resolved;
     }
+  } else {
+    resolved.testimonials = mergeTestimonialSlotsNonDestructively(resolved.testimonials);
   }
   cachedLiveSettingsEntry = { value: resolved, expiresAt: now + 30_000 };
   return resolved;
@@ -19035,6 +19052,9 @@ Tugas evaluasi:
       } else if (sanitizedPayload.autoKycApprovalEnabled !== undefined) {
         sanitizedPayload.autoKycApprovalEnabled = Boolean(sanitizedPayload.autoKycApprovalEnabled);
       }
+      if (Array.isArray(sanitizedPayload.testimonials)) {
+        sanitizedPayload.testimonials = mergeTestimonialSlotsNonDestructively(sanitizedPayload.testimonials);
+      }
       platformStore.settings = {
         ...currentSettings,
         ...sanitizedPayload,
@@ -20666,17 +20686,151 @@ Tugas evaluasi:
     });
   });
 
+  const isNeonLiveReady = (): boolean => Boolean(hasDatabaseUrl() && !getPostgresAuthFailure());
+
+  const recordTestimonialAudit = (actor: { uid?: string; actorRole?: string; username?: string }, action: string, targetId: string, details: string) => {
+    const now = new Date().toISOString();
+    const auditId = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    const entry = {
+      id: auditId,
+      actorId: String(actor?.uid || actor?.username || 'admin').slice(0, 120),
+      actorRole: String(actor?.actorRole || 'admin').slice(0, 60),
+      action,
+      targetType: 'homepage_testimonials',
+      targetId,
+      details: details.slice(0, 500),
+      createdAt: now,
+    };
+    platformStore.auditLogs[auditId] = entry;
+    void pgInsertAuditLog(entry).catch(() => {});
+  };
+
+  const updateInMemoryTestimonialSlot = (
+    slotId: string,
+    patch: Record<string, any>
+  ): { slot: any; slots: any[]; outboxId: string } => {
+    const curSettings = platformStore.settings || getEffectiveSettings();
+    const currentFive = mergeTestimonialSlotsNonDestructively(curSettings?.testimonials);
+    const idx = currentFive.findIndex((s) => s.id === slotId);
+    if (idx < 0) {
+      throw new Error('ID slot testimoni tidak valid (harus tst_slot_1 s.d. tst_slot_5).');
+    }
+    const nowIso = new Date().toISOString();
+    const cur = currentFive[idx];
+    const nextMedia =
+      patch.media !== undefined
+        ? String(patch.media || '').trim().slice(0, 120)
+        : patch.company !== undefined
+        ? String(patch.company || '').trim().slice(0, 120)
+        : cur.media || cur.company || '';
+    const nextVerification =
+      patch.verificationStatus !== undefined
+        ? normalizeVerificationStatus(patch.verificationStatus, cur.verificationStatus || 'ai_sample')
+        : cur.verificationStatus || 'ai_sample';
+    const nextSlot = normalizeTestimonialSlot(
+      {
+        ...cur,
+        ...patch,
+        id: slotId,
+        slotIndex: idx + 1,
+        media: nextMedia,
+        company: nextMedia,
+        rating: 5,
+        verificationStatus: nextVerification,
+        isSampleIllustration:
+          typeof patch.isSampleIllustration === 'boolean'
+            ? patch.isSampleIllustration
+            : nextVerification === 'ai_sample',
+        version: Math.max(1, Number(cur.version || 1) + 1),
+        syncStatus: 'pending_neon',
+        syncError: 'Neon DATABASE_URL tidak aktif di environment ini; perubahan tersimpan sementara di memori server.',
+        updatedAt: nowIso,
+      },
+      idx,
+      nowIso
+    );
+    if (!nextSlot.name || !nextSlot.role || !nextSlot.media || !nextSlot.quote) {
+      throw new Error('Nama lengkap, peran, media, dan isi testimoni tidak boleh kosong.');
+    }
+    const nextFive = currentFive.map((item, i) => (i === idx ? nextSlot : item));
+    platformStore.settings = {
+      ...curSettings,
+      testimonials: nextFive,
+      updatedAt: nowIso,
+    };
+    cachedLiveSettingsEntry = null;
+    return {
+      slot: nextSlot,
+      slots: nextFive,
+      outboxId: `mem_tso_${Date.now().toString(36)}`,
+    };
+  };
+
+  const buildTestimonialHealthSnapshot = async () => {
+    const firebaseConfigured = Boolean(firebaseConfig?.projectId && firebaseConfig?.firestoreDatabaseId);
+    const serverFirebaseAdminReady = Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS);
+    if (isNeonLiveReady()) {
+      try {
+        const pgHealth = await pgGetTestimonialStorageHealth();
+        return {
+          ...pgHealth,
+          firebaseConfigured,
+          serverFirebaseAdminReady,
+          checkedAt: new Date().toISOString(),
+        };
+      } catch (err: any) {
+        const fallbackSlots = mergeTestimonialSlotsNonDestructively(platformStore.settings?.testimonials);
+        return {
+          neonConnected: false,
+          neonError: err?.message || 'Gagal memeriksa tabel Neon homepage_testimonials.',
+          slotCount: fallbackSlots.length,
+          syncedSlots: 0,
+          pendingOutboxCount: fallbackSlots.length,
+          failedOutboxCount: 0,
+          slots: fallbackSlots,
+          legacyTableName: null,
+          firebaseConfigured,
+          serverFirebaseAdminReady,
+          checkedAt: new Date().toISOString(),
+        };
+      }
+    }
+    const memSlots = mergeTestimonialSlotsNonDestructively(platformStore.settings?.testimonials);
+    return {
+      neonConnected: false,
+      neonError: hasDatabaseUrl()
+        ? 'Autentikasi Neon PostgreSQL gagal pada sesi server ini.'
+        : 'DATABASE_URL Neon tidak dikonfigurasi pada environment preview ini.',
+      slotCount: memSlots.length,
+      syncedSlots: memSlots.filter((s) => s.syncStatus === 'synced').length,
+      pendingOutboxCount: memSlots.filter((s) => s.syncStatus !== 'synced').length,
+      failedOutboxCount: memSlots.filter((s) => s.syncStatus === 'sync_error').length,
+      slots: memSlots,
+      legacyTableName: null,
+      firebaseConfigured,
+      serverFirebaseAdminReady,
+      checkedAt: new Date().toISOString(),
+    };
+  };
+
   app.get('/api/public/testimonials', async (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
       let settings = await getLivePlatformSettings();
-      if (!hasPopulatedTestimonials(settings?.testimonials) && hasDatabaseUrl() && !getPostgresAuthFailure()) {
-        settings = await hydrateSettingsWithNeonTestimonials(settings);
+      let slots: any[] = [];
+      if (isNeonLiveReady()) {
+        try {
+          slots = await pgEnsureFiveTestimonialSlots();
+        } catch {
+          settings = await hydrateSettingsWithNeonTestimonials(settings);
+          slots = mergeTestimonialSlotsNonDestructively(settings?.testimonials);
+        }
+      } else {
+        slots = mergeTestimonialSlotsNonDestructively(settings?.testimonials);
       }
-      const raw = Array.isArray(settings?.testimonials) ? settings.testimonials : [];
-      const items = raw
+      const items = slots
         .slice(0, 5)
-        .filter((t: any) => t && t.enabled !== false && (String(t.name || '').trim() || String(t.quote || '').trim()));
+        .filter((t: any) => isPublicTestimonialVisible(t));
       res.json({
         items,
         carouselSettings: {
@@ -20690,7 +20844,7 @@ Tugas evaluasi:
       });
     } catch {
       res.json({
-        items: [],
+        items: INITIAL_FIVE_TESTIMONIAL_SLOTS.filter((t) => isPublicTestimonialVisible(t)),
         carouselSettings: {
           autoplayEnabled: false,
           autoplayIntervalMs: 5000,
@@ -20700,6 +20854,453 @@ Tugas evaluasi:
           cardsDesktop: 3,
         },
       });
+    }
+  });
+
+  app.get('/api/public/testimonials/assets/:assetId', async (req: Request, res: Response) => {
+    const assetId = String(req.params.assetId || '').trim();
+    if (!/^[a-zA-Z0-9_.-]{4,128}$/.test(assetId)) {
+      res.status(400).json({ ok: false, error: 'ID aset foto tidak valid.' });
+      return;
+    }
+    try {
+      const asset = await pgGetTestimonialAvatarAsset(assetId);
+      if (!asset || !asset.buffer.length) {
+        res.status(404).json({ ok: false, error: 'Aset foto testimoni tidak ditemukan.' });
+        return;
+      }
+      res.setHeader('Content-Type', asset.mimeType || 'image/jpeg');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.send(asset.buffer);
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'Gagal membaca aset foto dari database.' });
+    }
+  });
+
+  app.get('/api/admin/testimonials', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      res.status(403).json({ ok: false, error: 'Akses ditolak: hanya Admin Panel yang diizinkan mengakses pengaturan testimoni.' });
+      return;
+    }
+    try {
+      const health = await buildTestimonialHealthSnapshot();
+      res.json({
+        ok: true,
+        slots: health.slots,
+        health,
+      });
+    } catch (err: any) {
+      res.status(503).json({
+        ok: false,
+        error: err?.message || 'Gagal memuat daftar 5 slot testimoni dari database.',
+      });
+    }
+  });
+
+  app.get('/api/admin/testimonials/health', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      res.status(403).json({ ok: false, error: 'Akses ditolak: otorisasi Admin diperlukan.' });
+      return;
+    }
+    try {
+      const health = await buildTestimonialHealthSnapshot();
+      res.json({ ok: true, health });
+    } catch (err: any) {
+      res.status(503).json({ ok: false, error: err?.message || 'Gagal memeriksa kesehatan penyimpanan testimoni.' });
+    }
+  });
+
+  app.get('/api/admin/testimonials/:slotId', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      res.status(403).json({ ok: false, error: 'Akses ditolak: otorisasi Admin diperlukan.' });
+      return;
+    }
+    const slotId = String(req.params.slotId || '').trim();
+    if (!/^tst_slot_[1-5]$/.test(slotId)) {
+      res.status(400).json({ ok: false, error: 'ID slot harus tst_slot_1 sampai tst_slot_5.' });
+      return;
+    }
+    try {
+      let slot = null;
+      let outboxHistory: any[] = [];
+      if (isNeonLiveReady()) {
+        slot = await pgGetSingleTestimonialSlot(slotId);
+        const obRes = await pgQuery(
+          `SELECT id, target, operation, version, status, attempts, last_error, created_at, completed_at
+           FROM testimonial_sync_outbox
+           WHERE slot_id = $1
+           ORDER BY created_at DESC
+           LIMIT 10`,
+          [slotId]
+        ).catch(() => ({ rows: [] }));
+        outboxHistory = obRes.rows;
+      } else {
+        const memSlots = mergeTestimonialSlotsNonDestructively(platformStore.settings?.testimonials);
+        slot = memSlots.find((s) => s.id === slotId) || null;
+      }
+      if (!slot) {
+        res.status(404).json({ ok: false, error: 'Slot testimoni tidak ditemukan.' });
+        return;
+      }
+      res.json({ ok: true, slot, outboxHistory });
+    } catch (err: any) {
+      res.status(503).json({ ok: false, error: err?.message || 'Gagal memuat detail slot testimoni.' });
+    }
+  });
+
+  app.put('/api/admin/testimonials/:slotId', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      res.status(403).json({ ok: false, error: 'Akses ditolak: hanya Admin Panel yang dapat mengubah testimoni.' });
+      return;
+    }
+    const slotId = String(req.params.slotId || '').trim();
+    if (!/^tst_slot_[1-5]$/.test(slotId)) {
+      res.status(400).json({ ok: false, error: 'ID slot harus tst_slot_1 sampai tst_slot_5.' });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const idemKey = String(req.headers['x-idempotency-key'] || body.idempotencyKey || '').trim() || undefined;
+    const patch: Record<string, any> = {};
+    if (body.name !== undefined) patch.name = String(body.name || '').trim().slice(0, 120);
+    if (body.role !== undefined) patch.role = String(body.role || '').trim().slice(0, 120);
+    if (body.media !== undefined) patch.media = String(body.media || '').trim().slice(0, 120);
+    if (body.company !== undefined) patch.company = String(body.company || '').trim().slice(0, 120);
+    if (body.quote !== undefined) patch.quote = String(body.quote || '').trim().slice(0, 1000);
+    if (body.avatarUrl !== undefined) patch.avatarUrl = String(body.avatarUrl || '').trim().slice(0, 250000);
+    if (body.avatarSource !== undefined) patch.avatarSource = body.avatarSource;
+    if (body.enabled !== undefined) patch.enabled = Boolean(body.enabled);
+    if (body.publicationApproved !== undefined) patch.publicationApproved = Boolean(body.publicationApproved);
+    if (body.verificationStatus !== undefined) {
+      patch.verificationStatus = normalizeVerificationStatus(body.verificationStatus);
+      patch.isSampleIllustration =
+        typeof body.isSampleIllustration === 'boolean'
+          ? body.isSampleIllustration
+          : patch.verificationStatus === 'ai_sample';
+    } else if (body.isSampleIllustration !== undefined) {
+      patch.isSampleIllustration = Boolean(body.isSampleIllustration);
+    }
+    patch.rating = 5;
+
+    try {
+      if (isNeonLiveReady()) {
+        const result = await pgSaveSingleTestimonialSlot(slotId, patch, {
+          actorId: actor.uid || actor.username,
+          idempotencyKey: idemKey,
+        });
+        const curSettings = platformStore.settings || getEffectiveSettings();
+        platformStore.settings = {
+          ...curSettings,
+          testimonials: result.slots,
+          updatedAt: new Date().toISOString(),
+        };
+        cachedLiveSettingsEntry = null;
+        realtimeBroadcaster?.('all', 'settings:updated', { updatedAt: result.slot.updatedAt });
+        recordTestimonialAudit(actor, 'testimonial_slot_updated', slotId, `Updated slot ${slotId} (v${result.slot.version}) by ${actor.username}`);
+        res.json({
+          ok: true,
+          neonPersisted: true,
+          slot: result.slot,
+          slots: result.slots,
+          outboxId: result.outboxId,
+          idempotentReplay: result.idempotentReplay,
+        });
+        return;
+      }
+
+      const memRes = updateInMemoryTestimonialSlot(slotId, patch);
+      realtimeBroadcaster?.('all', 'settings:updated', { updatedAt: memRes.slot.updatedAt });
+      recordTestimonialAudit(actor, 'testimonial_slot_updated_memory', slotId, `Updated slot ${slotId} (neon unavailable) by ${actor.username}`);
+      res.json({
+        ok: true,
+        neonPersisted: false,
+        warning: 'DATABASE_URL Neon tidak aktif di environment ini; slot disimpan di memori server dan siap disinkronkan ke Firebase.',
+        slot: memRes.slot,
+        slots: memRes.slots,
+        outboxId: memRes.outboxId,
+        idempotentReplay: false,
+      });
+    } catch (err: any) {
+      const msg = err?.message || 'Gagal menyimpan slot testimoni.';
+      const isValidation = msg.includes('tidak boleh kosong') || msg.includes('tidak valid');
+      res.status(isValidation ? 400 : 503).json({ ok: false, error: msg });
+    }
+  });
+
+  app.post('/api/admin/testimonials/:slotId/avatar', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      res.status(403).json({ ok: false, error: 'Akses ditolak: hanya Admin Panel yang dapat mengunggah foto profil.' });
+      return;
+    }
+    const slotId = String(req.params.slotId || '').trim();
+    if (!/^tst_slot_[1-5]$/.test(slotId)) {
+      res.status(400).json({ ok: false, error: 'ID slot harus tst_slot_1 sampai tst_slot_5.' });
+      return;
+    }
+    const mimeType = String(req.body?.mimeType || 'image/jpeg').trim().toLowerCase();
+    const allowedMimes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+    if (!allowedMimes.includes(mimeType)) {
+      res.status(400).json({ ok: false, error: 'Format gambar harus PNG, JPG, atau WEBP.' });
+      return;
+    }
+    const dataBase64 = String(req.body?.dataBase64 || '').trim();
+    if (!dataBase64) {
+      res.status(400).json({ ok: false, error: 'Payload gambar kosong.' });
+      return;
+    }
+
+    try {
+      if (isNeonLiveReady()) {
+        const saved = await pgSaveTestimonialAvatarAsset({
+          slotId,
+          mimeType: mimeType === 'image/jpg' ? 'image/jpeg' : mimeType,
+          dataBase64,
+          actorId: actor.uid || actor.username,
+        });
+        const curSettings = platformStore.settings || getEffectiveSettings();
+        platformStore.settings = {
+          ...curSettings,
+          testimonials: saved.slots,
+          updatedAt: new Date().toISOString(),
+        };
+        cachedLiveSettingsEntry = null;
+        recordTestimonialAudit(actor, 'testimonial_avatar_uploaded', slotId, `Uploaded avatar ${saved.assetId} for ${slotId}`);
+        res.json({
+          ok: true,
+          neonPersisted: true,
+          assetId: saved.assetId,
+          avatarUrl: saved.avatarUrl,
+          slot: saved.slot,
+          slots: saved.slots,
+          outboxId: saved.outboxId,
+        });
+        return;
+      }
+
+      const cleanBase64 = dataBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+      const dataUrl = dataBase64.startsWith('data:image/')
+        ? dataBase64
+        : `data:${mimeType === 'image/jpg' ? 'image/jpeg' : mimeType};base64,${cleanBase64}`;
+      const memRes = updateInMemoryTestimonialSlot(slotId, {
+        avatarUrl: dataUrl.slice(0, 240000),
+        avatarSource: 'uploaded_vault',
+      });
+      res.json({
+        ok: true,
+        neonPersisted: false,
+        avatarUrl: memRes.slot.avatarUrl,
+        slot: memRes.slot,
+        slots: memRes.slots,
+        outboxId: memRes.outboxId,
+      });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'Gagal mengunggah foto profil.' });
+    }
+  });
+
+  app.patch('/api/admin/testimonials/:slotId/toggle', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      res.status(403).json({ ok: false, error: 'Akses ditolak: otorisasi Admin diperlukan.' });
+      return;
+    }
+    const slotId = String(req.params.slotId || '').trim();
+    if (!/^tst_slot_[1-5]$/.test(slotId)) {
+      res.status(400).json({ ok: false, error: 'ID slot harus tst_slot_1 sampai tst_slot_5.' });
+      return;
+    }
+    if (typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ ok: false, error: 'Field enabled (boolean) wajib disertakan.' });
+      return;
+    }
+    try {
+      if (isNeonLiveReady()) {
+        const result = await pgSaveSingleTestimonialSlot(
+          slotId,
+          { enabled: Boolean(req.body.enabled), rating: 5 },
+          { actorId: actor.uid || actor.username }
+        );
+        const curSettings = platformStore.settings || getEffectiveSettings();
+        platformStore.settings = { ...curSettings, testimonials: result.slots, updatedAt: new Date().toISOString() };
+        cachedLiveSettingsEntry = null;
+        realtimeBroadcaster?.('all', 'settings:updated', { updatedAt: result.slot.updatedAt });
+        res.json({ ok: true, neonPersisted: true, slot: result.slot, slots: result.slots, outboxId: result.outboxId });
+        return;
+      }
+      const memRes = updateInMemoryTestimonialSlot(slotId, { enabled: Boolean(req.body.enabled) });
+      res.json({ ok: true, neonPersisted: false, slot: memRes.slot, slots: memRes.slots, outboxId: memRes.outboxId });
+    } catch (err: any) {
+      res.status(503).json({ ok: false, error: err?.message || 'Gagal mengubah status aktif slot.' });
+    }
+  });
+
+  app.patch('/api/admin/testimonials/:slotId/verification', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      res.status(403).json({ ok: false, error: 'Akses ditolak: otorisasi Admin diperlukan.' });
+      return;
+    }
+    const slotId = String(req.params.slotId || '').trim();
+    if (!/^tst_slot_[1-5]$/.test(slotId)) {
+      res.status(400).json({ ok: false, error: 'ID slot harus tst_slot_1 sampai tst_slot_5.' });
+      return;
+    }
+    const rawStatus = String(req.body?.verificationStatus || '').trim();
+    if (!['ai_sample', 'pending_verification', 'verified_real'].includes(rawStatus)) {
+      res.status(400).json({
+        ok: false,
+        error: 'Status verifikasi harus ai_sample, pending_verification, atau verified_real.',
+      });
+      return;
+    }
+    const verificationStatus = normalizeVerificationStatus(rawStatus);
+    const isSampleIllustration = verificationStatus === 'ai_sample';
+    try {
+      if (isNeonLiveReady()) {
+        const result = await pgSaveSingleTestimonialSlot(
+          slotId,
+          { verificationStatus, isSampleIllustration, rating: 5 },
+          { actorId: actor.uid || actor.username }
+        );
+        const curSettings = platformStore.settings || getEffectiveSettings();
+        platformStore.settings = { ...curSettings, testimonials: result.slots, updatedAt: new Date().toISOString() };
+        cachedLiveSettingsEntry = null;
+        res.json({ ok: true, neonPersisted: true, slot: result.slot, slots: result.slots, outboxId: result.outboxId });
+        return;
+      }
+      const memRes = updateInMemoryTestimonialSlot(slotId, { verificationStatus, isSampleIllustration });
+      res.json({ ok: true, neonPersisted: false, slot: memRes.slot, slots: memRes.slots, outboxId: memRes.outboxId });
+    } catch (err: any) {
+      res.status(503).json({ ok: false, error: err?.message || 'Gagal memperbarui status verifikasi.' });
+    }
+  });
+
+  app.patch('/api/admin/testimonials/:slotId/approval', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      res.status(403).json({ ok: false, error: 'Akses ditolak: otorisasi Admin diperlukan.' });
+      return;
+    }
+    const slotId = String(req.params.slotId || '').trim();
+    if (!/^tst_slot_[1-5]$/.test(slotId)) {
+      res.status(400).json({ ok: false, error: 'ID slot harus tst_slot_1 sampai tst_slot_5.' });
+      return;
+    }
+    if (typeof req.body?.publicationApproved !== 'boolean') {
+      res.status(400).json({ ok: false, error: 'Field publicationApproved (boolean) wajib disertakan.' });
+      return;
+    }
+    try {
+      if (isNeonLiveReady()) {
+        const result = await pgSaveSingleTestimonialSlot(
+          slotId,
+          { publicationApproved: Boolean(req.body.publicationApproved), rating: 5 },
+          { actorId: actor.uid || actor.username }
+        );
+        const curSettings = platformStore.settings || getEffectiveSettings();
+        platformStore.settings = { ...curSettings, testimonials: result.slots, updatedAt: new Date().toISOString() };
+        cachedLiveSettingsEntry = null;
+        res.json({ ok: true, neonPersisted: true, slot: result.slot, slots: result.slots, outboxId: result.outboxId });
+        return;
+      }
+      const memRes = updateInMemoryTestimonialSlot(slotId, {
+        publicationApproved: Boolean(req.body.publicationApproved),
+      });
+      res.json({ ok: true, neonPersisted: false, slot: memRes.slot, slots: memRes.slots, outboxId: memRes.outboxId });
+    } catch (err: any) {
+      res.status(503).json({ ok: false, error: err?.message || 'Gagal memperbarui status persetujuan publikasi.' });
+    }
+  });
+
+  app.post('/api/admin/testimonials/sync', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      res.status(403).json({ ok: false, error: 'Akses ditolak: otorisasi Admin diperlukan.' });
+      return;
+    }
+    const firebaseSlots = Array.isArray(req.body?.firebaseSlots) ? req.body.firebaseSlots : [];
+    try {
+      let slots: any[] = [];
+      let recoveredSlots: string[] = [];
+      if (isNeonLiveReady()) {
+        const rec = await pgRecoverTestimonialsFromFirebaseSnapshot(firebaseSlots, actor.uid || actor.username);
+        slots = rec.slots;
+        recoveredSlots = rec.recoveredSlots;
+        const curSettings = platformStore.settings || getEffectiveSettings();
+        platformStore.settings = { ...curSettings, testimonials: slots, updatedAt: new Date().toISOString() };
+        cachedLiveSettingsEntry = null;
+      } else {
+        const cur = mergeTestimonialSlotsNonDestructively(platformStore.settings?.testimonials);
+        if (firebaseSlots.length > 0) {
+          const fbNorm = mergeTestimonialSlotsNonDestructively(firebaseSlots);
+          slots = cur.map((localSlot, idx) => {
+            const fbSlot = fbNorm[idx];
+            if (!fbSlot) return localSlot;
+            if ((fbSlot.version || 1) > (localSlot.version || 1)) {
+              recoveredSlots.push(fbSlot.id);
+              return fbSlot;
+            }
+            return localSlot;
+          });
+          const curSettings = platformStore.settings || getEffectiveSettings();
+          platformStore.settings = { ...curSettings, testimonials: slots, updatedAt: new Date().toISOString() };
+        } else {
+          slots = cur;
+        }
+      }
+      const health = await buildTestimonialHealthSnapshot();
+      res.json({ ok: true, slots, recoveredSlots, health });
+    } catch (err: any) {
+      res.status(503).json({ ok: false, error: err?.message || 'Gagal menjalankan sinkronisasi/pemulihan testimoni.' });
+    }
+  });
+
+  app.post('/api/admin/testimonials/sync-ack', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) {
+      res.status(403).json({ ok: false, error: 'Akses ditolak: otorisasi Admin diperlukan.' });
+      return;
+    }
+    const results = Array.isArray(req.body?.results) ? req.body.results : [];
+    try {
+      let slots: any[] = [];
+      if (isNeonLiveReady()) {
+        slots = await pgAckTestimonialFirebaseSync(results);
+      } else {
+        const cur = mergeTestimonialSlotsNonDestructively(platformStore.settings?.testimonials);
+        const byId = new Map(results.map((r: any) => [String(r.slotId || ''), r]));
+        slots = cur.map((s) => {
+          const ack: any = byId.get(s.id);
+          if (!ack) return s;
+          if (ack.ok) {
+            return {
+              ...s,
+              syncStatus: 'pending_neon' as const,
+              lastSyncedFirebaseAt: ack.syncedAt || new Date().toISOString(),
+              syncError: 'Tersinkronisasi ke Firebase; Neon DATABASE_URL tidak aktif di environment ini.',
+            };
+          }
+          return {
+            ...s,
+            syncStatus: 'sync_error' as const,
+            syncError: String(ack.error || 'Gagal menyinkronkan ke Firebase Firestore.'),
+          };
+        });
+      }
+      const curSettings = platformStore.settings || getEffectiveSettings();
+      platformStore.settings = { ...curSettings, testimonials: slots, updatedAt: new Date().toISOString() };
+      cachedLiveSettingsEntry = null;
+      const health = await buildTestimonialHealthSnapshot();
+      res.json({ ok: true, slots, health });
+    } catch (err: any) {
+      res.status(503).json({ ok: false, error: err?.message || 'Gagal mencatat hasil sinkronisasi.' });
     }
   });
 

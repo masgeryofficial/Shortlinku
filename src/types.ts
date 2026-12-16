@@ -1094,16 +1094,45 @@ export interface BankTransferAccount {
   updatedAt?: string;
 }
 
+export type TestimonialVerificationStatus = 'ai_sample' | 'pending_verification' | 'verified_real';
+export type TestimonialSyncStatus = 'synced' | 'pending_firebase' | 'pending_neon' | 'sync_error';
+export type TestimonialAvatarSource = 'ai_generated_asset' | 'uploaded_vault' | 'external_url';
+
 export interface PublicTestimonial {
   id: string;
+  slotIndex?: number;
   name: string;
   role: string;
+  media?: string;
   company?: string;
   quote: string;
   avatarUrl?: string;
+  avatarSource?: TestimonialAvatarSource;
   rating: number;
   enabled?: boolean;
+  verificationStatus?: TestimonialVerificationStatus;
+  publicationApproved?: boolean;
+  isSampleIllustration?: boolean;
+  version?: number;
+  syncStatus?: TestimonialSyncStatus;
+  lastSyncedNeonAt?: string;
+  lastSyncedFirebaseAt?: string;
+  syncError?: string;
   updatedAt?: string;
+}
+
+export interface TestimonialSyncHealth {
+  neonConnected: boolean;
+  neonError?: string;
+  slotCount: number;
+  syncedSlots: number;
+  pendingOutboxCount: number;
+  failedOutboxCount: number;
+  slots: PublicTestimonial[];
+  legacyTableName?: string | null;
+  firebaseConfigured?: boolean;
+  serverFirebaseAdminReady?: boolean;
+  checkedAt?: string;
 }
 
 export interface PlatformSettings {

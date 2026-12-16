@@ -766,6 +766,33 @@ service cloud.firestore {
         && data.updatedAt is string && data.updatedAt.size() <= 64;
     }
 
+    function isValidHomepageTestimonial(data) {
+      return data.keys().hasAll(['id', 'slotIndex', 'name', 'role', 'media', 'quote', 'rating', 'enabled', 'verificationStatus', 'publicationApproved', 'isSampleIllustration', 'version', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'slotIndex', 'name', 'role', 'media', 'company', 'quote', 'avatarUrl', 'avatarSource', 'rating', 'enabled', 'verificationStatus', 'publicationApproved', 'isSampleIllustration', 'version', 'syncStatus', 'lastSyncedNeonAt', 'lastSyncedFirebaseAt', 'syncError', 'updatedBy', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id.matches('^tst_slot_[1-5]$')
+        && data.slotIndex is number && data.slotIndex >= 1 && data.slotIndex <= 5
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.role is string && data.role.size() >= 1 && data.role.size() <= 120
+        && data.media is string && data.media.size() >= 1 && data.media.size() <= 120
+        && (!('company' in data) || (data.company is string && data.company.size() <= 120))
+        && data.quote is string && data.quote.size() >= 1 && data.quote.size() <= 1000
+        && (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 250000))
+        && (!('avatarSource' in data) || data.avatarSource in ['ai_generated_asset', 'uploaded_vault', 'external_url'])
+        && data.rating == 5
+        && data.enabled is bool
+        && data.verificationStatus in ['ai_sample', 'pending_verification', 'verified_real']
+        && data.publicationApproved is bool
+        && data.isSampleIllustration is bool
+        && data.version is number && data.version >= 1
+        && (!('syncStatus' in data) || data.syncStatus in ['synced', 'pending_firebase', 'pending_neon', 'sync_error'])
+        && (!('lastSyncedNeonAt' in data) || (data.lastSyncedNeonAt is string && data.lastSyncedNeonAt.size() <= 64))
+        && (!('lastSyncedFirebaseAt' in data) || (data.lastSyncedFirebaseAt is string && data.lastSyncedFirebaseAt.size() <= 64))
+        && (!('syncError' in data) || (data.syncError is string && data.syncError.size() <= 500))
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128))
+        && (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64))
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
     match /admins/{uid} {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
       allow list: if isAdmin();
@@ -1322,6 +1349,18 @@ service cloud.firestore {
       allow create, update: if isValidId(configId) && configId == 'global' && isAdmin()
         && isValidWebsiteThemeConfig(incoming())
         && incoming().id == 'global';
+      allow delete: if false;
+    }
+
+    match /homepage_testimonials/{slotId} {
+      allow get: if isValidId(slotId) && (isAdmin() || (existing().enabled == true && existing().publicationApproved == true));
+      allow list: if isAdmin() || (resource.data.enabled == true && resource.data.publicationApproved == true);
+      allow create: if isValidId(slotId) && isAdmin()
+        && isValidHomepageTestimonial(incoming())
+        && incoming().id == slotId;
+      allow update: if isValidId(slotId) && isAdmin()
+        && isValidHomepageTestimonial(incoming())
+        && incoming().id == slotId;
       allow delete: if false;
     }
   }
