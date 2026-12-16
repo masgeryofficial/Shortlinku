@@ -165,6 +165,30 @@ export function AdminExtraTabs({
   const [wdActionModal, setWdActionModal] = useState<{ wd: Withdrawal; action: 'paid' | 'rejected' | 'refunded' } | null>(null);
   const [receiptUrl, setReceiptUrl] = useState('');
   const [adminNote, setAdminNote] = useState('');
+  const [activeWdMenuId, setActiveWdMenuId] = useState<string | null>(null);
+  const [activeTopupMenuId, setActiveTopupMenuId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const handleOutsideClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement;
+      if (!target.closest('.admin-action-dropdown')) {
+        setActiveWdMenuId(null);
+        setActiveTopupMenuId(null);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setActiveWdMenuId(null);
+        setActiveTopupMenuId(null);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, []);
 
   // Support ticket reply & metadata state
   const [replyText, setReplyText] = useState<Record<string, string>>({});
@@ -918,31 +942,6 @@ export function AdminExtraTabs({
 
   // --- H. WITHDRAWAL MANAGEMENT ---
   if (tab === 'withdrawals') {
-    const [activeWdMenuId, setActiveWdMenuId] = useState<string | null>(null);
-    const [activeTopupMenuId, setActiveTopupMenuId] = useState<string | null>(null);
-
-    useEffect(() => {
-      const handleOutsideClick = (e: MouseEvent) => {
-        const target = e.target as HTMLElement;
-        if (!target.closest('.admin-action-dropdown')) {
-          setActiveWdMenuId(null);
-          setActiveTopupMenuId(null);
-        }
-      };
-      const handleKeyDown = (e: KeyboardEvent) => {
-        if (e.key === 'Escape') {
-          setActiveWdMenuId(null);
-          setActiveTopupMenuId(null);
-        }
-      };
-      document.addEventListener('mousedown', handleOutsideClick);
-      document.addEventListener('keydown', handleKeyDown);
-      return () => {
-        document.removeEventListener('mousedown', handleOutsideClick);
-        document.removeEventListener('keydown', handleKeyDown);
-      };
-    }, []);
-
     const processWithdrawal = async (
       wd: Withdrawal,
       nextStatus: 'approved' | 'paid' | 'rejected' | 'refunded',

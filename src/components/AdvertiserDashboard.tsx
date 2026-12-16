@@ -995,6 +995,27 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     }
   }, [isBankTransferAvailable, configuredBankAccounts, availableTopupMethods, topupMethod, topupChannel]);
 
+  useEffect(() => {
+    return () => {
+      if (videoObjectUrlRef.current) {
+        URL.revokeObjectURL(videoObjectUrlRef.current);
+        videoObjectUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  const isLowBalanceWarningActive = Boolean(
+    profile &&
+      (lowBalanceAlertConfig?.enabled ?? profile.lowBalanceAlertEnabled ?? true) &&
+      (profile.advertiserBalance || 0) <
+        (lowBalanceAlertConfig?.thresholdUsd ?? profile.lowBalanceThreshold ?? 10)
+  );
+
+  useEffect(() => {
+    if (!profile?.uid || isLowBalanceWarningActive) return;
+    setLowBalanceNotifRead(false);
+  }, [isLowBalanceWarningActive, profile?.uid]);
+
   if (!firebaseUser || !profile) return null;
 
   const usdRate = platformSettings.usdToIdrRate || 16000;
@@ -1443,15 +1464,6 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     };
     reader.readAsDataURL(file);
   };
-
-  useEffect(() => {
-    return () => {
-      if (videoObjectUrlRef.current) {
-        URL.revokeObjectURL(videoObjectUrlRef.current);
-        videoObjectUrlRef.current = null;
-      }
-    };
-  }, []);
 
   const MAX_ADVERTISER_VIDEO_BYTES = 500 * 1024 * 1024; // 500 MB
 
@@ -2489,17 +2501,6 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       setSortDir(field === 'name' || field === 'status' ? 'asc' : 'desc');
     }
   };
-
-  const isLowBalanceWarningActive = Boolean(
-    (lowBalanceAlertConfig?.enabled ?? profile.lowBalanceAlertEnabled ?? true) &&
-      (profile.advertiserBalance || 0) <
-        (lowBalanceAlertConfig?.thresholdUsd ?? profile.lowBalanceThreshold ?? 10)
-  );
-
-  useEffect(() => {
-    if (!profile?.uid || isLowBalanceWarningActive) return;
-    setLowBalanceNotifRead(false);
-  }, [isLowBalanceWarningActive, profile?.uid]);
 
   const advertiserBaseNotifications = notifications
     .filter((n) => !n.roleContext || n.roleContext === 'advertiser' || n.roleContext === 'both')
