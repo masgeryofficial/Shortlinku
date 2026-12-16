@@ -24,6 +24,7 @@ import {
   Palette,
   Power,
   Database,
+  MoreVertical,
 } from 'lucide-react';
 import { auth } from '../../lib/firebase';
 import { writeAuditLog } from '../../lib/dbService';
@@ -917,6 +918,31 @@ export function AdminExtraTabs({
 
   // --- H. WITHDRAWAL MANAGEMENT ---
   if (tab === 'withdrawals') {
+    const [activeWdMenuId, setActiveWdMenuId] = useState<string | null>(null);
+    const [activeTopupMenuId, setActiveTopupMenuId] = useState<string | null>(null);
+
+    useEffect(() => {
+      const handleOutsideClick = (e: MouseEvent) => {
+        const target = e.target as HTMLElement;
+        if (!target.closest('.admin-action-dropdown')) {
+          setActiveWdMenuId(null);
+          setActiveTopupMenuId(null);
+        }
+      };
+      const handleKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          setActiveWdMenuId(null);
+          setActiveTopupMenuId(null);
+        }
+      };
+      document.addEventListener('mousedown', handleOutsideClick);
+      document.addEventListener('keydown', handleKeyDown);
+      return () => {
+        document.removeEventListener('mousedown', handleOutsideClick);
+        document.removeEventListener('keydown', handleKeyDown);
+      };
+    }, []);
+
     const processWithdrawal = async (
       wd: Withdrawal,
       nextStatus: 'approved' | 'paid' | 'rejected' | 'refunded',
@@ -1070,52 +1096,77 @@ export function AdminExtraTabs({
                             ? 'DITOLAK'
                             : w.status}
                         </td>
-                        <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
+                        <td className="py-3 px-4 text-right relative admin-action-dropdown">
                           {(w.status === 'pending' || w.status === 'approved') && (
-                            <>
-                              {w.status === 'pending' && (
-                                <button
-                                  type="button"
-                                  onClick={() => processWithdrawal(w, 'approved', '', 'Penarikan disetujui & dijadwalkan untuk transfer.')}
-                                  className="text-blue-700 dark:text-blue-400 hover:underline font-semibold cursor-pointer"
-                                >
-                                  Approve
-                                </button>
+                            <div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setActiveWdMenuId(activeWdMenuId === w.id ? null : w.id);
+                                  setActiveTopupMenuId(null);
+                                }}
+                                className="p-2 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg text-slate-600 dark:text-slate-300 transition-colors cursor-pointer"
+                                aria-label="Aksi Admin"
+                              >
+                                <MoreVertical className="w-4 h-4" />
+                              </button>
+                              {activeWdMenuId === w.id && (
+                                <div className="absolute right-4 mt-1 w-48 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl shadow-xl z-30 py-1 text-left">
+                                  {w.status === 'pending' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setActiveWdMenuId(null);
+                                        processWithdrawal(w, 'approved', '', 'Penarikan disetujui & dijadwalkan untuk transfer.');
+                                      }}
+                                      className="w-full px-4 py-2 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/60 font-medium flex items-center gap-2 cursor-pointer"
+                                    >
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-blue-600" />
+                                      <span>Approve</span>
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setActiveWdMenuId(null);
+                                      setWdActionModal({ wd: w, action: 'paid' });
+                                      setReceiptUrl('');
+                                      setAdminNote('Transfer berhasil diproses ke rekening tujuan.');
+                                    }}
+                                    className="w-full px-4 py-2 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/60 font-medium flex items-center gap-2 cursor-pointer"
+                                  >
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                                    <span>Mark Paid</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setActiveWdMenuId(null);
+                                      setWdActionModal({ wd: w, action: 'refunded' });
+                                      setReceiptUrl('');
+                                      setAdminNote('Dana dikembalikan ke saldo tersedia Publisher.');
+                                    }}
+                                    className="w-full px-4 py-2 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/60 font-medium flex items-center gap-2 cursor-pointer"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5 text-amber-600" />
+                                    <span>Kembalikan</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setActiveWdMenuId(null);
+                                      setWdActionModal({ wd: w, action: 'rejected' });
+                                      setReceiptUrl('');
+                                      setAdminNote('Penarikan ditolak karena tidak memenuhi syarat verifikasi.');
+                                    }}
+                                    className="w-full px-4 py-2 text-xs text-red-600 dark:text-red-400 hover:bg-slate-50 dark:hover:bg-slate-700/60 font-medium flex items-center gap-2 cursor-pointer"
+                                  >
+                                    <Ban className="w-3.5 h-3.5 text-red-600" />
+                                    <span>Reject</span>
+                                  </button>
+                                </div>
                               )}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setWdActionModal({ wd: w, action: 'paid' });
-                                  setReceiptUrl('');
-                                  setAdminNote('Transfer berhasil diproses ke rekening tujuan.');
-                                }}
-                                className="text-emerald-700 dark:text-emerald-400 hover:underline font-semibold cursor-pointer"
-                              >
-                                Mark Paid
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setWdActionModal({ wd: w, action: 'refunded' });
-                                  setReceiptUrl('');
-                                  setAdminNote('Dana dikembalikan ke saldo tersedia Publisher.');
-                                }}
-                                className="text-amber-700 dark:text-amber-400 hover:underline font-semibold cursor-pointer"
-                              >
-                                Kembalikan
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setWdActionModal({ wd: w, action: 'rejected' });
-                                  setReceiptUrl('');
-                                  setAdminNote('Penarikan ditolak karena tidak memenuhi syarat verifikasi.');
-                                }}
-                                className="text-red-700 dark:text-red-400 hover:underline font-semibold cursor-pointer"
-                              >
-                                Reject
-                              </button>
-                            </>
+                            </div>
                           )}
                         </td>
                       </tr>
@@ -1190,24 +1241,47 @@ export function AdminExtraTabs({
                               {tp.status.replace('_', ' ')}
                             </span>
                           </td>
-                          <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
+                          <td className="py-3 px-4 text-right relative admin-action-dropdown">
                             {(tp.status === 'pending' || tp.status === 'awaiting_verification') && (
-                              <>
+                              <div>
                                 <button
                                   type="button"
-                                  onClick={() => processTopup(tp, 'paid')}
-                                  className="text-emerald-700 dark:text-emerald-400 hover:underline font-semibold cursor-pointer"
+                                  onClick={() => {
+                                    setActiveTopupMenuId(activeTopupMenuId === tp.id ? null : tp.id);
+                                    setActiveWdMenuId(null);
+                                  }}
+                                  className="p-2 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg text-slate-600 dark:text-slate-300 transition-colors cursor-pointer"
+                                  aria-label="Aksi Admin Top-up"
                                 >
-                                  Approve &amp; Kredit Saldo
+                                  <MoreVertical className="w-4 h-4" />
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => processTopup(tp, 'rejected')}
-                                  className="text-red-700 dark:text-red-400 hover:underline font-semibold cursor-pointer"
-                                >
-                                  Reject
-                                </button>
-                              </>
+                                {activeTopupMenuId === tp.id && (
+                                  <div className="absolute right-4 mt-1 w-52 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl shadow-xl z-30 py-1 text-left">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setActiveTopupMenuId(null);
+                                        processTopup(tp, 'paid');
+                                      }}
+                                      className="w-full px-4 py-2 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/60 font-medium flex items-center gap-2 cursor-pointer"
+                                    >
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                                      <span>Approve &amp; Kredit Saldo</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setActiveTopupMenuId(null);
+                                        processTopup(tp, 'rejected');
+                                      }}
+                                      className="w-full px-4 py-2 text-xs text-red-600 dark:text-red-400 hover:bg-slate-50 dark:hover:bg-slate-700/60 font-medium flex items-center gap-2 cursor-pointer"
+                                    >
+                                      <Ban className="w-3.5 h-3.5 text-red-600" />
+                                      <span>Reject</span>
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
                             )}
                           </td>
                         </tr>
