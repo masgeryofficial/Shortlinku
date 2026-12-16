@@ -342,14 +342,10 @@ export function PublicTestimonialsCarousel({
                       ))}
                     </div>
 
-                    {isVerifiedReal ? (
+                    {isVerifiedReal && (
                       <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 shrink-0">
                         <CheckCircle2 className="w-3.5 h-3.5" />
                         <span>Ulasan Terverifikasi</span>
-                      </span>
-                    ) : (
-                      <span className="text-[11px] font-medium text-[#64748B] dark:text-slate-400 shrink-0">
-                        Contoh Ilustrasi
                       </span>
                     )}
                   </div>
