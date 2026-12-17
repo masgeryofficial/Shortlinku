@@ -19,6 +19,7 @@
     }
   ],
   "rewrites": [
+    { "source": "/__/auth/(.*)", "destination": "https://gen-lang-client-0762216777.firebaseapp.com/__/auth/$1" },
     { "source": "/api/(.*)", "destination": "/api/index?__orig=/api/$1" },
     { "source": "/sdk/(.*)", "destination": "/api/index?__orig=/sdk/$1" },
     { "source": "/email-assets/(.*)", "destination": "/api/index?__orig=/email-assets/$1" },

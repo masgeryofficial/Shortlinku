@@ -24016,6 +24016,29 @@ Tugas evaluasi:
     });
   });
 
+  app.all('/__/auth/*', async (req: Request, res: Response) => {
+    try {
+      const upstream = `https://gen-lang-client-0762216777.firebaseapp.com${req.originalUrl}`;
+      const upstreamResp = await fetch(upstream, {
+        method: req.method,
+        headers: {
+          'user-agent': String(req.headers['user-agent'] || ''),
+          'accept': String(req.headers['accept'] || '*/*'),
+        },
+      });
+      res.status(upstreamResp.status);
+      upstreamResp.headers.forEach((val, key) => {
+        if (!['content-encoding', 'transfer-encoding', 'connection'].includes(key.toLowerCase())) {
+          res.setHeader(key, val);
+        }
+      });
+      const body = await upstreamResp.arrayBuffer();
+      return res.send(Buffer.from(body));
+    } catch {
+      return res.status(502).send('Firebase Auth Proxy Error');
+    }
+  });
+
   app.post('/api/admin/payments/test-gateway', async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
     if (!actor) return res.status(401).json({ error: 'Sesi Admin tidak valid. Silakan login ulang.' });
