@@ -864,6 +864,11 @@ export function PublisherAnalyticsAndMonetization({
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
             <p className="text-xs text-slate-500 dark:text-slate-400">Available Balance</p>
             <p className="text-xl font-bold text-blue-700 dark:text-blue-400 mt-1 font-mono tabular-nums">{formatMoney(profile.availableBalance)}</p>
+            {(profile.escrowBalance || 0) > 0 && (
+              <p className="text-[11px] text-amber-700 dark:text-amber-400 mt-1 font-mono tabular-nums">
+                Escrow Validasi: {formatMoney(profile.escrowBalance || 0)}
+              </p>
+            )}
           </div>
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
             <p className="text-xs text-slate-500 dark:text-slate-400">Pending / Paid Out</p>
@@ -1185,7 +1190,7 @@ export function PublisherAnalyticsAndMonetization({
           </p>
         </div>
 
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 grid grid-cols-2 gap-4">
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
             <p className="text-xs text-slate-500 dark:text-slate-400">Saldo Tersedia</p>
             <p className="text-2xl font-bold text-emerald-700 dark:text-emerald-400 mt-1 tabular-nums">{formatUsdClean(profile.availableBalance)}</p>
@@ -1194,7 +1199,14 @@ export function PublisherAnalyticsAndMonetization({
             </p>
           </div>
           <div>
-            <p className="text-xs text-slate-500 dark:text-slate-400">Saldo Pending</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">Escrow Validasi Trafik</p>
+            <p className="text-2xl font-bold text-blue-700 dark:text-blue-400 mt-1 tabular-nums">{formatUsdClean(profile.escrowBalance || 0)}</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Belum dapat ditarik sebelum lolos validasi
+            </p>
+          </div>
+          <div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">Saldo Pending Penarikan</p>
             <p className="text-2xl font-bold text-amber-700 dark:text-amber-400 mt-1 tabular-nums">{formatUsdClean(profile.pendingBalance)}</p>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
               Total Dibayar: {formatUsdClean(profile.totalPaid)}

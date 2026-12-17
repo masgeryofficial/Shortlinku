@@ -109,6 +109,7 @@ import { ArticlesTab } from './admin/ArticlesTab';
 import { HelpCenterTab } from './admin/HelpCenterTab';
 import { AdTrafficHealthTab } from './admin/AdTrafficHealthTab';
 import { FraudDetectionTab } from './admin/FraudDetectionTab';
+import { AntiFraudCenterTab } from './admin/AntiFraudCenterTab';
 import { AdReportsManagementPanel } from './admin/AdReportsManagementPanel';
 import { DirectLinkAdSlotsTab } from './admin/DirectLinkAdSlotsTab';
 import { AdminUserActionMenu, AdminUserRowAction } from './admin/AdminUserActionMenu';
@@ -136,6 +137,7 @@ const ADMIN_MENU: { id: AdminTab; label: string; icon: React.ComponentType<{ cla
   { id: 'direct_link_ads', label: 'Direct Link Ad Slots', icon: LayoutGrid },
   { id: 'ad_traffic_health', label: 'Ad Traffic Health', icon: Activity },
   { id: 'fraud_detection', label: 'Fraud Detection', icon: ShieldAlert },
+  { id: 'anti_fraud_center', label: 'Anti-Fraud Center', icon: ShieldCheck },
   { id: 'ad_reports', label: 'Ad Reports', icon: Flag },
   { id: 'cpm', label: 'Campaigns & CPM', icon: DollarSign },
   { id: 'finance_ledger', label: 'Finance & Ledger', icon: Landmark },
@@ -3315,6 +3317,16 @@ export function AdminPanel({
               adminToken={adminPanelSession?.token}
               firebaseIdToken={firebaseIdToken}
               campaigns={campaigns}
+              onRefreshParent={loadAdminData}
+              onNotify={onNotify}
+            />
+          )}
+
+          {/* CENTRALIZED ANTI-FRAUD & TRAFFIC QUALITY CENTER (13 MODULES) */}
+          {tab === 'anti_fraud_center' && (
+            <AntiFraudCenterTab
+              adminToken={adminPanelSession?.token}
+              firebaseIdToken={firebaseIdToken}
               onRefreshParent={loadAdminData}
               onNotify={onNotify}
             />

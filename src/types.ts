@@ -125,6 +125,7 @@ export interface UserProfile {
   referralCode: string;
   referredBy?: string;
   availableBalance: number;
+  escrowBalance?: number;
   pendingBalance: number;
   totalPaid: number;
   totalEarnings: number;

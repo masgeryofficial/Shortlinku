@@ -16,6 +16,7 @@ export type PubTab =
   | 'withdrawals'
   | 'referrals'
   | 'fraud_appeals'
+  | 'traffic_quality'
   | 'premium'
   | 'api'
   | 'notifications'
@@ -41,6 +42,7 @@ export const PUBLISHER_TAB_SUBPATHS: Record<PubTab, string> = {
   payment_history: 'earning/payment-history',
   withdrawals: 'earning/withdraw-funds',
   fraud_appeals: 'traffic-compliance',
+  traffic_quality: 'traffic-quality',
   api: 'traffic-compliance/api-management',
   referrals: 'referral-program',
   premium: 'premium',
@@ -74,6 +76,7 @@ const SUBPATH_TO_TAB: Record<string, PubTab> = {
   'earning/payment-history': 'payment_history',
   'earning/withdraw-funds': 'withdrawals',
   'traffic-compliance': 'fraud_appeals',
+  'traffic-quality': 'traffic_quality',
   'traffic-compliance/api-management': 'api',
   'referral-program': 'referrals',
   premium: 'premium',

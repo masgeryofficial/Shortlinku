@@ -793,6 +793,81 @@ service cloud.firestore {
         && data.updatedAt is string && data.updatedAt.size() <= 64;
     }
 
+    function isValidFraudRule(data) {
+      return data.keys().hasAll(['id', 'ruleKey', 'name', 'enabled', 'weight', 'priority', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ruleKey', 'name', 'category', 'description', 'enabled', 'weight', 'threshold', 'rateLimitWindowSec', 'rateLimitMax', 'sensitivity', 'priority', 'updatedBy', 'updatedAt'])
+        && isValidId(data.id)
+        && data.ruleKey is string && data.ruleKey.size() >= 2 && data.ruleKey.size() <= 80
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 160
+        && (!('category' in data) || (data.category is string && data.category.size() <= 64))
+        && (!('description' in data) || (data.description is string && data.description.size() <= 500))
+        && data.enabled is bool
+        && data.weight is number && data.weight >= 0 && data.weight <= 100
+        && (!('threshold' in data) || data.threshold is number)
+        && (!('rateLimitWindowSec' in data) || data.rateLimitWindowSec is number)
+        && (!('rateLimitMax' in data) || data.rateLimitMax is number)
+        && (!('sensitivity' in data) || data.sensitivity in ['low', 'balanced', 'strict'])
+        && data.priority is number && data.priority >= 1 && data.priority <= 1000
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128))
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidFraudBlacklist(data) {
+      return data.keys().hasAll(['id', 'entryType', 'value', 'reason', 'active', 'createdAt'])
+        && data.keys().hasOnly(['id', 'entryType', 'value', 'normalizedValue', 'reason', 'severity', 'rulePattern', 'active', 'expiresAt', 'createdBy', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.entryType in ['ip_hash', 'session', 'source_domain', 'rule']
+        && data.value is string && data.value.size() >= 2 && data.value.size() <= 255
+        && (!('normalizedValue' in data) || (data.normalizedValue is string && data.normalizedValue.size() <= 255))
+        && data.reason is string && data.reason.size() >= 2 && data.reason.size() <= 500
+        && (!('severity' in data) || data.severity in ['low', 'medium', 'high', 'critical'])
+        && (!('rulePattern' in data) || (data.rulePattern is string && data.rulePattern.size() <= 255))
+        && data.active is bool
+        && (!('expiresAt' in data) || (data.expiresAt is string && data.expiresAt.size() <= 64))
+        && (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 128))
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidFraudInvestigation(data) {
+      return data.keys().hasAll(['id', 'targetType', 'targetId', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'targetType', 'targetId', 'publisherId', 'campaignId', 'validationId', 'severity', 'status', 'title', 'summary', 'resolutionAction', 'resolutionReason', 'assignedAdminId', 'resolvedBy', 'resolvedAt', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.targetType is string && data.targetType.size() <= 40
+        && data.targetId is string && data.targetId.size() <= 128
+        && (!('publisherId' in data) || (data.publisherId is string && data.publisherId.size() <= 128))
+        && (!('campaignId' in data) || (data.campaignId is string && data.campaignId.size() <= 128))
+        && (!('validationId' in data) || (data.validationId is string && data.validationId.size() <= 128))
+        && (!('severity' in data) || data.severity in ['low', 'medium', 'high', 'critical'])
+        && data.status in ['open', 'under_review', 'approved', 'rejected', 'confirmed_fraud']
+        && (!('title' in data) || (data.title is string && data.title.size() <= 200))
+        && (!('summary' in data) || (data.summary is string && data.summary.size() <= 1000))
+        && (!('resolutionAction' in data) || (data.resolutionAction is string && data.resolutionAction.size() <= 64))
+        && (!('resolutionReason' in data) || (data.resolutionReason is string && data.resolutionReason.size() <= 500))
+        && (!('assignedAdminId' in data) || (data.assignedAdminId is string && data.assignedAdminId.size() <= 128))
+        && (!('resolvedBy' in data) || (data.resolvedBy is string && data.resolvedBy.size() <= 128))
+        && (!('resolvedAt' in data) || (data.resolvedAt is string && data.resolvedAt.size() <= 64))
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidFraudAuditLog(data) {
+      return data.keys().hasAll(['id', 'actorId', 'action', 'targetType', 'targetId', 'reason', 'createdAt'])
+        && data.keys().hasOnly(['id', 'actorId', 'actorRole', 'action', 'targetType', 'targetId', 'publisherId', 'advertiserId', 'campaignId', 'reason', 'amountUsd', 'createdAt'])
+        && isValidId(data.id)
+        && data.actorId is string && data.actorId.size() <= 128
+        && (!('actorRole' in data) || (data.actorRole is string && data.actorRole.size() <= 32))
+        && data.action is string && data.action.size() <= 120
+        && data.targetType is string && data.targetType.size() <= 64
+        && data.targetId is string && data.targetId.size() <= 128
+        && (!('publisherId' in data) || (data.publisherId is string && data.publisherId.size() <= 128))
+        && (!('advertiserId' in data) || (data.advertiserId is string && data.advertiserId.size() <= 128))
+        && (!('campaignId' in data) || (data.campaignId is string && data.campaignId.size() <= 128))
+        && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 500
+        && (!('amountUsd' in data) || data.amountUsd is number)
+        && data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
     match /admins/{uid} {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
       allow list: if isAdmin();
@@ -1362,6 +1437,76 @@ service cloud.firestore {
         && isValidHomepageTestimonial(incoming())
         && incoming().id == slotId;
       allow delete: if false;
+    }
+
+    match /fraud_rules/{ruleId} {
+      allow get, list: if isAdmin();
+      allow create, update: if isValidId(ruleId) && isAdmin() && isValidFraudRule(incoming()) && incoming().id == ruleId;
+      allow delete: if isValidId(ruleId) && isAdmin();
+    }
+
+    match /fraud_blacklist/{entryId} {
+      allow get, list: if isAdmin();
+      allow create, update: if isValidId(entryId) && isAdmin() && isValidFraudBlacklist(incoming()) && incoming().id == entryId;
+      allow delete: if isValidId(entryId) && isAdmin();
+    }
+
+    match /traffic_validations/{validationId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /traffic_risk_assessments/{assessmentId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /fraud_events/{eventId} {
+      allow get: if isValidId(eventId) && (isAdmin() || (isSignedIn() && (existing().publisherId == request.auth.uid || existing().advertiserId == request.auth.uid)));
+      allow list: if isAdmin() || (isSignedIn() && (resource.data.publisherId == request.auth.uid || resource.data.advertiserId == request.auth.uid));
+      allow create, update, delete: if false;
+    }
+
+    match /impression_validations/{validationId} {
+      allow get: if isValidId(validationId) && (isAdmin() || (isSignedIn() && (existing().publisherId == request.auth.uid || existing().advertiserId == request.auth.uid)));
+      allow list: if isAdmin() || (isSignedIn() && (resource.data.publisherId == request.auth.uid || resource.data.advertiserId == request.auth.uid));
+      allow create, update, delete: if false;
+    }
+
+    match /click_validations/{validationId} {
+      allow get: if isValidId(validationId) && (isAdmin() || (isSignedIn() && (existing().publisherId == request.auth.uid || existing().advertiserId == request.auth.uid)));
+      allow list: if isAdmin() || (isSignedIn() && (resource.data.publisherId == request.auth.uid || resource.data.advertiserId == request.auth.uid));
+      allow create, update, delete: if false;
+    }
+
+    match /revenue_validations/{revenueId} {
+      allow get: if isValidId(revenueId) && (isAdmin() || (isSignedIn() && (existing().publisherId == request.auth.uid || existing().advertiserId == request.auth.uid)));
+      allow list: if isAdmin() || (isSignedIn() && (resource.data.publisherId == request.auth.uid || resource.data.advertiserId == request.auth.uid));
+      allow create, update, delete: if false;
+    }
+
+    match /publisher_traffic_quality/{publisherId} {
+      allow get: if isValidId(publisherId) && (isAdmin() || isOwner(publisherId));
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /campaign_traffic_quality/{campaignId} {
+      allow get: if isValidId(campaignId) && (isAdmin() || (isSignedIn() && existing().advertiserId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.advertiserId == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    match /fraud_investigations/{investigationId} {
+      allow get, list: if isAdmin();
+      allow create, update: if isValidId(investigationId) && isAdmin() && isValidFraudInvestigation(incoming()) && incoming().id == investigationId;
+      allow delete: if isValidId(investigationId) && isAdmin();
+    }
+
+    match /fraud_audit_logs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(logId) && isAdmin() && isValidFraudAuditLog(incoming()) && incoming().id == logId;
+      allow update, delete: if false;
     }
   }
 }

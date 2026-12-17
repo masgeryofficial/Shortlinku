@@ -145,6 +145,7 @@ import { GeoTargetingSelector } from './advertiser/GeoTargetingSelector';
 import { AdConversionTrackingTab } from './advertiser/AdConversionTrackingTab';
 import { BulkCsvCampaignModal } from './advertiser/BulkCsvCampaignModal';
 import { AdvertiserReportsTab } from './advertiser/AdvertiserReportsTab';
+import { AdvertiserTrafficQualityTab } from './advertiser/AdvertiserTrafficQualityTab';
 import { PublisherPremiumTab } from './publisher/PublisherPremiumTab';
 import { SupportLiveChatPanel } from './SupportLiveChatPanel';
 import { LiveChatWorkspace } from './LiveChatWorkspace';
@@ -176,6 +177,7 @@ const ADV_MENU_ITEMS: {
   { id: 'campaigns', label: 'Kampanye Saya', icon: Megaphone },
   { id: 'create', label: 'Buat Kampanye', icon: Plus },
   { id: 'reports', label: 'Laporan Performa', icon: FileBarChart2 },
+  { id: 'traffic_quality', label: 'Traffic Quality', icon: ShieldCheck },
   { id: 'conversion_tracking', label: 'Tracking Konversi', icon: Crosshair },
   { id: 'webhooks', label: 'Webhooks', icon: Webhook },
   { id: 'billing', label: 'Saldo & Invoice', icon: Wallet },
@@ -2675,6 +2677,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       'campaigns',
       'create',
       'reports',
+      'traffic_quality',
       'conversion_tracking',
       'webhooks',
       'billing',
@@ -5979,6 +5982,11 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
               initialCampaignId={reportFocusCampaignId}
             />
           </div>
+        )}
+
+        {/* Traffic Quality & Fraud Protection Report */}
+        {tab === 'traffic_quality' && (
+          <AdvertiserTrafficQualityTab onNotify={onNotify} />
         )}
 
         {/* Webhooks Tab */}

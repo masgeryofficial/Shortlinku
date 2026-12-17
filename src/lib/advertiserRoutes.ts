@@ -2,6 +2,7 @@ export type AdvertiserTab =
   | 'campaigns'
   | 'create'
   | 'reports'
+  | 'traffic_quality'
   | 'conversion_tracking'
   | 'webhooks'
   | 'billing'
@@ -15,6 +16,7 @@ export const ADVERTISER_TAB_SUBPATHS: Record<AdvertiserTab, string> = {
   campaigns: '',
   create: 'buat-kampanye',
   reports: 'laporan-performa',
+  traffic_quality: 'traffic-quality',
   conversion_tracking: 'conversion-tracking',
   webhooks: 'webhooks',
   billing: 'saldo-invoice',
@@ -30,6 +32,7 @@ const SUBPATH_TO_ADVERTISER_TAB: Record<string, AdvertiserTab> = {
   'buat-kampanye': 'create',
   'laporan-performa': 'reports',
   reports: 'reports',
+  'traffic-quality': 'traffic_quality',
   'conversion-tracking': 'conversion_tracking',
   webhooks: 'webhooks',
   'saldo-invoice': 'billing',

@@ -23,6 +23,15 @@ import {
   resolveSdkBaseUrl,
   rewriteAisDevToPre,
 } from './publicUrlConfig.ts';
+import {
+  evaluateTrafficRisk,
+  recordAntiFraudEvaluation,
+  isUnitTemporarilyThrottled,
+  dispatchAntiFraudNotification,
+  ensureAntiFraudStoreState,
+  sanitizeTelemetryText,
+  hasInjectionPayload,
+} from './antiFraudEngine.ts';
 
 export interface PgDbBridge {
   query: <T extends Record<string, any> = any>(sql: string, params?: any[]) => Promise<{ rows: T[]; rowCount: number | null }>;
@@ -106,6 +115,9 @@ export interface PgDbBridge {
     viewDurationMs?: number;
     sourceDomain?: string;
     fraudReason?: string;
+    escrowHold?: boolean;
+    riskScore?: number;
+    validationId?: string;
   }) => Promise<{
     campaign?: Record<string, any>;
     unit?: Record<string, any>;
@@ -114,6 +126,7 @@ export interface PgDbBridge {
     ledgerEntries: Record<string, any>[];
     deduplicated?: boolean;
     blockedReason?: string;
+    escrowHeld?: boolean;
   }>;
   txProcessMonetizedGateSpend: (params: {
     campaignId: string;
@@ -1997,6 +2010,47 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     return '';
   }
 
+  function getAfSessionId() {
+    try {
+      var k = 'shortlinku_af_sid_v1';
+      var s = window.sessionStorage.getItem(k);
+      if (!s) {
+        s = 's_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+        window.sessionStorage.setItem(k, s);
+      }
+      return s;
+    } catch(_) {
+      return 's_mem_' + Math.random().toString(36).slice(2, 10);
+    }
+  }
+
+  function collectAfSignals(renderTs) {
+    var wd = 0;
+    try { wd = navigator.webdriver ? 1 : 0; } catch(_) {}
+    var sw = 0, sh = 0;
+    try {
+      sw = (window.screen && window.screen.width) || window.innerWidth || 0;
+      sh = (window.screen && window.screen.height) || window.innerHeight || 0;
+    } catch(_) {}
+    var ck = 1;
+    try { ck = navigator.cookieEnabled === false ? 0 : 1; } catch(_) {}
+    var vis = 'visible';
+    try { vis = document.visibilityState || 'visible'; } catch(_) {}
+    var jsChallengeOk = (function(){ var a = 17, b = 25; return (a + b) === 42; })();
+    return {
+      sessionId: getAfSessionId(),
+      webdriverDetected: Boolean(wd),
+      screenWidth: Number(sw || 0),
+      screenHeight: Number(sh || 0),
+      cookiesEnabled: Boolean(ck),
+      visibilityState: vis,
+      viewportVisible: vis !== 'hidden',
+      jsChallengeOk: jsChallengeOk,
+      timestampMs: Date.now(),
+      clickDelayMs: renderTs ? Math.max(0, Date.now() - Number(renderTs)) : undefined
+    };
+  }
+
   function recordStep(debugOn, phase, detail) {
     var entry = { phase: phase, detail: detail || '', ts: new Date().toISOString() };
     logs.push(entry);
@@ -2210,7 +2264,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   }
 
   function sendVerifiedImpression(unitId, ad, res, debugOn, viewMs) {
-    if (!ad || ad.isFallback || !res || !res.impressionToken || res.impressionToken === 'fallback') return;
+    if (!ad || ad.isFallback || !res || !res.impressionToken || res.impressionToken === 'fallback' || res.impressionToken === 'fallback_non_billable') return;
+    var af = collectAfSignals(res._renderTs || Date.now());
     fetch(origin + '/api/ad-unit/impression', {
       method: 'POST',
       mode: 'cors',
@@ -2222,7 +2277,16 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         token: res.impressionToken,
         viewMs: Math.round(Number(viewMs || 1000)),
         pageUrl: window.location.href,
-        siteOrigin: safePageOrigin()
+        siteOrigin: safePageOrigin(),
+        sessionId: af.sessionId,
+        webdriverDetected: af.webdriverDetected,
+        screenWidth: af.screenWidth,
+        screenHeight: af.screenHeight,
+        cookiesEnabled: af.cookiesEnabled,
+        visibilityState: af.visibilityState,
+        viewportVisible: af.viewportVisible,
+        jsChallengeOk: af.jsChallengeOk,
+        timestampMs: af.timestampMs
       })
     })
       .then(function(r) {
@@ -2257,17 +2321,27 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   function sendVerifiedClick(unitId, ad, res, debugOn, formatName) {
     if (!ad || ad.isFallback || ad.isTestAd) return;
     var clkToken = extractClickToken(ad, res);
-    if (!clkToken || clkToken === 'fallback' || clkToken === 'test_mode_no_charge') return;
+    if (!clkToken || clkToken === 'fallback' || clkToken === 'fallback_non_billable' || clkToken === 'test_mode_no_charge') return;
     var dedupKey = String(unitId || '') + ':' + String(ad.id || '') + ':' + clkToken;
     if (sentClickTokens[dedupKey]) return;
     sentClickTokens[dedupKey] = true;
+    var af = collectAfSignals(res && res._renderTs);
     var payload = JSON.stringify({
       unitId: unitId,
       campaignId: ad.id,
       token: clkToken,
       format: formatName || '',
       pageUrl: window.location.href,
-      siteOrigin: safePageOrigin()
+      siteOrigin: safePageOrigin(),
+      sessionId: af.sessionId,
+      webdriverDetected: af.webdriverDetected,
+      screenWidth: af.screenWidth,
+      screenHeight: af.screenHeight,
+      cookiesEnabled: af.cookiesEnabled,
+      visibilityState: af.visibilityState,
+      jsChallengeOk: af.jsChallengeOk,
+      timestampMs: af.timestampMs,
+      clickDelayMs: af.clickDelayMs
     });
     recordStep(debugOn, 'click_dispatched', { unitId: unitId, campaignId: ad.id, format: formatName || '' });
     if (typeof hooks.onClick === 'function') {
@@ -2301,7 +2375,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   }
 
   function dispatchImpression(unitId, ad, res, debugOn, targetEl, isTest) {
-    if (!ad || ad.isFallback || !res || !res.impressionToken || res.impressionToken === 'fallback') return;
+    if (!ad || ad.isFallback || !res || !res.impressionToken || res.impressionToken === 'fallback' || res.impressionToken === 'fallback_non_billable') return;
+    res._renderTs = Date.now();
     if (targetEl && targetEl.getAttribute('data-slu-imp-sent')) return;
     var hrKey = getHourlyImpCacheKey(unitId, ad.id);
     if (!isTest) {
@@ -3283,9 +3358,18 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     recordStep(debugOn, 'slot_init', { unitId: unitId, size: size, origin: pageOrig, isTest: isTest });
 
     var blockedList = getLocalBlockedIds();
+    var afInit = collectAfSignals();
     var serveUrl = origin + '/api/ad-unit/serve/' + encodeURIComponent(unitId) +
       '?ref=' + encodeURIComponent(window.location.href) +
       '&siteOrigin=' + encodeURIComponent(pageOrig) +
+      '&sid=' + encodeURIComponent(afInit.sessionId) +
+      '&wd=' + (afInit.webdriverDetected ? '1' : '0') +
+      '&sw=' + encodeURIComponent(String(afInit.screenWidth)) +
+      '&sh=' + encodeURIComponent(String(afInit.screenHeight)) +
+      '&ck=' + (afInit.cookiesEnabled ? '1' : '0') +
+      '&vis=' + encodeURIComponent(afInit.visibilityState) +
+      '&jsOk=' + (afInit.jsChallengeOk ? '1' : '0') +
+      '&ts=' + encodeURIComponent(String(afInit.timestampMs)) +
       (embedToken ? '&token=' + encodeURIComponent(embedToken) : '') +
       (blockedList.length ? '&blockedIds=' + encodeURIComponent(blockedList.join(',')) : '') +
       (isTest ? '&test=1&preview=1' : '');
@@ -3739,6 +3823,145 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         return res.json({ filled: false, reason: 'domain_blocked', adSourceConfig });
       }
 
+      const buildFallbackNonBillablePayload = (
+        reasonText: string,
+        riskScoreVal = 75,
+        riskCategoryVal = 'high_risk',
+        isThrottled = false
+      ) => ({
+        filled: true,
+        isFallback: true,
+        nonBillable: true,
+        throttled: isThrottled,
+        fallbackReason: reasonText,
+        riskScore: riskScoreVal,
+        riskCategory: riskCategoryVal,
+        domainStatus: effectiveWebsiteStatus,
+        unit: { id: unit.id, userId: unit.userId, name: unit.name, format: unit.format, size: unit.size },
+        settings: controlSettings,
+        adSourceConfig,
+        impressionToken: 'fallback_non_billable',
+        clickToken: 'fallback_non_billable',
+        ad: {
+          id: 'shortlinku_safe_fallback_ad',
+          isFallback: true,
+          nonBillable: true,
+          advertiserId: 'shortlinku_house',
+          advertiserName: 'Shortlinku Verified Network',
+          advertiserUsername: 'shortlinku',
+          advertiserCountry: 'Indonesia',
+          advertiserVerified: true,
+          title: 'Shortlinku — Monetisasi Link & Jaringan Iklan Aman',
+          description: 'Slot iklan aman terverifikasi. Publikasikan tautan & konten berkualitas bersama Shortlinku.',
+          callToAction: 'Pelajari Lebih Lanjut',
+          imageUrl: '',
+          videoUrl: '',
+          adType: unit.format === 'in_article' || unit.format === 'in_feed' || unit.format === 'native' ? unit.format : 'banner',
+          bannerSize: unit.size || '300x250',
+          destinationUrl: `${origin}/`,
+          clickTrackUrl: `${origin}/`,
+        },
+      });
+
+      const throttleStatus = !isPreview ? isUnitTemporarilyThrottled(unit.id) : { throttled: false, reason: '' };
+      const serveAfEval = !isPreview
+        ? evaluateTrafficRisk(
+            {
+              req,
+              eventScope: 'ad_serve',
+              trafficSource: 'ad_unit',
+              publisherId: unit.userId,
+              websiteId: unit.websiteId,
+              adUnitId: unit.id,
+              adFormat: unit.format,
+              country: visitor.country,
+              device: visitor.device,
+              ip: getClientIp(req),
+              ipHash: visitor.ipHash,
+              referrer: String(req.query.ref || req.headers.referer || ''),
+              pageUrl: String(req.query.ref || ''),
+              siteOrigin: String(req.query.siteOrigin || req.headers.origin || ''),
+              registeredDomain,
+              sessionId: sanitizeTelemetryText(req.query.sid || '', 96) || `${visitor.ipHash.slice(0, 12)}_${unit.id}`,
+              webdriverDetected: String(req.query.wd || '') === '1',
+              screenWidth: req.query.sw !== undefined ? Number(req.query.sw) : undefined,
+              screenHeight: req.query.sh !== undefined ? Number(req.query.sh) : undefined,
+              cookiesEnabled: req.query.ck !== undefined ? String(req.query.ck) !== '0' : undefined,
+              visibilityState: req.query.vis ? String(req.query.vis) : undefined,
+              viewportVisible: req.query.vis ? String(req.query.vis) !== 'hidden' : true,
+              jsChallengeOk: req.query.jsOk !== undefined ? String(req.query.jsOk) === '1' : undefined,
+              timestampMs: req.query.ts !== undefined ? Number(req.query.ts) : undefined,
+            },
+            platformStore
+          )
+        : null;
+
+      if (!isPreview && (throttleStatus.throttled || serveAfEval?.shouldServeFallback)) {
+        const fbReason = throttleStatus.throttled
+          ? throttleStatus.reason || 'unit_temporarily_throttled'
+          : serveAfEval?.primaryReason || 'high_risk_fallback_served';
+        if (serveAfEval) {
+          void recordAntiFraudEvaluation({
+            evalResult: serveAfEval,
+            input: {
+              req,
+              eventScope: 'ad_serve',
+              trafficSource: 'ad_unit',
+              publisherId: unit.userId,
+              websiteId: unit.websiteId,
+              adUnitId: unit.id,
+              adFormat: unit.format,
+              country: visitor.country,
+              device: visitor.device,
+              ipHash: visitor.ipHash,
+              referrer: String(req.query.ref || req.headers.referer || ''),
+              sessionId: serveAfEval.sessionId,
+            },
+            platformStore,
+            pgDb,
+            hasDatabaseUrl: hasDatabaseUrl(),
+            isFallbackAd: true,
+            onNotify: (ev) => {
+              dispatchAntiFraudNotification({
+                ...ev,
+                platformStore,
+                pgUpsertNotification: pgDb.pgUpsertNotification,
+                broadcastRealtime,
+              });
+            },
+          });
+        }
+        recordSdkRequestHealth({
+          status: 'success',
+          eventType: 'serve',
+          unitId,
+          websiteDomain: registeredDomain,
+          origin: visitorHost || serverHost,
+          userId: unit.userId,
+          reason: fbReason,
+          message: `Melayani fallback non-billable ad karena risiko tinggi/throttle: ${fbReason}`,
+          country: visitor.country,
+          device: visitor.device,
+        });
+        void pgDb.pgLogAdServerDecision?.({
+          sourceType: 'publisher_slot',
+          unitId,
+          websiteId: unit.websiteId,
+          websiteDomain: visitorHost || registeredDomain,
+          decision: 'blocked',
+          reason: fbReason,
+          diagnostics: { riskScore: serveAfEval?.riskScore ?? 75, fallbackNonBillable: true },
+        }).catch(() => {});
+        return res.json(
+          buildFallbackNonBillablePayload(
+            fbReason,
+            serveAfEval?.riskScore ?? 75,
+            serveAfEval?.riskCategory ?? 'high_risk',
+            Boolean(throttleStatus.throttled)
+          )
+        );
+      }
+
       if (!isPreview && (adSourceConfig.adSourcePriority === 'google_only' || adSourceConfig.adSourcePriority === 'google_first')) {
         if (adSourceConfig.googleReady && adSourceConfig.adSourcePriority === 'google_only') {
           return res.json({
@@ -3857,12 +4080,16 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
       const advDisclosure = await resolveAdvertiserInfo(matched.advertiserId);
       const tokenExp = Date.now() + 2 * 60 * 60 * 1000;
+      const serveSid = serveAfEval?.sessionId || sanitizeTelemetryText(req.query.sid || '', 96) || '';
+      const issuedAtMs = Date.now();
       const impressionToken = signAdExchangeToken({
         typ: 'imp',
         unitId,
         campaignId: matched.id,
         ipHash: visitor.ipHash,
         dom: visitorHost || registeredDomain || '',
+        sid: serveSid,
+        iat: issuedAtMs,
         jti: crypto.randomBytes(10).toString('hex'),
         exp: tokenExp,
       });
@@ -3872,9 +4099,36 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         campaignId: matched.id,
         ipHash: visitor.ipHash,
         dom: visitorHost || registeredDomain || '',
+        sid: serveSid,
+        iat: issuedAtMs,
         jti: crypto.randomBytes(10).toString('hex'),
         exp: tokenExp,
       });
+
+      if (serveAfEval) {
+        void recordAntiFraudEvaluation({
+          evalResult: serveAfEval,
+          input: {
+            req,
+            eventScope: 'ad_serve',
+            trafficSource: 'ad_unit',
+            publisherId: unit.userId,
+            websiteId: unit.websiteId,
+            adUnitId: unit.id,
+            campaignId: matched.id,
+            advertiserId: matched.advertiserId,
+            adFormat: unit.format,
+            country: visitor.country,
+            device: visitor.device,
+            ipHash: visitor.ipHash,
+            referrer: String(req.query.ref || req.headers.referer || ''),
+            sessionId: serveSid,
+          },
+          platformStore,
+          pgDb,
+          hasDatabaseUrl: hasDatabaseUrl(),
+        });
+      }
 
       recordSdkRequestHealth({
         status: 'success',
@@ -3948,31 +4202,43 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     token?: string;
     viewMs?: number;
     requireViewabilityMs?: boolean;
+    telemetry?: Record<string, any>;
   }) {
-    if (params.campaignId === 'shortlinku_test_ad' || params.token === 'test_mode_no_charge') {
-      return { ok: true, valid: false, isTestAd: true, reason: 'test_mode_no_billing' };
+    if (
+      params.campaignId === 'shortlinku_test_ad' ||
+      params.token === 'test_mode_no_charge' ||
+      params.campaignId === 'shortlinku_safe_fallback_ad' ||
+      params.token === 'fallback_non_billable' ||
+      params.token === 'fallback'
+    ) {
+      return {
+        ok: true,
+        valid: false,
+        isTestAd: params.campaignId === 'shortlinku_test_ad' || params.token === 'test_mode_no_charge',
+        isFallback: params.campaignId === 'shortlinku_safe_fallback_ad' || params.token === 'fallback_non_billable',
+        nonBillable: true,
+        reason: params.token === 'fallback_non_billable' ? 'fallback_non_billable' : 'test_mode_no_billing',
+      };
     }
+
+    const bodyTelemetry = params.telemetry || parseBodySafe(params.req) || {};
     const parsedToken = verifyAdExchangeToken(params.token);
     const expectedTyp = params.eventType === 'impression' ? 'imp' : 'clk';
-    if (
-      !parsedToken ||
-      parsedToken.typ !== expectedTyp ||
-      parsedToken.unitId !== params.unitId ||
-      parsedToken.campaignId !== params.campaignId ||
-      !parsedToken.jti
-    ) {
-      return { ok: false, valid: false, reason: 'invalid_or_expired_token' };
-    }
+    const tokenValid = Boolean(
+      parsedToken &&
+        parsedToken.typ === expectedTyp &&
+        parsedToken.unitId === params.unitId &&
+        parsedToken.campaignId === params.campaignId &&
+        parsedToken.jti
+    );
 
-    const viewDurationMs = Math.max(0, Math.round(Number(params.viewMs || 0)));
-    if (params.eventType === 'impression' && params.requireViewabilityMs && viewDurationMs < 950) {
-      return { ok: false, valid: false, reason: 'insufficient_viewability_dwell' };
-    }
-
-    const idempotencyKey = `adunit:${expectedTyp}:${String(parsedToken.jti)}`;
-    if (hasIdempotencyKeySeen(idempotencyKey)) {
-      return { ok: true, valid: false, deduplicated: true, reason: 'duplicate_event_ignored' };
-    }
+    const viewDurationMs = Math.max(0, Math.round(Number(params.viewMs || bodyTelemetry.viewMs || 0)));
+    const clickDelayRaw =
+      bodyTelemetry.clickDelayMs !== undefined
+        ? Number(bodyTelemetry.clickDelayMs)
+        : parsedToken?.iat
+        ? Date.now() - Number(parsedToken.iat)
+        : undefined;
 
     const unit = await resolveAdUnitForServing(params.unitId);
     let campaign = platformStore.campaigns?.[params.campaignId];
@@ -3983,15 +4249,84 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         platformStore.campaigns[campaign.id] = campaign;
       }
     }
-    if (!unit || !campaign) return { ok: false, valid: false, reason: 'missing_unit_or_campaign' };
 
-    const visitorCooldownMs = params.eventType === 'click' ? 45_000 : 15 * 60 * 1000;
     const visitor = analyzeVisitor(
       params.req,
       `${params.unitId}:${params.campaignId}:${params.eventType}`,
       undefined,
-      visitorCooldownMs
+      params.eventType === 'click' ? 45_000 : 15 * 60 * 1000
     );
+
+    const evalInput = {
+      req: params.req,
+      eventScope: (params.eventType === 'impression' ? 'ad_impression' : 'ad_click') as 'ad_impression' | 'ad_click',
+      trafficSource: 'ad_unit' as const,
+      publisherId: unit?.userId || '',
+      websiteId: unit?.websiteId || '',
+      adUnitId: params.unitId,
+      campaignId: params.campaignId,
+      advertiserId: String(campaign?.advertiserId || ''),
+      adFormat: unit?.format || 'display_banner',
+      country: visitor.country,
+      device: visitor.device,
+      ip: getClientIp(params.req),
+      ipHash: visitor.ipHash,
+      referrer: String(bodyTelemetry.pageUrl || params.req.headers.referer || ''),
+      pageUrl: String(bodyTelemetry.pageUrl || ''),
+      siteOrigin: String(bodyTelemetry.siteOrigin || params.req.headers.origin || ''),
+      registeredDomain: String(unit?.websiteDomain || ''),
+      sessionId: sanitizeTelemetryText(bodyTelemetry.sessionId || parsedToken?.sid || `${visitor.ipHash.slice(0, 12)}_${params.unitId}`, 96),
+      nonce: parsedToken?.jti ? `${expectedTyp}:${String(parsedToken.jti)}` : undefined,
+      idempotencyKey: parsedToken?.jti ? `adunit:${expectedTyp}:${String(parsedToken.jti)}` : undefined,
+      timestampMs: bodyTelemetry.timestampMs !== undefined ? Number(bodyTelemetry.timestampMs) : undefined,
+      signatureValid: tokenValid,
+      tokenMissing: !params.token,
+      viewMs: params.eventType === 'impression' ? (params.requireViewabilityMs ? viewDurationMs : Math.max(1000, viewDurationMs || 1000)) : undefined,
+      clickDelayMs: params.eventType === 'click' ? clickDelayRaw : undefined,
+      clickTimestampOffsetMs: parsedToken?.iat ? Date.now() - Number(parsedToken.iat) : undefined,
+      viewportVisible: bodyTelemetry.viewportVisible !== undefined ? Boolean(bodyTelemetry.viewportVisible) : true,
+      visibilityState: bodyTelemetry.visibilityState ? String(bodyTelemetry.visibilityState) : undefined,
+      webdriverDetected: bodyTelemetry.webdriverDetected !== undefined ? Boolean(bodyTelemetry.webdriverDetected) : undefined,
+      cookiesEnabled: bodyTelemetry.cookiesEnabled !== undefined ? Boolean(bodyTelemetry.cookiesEnabled) : undefined,
+      screenWidth: bodyTelemetry.screenWidth !== undefined ? Number(bodyTelemetry.screenWidth) : undefined,
+      screenHeight: bodyTelemetry.screenHeight !== undefined ? Number(bodyTelemetry.screenHeight) : undefined,
+      jsChallengeOk: bodyTelemetry.jsChallengeOk !== undefined ? Boolean(bodyTelemetry.jsChallengeOk) : undefined,
+      extraFlags: !unit || !campaign ? { invalidAdRequest: true, invalidReason: 'missing_unit_or_campaign' } : undefined,
+    };
+
+    const evalRes = evaluateTrafficRisk(evalInput, platformStore);
+
+    if (!tokenValid) {
+      void recordAntiFraudEvaluation({
+        evalResult: evalRes,
+        input: evalInput,
+        platformStore,
+        pgDb,
+        hasDatabaseUrl: hasDatabaseUrl(),
+        onNotify: (ev) => dispatchAntiFraudNotification({ ...ev, platformStore, pgUpsertNotification: pgDb.pgUpsertNotification, broadcastRealtime }),
+      });
+      return { ok: false, valid: false, riskScore: evalRes.riskScore, reason: 'invalid_or_expired_token' };
+    }
+
+    if (params.eventType === 'impression' && params.requireViewabilityMs && viewDurationMs < 950) {
+      void recordAntiFraudEvaluation({
+        evalResult: evalRes,
+        input: evalInput,
+        platformStore,
+        pgDb,
+        hasDatabaseUrl: hasDatabaseUrl(),
+        onNotify: (ev) => dispatchAntiFraudNotification({ ...ev, platformStore, pgUpsertNotification: pgDb.pgUpsertNotification, broadcastRealtime }),
+      });
+      return { ok: false, valid: false, riskScore: evalRes.riskScore, reason: 'insufficient_viewability_dwell' };
+    }
+
+    const idempotencyKey = `adunit:${expectedTyp}:${String(parsedToken!.jti)}`;
+    if (hasIdempotencyKeySeen(idempotencyKey) || evalRes.replayBlocked) {
+      return { ok: true, valid: false, deduplicated: true, reason: 'duplicate_event_ignored' };
+    }
+
+    if (!unit || !campaign) return { ok: false, valid: false, reason: 'missing_unit_or_campaign' };
+
     const settings = await getLivePlatformSettings();
     const baseRevShare = Number(settings?.publisherRevenueSharePct || 70);
     let pubUser = platformStore.users?.[unit.userId];
@@ -4007,28 +4342,15 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       pubUser.premiumExpiresAt && new Date(pubUser.premiumExpiresAt).getTime() > Date.now() ? 5 : 0;
     const revSharePct = Math.min(92, baseRevShare + pubPremiumBoost);
 
-    let qualityScore = 96;
-    let fraudReason = '';
-    if (visitor.isBot) {
-      qualityScore = 15;
-      fraudReason = visitor.fraudReason || 'bot_traffic';
-    } else if (!visitor.isValid) {
-      qualityScore = 38;
-      fraudReason = visitor.fraudReason || 'duplicate_ip_velocity';
-    } else {
-      const impCount = Number(unit.impressions || 0);
-      const clickCount = Number(unit.clicks || 0);
-      if (params.eventType === 'click' && impCount >= 200 && clickCount / Math.max(1, impCount) > 0.65) {
-        qualityScore = 40;
-        fraudReason = 'abnormal_ctr_spike';
-      }
-    }
+    const isEventValid = evalRes.isValid || evalRes.escrowHold;
+    const escrowHold = evalRes.escrowHold;
+    const qualityScore = Math.max(0, 100 - evalRes.riskScore);
+    const fraudReason = evalRes.isValid ? '' : evalRes.primaryReason;
 
-    const isEventValid = qualityScore >= 50;
     const hourBucket = Math.floor(Date.now() / 3_600_000);
     const hourlyDedupKey =
-      params.eventType === 'impression' && isEventValid
-        ? `hourly:${expectedTyp}:${unit.id}:${campaign.id}:${visitor.ipHash}:${hourBucket}`
+      params.eventType === 'impression' && evalRes.isValid
+        ? `hourly:${expectedTyp}:${unit.id}:${campaign.id}:${evalRes.ipHash}:${hourBucket}`
         : undefined;
 
     if (!hasDatabaseUrl() && hourlyDedupKey && markHourlyDedupKeySeen(hourlyDedupKey)) {
@@ -4039,20 +4361,18 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const bidRate = Number(campaign.bidRate || 1.0);
     const model = String(campaign.pricingModel || 'cpm').toLowerCase();
 
-    let advertiserCost = 0;
-    if (isEventValid) {
-      if (params.eventType === 'impression' && (model === 'cpm' || model === 'vcpm')) {
-        advertiserCost = Number((bidRate / 1000).toFixed(6));
-      } else if (params.eventType === 'click' && (model === 'cpc' || model === 'cpa' || model === 'fixed')) {
-        advertiserCost = Number(bidRate.toFixed(6));
-      }
-      // Strictly $0 cost when impression occurs on CPC campaign or click occurs on CPM campaign
+    let potentialAdvertiserCost = 0;
+    if (params.eventType === 'impression' && (model === 'cpm' || model === 'vcpm')) {
+      potentialAdvertiserCost = Number((bidRate / 1000).toFixed(6));
+    } else if (params.eventType === 'click' && (model === 'cpc' || model === 'cpa' || model === 'fixed')) {
+      potentialAdvertiserCost = Number(bidRate.toFixed(6));
     }
 
+    const advertiserCost = isEventValid ? potentialAdvertiserCost : 0;
     const pubShare = isEventValid ? Number((advertiserCost * (revSharePct / 100)).toFixed(6)) : 0;
     const platformProfit = isEventValid ? Number(Math.max(0, advertiserCost - pubShare).toFixed(6)) : 0;
     const sourceDomain =
-      normalizeHostname(String(parsedToken.dom || params.req.headers.origin || params.req.headers.referer || unit.websiteDomain || '')) ||
+      normalizeHostname(String(parsedToken!.dom || params.req.headers.origin || params.req.headers.referer || unit.websiteDomain || '')) ||
       String(unit.websiteDomain || '');
 
     const runInMemoryAdExchangeSettlement = (): {
@@ -4063,10 +4383,12 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       ledgerEntries: Record<string, any>[];
       deduplicated?: boolean;
       blockedReason?: string;
+      escrowHeld?: boolean;
     } => {
       if (hasIdempotencyKeySeen(idempotencyKey)) {
         return { unit, campaign, ledgerEntries: [], deduplicated: true };
       }
+      ensureAntiFraudStoreState(platformStore);
       const nowIso = new Date().toISOString();
       const round6 = (v: number) => Number(Number(v || 0).toFixed(6));
       const nextUnit = { ...unit };
@@ -4089,6 +4411,47 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         nextUnit.updatedAt = nowIso;
         nextCmp.updatedAt = nowIso;
         return { unit: nextUnit, campaign: nextCmp, advUser: nextAdv, pubUser: nextPub, ledgerEntries: memLedger };
+      }
+
+      if (escrowHold) {
+        if (pubShare > 0 && nextPub) {
+          nextPub.escrowBalance = round6(Number(nextPub.escrowBalance || 0) + pubShare);
+          nextPub.updatedAt = nowIso;
+          memLedger.push({
+            id: idGen('tx'),
+            userId: pubUid,
+            roleContext: 'publisher',
+            type: 'publisher_earning',
+            amountUsd: pubShare,
+            platformFeeUsd: platformProfit,
+            balanceAfterUsd: Number(nextPub.availableBalance || 0),
+            referenceId: nextUnit.id,
+            description: `Escrow validasi (${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} mencurigakan) unit "${nextUnit.name}"`,
+            status: 'pending',
+            createdAt: nowIso,
+          });
+        }
+        platformStore.revenueValidations.unshift({
+          id: idGen('rev'),
+          validationId: evalRes.validationId,
+          idempotencyKey: `rev_${idempotencyKey}`,
+          publisherId: pubUid,
+          advertiserId: advUid,
+          campaignId: nextCmp.id,
+          adUnitId: nextUnit.id,
+          linkId: '',
+          sourceType: params.eventType === 'impression' ? 'ad_impression' : 'ad_click',
+          grossAdvertiserUsd: advertiserCost,
+          publisherAmountUsd: pubShare,
+          platformFeeUsd: platformProfit,
+          riskScore: evalRes.riskScore,
+          status: 'pending_validation',
+          reason: fraudReason || 'suspicious_traffic_escrow',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+        if (platformStore.revenueValidations.length > 2000) platformStore.revenueValidations.length = 2000;
+        return { unit: nextUnit, campaign: nextCmp, advUser: nextAdv, pubUser: nextPub, ledgerEntries: memLedger, escrowHeld: true };
       }
 
       const totalBudget = Number(nextCmp.totalBudget || 0);
@@ -4187,6 +4550,30 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         });
       }
 
+      if (pubShare > 0 || advCost > 0) {
+        platformStore.revenueValidations.unshift({
+          id: idGen('rev'),
+          validationId: evalRes.validationId,
+          idempotencyKey: `rev_${idempotencyKey}`,
+          publisherId: pubUid,
+          advertiserId: advUid,
+          campaignId: nextCmp.id,
+          adUnitId: nextUnit.id,
+          linkId: '',
+          sourceType: params.eventType === 'impression' ? 'ad_impression' : 'ad_click',
+          grossAdvertiserUsd: advCost,
+          publisherAmountUsd: pubShare,
+          platformFeeUsd: platformProfit,
+          riskScore: evalRes.riskScore,
+          status: 'validated',
+          reason: 'valid_traffic',
+          releasedAt: nowIso,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+        if (platformStore.revenueValidations.length > 2000) platformStore.revenueValidations.length = 2000;
+      }
+
       return { unit: nextUnit, campaign: nextCmp, advUser: nextAdv, pubUser: nextPub, ledgerEntries: memLedger };
     };
 
@@ -4204,17 +4591,39 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           hourlyDedupKey,
           websiteId: unit.websiteId,
           websiteDomain: sourceDomain || unit.websiteDomain || '',
-          ipHash: visitor.ipHash,
+          sessionId: evalRes.sessionId,
+          ipHash: evalRes.ipHash,
           country: visitor.country,
           device: visitor.device,
           viewMs: viewDurationMs || (params.eventType === 'impression' ? 1000 : 0),
           viewDurationMs: viewDurationMs || (params.eventType === 'impression' ? 1000 : 0),
           sourceDomain,
           fraudReason,
+          escrowHold,
+          riskScore: evalRes.riskScore,
+          validationId: evalRes.validationId,
         })
       : runInMemoryAdExchangeSettlement();
 
     recordIdempotencyKeySeen(idempotencyKey);
+
+    void recordAntiFraudEvaluation({
+      evalResult: evalRes,
+      input: evalInput,
+      platformStore,
+      pgDb,
+      hasDatabaseUrl: hasDatabaseUrl(),
+      advertiserCostUsd: potentialAdvertiserCost,
+      publisherShareUsd: Number((potentialAdvertiserCost * (revSharePct / 100)).toFixed(6)),
+      onNotify: (ev) => {
+        dispatchAntiFraudNotification({
+          ...ev,
+          platformStore,
+          pgUpsertNotification: pgDb.pgUpsertNotification,
+          broadcastRealtime,
+        });
+      },
+    });
 
     if (settlement.deduplicated) {
       return { ok: true, valid: false, deduplicated: true, reason: 'duplicate_event_ignored' };
@@ -4259,7 +4668,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     if (settlement.campaign && campaign.advertiserId) {
       const nextCmpStatus = String(settlement.campaign.status || '');
       const cmpLabel = String(campaign.name || campaign.title || campaign.id);
-      if (prevCmpStatus === 'active' && nextCmpStatus === 'paused' && advertiserCost > 0) {
+      if (prevCmpStatus === 'active' && nextCmpStatus === 'paused' && advertiserCost > 0 && !escrowHold) {
         const advBal = Number(settlement.advUser?.advertiserBalance ?? 0);
         onEmailEvent?.({
           templateKey: 'adv_insufficient_balance',
@@ -4299,6 +4708,24 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       }
     }
 
+    if (escrowHold) {
+      scheduleSaveStore();
+      broadcastRealtime(`user:${unit.userId}`, 'wallet:updated', {
+        availableBalance: pubUser.availableBalance,
+        escrowBalance: pubUser.escrowBalance,
+        totalEarnings: pubUser.totalEarnings,
+      });
+      return {
+        ok: true,
+        valid: false,
+        escrowHeld: true,
+        riskScore: evalRes.riskScore,
+        qualityScore,
+        fraudReason,
+        heldAmountUsd: pubShare,
+      };
+    }
+
     if (!isEventValid) {
       const heldPotential = Number(((bidRate / 1000) * (revSharePct / 100)).toFixed(6));
       const alertItem = {
@@ -4308,11 +4735,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         websiteId: unit.websiteId,
         adUnitId: unit.id,
         campaignId: campaign.id,
-        severity: visitor.isBot ? 'high' : 'medium',
+        severity: evalRes.isBot ? 'high' : 'medium',
         reason: fraudReason,
         qualityScore,
         heldAmountUsd: heldPotential,
-        ipMasked: visitor.ipHash.slice(0, 12) + '***',
+        ipMasked: evalRes.ipHash.slice(0, 12) + '***',
         country: visitor.country,
         status: 'open',
         createdAt: new Date().toISOString(),
@@ -4355,7 +4782,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           updatedAt: campaign.updatedAt || new Date().toISOString(),
         });
       }
-      return { ok: true, valid: false, qualityScore, fraudReason };
+      return { ok: true, valid: false, riskScore: evalRes.riskScore, qualityScore, fraudReason };
     }
 
     const advId = String(campaign.advertiserId || '');
@@ -4380,7 +4807,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const eventName = params.eventType === 'impression' ? 'ad:impression' : 'ad:click';
     broadcastRealtime(`user:${unit.userId}`, eventName, { unitId: unit.id, pubShare, impressions: unit.impressions, clicks: unit.clicks });
     broadcastRealtime(`user:${unit.userId}`, 'ad:unit_status', getUnitLiveStatus(unit.id));
-    broadcastRealtime(`user:${unit.userId}`, 'wallet:updated', { availableBalance: pubUser.availableBalance, totalEarnings: pubUser.totalEarnings });
+    broadcastRealtime(`user:${unit.userId}`, 'wallet:updated', {
+      availableBalance: pubUser.availableBalance,
+      escrowBalance: pubUser.escrowBalance,
+      totalEarnings: pubUser.totalEarnings,
+    });
     if (advId) {
       broadcastRealtime(`user:${advId}`, eventName, {
         campaignId: campaign.id,
@@ -4407,7 +4838,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       });
     }
 
-    return { ok: true, valid: true, qualityScore, pubShare, advertiserCost, platformProfit };
+    return { ok: true, valid: true, riskScore: evalRes.riskScore, qualityScore, pubShare, advertiserCost, platformProfit };
   }
 
   const TRANSPARENT_GIF_BYTES = Buffer.from(
@@ -4430,7 +4861,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
   app.post('/api/ad-unit/impression', async (req: Request, res: Response) => {
     applySdkCors(res);
-    const { unitId, campaignId, token, viewMs } = parseBodySafe(req);
+    const body = parseBodySafe(req);
+    const { unitId, campaignId, token, viewMs } = body;
     if (!unitId || !campaignId) return res.status(400).json({ error: 'unitId dan campaignId wajib diisi.' });
     const result = await processAdExchangeEvent({
       req,
@@ -4440,13 +4872,15 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       token: String(token || ''),
       viewMs: Number(viewMs || 0),
       requireViewabilityMs: true,
+      telemetry: body,
     });
     res.json(result);
   });
 
   app.post('/api/ad-unit/click', async (req: Request, res: Response) => {
     applySdkCors(res);
-    const { unitId, campaignId, token } = parseBodySafe(req);
+    const body = parseBodySafe(req);
+    const { unitId, campaignId, token } = body;
     if (!unitId || !campaignId) return res.status(400).json({ error: 'unitId dan campaignId wajib diisi.' });
     const result = await processAdExchangeEvent({
       req,
@@ -4454,6 +4888,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       campaignId: String(campaignId),
       eventType: 'click',
       token: String(token || ''),
+      telemetry: body,
     });
     res.json(result);
   });
@@ -7903,6 +8338,27 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       campaign = { ...campaign };
     }
 
+    const gateEvalInput = {
+      req: params.req,
+      eventScope: 'gate_event' as const,
+      trafficSource: 'monetized_gate' as const,
+      campaignId: cid,
+      advertiserId: String(campaign?.advertiserId || ''),
+      country: visitor.country,
+      device: visitor.device,
+      ip: getClientIp(params.req),
+      ipHash: visitor.ipHash,
+      referrer: String(params.req.headers.referer || cleanSource || ''),
+      sessionId: String(parsedToken.sid || `${visitor.ipHash.slice(0, 12)}_gate`),
+      nonce: `gate:${type}:${String(parsedToken.jti)}`,
+      idempotencyKey,
+      signatureValid: true,
+      viewMs: type === 'impression' ? viewDurationMs : undefined,
+    };
+    const gateEval = evaluateTrafficRisk(gateEvalInput, platformStore);
+    const gateValid = gateEval.isValid;
+    const effectiveGateReason = gateValid ? '' : gateEval.primaryReason;
+
     const evtId = idGen('aevt');
     const eventRecord = {
       id: evtId,
@@ -7915,10 +8371,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       sourcePath: String(params.sourcePath || '').slice(0, 200),
       country: visitor.country,
       device: visitor.device,
-      ipHash: visitor.ipHash,
-      isValid: visitor.isValid,
-      isBot: visitor.isBot,
-      fraudReason: visitor.fraudReason,
+      ipHash: gateEval.ipHash,
+      isValid: gateValid,
+      isBot: gateEval.isBot,
+      riskScore: gateEval.riskScore,
+      fraudReason: effectiveGateReason,
       createdAt: now,
     };
 
@@ -7926,15 +8383,26 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     if (platformStore.monetizedAdEvents.length > 1500) platformStore.monetizedAdEvents.length = 1500;
 
     if (campaign) {
-      let advertiserCost = 0;
+      let potentialGateCost = 0;
       const pricingModel = String(campaign.pricingModel || 'cpm').toLowerCase();
       if (type === 'impression') {
-        if (visitor.isValid && (pricingModel === 'cpm' || pricingModel === 'vcpm')) {
-          advertiserCost = Number((Number(campaign.bidRate || 1) / 1000).toFixed(6));
+        if (pricingModel === 'cpm' || pricingModel === 'vcpm') {
+          potentialGateCost = Number((Number(campaign.bidRate || 1) / 1000).toFixed(6));
         }
-      } else if (visitor.isValid && (pricingModel === 'cpc' || pricingModel === 'cpa' || pricingModel === 'fixed')) {
-        advertiserCost = Number(Number(campaign.bidRate || 0.05).toFixed(6));
+      } else if (pricingModel === 'cpc' || pricingModel === 'cpa' || pricingModel === 'fixed') {
+        potentialGateCost = Number(Number(campaign.bidRate || 0.05).toFixed(6));
       }
+      const advertiserCost = gateValid ? potentialGateCost : 0;
+
+      void recordAntiFraudEvaluation({
+        evalResult: gateEval,
+        input: gateEvalInput,
+        platformStore,
+        pgDb,
+        hasDatabaseUrl: hasDatabaseUrl(),
+        advertiserCostUsd: potentialGateCost,
+        onNotify: (ev) => dispatchAntiFraudNotification({ ...ev, platformStore, pgUpsertNotification: pgDb.pgUpsertNotification, broadcastRealtime }),
+      });
 
       const prevGateStatus = String(campaign.status || 'active');
       const runInMemoryGateSpend = (): {
@@ -7951,7 +8419,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         const nextCmp = { ...campaign };
         const advId = String(nextCmp.advertiserId || '');
         const advUser = advId && platformStore.users?.[advId] ? { ...platformStore.users[advId] } : undefined;
-        if (!visitor.isValid) {
+        if (!gateValid) {
           if (type === 'impression') {
             nextCmp.invalidImpressions = Number(nextCmp.invalidImpressions || 0) + 1;
           } else {
@@ -8025,11 +8493,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         ? await pgDb.txProcessMonetizedGateSpend({
             campaignId: cid,
             eventType: type,
-            isValid: visitor.isValid,
+            isValid: gateValid,
             advertiserCost,
             sourceLabel: cleanSource || 'monetized-gate',
             idempotencyKey,
-            ipHash: visitor.ipHash,
+            ipHash: gateEval.ipHash,
             country: visitor.country,
             device: visitor.device,
             viewDurationMs: viewDurationMs || (type === 'impression' ? 1000 : 0),
@@ -8111,7 +8579,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           status: campaign.status,
           updatedAt: campaign.updatedAt || now,
         });
-        if (type === 'click' && visitor.isValid) {
+        if (type === 'click' && gateValid) {
           void dispatchAdvertiserWebhooks(advId, 'ad_click', {
             campaignId: cid,
             campaignTitle: campaign.title || campaign.name,
@@ -8125,14 +8593,14 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       recordIdempotencyKeySeen(idempotencyKey);
     }
 
-    if (!visitor.isValid && visitor.isBot) {
+    if (!gateValid && gateEval.isBot) {
       const alertItem = {
         id: idGen('frd'),
         type: 'bot_or_blacklisted_gate_traffic',
         severity: 'high',
-        ipHash: visitor.ipHash,
+        ipHash: gateEval.ipHash,
         campaignId: cid,
-        reason: visitor.fraudReason,
+        reason: effectiveGateReason,
         status: 'open',
         createdAt: now,
       };
@@ -8153,7 +8621,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     return {
       ok: true,
       id: evtId,
-      valid: visitor.isValid,
+      valid: gateValid,
+      riskScore: gateEval.riskScore,
       campaign,
       impressions: campaign?.impressions || 0,
       validClicks: campaign?.validClicks || 0,

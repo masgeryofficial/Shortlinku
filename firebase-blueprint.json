@@ -893,6 +893,203 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "slotIndex", "name", "role", "media", "quote", "rating", "enabled", "verificationStatus", "publicationApproved", "isSampleIllustration", "version", "updatedAt"]
+    },
+    "FraudRule": {
+      "title": "FraudRule",
+      "description": "Configurable anti-fraud detection rule, weight, threshold, and rate limit settings",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "ruleKey": { "type": "string", "maxLength": 80 },
+        "name": { "type": "string", "maxLength": 160 },
+        "category": { "type": "string", "maxLength": 64 },
+        "enabled": { "type": "boolean" },
+        "weight": { "type": "number" },
+        "threshold": { "type": "number" },
+        "rateLimitWindowSec": { "type": "number" },
+        "rateLimitMax": { "type": "number" },
+        "sensitivity": { "type": "string", "enum": ["low", "balanced", "strict"] },
+        "priority": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ruleKey", "name", "enabled", "weight", "priority", "updatedAt"]
+    },
+    "FraudBlacklist": {
+      "title": "FraudBlacklist",
+      "description": "Blacklisted pseudonymous IP hashes, sessions, malicious traffic sources, and rule patterns",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "entryType": { "type": "string", "enum": ["ip_hash", "session", "source_domain", "rule"] },
+        "value": { "type": "string", "maxLength": 255 },
+        "reason": { "type": "string", "maxLength": 500 },
+        "severity": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+        "active": { "type": "boolean" },
+        "expiresAt": { "type": "string", "maxLength": 64 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "entryType", "value", "reason", "active", "createdAt"]
+    },
+    "TrafficValidation": {
+      "title": "TrafficValidation",
+      "description": "Top-level pseudonymous request validation record with 90-day retention",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "nonce": { "type": "string", "maxLength": 128 },
+        "publisherId": { "type": "string", "maxLength": 128 },
+        "campaignId": { "type": "string", "maxLength": 128 },
+        "adUnitId": { "type": "string", "maxLength": 128 },
+        "sessionId": { "type": "string", "maxLength": 128 },
+        "riskScore": { "type": "number" },
+        "riskCategory": { "type": "string", "enum": ["valid", "suspicious", "high_risk"] },
+        "validationStatus": { "type": "string", "enum": ["pending_validation", "validated", "rejected", "under_review", "reversed"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "nonce", "riskScore", "riskCategory", "validationStatus", "createdAt"]
+    },
+    "TrafficRiskAssessment": {
+      "title": "TrafficRiskAssessment",
+      "description": "Detailed 0-100 risk score breakdown across anti-fraud signals",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "validationId": { "type": "string", "maxLength": 128 },
+        "riskScore": { "type": "number" },
+        "riskCategory": { "type": "string", "enum": ["valid", "suspicious", "high_risk"] },
+        "primaryReason": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "validationId", "riskScore", "riskCategory", "createdAt"]
+    },
+    "FraudEvent": {
+      "title": "FraudEvent",
+      "description": "Detected fraud signal event with pseudonymous evidence",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "signalType": { "type": "string", "maxLength": 80 },
+        "severity": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+        "riskScore": { "type": "number" },
+        "publisherId": { "type": "string", "maxLength": 128 },
+        "campaignId": { "type": "string", "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 300 },
+        "reviewStatus": { "type": "string", "enum": ["open", "reviewed", "confirmed_fraud", "dismissed"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "signalType", "severity", "riskScore", "reviewStatus", "createdAt"]
+    },
+    "ImpressionValidation": {
+      "title": "ImpressionValidation",
+      "description": "Validated or filtered ad impression telemetry record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "publisherId": { "type": "string", "maxLength": 128 },
+        "advertiserId": { "type": "string", "maxLength": 128 },
+        "campaignId": { "type": "string", "maxLength": 128 },
+        "adUnitId": { "type": "string", "maxLength": 128 },
+        "viewMs": { "type": "number" },
+        "riskScore": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending_validation", "validated", "rejected", "under_review", "reversed"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "publisherId", "campaignId", "riskScore", "status", "createdAt"]
+    },
+    "ClickValidation": {
+      "title": "ClickValidation",
+      "description": "Validated or filtered click telemetry record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "publisherId": { "type": "string", "maxLength": 128 },
+        "advertiserId": { "type": "string", "maxLength": 128 },
+        "campaignId": { "type": "string", "maxLength": 128 },
+        "adUnitId": { "type": "string", "maxLength": 128 },
+        "riskScore": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending_validation", "validated", "rejected", "under_review", "reversed"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "publisherId", "riskScore", "status", "createdAt"]
+    },
+    "RevenueValidation": {
+      "title": "RevenueValidation",
+      "description": "Escrow and revenue validation ledger record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "publisherId": { "type": "string", "maxLength": 128 },
+        "advertiserId": { "type": "string", "maxLength": 128 },
+        "campaignId": { "type": "string", "maxLength": 128 },
+        "publisherAmountUsd": { "type": "number" },
+        "grossAdvertiserUsd": { "type": "number" },
+        "riskScore": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending_validation", "validated", "rejected", "under_review", "reversed"] },
+        "reason": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "publisherId", "publisherAmountUsd", "status", "createdAt", "updatedAt"]
+    },
+    "PublisherTrafficQuality": {
+      "title": "PublisherTrafficQuality",
+      "description": "Aggregated traffic quality score and safeguard status per Publisher",
+      "type": "object",
+      "properties": {
+        "publisherId": { "type": "string", "maxLength": 128 },
+        "qualityScore": { "type": "number" },
+        "totalEvents": { "type": "number" },
+        "validEvents": { "type": "number" },
+        "suspiciousEvents": { "type": "number" },
+        "invalidEvents": { "type": "number" },
+        "throttled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["publisherId", "qualityScore", "totalEvents", "updatedAt"]
+    },
+    "CampaignTrafficQuality": {
+      "title": "CampaignTrafficQuality",
+      "description": "Aggregated traffic quality and fraud savings per Advertiser campaign",
+      "type": "object",
+      "properties": {
+        "campaignId": { "type": "string", "maxLength": 128 },
+        "advertiserId": { "type": "string", "maxLength": 128 },
+        "qualityScore": { "type": "number" },
+        "protectedSavingsUsd": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["campaignId", "advertiserId", "qualityScore", "updatedAt"]
+    },
+    "FraudInvestigation": {
+      "title": "FraudInvestigation",
+      "description": "Admin manual fraud review and investigation case",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "targetType": { "type": "string", "maxLength": 40 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["open", "under_review", "approved", "rejected", "confirmed_fraud"] },
+        "resolutionReason": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "targetType", "targetId", "status", "createdAt", "updatedAt"]
+    },
+    "FraudAuditLog": {
+      "title": "FraudAuditLog",
+      "description": "Immutable anti-fraud action and financial adjustment audit trail",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "actorId": { "type": "string", "maxLength": 128 },
+        "action": { "type": "string", "maxLength": 120 },
+        "targetType": { "type": "string", "maxLength": 64 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorId", "action", "targetType", "targetId", "reason", "createdAt"]
     }
   },
   "firestore": {
@@ -1031,6 +1228,54 @@
     "/homepage_testimonials/{slotId}": {
       "schema": { "$ref": "#/entities/HomepageTestimonial" },
       "description": "Canonical 5-slot homepage user testimonials synced between Neon PostgreSQL and Firestore"
+    },
+    "/fraud_rules/{ruleId}": {
+      "schema": { "$ref": "#/entities/FraudRule" },
+      "description": "Admin-managed anti-fraud rules and thresholds"
+    },
+    "/fraud_blacklist/{entryId}": {
+      "schema": { "$ref": "#/entities/FraudBlacklist" },
+      "description": "Blacklisted pseudonymous IP hashes, sessions, and malicious sources"
+    },
+    "/traffic_validations/{validationId}": {
+      "schema": { "$ref": "#/entities/TrafficValidation" },
+      "description": "Request validation telemetry records (90-day retention)"
+    },
+    "/traffic_risk_assessments/{assessmentId}": {
+      "schema": { "$ref": "#/entities/TrafficRiskAssessment" },
+      "description": "Traffic risk score assessments (90-day retention)"
+    },
+    "/fraud_events/{eventId}": {
+      "schema": { "$ref": "#/entities/FraudEvent" },
+      "description": "Detected fraud signal events"
+    },
+    "/impression_validations/{validationId}": {
+      "schema": { "$ref": "#/entities/ImpressionValidation" },
+      "description": "Ad impression validation records"
+    },
+    "/click_validations/{validationId}": {
+      "schema": { "$ref": "#/entities/ClickValidation" },
+      "description": "Click validation records"
+    },
+    "/revenue_validations/{revenueId}": {
+      "schema": { "$ref": "#/entities/RevenueValidation" },
+      "description": "Publisher escrow and revenue validation records"
+    },
+    "/publisher_traffic_quality/{publisherId}": {
+      "schema": { "$ref": "#/entities/PublisherTrafficQuality" },
+      "description": "Per-publisher traffic quality summary projection"
+    },
+    "/campaign_traffic_quality/{campaignId}": {
+      "schema": { "$ref": "#/entities/CampaignTrafficQuality" },
+      "description": "Per-campaign traffic quality and fraud savings projection"
+    },
+    "/fraud_investigations/{investigationId}": {
+      "schema": { "$ref": "#/entities/FraudInvestigation" },
+      "description": "Admin fraud review and investigation cases"
+    },
+    "/fraud_audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/FraudAuditLog" },
+      "description": "Immutable anti-fraud action and revenue adjustment audit trail"
     }
   }
 }

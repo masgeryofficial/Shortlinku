@@ -252,6 +252,15 @@ import {
   resolveSdkBaseUrl,
   resolveVercelDeploymentOrigin,
 } from './server/publicUrlConfig.ts';
+import {
+  attachAntiFraudExtension,
+} from './server/antiFraudExtension.ts';
+import {
+  dispatchAntiFraudNotification,
+  ensureAntiFraudStoreState,
+  evaluateTrafficRisk,
+  recordAntiFraudEvaluation,
+} from './server/antiFraudEngine.ts';
 
 dotenv.config();
 
@@ -678,6 +687,14 @@ interface PlatformMirrorStore {
   themeState?: ServerThemeState;
   directLinkAdSlotsConfig?: Record<string, any>;
   passwordResetTokens?: Record<string, any>;
+  revenueValidations?: any[];
+  trafficValidations?: any[];
+  fraudRiskAssessments?: any[];
+  fraudSignals?: any[];
+  fraudAuditLogs?: any[];
+  fraudInvestigations?: any[];
+  fraudBlacklistEntries?: any[];
+  fraudRules?: Record<string, any>;
 }
 
 interface AdConversionPixelConfig {
@@ -2156,7 +2173,12 @@ async function recordClickToFirestore(params: {
   visitor: ReturnType<typeof analyzeVisitor>;
   cpmRate: number;
   earnedAmount: number;
+  escrowHold?: boolean;
+  riskScore?: number;
+  validationId?: string;
+  idempotencyKey?: string;
 }) {
+  const isEscrow = Boolean(params.escrowHold);
   let txResult: { clickRecord: Record<string, any>; updatedOwner?: Record<string, any> };
   if (hasDatabaseUrl()) {
     txResult = await txRecordClickAndCredit({
@@ -2166,24 +2188,102 @@ async function recordClickToFirestore(params: {
       visitor: params.visitor,
       cpmRate: params.cpmRate,
       earnedAmount: params.earnedAmount,
+      escrowHold: isEscrow,
+      riskScore: params.riskScore,
+      validationId: params.validationId,
+      idempotencyKey: params.idempotencyKey,
     });
   } else {
+    ensureAntiFraudStoreState(platformStore);
     const now = new Date().toISOString();
+    const clickId = `clk_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const isRealOwner = Boolean(params.ownerId && params.ownerId !== 'guest');
     const earned = params.visitor.isValid && isRealOwner ? Number(Number(params.earnedAmount || 0).toFixed(6)) : 0;
     let updatedOwner: Record<string, any> | undefined;
+    let credited = false;
+
     if (params.visitor.isValid && isRealOwner && earned > 0 && platformStore.users[params.ownerId]) {
       const u = platformStore.users[params.ownerId];
-      updatedOwner = {
-        ...u,
-        availableBalance: Number((Number(u.availableBalance || 0) + earned).toFixed(6)),
-        totalEarnings: Number((Number(u.totalEarnings || 0) + earned).toFixed(6)),
-        updatedAt: now,
-      };
+      const revValidations = (platformStore.revenueValidations = Array.isArray(platformStore.revenueValidations)
+        ? platformStore.revenueValidations
+        : []);
+      if (isEscrow) {
+        updatedOwner = {
+          ...u,
+          escrowBalance: Number((Number(u.escrowBalance || 0) + earned).toFixed(6)),
+          updatedAt: now,
+        };
+        credited = false;
+        const revId = `rev_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+        revValidations.unshift({
+          id: revId,
+          validationId: params.validationId || '',
+          idempotencyKey: params.idempotencyKey || `rev_clk_${clickId}`,
+          publisherId: params.ownerId,
+          advertiserId: '',
+          campaignId: '',
+          adUnitId: '',
+          linkId: params.linkId,
+          sourceType: 'link_click',
+          grossAdvertiserUsd: 0,
+          publisherAmountUsd: earned,
+          platformFeeUsd: 0,
+          riskScore: Number(params.riskScore || 40),
+          status: 'pending_validation',
+          reason: params.visitor.fraudReason || 'suspicious_traffic_escrow',
+          createdAt: now,
+          updatedAt: now,
+        });
+        platformStore.walletTransactions = Array.isArray(platformStore.walletTransactions) ? platformStore.walletTransactions : [];
+        const txId = `tx_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+        platformStore.walletTransactions.unshift({
+          id: txId,
+          userId: params.ownerId,
+          roleContext: 'publisher',
+          type: 'publisher_earning',
+          amountUsd: earned,
+          platformFeeUsd: 0,
+          balanceAfterUsd: Number(updatedOwner.availableBalance || 0),
+          referenceId: params.linkId,
+          description: `Pendapatan ditahan (Escrow Validasi) ${params.linkType === 'direct' ? 'Direct Link' : 'Shortlink'} (${params.visitor.country}/${params.visitor.device})`,
+          status: 'pending',
+          createdAt: now,
+        });
+      } else {
+        updatedOwner = {
+          ...u,
+          availableBalance: Number((Number(u.availableBalance || 0) + earned).toFixed(6)),
+          totalEarnings: Number((Number(u.totalEarnings || 0) + earned).toFixed(6)),
+          updatedAt: now,
+        };
+        credited = true;
+        const revId = `rev_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+        revValidations.unshift({
+          id: revId,
+          validationId: params.validationId || '',
+          idempotencyKey: params.idempotencyKey || `rev_clk_${clickId}`,
+          publisherId: params.ownerId,
+          advertiserId: '',
+          campaignId: '',
+          adUnitId: '',
+          linkId: params.linkId,
+          sourceType: 'link_click',
+          grossAdvertiserUsd: 0,
+          publisherAmountUsd: earned,
+          platformFeeUsd: 0,
+          riskScore: Number(params.riskScore || 0),
+          status: 'validated',
+          reason: 'valid_traffic',
+          releasedAt: now,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      if (revValidations.length > 2000) revValidations.length = 2000;
     }
     txResult = {
       clickRecord: {
-        id: `clk_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+        id: clickId,
         linkId: params.linkId,
         linkType: params.linkType,
         ownerId: params.ownerId,
@@ -2198,7 +2298,7 @@ async function recordClickToFirestore(params: {
         fraudReason: params.visitor.fraudReason,
         cpmRate: Number(params.cpmRate || 0),
         earnedAmount: earned,
-        credited: Boolean(updatedOwner),
+        credited,
         createdAt: now,
       },
       updatedOwner,
@@ -2214,12 +2314,12 @@ async function recordClickToFirestore(params: {
   const bucket = params.linkType === 'direct' ? platformStore.directLinks : platformStore.shortLinks;
   if (bucket[params.linkId]) {
     bucket[params.linkId].totalClicks = Number(bucket[params.linkId].totalClicks || 0) + 1;
-    if (params.visitor.isValid) {
+    if (params.visitor.isValid && !isEscrow) {
       bucket[params.linkId].validClicks = Number(bucket[params.linkId].validClicks || 0) + 1;
+      bucket[params.linkId].earnings = Number(
+        (Number(bucket[params.linkId].earnings || 0) + Number(clickRecord.earnedAmount || 0)).toFixed(6)
+      );
     }
-    bucket[params.linkId].earnings = Number(
-      (Number(bucket[params.linkId].earnings || 0) + Number(clickRecord.earnedAmount || 0)).toFixed(6)
-    );
   }
   if (txResult.updatedOwner && params.ownerId) {
     platformStore.users[params.ownerId] = {
@@ -2228,12 +2328,13 @@ async function recordClickToFirestore(params: {
     };
     realtimeBroadcaster?.(`user:${params.ownerId}`, 'publisher:stats_updated', {
       availableBalance: txResult.updatedOwner.availableBalance,
+      escrowBalance: txResult.updatedOwner.escrowBalance || 0,
       totalEarnings: txResult.updatedOwner.totalEarnings,
       linkId: params.linkId,
     });
   }
 
-  if (params.visitor.isValid && params.ownerId && params.ownerId !== 'guest' && bucket[params.linkId]) {
+  if (params.visitor.isValid && !isEscrow && params.ownerId && params.ownerId !== 'guest' && bucket[params.linkId]) {
     const validClicksCount = Number(bucket[params.linkId].validClicks || 0);
     const milestones = [100, 500, 1000, 5000, 10000, 50000];
     if (milestones.includes(validClicksCount)) {
@@ -2255,11 +2356,10 @@ async function recordClickToFirestore(params: {
     }
   }
 
-  if (!params.visitor.isValid && params.ownerId && params.ownerId !== 'guest') {
+  if (!params.visitor.isValid && !isEscrow && params.ownerId && params.ownerId !== 'guest') {
     const fraudReasonText = params.visitor.isBot
       ? 'Terdeteksi traffic bot / skrip otomatis berulang pada tautan.'
       : `Traffic tidak valid berulang (${params.visitor.fraudReason || 'anomali klik'}).`;
-    applyAutoModeration(params.ownerId, fraudReasonText, false);
     const owner = platformStore.users[params.ownerId];
     if (owner?.email) {
       onSuspiciousDeviceAlert?.({
@@ -8873,6 +8973,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         deletionStatus: existing?.deletionStatus || 'none',
         referralCode: existing?.referralCode || uid.slice(0, 8).toUpperCase(),
         availableBalance: Number(existing?.availableBalance || 0),
+        escrowBalance: Number(existing?.escrowBalance || 0),
         pendingBalance: Number(existing?.pendingBalance || 0),
         totalPaid: Number(existing?.totalPaid || 0),
         totalEarnings: Number(existing?.totalEarnings || 0),
@@ -9875,6 +9976,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       deletionStatus: existing?.deletionStatus || 'none',
       referralCode: existing?.referralCode || uid.slice(0, 8).toUpperCase(),
       availableBalance: Number(existing?.availableBalance || 0),
+      escrowBalance: Number(existing?.escrowBalance || 0),
       pendingBalance: Number(existing?.pendingBalance || 0),
       totalPaid: Number(existing?.totalPaid || 0),
       totalEarnings: Number(existing?.totalEarnings || 0),
@@ -11232,6 +11334,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       status: rawUser.status || 'active',
       referralCode: rawUser.referralCode || '',
       availableBalance: Number(rawUser.availableBalance || 0),
+      escrowBalance: Number(rawUser.escrowBalance || 0),
       pendingBalance: Number(rawUser.pendingBalance || 0),
       totalPaid: Number(rawUser.totalPaid || 0),
       totalEarnings: Number(rawUser.totalEarnings || 0),
@@ -21719,7 +21822,41 @@ Tugas evaluasi:
       }
 
       const linkId = String(pubLink.id || pubLink.linkId || '');
-      const visitor = analyzeVisitor(req, linkId, originalReferrer);
+      const baseVisitor = analyzeVisitor(req, linkId, originalReferrer);
+      const clientIp = getClientIp(req);
+      const afInput = {
+        req,
+        eventScope: 'short_link' as const,
+        trafficSource: 'short_link' as const,
+        publisherId: String(pubLink.userId || ''),
+        linkId,
+        country: baseVisitor.country,
+        device: baseVisitor.device,
+        ip: clientIp,
+        ipHash: baseVisitor.ipHash,
+        userAgent: String(req.headers['user-agent'] || ''),
+        referrer: baseVisitor.referrer,
+        sessionId: typeof gateSessionToken === 'string' && gateSessionToken ? gateSessionToken.slice(0, 32) : undefined,
+        signatureValid: true,
+        webdriverDetected: Boolean(req.body?.webdriverDetected),
+        headlessHints: Boolean(req.body?.headlessHints),
+        jsChallengeOk: req.body?.jsChallengeOk !== false,
+        cookiesEnabled: req.body?.cookiesEnabled !== false,
+        clickDelayMs: req.body?.clickDelayMs !== undefined ? Number(req.body.clickDelayMs) : undefined,
+      };
+      const afEval = evaluateTrafficRisk(afInput, platformStore);
+      const visitorAllow = baseVisitor.isValid && !afEval.isHighRisk;
+      const visitor = {
+        ...baseVisitor,
+        ipHash: afEval.ipHash || baseVisitor.ipHash,
+        isValid: visitorAllow,
+        isBot: baseVisitor.isBot || afEval.isBot,
+        fraudReason: !baseVisitor.isValid
+          ? baseVisitor.fraudReason
+          : afEval.isHighRisk || afEval.escrowHold
+          ? afEval.primaryReason
+          : '',
+      };
       const revShare = Number(settings?.publisherRevenueSharePct || 70);
       const { cpmRate, earnedAmount } = await computeEarnedAmount(visitor.country, visitor.device, visitor.isValid, revShare);
 
@@ -21730,10 +21867,36 @@ Tugas evaluasi:
         visitor,
         cpmRate,
         earnedAmount,
+        escrowHold: visitor.isValid && afEval.escrowHold,
+        riskScore: afEval.riskScore,
+        validationId: afEval.validationId,
+        idempotencyKey: afEval.idempotencyKey,
+      });
+
+      void recordAntiFraudEvaluation({
+        evalResult: afEval,
+        input: afInput,
+        platformStore,
+        pgDb: hasDatabaseUrl() ? { query: pgQuery } : undefined,
+        hasDatabaseUrl: hasDatabaseUrl(),
+        publisherShareUsd: visitor.isValid ? earnedAmount : 0,
+        onNotify: (ev) => {
+          dispatchAntiFraudNotification({
+            ...ev,
+            platformStore,
+            pgUpsertNotification,
+            broadcastRealtime: realtimeBroadcaster || undefined,
+          });
+        },
       });
 
       const destinationUrl = resolveSmartDestination(pubLink, visitor.country, visitor.device);
-      res.json({ destinationUrl, isValid: visitor.isValid, earnedAmount });
+      res.json({
+        destinationUrl,
+        isValid: visitor.isValid && !afEval.escrowHold,
+        escrowHold: visitor.isValid && afEval.escrowHold,
+        earnedAmount: visitor.isValid && !afEval.escrowHold ? earnedAmount : 0,
+      });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Gagal menyelesaikan redirect.' });
     }
@@ -21851,7 +22014,42 @@ Tugas evaluasi:
       }
 
       const directId = String(pubDirect.id || pubDirect.directId || '');
-      const visitor = analyzeVisitor(req, directId, originalReferrer);
+      const baseVisitor = analyzeVisitor(req, directId, originalReferrer);
+      const clientIp = getClientIp(req);
+      const afInput = {
+        req,
+        eventScope: 'direct_link' as const,
+        trafficSource: 'direct_link' as const,
+        publisherId: String(pubDirect.userId || ''),
+        websiteId: String(pubDirect.websiteId || ''),
+        linkId: directId,
+        country: baseVisitor.country,
+        device: baseVisitor.device,
+        ip: clientIp,
+        ipHash: baseVisitor.ipHash,
+        userAgent: String(req.headers['user-agent'] || ''),
+        referrer: baseVisitor.referrer,
+        sessionId: typeof gateSessionToken === 'string' && gateSessionToken ? gateSessionToken.slice(0, 32) : undefined,
+        signatureValid: true,
+        webdriverDetected: Boolean(req.body?.webdriverDetected),
+        headlessHints: Boolean(req.body?.headlessHints),
+        jsChallengeOk: req.body?.jsChallengeOk !== false,
+        cookiesEnabled: req.body?.cookiesEnabled !== false,
+        clickDelayMs: req.body?.clickDelayMs !== undefined ? Number(req.body.clickDelayMs) : undefined,
+      };
+      const afEval = evaluateTrafficRisk(afInput, platformStore);
+      const visitorAllow = baseVisitor.isValid && !afEval.isHighRisk;
+      const visitor = {
+        ...baseVisitor,
+        ipHash: afEval.ipHash || baseVisitor.ipHash,
+        isValid: visitorAllow,
+        isBot: baseVisitor.isBot || afEval.isBot,
+        fraudReason: !baseVisitor.isValid
+          ? baseVisitor.fraudReason
+          : afEval.isHighRisk || afEval.escrowHold
+          ? afEval.primaryReason
+          : '',
+      };
       const revShare = Number(settings?.publisherRevenueSharePct || 70);
       const { cpmRate, earnedAmount } = await computeEarnedAmount(visitor.country, visitor.device, visitor.isValid, revShare);
 
@@ -21862,9 +22060,35 @@ Tugas evaluasi:
         visitor,
         cpmRate,
         earnedAmount,
+        escrowHold: visitor.isValid && afEval.escrowHold,
+        riskScore: afEval.riskScore,
+        validationId: afEval.validationId,
+        idempotencyKey: afEval.idempotencyKey,
       });
 
-      res.json({ destinationUrl: pubDirect.destinationUrl, isValid: visitor.isValid, earnedAmount });
+      void recordAntiFraudEvaluation({
+        evalResult: afEval,
+        input: afInput,
+        platformStore,
+        pgDb: hasDatabaseUrl() ? { query: pgQuery } : undefined,
+        hasDatabaseUrl: hasDatabaseUrl(),
+        publisherShareUsd: visitor.isValid ? earnedAmount : 0,
+        onNotify: (ev) => {
+          dispatchAntiFraudNotification({
+            ...ev,
+            platformStore,
+            pgUpsertNotification,
+            broadcastRealtime: realtimeBroadcaster || undefined,
+          });
+        },
+      });
+
+      res.json({
+        destinationUrl: pubDirect.destinationUrl,
+        isValid: visitor.isValid && !afEval.escrowHold,
+        escrowHold: visitor.isValid && afEval.escrowHold,
+        earnedAmount: visitor.isValid && !afEval.escrowHold ? earnedAmount : 0,
+      });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -23463,6 +23687,23 @@ Tugas evaluasi:
   });
   realtimeBroadcaster = adNetExt.broadcastRealtime;
 
+  // 8b. Centralized Anti-Fraud & Traffic Quality Center API
+  attachAntiFraudExtension({
+    app,
+    platformStore,
+    scheduleSaveStore,
+    saveStoreNow,
+    pgDb: {
+      query: pgQuery,
+      pgUpsertNotification,
+      pgUpsertUser,
+      pgInsertAuditLog,
+    },
+    verifyFirebaseTokenDetails,
+    resolveAdminActor,
+    broadcastRealtime: adNetExt.broadcastRealtime,
+  });
+
   app.get('/sitemap.xml', async (req: Request, res: Response) => {
     const settings = await getLivePlatformSettings();
     const baseUrl = String(
@@ -24328,7 +24569,36 @@ Tugas evaluasi:
       }
 
       const directId = String(pubDirect.id || pubDirect.directId || '');
-      const visitor = analyzeVisitor(req, directId);
+      const baseVisitor = analyzeVisitor(req, directId);
+      const clientIp = getClientIp(req);
+      const afInput = {
+        req,
+        eventScope: 'direct_link' as const,
+        trafficSource: 'direct_link' as const,
+        publisherId: String(pubDirect.userId || ''),
+        websiteId: String(pubDirect.websiteId || ''),
+        linkId: directId,
+        country: baseVisitor.country,
+        device: baseVisitor.device,
+        ip: clientIp,
+        ipHash: baseVisitor.ipHash,
+        userAgent: String(req.headers['user-agent'] || ''),
+        referrer: baseVisitor.referrer,
+        signatureValid: true,
+      };
+      const afEval = evaluateTrafficRisk(afInput, platformStore);
+      const visitorAllow = baseVisitor.isValid && !afEval.isHighRisk;
+      const visitor = {
+        ...baseVisitor,
+        ipHash: afEval.ipHash || baseVisitor.ipHash,
+        isValid: visitorAllow,
+        isBot: baseVisitor.isBot || afEval.isBot,
+        fraudReason: !baseVisitor.isValid
+          ? baseVisitor.fraudReason
+          : afEval.isHighRisk || afEval.escrowHold
+          ? afEval.primaryReason
+          : '',
+      };
       const revShare = Number(settings?.publisherRevenueSharePct || 70);
       const { cpmRate, earnedAmount } = await computeEarnedAmount(visitor.country, visitor.device, visitor.isValid, revShare);
 
@@ -24339,6 +24609,27 @@ Tugas evaluasi:
         visitor,
         cpmRate,
         earnedAmount,
+        escrowHold: visitor.isValid && afEval.escrowHold,
+        riskScore: afEval.riskScore,
+        validationId: afEval.validationId,
+        idempotencyKey: afEval.idempotencyKey,
+      });
+
+      void recordAntiFraudEvaluation({
+        evalResult: afEval,
+        input: afInput,
+        platformStore,
+        pgDb: hasDatabaseUrl() ? { query: pgQuery } : undefined,
+        hasDatabaseUrl: hasDatabaseUrl(),
+        publisherShareUsd: visitor.isValid ? earnedAmount : 0,
+        onNotify: (ev) => {
+          dispatchAntiFraudNotification({
+            ...ev,
+            platformStore,
+            pgUpsertNotification,
+            broadcastRealtime: realtimeBroadcaster || undefined,
+          });
+        },
       });
 
       return res.redirect(302, pubDirect.destinationUrl);
@@ -24413,7 +24704,35 @@ Tugas evaluasi:
       }
 
       const linkId = String(pubLink.id || pubLink.linkId || '');
-      const visitor = analyzeVisitor(req, linkId);
+      const baseVisitor = analyzeVisitor(req, linkId);
+      const clientIp = getClientIp(req);
+      const afInput = {
+        req,
+        eventScope: 'short_link' as const,
+        trafficSource: 'short_link' as const,
+        publisherId: String(pubLink.userId || ''),
+        linkId,
+        country: baseVisitor.country,
+        device: baseVisitor.device,
+        ip: clientIp,
+        ipHash: baseVisitor.ipHash,
+        userAgent: String(req.headers['user-agent'] || ''),
+        referrer: baseVisitor.referrer,
+        signatureValid: true,
+      };
+      const afEval = evaluateTrafficRisk(afInput, platformStore);
+      const visitorAllow = baseVisitor.isValid && !afEval.isHighRisk;
+      const visitor = {
+        ...baseVisitor,
+        ipHash: afEval.ipHash || baseVisitor.ipHash,
+        isValid: visitorAllow,
+        isBot: baseVisitor.isBot || afEval.isBot,
+        fraudReason: !baseVisitor.isValid
+          ? baseVisitor.fraudReason
+          : afEval.isHighRisk || afEval.escrowHold
+          ? afEval.primaryReason
+          : '',
+      };
       const revShare = Number(settings?.publisherRevenueSharePct || 70);
       const { cpmRate, earnedAmount } = await computeEarnedAmount(visitor.country, visitor.device, visitor.isValid, revShare);
 
@@ -24424,6 +24743,27 @@ Tugas evaluasi:
         visitor,
         cpmRate,
         earnedAmount,
+        escrowHold: visitor.isValid && afEval.escrowHold,
+        riskScore: afEval.riskScore,
+        validationId: afEval.validationId,
+        idempotencyKey: afEval.idempotencyKey,
+      });
+
+      void recordAntiFraudEvaluation({
+        evalResult: afEval,
+        input: afInput,
+        platformStore,
+        pgDb: hasDatabaseUrl() ? { query: pgQuery } : undefined,
+        hasDatabaseUrl: hasDatabaseUrl(),
+        publisherShareUsd: visitor.isValid ? earnedAmount : 0,
+        onNotify: (ev) => {
+          dispatchAntiFraudNotification({
+            ...ev,
+            platformStore,
+            pgUpsertNotification,
+            broadcastRealtime: realtimeBroadcaster || undefined,
+          });
+        },
       });
 
       const target = resolveSmartDestination(pubLink, visitor.country, visitor.device);

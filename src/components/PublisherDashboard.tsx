@@ -134,6 +134,7 @@ import { PublisherAdUnitsTab } from './publisher/PublisherAdUnitsTab';
 import { PublisherWebsiteIntegrationTab } from './publisher/PublisherWebsiteIntegrationTab';
 import { PublisherReportsTab } from './publisher/PublisherReportsTab';
 import { PublisherFraudAppealsTab } from './publisher/PublisherFraudAppealsTab';
+import { PublisherTrafficQualityTab } from './publisher/PublisherTrafficQualityTab';
 import { PublisherPremiumTab } from './publisher/PublisherPremiumTab';
 import { IdentityVerificationTab } from './publisher/IdentityVerificationTab';
 import { PublisherOverviewTab } from './publisher/PublisherOverviewTab';
@@ -220,8 +221,9 @@ const PUBLISHER_SIDEBAR_NAV: SidebarNavGroup[] = [
     key: 'traffic_banding_group',
     label: 'Traffic & Compliance',
     icon: Shield,
-    matchTabs: ['fraud_appeals', 'api'],
+    matchTabs: ['traffic_quality', 'fraud_appeals', 'api'],
     children: [
+      { id: 'traffic_quality', label: 'Traffic Quality' },
       { id: 'fraud_appeals', label: 'Traffic & Compliance' },
       { id: 'api', label: 'API Management' },
     ],
@@ -259,6 +261,7 @@ const MENU_ITEMS: { id: PubTab; label: string; icon: React.ComponentType<{ class
   { id: 'payment_history', label: 'Payment History', icon: History },
   { id: 'withdrawals', label: 'Withdraw Funds', icon: ArrowUpRight },
   { id: 'fraud_appeals', label: 'Traffic & Compliance', icon: Shield },
+  { id: 'traffic_quality', label: 'Traffic Quality', icon: Shield },
   { id: 'referrals', label: 'Referral Program', icon: Users },
   { id: 'premium', label: 'Premium', icon: Crown },
   { id: 'api', label: 'API Management', icon: KeyRound },
@@ -1285,6 +1288,8 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
       'earnings',
       'payment_history',
       'withdrawals',
+      'traffic_quality',
+      'fraud_appeals',
       'referrals',
       'notifications',
       'settings',
@@ -3490,6 +3495,15 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
             <PublisherFraudAppealsTab
               websites={websites}
               onNotify={onNotify}
+            />
+          )}
+
+          {/* TAB: TRAFFIC QUALITY & ESCROW */}
+          {tab === 'traffic_quality' && (
+            <PublisherTrafficQualityTab
+              onNotify={onNotify}
+              onOpenWithdrawals={() => setTab('withdrawals')}
+              onOpenAppeals={() => setTab('fraud_appeals')}
             />
           )}
 

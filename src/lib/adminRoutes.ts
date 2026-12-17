@@ -8,6 +8,7 @@ export type AdminTab =
   | 'direct_link_ads'
   | 'ad_traffic_health'
   | 'fraud_detection'
+  | 'anti_fraud_center'
   | 'ad_reports'
   | 'cpm'
   | 'finance_ledger'
@@ -38,6 +39,7 @@ export const ADMIN_TAB_SUBPATHS: Record<AdminTab, string> = {
   direct_link_ads: 'direct-link-ads',
   ad_traffic_health: 'ad-traffic',
   fraud_detection: 'fraud-detection',
+  anti_fraud_center: 'anti-fraud-center',
   ad_reports: 'ad-reports',
   cpm: 'cpm-revenue',
   finance_ledger: 'finance',
@@ -78,6 +80,8 @@ const SUBPATH_TO_ADMIN_TAB: Record<string, AdminTab> = {
   'ad-traffic': 'ad_traffic_health',
   'ad-traffic-health': 'ad_traffic_health',
   'fraud-detection': 'fraud_detection',
+  'anti-fraud-center': 'anti_fraud_center',
+  'anti-fraud': 'anti_fraud_center',
   'ad-reports': 'ad_reports',
   'ad_reports': 'ad_reports',
   'cpm-revenue': 'cpm',

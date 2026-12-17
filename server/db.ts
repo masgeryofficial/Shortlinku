@@ -619,6 +619,18 @@ export const EXPECTED_SHORTLINKU_TABLES: readonly string[] = [
   'homepage_testimonials',
   'testimonial_assets',
   'testimonial_sync_outbox',
+  'fraud_events',
+  'traffic_risk_assessments',
+  'traffic_validations',
+  'impression_validations',
+  'click_validations',
+  'revenue_validations',
+  'publisher_traffic_quality',
+  'campaign_traffic_quality',
+  'fraud_rules',
+  'fraud_blacklist',
+  'fraud_investigations',
+  'fraud_audit_logs',
 ];
 
 export interface ReadOnlyPostgresInspection {
@@ -1821,9 +1833,305 @@ const MIGRATION_STATEMENTS: string[] = [
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
   `CREATE INDEX IF NOT EXISTS idx_testimonial_sync_outbox_status ON testimonial_sync_outbox (status, next_retry_at ASC)`,
+
+  // 59. Publisher escrow balance for held suspicious traffic revenue (kept separate from withdrawal pending_balance)
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS escrow_balance NUMERIC(18, 6) NOT NULL DEFAULT 0`,
+
+  // 60. fraud_rules (Configurable anti-fraud detection rules, weights, thresholds & priorities)
+  `CREATE TABLE IF NOT EXISTS fraud_rules (
+    id TEXT PRIMARY KEY,
+    rule_key TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'behavioral',
+    description TEXT NOT NULL DEFAULT '',
+    enabled BOOLEAN NOT NULL DEFAULT true,
+    weight INTEGER NOT NULL DEFAULT 15,
+    threshold NUMERIC(14, 4) NOT NULL DEFAULT 1,
+    rate_limit_window_sec INTEGER NOT NULL DEFAULT 60,
+    rate_limit_max INTEGER NOT NULL DEFAULT 20,
+    sensitivity TEXT NOT NULL DEFAULT 'balanced',
+    priority INTEGER NOT NULL DEFAULT 100,
+    action_on_match TEXT NOT NULL DEFAULT 'score',
+    config_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_by TEXT NOT NULL DEFAULT 'system',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_fraud_rules_enabled_priority ON fraud_rules (enabled, priority ASC)`,
+
+  // 61. fraud_blacklist (IP hashes, session tokens, malicious traffic sources & rule-based blocks with optional expiry)
+  `CREATE TABLE IF NOT EXISTS fraud_blacklist (
+    id TEXT PRIMARY KEY,
+    entry_type TEXT NOT NULL DEFAULT 'ip_hash',
+    value TEXT NOT NULL,
+    normalized_value TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    severity TEXT NOT NULL DEFAULT 'high',
+    rule_pattern TEXT NOT NULL DEFAULT '',
+    active BOOLEAN NOT NULL DEFAULT true,
+    expires_at TIMESTAMPTZ NULL,
+    created_by TEXT NOT NULL DEFAULT 'system',
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_fraud_blacklist_type_val ON fraud_blacklist (entry_type, normalized_value)`,
+  `CREATE INDEX IF NOT EXISTS idx_fraud_blacklist_active_exp ON fraud_blacklist (active, expires_at)`,
+
+  // 62. traffic_validations (Top-level request validation & replay-protection log, 90-day retention)
+  `CREATE TABLE IF NOT EXISTS traffic_validations (
+    id TEXT PRIMARY KEY,
+    nonce TEXT NOT NULL UNIQUE,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    event_scope TEXT NOT NULL DEFAULT 'ad_serve',
+    traffic_source TEXT NOT NULL DEFAULT 'ad_unit',
+    publisher_id TEXT NOT NULL DEFAULT '',
+    website_id TEXT NOT NULL DEFAULT '',
+    ad_unit_id TEXT NOT NULL DEFAULT '',
+    campaign_id TEXT NOT NULL DEFAULT '',
+    advertiser_id TEXT NOT NULL DEFAULT '',
+    link_id TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '',
+    ip_hash TEXT NOT NULL DEFAULT '',
+    country TEXT NOT NULL DEFAULT 'ID',
+    device TEXT NOT NULL DEFAULT 'desktop',
+    referrer_domain TEXT NOT NULL DEFAULT '',
+    signature_valid BOOLEAN NOT NULL DEFAULT true,
+    replay_blocked BOOLEAN NOT NULL DEFAULT false,
+    risk_score INTEGER NOT NULL DEFAULT 0,
+    risk_category TEXT NOT NULL DEFAULT 'valid',
+    validation_status TEXT NOT NULL DEFAULT 'validated',
+    decision TEXT NOT NULL DEFAULT 'allow',
+    detection_reasons JSONB NOT NULL DEFAULT '[]'::jsonb,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '90 days'),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_traffic_validations_created ON traffic_validations (created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_traffic_validations_pub_status ON traffic_validations (publisher_id, validation_status, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_traffic_validations_cmp ON traffic_validations (campaign_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_traffic_validations_expires ON traffic_validations (expires_at)`,
+
+  // 63. traffic_risk_assessments (Per-event 0-100 risk breakdown with matched rule signals, 90-day retention)
+  `CREATE TABLE IF NOT EXISTS traffic_risk_assessments (
+    id TEXT PRIMARY KEY,
+    validation_id TEXT NOT NULL REFERENCES traffic_validations(id) ON DELETE CASCADE,
+    risk_score INTEGER NOT NULL DEFAULT 0,
+    risk_category TEXT NOT NULL DEFAULT 'valid',
+    primary_reason TEXT NOT NULL DEFAULT '',
+    matched_signals JSONB NOT NULL DEFAULT '[]'::jsonb,
+    corroborated_signals INTEGER NOT NULL DEFAULT 0,
+    vpn_or_proxy_flag BOOLEAN NOT NULL DEFAULT false,
+    datacenter_flag BOOLEAN NOT NULL DEFAULT false,
+    headless_flag BOOLEAN NOT NULL DEFAULT false,
+    bot_flag BOOLEAN NOT NULL DEFAULT false,
+    throttled_unit BOOLEAN NOT NULL DEFAULT false,
+    session_id TEXT NOT NULL DEFAULT '',
+    ip_hash TEXT NOT NULL DEFAULT '',
+    expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '90 days'),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_traffic_risk_assessments_val ON traffic_risk_assessments (validation_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_traffic_risk_assessments_cat ON traffic_risk_assessments (risk_category, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_traffic_risk_assessments_expires ON traffic_risk_assessments (expires_at)`,
+
+  // 64. fraud_events (Individual flagged/suspicious fraud detections with evidence, 90-day retention)
+  `CREATE TABLE IF NOT EXISTS fraud_events (
+    id TEXT PRIMARY KEY,
+    validation_id TEXT NULL REFERENCES traffic_validations(id) ON DELETE SET NULL,
+    signal_type TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'medium',
+    risk_score INTEGER NOT NULL DEFAULT 0,
+    publisher_id TEXT NOT NULL DEFAULT '',
+    website_id TEXT NOT NULL DEFAULT '',
+    ad_unit_id TEXT NOT NULL DEFAULT '',
+    campaign_id TEXT NOT NULL DEFAULT '',
+    advertiser_id TEXT NOT NULL DEFAULT '',
+    traffic_source TEXT NOT NULL DEFAULT 'ad_unit',
+    session_id TEXT NOT NULL DEFAULT '',
+    ip_hash TEXT NOT NULL DEFAULT '',
+    country TEXT NOT NULL DEFAULT 'ID',
+    action_taken TEXT NOT NULL DEFAULT 'flagged',
+    reason TEXT NOT NULL DEFAULT '',
+    evidence_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    review_status TEXT NOT NULL DEFAULT 'open',
+    expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '90 days'),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_fraud_events_created ON fraud_events (created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_fraud_events_pub ON fraud_events (publisher_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_fraud_events_cmp ON fraud_events (campaign_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_fraud_events_signal ON fraud_events (signal_type, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_fraud_events_expires ON fraud_events (expires_at)`,
+
+  // 65. impression_validations (Ad impression delivery & viewability fraud check records, 90-day retention)
+  `CREATE TABLE IF NOT EXISTS impression_validations (
+    id TEXT PRIMARY KEY,
+    validation_id TEXT NULL REFERENCES traffic_validations(id) ON DELETE SET NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    publisher_id TEXT NOT NULL DEFAULT '',
+    website_id TEXT NOT NULL DEFAULT '',
+    ad_unit_id TEXT NOT NULL DEFAULT '',
+    campaign_id TEXT NOT NULL DEFAULT '',
+    advertiser_id TEXT NOT NULL DEFAULT '',
+    ad_format TEXT NOT NULL DEFAULT 'display_banner',
+    session_id TEXT NOT NULL DEFAULT '',
+    ip_hash TEXT NOT NULL DEFAULT '',
+    view_ms INTEGER NOT NULL DEFAULT 0,
+    viewport_visible BOOLEAN NOT NULL DEFAULT true,
+    risk_score INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'validated',
+    fraud_reason TEXT NOT NULL DEFAULT '',
+    advertiser_cost_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    publisher_share_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    is_fallback_ad BOOLEAN NOT NULL DEFAULT false,
+    expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '90 days'),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_imp_validations_pub ON impression_validations (publisher_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_imp_validations_cmp ON impression_validations (campaign_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_imp_validations_expires ON impression_validations (expires_at)`,
+
+  // 66. click_validations (Ad click & short/direct link click validation records, 90-day retention)
+  `CREATE TABLE IF NOT EXISTS click_validations (
+    id TEXT PRIMARY KEY,
+    validation_id TEXT NULL REFERENCES traffic_validations(id) ON DELETE SET NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    click_scope TEXT NOT NULL DEFAULT 'ad_unit',
+    publisher_id TEXT NOT NULL DEFAULT '',
+    website_id TEXT NOT NULL DEFAULT '',
+    ad_unit_id TEXT NOT NULL DEFAULT '',
+    link_id TEXT NOT NULL DEFAULT '',
+    campaign_id TEXT NOT NULL DEFAULT '',
+    advertiser_id TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '',
+    ip_hash TEXT NOT NULL DEFAULT '',
+    click_delay_ms INTEGER NOT NULL DEFAULT 0,
+    risk_score INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'validated',
+    fraud_reason TEXT NOT NULL DEFAULT '',
+    advertiser_cost_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    publisher_share_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '90 days'),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_clk_validations_pub ON click_validations (publisher_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_clk_validations_cmp ON click_validations (campaign_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_clk_validations_expires ON click_validations (expires_at)`,
+
+  // 67. revenue_validations (5-state Publisher & Advertiser financial validation escrow ledger)
+  `CREATE TABLE IF NOT EXISTS revenue_validations (
+    id TEXT PRIMARY KEY,
+    validation_id TEXT NULL REFERENCES traffic_validations(id) ON DELETE SET NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    publisher_id TEXT NOT NULL DEFAULT '',
+    advertiser_id TEXT NOT NULL DEFAULT '',
+    campaign_id TEXT NOT NULL DEFAULT '',
+    ad_unit_id TEXT NOT NULL DEFAULT '',
+    link_id TEXT NOT NULL DEFAULT '',
+    source_type TEXT NOT NULL DEFAULT 'ad_impression',
+    gross_advertiser_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    publisher_amount_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    platform_fee_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    risk_score INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending_validation',
+    reason TEXT NOT NULL DEFAULT '',
+    reviewed_by TEXT NOT NULL DEFAULT '',
+    review_note TEXT NOT NULL DEFAULT '',
+    released_at TIMESTAMPTZ NULL,
+    reversed_at TIMESTAMPTZ NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_revenue_validations_pub_status ON revenue_validations (publisher_id, status, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_revenue_validations_adv_cmp ON revenue_validations (advertiser_id, campaign_id, status, created_at DESC)`,
+
+  // 68. publisher_traffic_quality (Aggregated quality metrics & throttle safeguard state per Publisher)
+  `CREATE TABLE IF NOT EXISTS publisher_traffic_quality (
+    publisher_id TEXT PRIMARY KEY,
+    total_events INTEGER NOT NULL DEFAULT 0,
+    valid_events INTEGER NOT NULL DEFAULT 0,
+    suspicious_events INTEGER NOT NULL DEFAULT 0,
+    invalid_events INTEGER NOT NULL DEFAULT 0,
+    valid_impressions INTEGER NOT NULL DEFAULT 0,
+    invalid_impressions INTEGER NOT NULL DEFAULT 0,
+    valid_clicks INTEGER NOT NULL DEFAULT 0,
+    invalid_clicks INTEGER NOT NULL DEFAULT 0,
+    quality_score NUMERIC(6, 2) NOT NULL DEFAULT 100,
+    avg_risk_score NUMERIC(6, 2) NOT NULL DEFAULT 0,
+    pending_revenue_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    validated_revenue_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    rejected_revenue_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    throttled BOOLEAN NOT NULL DEFAULT false,
+    throttle_reason TEXT NOT NULL DEFAULT '',
+    throttled_until TIMESTAMPTZ NULL,
+    last_event_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+
+  // 69. campaign_traffic_quality (Aggregated protection, invalid savings & quality score per Advertiser campaign)
+  `CREATE TABLE IF NOT EXISTS campaign_traffic_quality (
+    campaign_id TEXT PRIMARY KEY,
+    advertiser_id TEXT NOT NULL DEFAULT '',
+    total_events INTEGER NOT NULL DEFAULT 0,
+    valid_impressions INTEGER NOT NULL DEFAULT 0,
+    invalid_impressions INTEGER NOT NULL DEFAULT 0,
+    valid_clicks INTEGER NOT NULL DEFAULT 0,
+    invalid_clicks INTEGER NOT NULL DEFAULT 0,
+    suspicious_events INTEGER NOT NULL DEFAULT 0,
+    quality_score NUMERIC(6, 2) NOT NULL DEFAULT 100,
+    protected_savings_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    adjusted_refund_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    last_event_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_campaign_tq_adv ON campaign_traffic_quality (advertiser_id, updated_at DESC)`,
+
+  // 70. fraud_investigations (Manual review cases, publisher risk investigations & resolutions)
+  `CREATE TABLE IF NOT EXISTS fraud_investigations (
+    id TEXT PRIMARY KEY,
+    target_type TEXT NOT NULL DEFAULT 'publisher',
+    target_id TEXT NOT NULL,
+    publisher_id TEXT NOT NULL DEFAULT '',
+    campaign_id TEXT NOT NULL DEFAULT '',
+    validation_id TEXT NOT NULL DEFAULT '',
+    severity TEXT NOT NULL DEFAULT 'medium',
+    status TEXT NOT NULL DEFAULT 'open',
+    title TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    evidence_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    resolution_action TEXT NOT NULL DEFAULT '',
+    resolution_reason TEXT NOT NULL DEFAULT '',
+    assigned_admin_id TEXT NOT NULL DEFAULT '',
+    resolved_by TEXT NOT NULL DEFAULT '',
+    resolved_at TIMESTAMPTZ NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_fraud_investigations_status ON fraud_investigations (status, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_fraud_investigations_pub ON fraud_investigations (publisher_id, created_at DESC)`,
+
+  // 71. fraud_audit_logs (Immutable log of admin manual decisions, automated throttles & revenue adjustments)
+  `CREATE TABLE IF NOT EXISTS fraud_audit_logs (
+    id TEXT PRIMARY KEY,
+    actor_id TEXT NOT NULL DEFAULT 'system',
+    actor_role TEXT NOT NULL DEFAULT 'system',
+    action TEXT NOT NULL,
+    target_type TEXT NOT NULL DEFAULT 'traffic',
+    target_id TEXT NOT NULL DEFAULT '',
+    publisher_id TEXT NOT NULL DEFAULT '',
+    advertiser_id TEXT NOT NULL DEFAULT '',
+    campaign_id TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    amount_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_fraud_audit_logs_created ON fraud_audit_logs (created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_fraud_audit_logs_target ON fraud_audit_logs (target_type, target_id)`,
 ];
 
-export const POSTGRES_SCHEMA_VERSION = '2026_12_16_homepage_testimonials_sync_v2';
+export const POSTGRES_SCHEMA_VERSION = '2026_12_17_anti_fraud_traffic_quality_v1';
 
 export async function runPostgresMigrations(targetPool?: Pool): Promise<void> {
   const activePool = targetPool || getPool();
@@ -2100,6 +2408,7 @@ export function mapUserRow(row: QueryResultRow): Record<string, any> {
     status: String(row.status || 'active'),
     availableBalance: toNum(row.available_balance, 0),
     pendingBalance: toNum(row.pending_balance, 0),
+    escrowBalance: toNum(row.escrow_balance, 0),
     totalPaid: toNum(row.total_paid, 0),
     totalEarnings: toNum(row.total_earnings, 0),
     advertiserBalance: toNum(row.advertiser_balance, 0),
@@ -5132,6 +5441,10 @@ export async function txRecordClickAndCredit(params: {
   cpmRate: number;
   earnedAmount: number;
   linkTitleOrCode?: string;
+  escrowHold?: boolean;
+  riskScore?: number;
+  validationId?: string;
+  idempotencyKey?: string;
 }): Promise<{
   clickRecord: Record<string, any>;
   updatedOwner?: Record<string, any>;
@@ -5140,6 +5453,7 @@ export async function txRecordClickAndCredit(params: {
     const now = new Date().toISOString();
     const clickId = genId('clk');
     const isRealOwner = Boolean(params.ownerId && params.ownerId !== 'guest');
+    const isEscrow = Boolean(params.escrowHold);
     const earned = params.visitor.isValid && isRealOwner ? roundMoney(toNum(params.earnedAmount, 0)) : 0;
     let credited = false;
     let updatedOwner: Record<string, any> | undefined;
@@ -5152,7 +5466,7 @@ export async function txRecordClickAndCredit(params: {
            earnings = ROUND((earnings + $3)::numeric, 6),
            updated_at = $4
          WHERE id = $1`,
-        [params.linkId, params.visitor.isValid ? 1 : 0, earned, now]
+        [params.linkId, params.visitor.isValid && !isEscrow ? 1 : 0, isEscrow ? 0 : earned, now]
       );
     } else if (params.linkType === 'direct') {
       await client.query(
@@ -5162,41 +5476,108 @@ export async function txRecordClickAndCredit(params: {
            earnings = ROUND((earnings + $3)::numeric, 6),
            updated_at = $4
          WHERE id = $1`,
-        [params.linkId, params.visitor.isValid ? 1 : 0, earned, now]
+        [params.linkId, params.visitor.isValid && !isEscrow ? 1 : 0, isEscrow ? 0 : earned, now]
       );
     }
 
     if (params.visitor.isValid && isRealOwner && earned > 0) {
       const userRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [params.ownerId]);
       if (userRes.rows.length > 0) {
-        const uRes = await client.query(
-          `UPDATE users SET
-             available_balance = ROUND((available_balance + $2)::numeric, 6),
-             total_earnings = ROUND((total_earnings + $2)::numeric, 6),
-             updated_at = $3
-           WHERE uid = $1
-           RETURNING *`,
-          [params.ownerId, earned, now]
-        );
-        updatedOwner = mapUserRow(uRes.rows[0]);
-        credited = true;
+        if (isEscrow) {
+          const uRes = await client.query(
+            `UPDATE users SET
+               escrow_balance = ROUND((escrow_balance + $2)::numeric, 6),
+               updated_at = $3
+             WHERE uid = $1
+             RETURNING *`,
+            [params.ownerId, earned, now]
+          );
+          updatedOwner = mapUserRow(uRes.rows[0]);
+          credited = false;
 
-        await pgInsertLedger(
-          {
-            id: genId('tx'),
-            userId: params.ownerId,
-            roleContext: 'publisher',
-            type: 'publisher_earning',
-            amountUsd: earned,
-            platformFeeUsd: 0,
-            balanceAfterUsd: updatedOwner.availableBalance,
-            referenceId: params.linkId,
-            description: `Klik valid ${params.linkType === 'direct' ? 'Direct Link' : 'Shortlink'} (${params.visitor.country}/${params.visitor.device})`,
-            status: 'completed',
-            createdAt: now,
-          },
-          client
-        );
+          await client.query(
+            `INSERT INTO revenue_validations (
+              id, validation_id, idempotency_key, publisher_id, advertiser_id, campaign_id, ad_unit_id, link_id,
+              source_type, gross_advertiser_usd, publisher_amount_usd, platform_fee_usd, risk_score, status, reason, created_at, updated_at
+            ) VALUES ($1,$2,$3,$4,'','','',$5,'link_click',0,$6,0,$7,'pending_validation',$8,$9,$9)
+            ON CONFLICT (idempotency_key) DO NOTHING`,
+            [
+              genId('rev'),
+              params.validationId || null,
+              params.idempotencyKey || `rev_clk_${clickId}`,
+              params.ownerId,
+              params.linkId,
+              earned,
+              toInt(params.riskScore, 40),
+              params.visitor.fraudReason || 'suspicious_traffic_escrow',
+              now,
+            ]
+          );
+
+          await pgInsertLedger(
+            {
+              id: genId('tx'),
+              userId: params.ownerId,
+              roleContext: 'publisher',
+              type: 'publisher_earning',
+              amountUsd: earned,
+              platformFeeUsd: 0,
+              balanceAfterUsd: updatedOwner.availableBalance,
+              referenceId: params.linkId,
+              description: `Pendapatan ditahan (Escrow Validasi) ${params.linkType === 'direct' ? 'Direct Link' : 'Shortlink'} (${params.visitor.country}/${params.visitor.device})`,
+              status: 'pending',
+              createdAt: now,
+            },
+            client
+          );
+        } else {
+          const uRes = await client.query(
+            `UPDATE users SET
+               available_balance = ROUND((available_balance + $2)::numeric, 6),
+               total_earnings = ROUND((total_earnings + $2)::numeric, 6),
+               updated_at = $3
+             WHERE uid = $1
+             RETURNING *`,
+            [params.ownerId, earned, now]
+          );
+          updatedOwner = mapUserRow(uRes.rows[0]);
+          credited = true;
+
+          await client.query(
+            `INSERT INTO revenue_validations (
+              id, validation_id, idempotency_key, publisher_id, advertiser_id, campaign_id, ad_unit_id, link_id,
+              source_type, gross_advertiser_usd, publisher_amount_usd, platform_fee_usd, risk_score, status, reason, released_at, created_at, updated_at
+            ) VALUES ($1,$2,$3,$4,'','','',$5,'link_click',0,$6,0,$7,'validated','valid_traffic',$8,$8,$8)
+            ON CONFLICT (idempotency_key) DO NOTHING`,
+            [
+              genId('rev'),
+              params.validationId || null,
+              params.idempotencyKey || `rev_clk_${clickId}`,
+              params.ownerId,
+              params.linkId,
+              earned,
+              toInt(params.riskScore, 0),
+              now,
+            ]
+          );
+
+          await pgInsertLedger(
+            {
+              id: genId('tx'),
+              userId: params.ownerId,
+              roleContext: 'publisher',
+              type: 'publisher_earning',
+              amountUsd: earned,
+              platformFeeUsd: 0,
+              balanceAfterUsd: updatedOwner.availableBalance,
+              referenceId: params.linkId,
+              description: `Klik valid ${params.linkType === 'direct' ? 'Direct Link' : 'Shortlink'} (${params.visitor.country}/${params.visitor.device})`,
+              status: 'completed',
+              createdAt: now,
+            },
+            client
+          );
+        }
       }
     }
 
@@ -5763,6 +6144,9 @@ export async function txProcessAdExchangeSettlement(params: {
   device?: string;
   viewMs?: number;
   fraudReason?: string;
+  escrowHold?: boolean;
+  riskScore?: number;
+  validationId?: string;
 }): Promise<{
   campaign?: Record<string, any>;
   unit?: Record<string, any>;
@@ -5771,6 +6155,7 @@ export async function txProcessAdExchangeSettlement(params: {
   ledgerEntries: Record<string, any>[];
   deduplicated?: boolean;
   blockedReason?: string;
+  escrowHeld?: boolean;
 }> {
   return withTransaction(async (client) => {
     const now = new Date().toISOString();
@@ -5786,7 +6171,7 @@ export async function txProcessAdExchangeSettlement(params: {
     const ledgerEntries: Record<string, any>[] = [];
     const targetTable = params.eventType === 'impression' ? 'ad_impressions' : 'ad_clicks';
     const idemKey = String(params.idempotencyKey || `${params.eventType}:${params.unitId}:${params.campaignId}:${genId('ev')}`);
-    const hourlyKey = params.isValid && params.hourlyDedupKey ? String(params.hourlyDedupKey).trim().slice(0, 200) : null;
+    const hourlyKey = params.isValid && !params.escrowHold && params.hourlyDedupKey ? String(params.hourlyDedupKey).trim().slice(0, 200) : null;
 
     // Idempotency & persistent hourly visitor deduplication guard BEFORE any balance/counter mutation
     const existingEvt = hourlyKey
@@ -5872,6 +6257,82 @@ export async function txProcessAdExchangeSettlement(params: {
         unit: mapAdUnitRow(updUnitRes.rows[0]),
         campaign: mapCampaignRow(updCmpRes.rows[0]),
         ledgerEntries,
+      };
+    }
+
+    // Suspicious traffic (Risk 30-69): hold Publisher potential share in escrow without deducting Advertiser balance yet
+    if (params.escrowHold) {
+      const insertedEscrow = await recordAuditEvent(false, 0, 0, 0, params.fraudReason || 'suspicious_traffic_escrow', null);
+      if (!insertedEscrow) {
+        return { unit, campaign, ledgerEntries: [], deduplicated: true };
+      }
+      const advCostPotential = roundMoney(Math.max(0, params.advertiserCost));
+      const pubSharePotential = roundMoney(Math.max(0, params.pubShare));
+      const profitPotential = roundMoney(Math.max(0, params.platformProfit));
+      let nextPub: Record<string, any> | undefined;
+
+      if (pubUid && pubSharePotential > 0) {
+        const pLock = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [pubUid]);
+        if (pLock.rows.length > 0) {
+          const pUpd = await client.query(
+            `UPDATE users SET
+               escrow_balance = ROUND((escrow_balance + $2)::numeric, 6),
+               updated_at = $3
+             WHERE uid = $1 RETURNING *`,
+            [pubUid, pubSharePotential, now]
+          );
+          nextPub = mapUserRow(pUpd.rows[0]);
+          ledgerEntries.push(
+            await pgInsertLedger(
+              {
+                id: genId('tx'),
+                userId: pubUid,
+                roleContext: 'publisher',
+                type: 'publisher_earning',
+                amountUsd: pubSharePotential,
+                platformFeeUsd: profitPotential,
+                balanceAfterUsd: nextPub.availableBalance,
+                referenceId: unit.id,
+                description: `Escrow validasi (${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} mencurigakan) unit "${unit.name}"`,
+                status: 'pending',
+                createdAt: now,
+              },
+              client
+            )
+          );
+        }
+      }
+
+      await client.query(
+        `INSERT INTO revenue_validations (
+          id, validation_id, idempotency_key, publisher_id, advertiser_id, campaign_id, ad_unit_id, link_id,
+          source_type, gross_advertiser_usd, publisher_amount_usd, platform_fee_usd, risk_score, status, reason, created_at, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,'',$8,$9,$10,$11,$12,'pending_validation',$13,$14,$14)
+        ON CONFLICT (idempotency_key) DO NOTHING`,
+        [
+          genId('rev'),
+          params.validationId || null,
+          `rev_${idemKey}`,
+          pubUid,
+          advUid,
+          campaign.id,
+          unit.id,
+          params.eventType === 'impression' ? 'ad_impression' : 'ad_click',
+          advCostPotential,
+          pubSharePotential,
+          profitPotential,
+          toInt(params.riskScore, 45),
+          params.fraudReason || 'suspicious_traffic_escrow',
+          now,
+        ]
+      );
+
+      return {
+        unit,
+        campaign,
+        pubUser: nextPub,
+        ledgerEntries,
+        escrowHeld: true,
       };
     }
 
@@ -6034,6 +6495,31 @@ export async function txProcessAdExchangeSettlement(params: {
           },
           client
         )
+      );
+    }
+
+    if (pubShare > 0 || advCost > 0) {
+      await client.query(
+        `INSERT INTO revenue_validations (
+          id, validation_id, idempotency_key, publisher_id, advertiser_id, campaign_id, ad_unit_id, link_id,
+          source_type, gross_advertiser_usd, publisher_amount_usd, platform_fee_usd, risk_score, status, reason, released_at, created_at, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,'',$8,$9,$10,$11,$12,'validated','valid_traffic',$13,$13,$13)
+        ON CONFLICT (idempotency_key) DO NOTHING`,
+        [
+          genId('rev'),
+          params.validationId || null,
+          `rev_${idemKey}`,
+          pubUid,
+          advUid,
+          campaign.id,
+          unit.id,
+          params.eventType === 'impression' ? 'ad_impression' : 'ad_click',
+          advCost,
+          pubShare,
+          platformProfit,
+          toInt(params.riskScore, 0),
+          now,
+        ]
       );
     }
 
@@ -10177,6 +10663,258 @@ export async function pgCountCampaignsUsingVideoUrl(
     [String(advertiserUid).trim(), cleanUrl, String(excludeCampaignId || '').trim()]
   );
   return Number(res.rows[0]?.cnt || 0);
+}
+
+// --- Anti-Fraud & Revenue Validation Escrow SQL Helpers ---
+export async function txResolveRevenueValidation(params: {
+  revenueId: string;
+  action: 'release' | 'reject' | 'mark_under_review' | 'reverse';
+  actorId: string;
+  actorRole: string;
+  reason: string;
+}): Promise<{
+  revenueValidation: Record<string, any>;
+  pubUser?: Record<string, any>;
+  advUser?: Record<string, any>;
+  ledgerEntries: Record<string, any>[];
+}> {
+  return withTransaction(async (client) => {
+    const now = new Date().toISOString();
+    const rRes = await client.query('SELECT * FROM revenue_validations WHERE id = $1 FOR UPDATE', [params.revenueId]);
+    if (rRes.rows.length === 0) {
+      throw new Error('Data validasi revenue tidak ditemukan.');
+    }
+    const row = rRes.rows[0];
+    const prevStatus = String(row.status || 'pending_validation');
+    const pubUid = String(row.publisher_id || '');
+    const advUid = String(row.advertiser_id || '');
+    const cmpId = String(row.campaign_id || '');
+    const unitId = String(row.ad_unit_id || '');
+    const pubAmt = roundMoney(toNum(row.publisher_amount_usd, 0));
+    const advGross = roundMoney(toNum(row.gross_advertiser_usd, 0));
+    const platFee = roundMoney(toNum(row.platform_fee_usd, 0));
+    const ledgerEntries: Record<string, any>[] = [];
+    let pubUser: Record<string, any> | undefined;
+    let advUser: Record<string, any> | undefined;
+
+    if (params.action === 'mark_under_review') {
+      const upd = await client.query(
+        `UPDATE revenue_validations SET status = 'under_review', review_note = $2, reviewed_by = $3, updated_at = $4 WHERE id = $1 RETURNING *`,
+        [params.revenueId, params.reason, params.actorId, now]
+      );
+      await client.query(
+        `INSERT INTO fraud_audit_logs (id, actor_id, actor_role, action, target_type, target_id, publisher_id, advertiser_id, campaign_id, reason, amount_usd, created_at)
+         VALUES ($1,$2,$3,'REVENUE_UNDER_REVIEW','revenue_validation',$4,$5,$6,$7,$8,$9,$10)`,
+        [genId('faud'), params.actorId, params.actorRole, params.revenueId, pubUid, advUid, cmpId, params.reason, pubAmt, now]
+      );
+      return { revenueValidation: upd.rows[0], ledgerEntries };
+    }
+
+    if (params.action === 'release') {
+      if (prevStatus === 'validated') {
+        throw new Error('Pendapatan ini sudah berstatus Validated.');
+      }
+      if (prevStatus === 'rejected' || prevStatus === 'reversed') {
+        throw new Error(`Pendapatan berstatus final (${prevStatus}) tidak dapat dirilis ulang.`);
+      }
+      const uidsToLock = Array.from(new Set([pubUid, advUid].filter(Boolean))).sort();
+      const locked = new Map<string, Record<string, any>>();
+      for (const uid of uidsToLock) {
+        const u = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [uid]);
+        if (u.rows.length > 0) locked.set(uid, mapUserRow(u.rows[0]));
+      }
+      if (advUid && advGross > 0 && locked.has(advUid)) {
+        const a = locked.get(advUid)!;
+        const availAdv = roundMoney(toNum(a.promoCreditBalance, 0) + toNum(a.advertiserBalance, 0));
+        if (availAdv + 1e-9 >= advGross) {
+          let rem = advGross;
+          let nextPromo = toNum(a.promoCreditBalance, 0);
+          if (nextPromo > 0) {
+            const used = Math.min(nextPromo, rem);
+            nextPromo = roundMoney(nextPromo - used);
+            rem = roundMoney(rem - used);
+          }
+          const nextAdvBal = roundMoney(Math.max(0, toNum(a.advertiserBalance, 0) - rem));
+          const aUpd = await client.query(
+            `UPDATE users SET advertiser_balance = $2, promo_credit_balance = $3, updated_at = $4 WHERE uid = $1 RETURNING *`,
+            [advUid, nextAdvBal, nextPromo, now]
+          );
+          advUser = mapUserRow(aUpd.rows[0]);
+          ledgerEntries.push(
+            await pgInsertLedger(
+              {
+                id: genId('tx'),
+                userId: advUid,
+                roleContext: 'advertiser',
+                type: 'ad_spend',
+                amountUsd: -advGross,
+                platformFeeUsd: platFee,
+                balanceAfterUsd: advUser.advertiserBalance,
+                referenceId: cmpId || params.revenueId,
+                description: `Tagihan iklan tervalidasi Admin (${params.reason})`,
+                status: 'completed',
+                createdAt: now,
+              },
+              client
+            )
+          );
+        }
+      }
+      if (pubUid && locked.has(pubUid)) {
+        const p = locked.get(pubUid)!;
+        const nextEscrow = roundMoney(Math.max(0, toNum(p.escrowBalance, 0) - pubAmt));
+        const pUpd = await client.query(
+          `UPDATE users SET
+             escrow_balance = $2,
+             available_balance = ROUND((available_balance + $3)::numeric, 6),
+             total_earnings = ROUND((total_earnings + $3)::numeric, 6),
+             updated_at = $4
+           WHERE uid = $1 RETURNING *`,
+          [pubUid, nextEscrow, pubAmt, now]
+        );
+        pubUser = mapUserRow(pUpd.rows[0]);
+        if (pubAmt > 0) {
+          ledgerEntries.push(
+            await pgInsertLedger(
+              {
+                id: genId('tx'),
+                userId: pubUid,
+                roleContext: 'publisher',
+                type: 'publisher_earning',
+                amountUsd: pubAmt,
+                platformFeeUsd: platFee,
+                balanceAfterUsd: pubUser.availableBalance,
+                referenceId: unitId || params.revenueId,
+                description: `Pelepasan pendapatan escrow tervalidasi Admin (${params.reason})`,
+                status: 'completed',
+                createdAt: now,
+              },
+              client
+            )
+          );
+        }
+      }
+      const upd = await client.query(
+        `UPDATE revenue_validations SET status = 'validated', review_note = $2, reviewed_by = $3, released_at = $4, updated_at = $4 WHERE id = $1 RETURNING *`,
+        [params.revenueId, params.reason, params.actorId, now]
+      );
+      await client.query(
+        `INSERT INTO fraud_audit_logs (id, actor_id, actor_role, action, target_type, target_id, publisher_id, advertiser_id, campaign_id, reason, amount_usd, created_at)
+         VALUES ($1,$2,$3,'REVENUE_RELEASED','revenue_validation',$4,$5,$6,$7,$8,$9,$10)`,
+        [genId('faud'), params.actorId, params.actorRole, params.revenueId, pubUid, advUid, cmpId, params.reason, pubAmt, now]
+      );
+      return { revenueValidation: upd.rows[0], pubUser, advUser, ledgerEntries };
+    }
+
+    // reject or reverse
+    const targetStatus = params.action === 'reverse' ? 'reversed' : 'rejected';
+    if (prevStatus === 'rejected' || prevStatus === 'reversed') {
+      throw new Error(`Pendapatan sudah berstatus ${prevStatus}.`);
+    }
+    const uidsToLock = Array.from(new Set([pubUid, advUid].filter(Boolean))).sort();
+    const locked = new Map<string, Record<string, any>>();
+    for (const uid of uidsToLock) {
+      const u = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [uid]);
+      if (u.rows.length > 0) locked.set(uid, mapUserRow(u.rows[0]));
+    }
+    if (pubUid && locked.has(pubUid) && pubAmt > 0) {
+      const p = locked.get(pubUid)!;
+      if (prevStatus === 'pending_validation' || prevStatus === 'under_review') {
+        const nextEscrow = roundMoney(Math.max(0, toNum(p.escrowBalance, 0) - pubAmt));
+        const pUpd = await client.query(
+          `UPDATE users SET escrow_balance = $2, updated_at = $3 WHERE uid = $1 RETURNING *`,
+          [pubUid, nextEscrow, now]
+        );
+        pubUser = mapUserRow(pUpd.rows[0]);
+      } else if (prevStatus === 'validated' && params.action === 'reverse') {
+        const nextAvail = roundMoney(Math.max(0, toNum(p.availableBalance, 0) - pubAmt));
+        const nextTotal = roundMoney(Math.max(0, toNum(p.totalEarnings, 0) - pubAmt));
+        const pUpd = await client.query(
+          `UPDATE users SET available_balance = $2, total_earnings = $3, updated_at = $4 WHERE uid = $1 RETURNING *`,
+          [pubUid, nextAvail, nextTotal, now]
+        );
+        pubUser = mapUserRow(pUpd.rows[0]);
+        ledgerEntries.push(
+          await pgInsertLedger(
+            {
+              id: genId('tx'),
+              userId: pubUid,
+              roleContext: 'publisher',
+              type: 'adjustment',
+              amountUsd: -pubAmt,
+              platformFeeUsd: 0,
+              balanceAfterUsd: pubUser.availableBalance,
+              referenceId: params.revenueId,
+              description: `Reversal pendapatan fraud terkonfirmasi Admin (${params.reason})`,
+              status: 'completed',
+              createdAt: now,
+            },
+            client
+          )
+        );
+      }
+    }
+    if (prevStatus === 'validated' && params.action === 'reverse' && advUid && advGross > 0 && locked.has(advUid)) {
+      const a = locked.get(advUid)!;
+      const nextAdvBal = roundMoney(toNum(a.advertiserBalance, 0) + advGross);
+      const aUpd = await client.query(
+        `UPDATE users SET advertiser_balance = $2, updated_at = $3 WHERE uid = $1 RETURNING *`,
+        [advUid, nextAdvBal, now]
+      );
+      advUser = mapUserRow(aUpd.rows[0]);
+      ledgerEntries.push(
+        await pgInsertLedger(
+          {
+            id: genId('tx'),
+            userId: advUid,
+            roleContext: 'advertiser',
+            type: 'refund',
+            amountUsd: advGross,
+            platformFeeUsd: 0,
+            balanceAfterUsd: advUser.advertiserBalance,
+            referenceId: cmpId || params.revenueId,
+            description: `Fraud refund adjustment ke saldo Advertiser (${params.reason})`,
+            status: 'completed',
+            createdAt: now,
+          },
+          client
+        )
+      );
+    }
+    const upd = await client.query(
+      `UPDATE revenue_validations SET status = $2, review_note = $3, reviewed_by = $4, reversed_at = $5, updated_at = $5 WHERE id = $1 RETURNING *`,
+      [params.revenueId, targetStatus, params.reason, params.actorId, now]
+    );
+    await client.query(
+      `INSERT INTO fraud_audit_logs (id, actor_id, actor_role, action, target_type, target_id, publisher_id, advertiser_id, campaign_id, reason, amount_usd, created_at)
+       VALUES ($1,$2,$3,$4,'revenue_validation',$5,$6,$7,$8,$9,$10,$11)`,
+      [
+        genId('faud'),
+        params.actorId,
+        params.actorRole,
+        params.action === 'reverse' ? 'REVENUE_REVERSED' : 'REVENUE_REJECTED',
+        params.revenueId,
+        pubUid,
+        advUid,
+        cmpId,
+        params.reason,
+        pubAmt,
+        now,
+      ]
+    );
+    return { revenueValidation: upd.rows[0], pubUser, advUser, ledgerEntries };
+  });
+}
+
+export async function pgPruneExpiredAntiFraudLogs(): Promise<{ deletedCount: number }> {
+  if (!hasDatabaseUrl()) return { deletedCount: 0 };
+  let deletedCount = 0;
+  const tables = ['fraud_events', 'impression_validations', 'click_validations', 'traffic_risk_assessments', 'traffic_validations'];
+  for (const tbl of tables) {
+    const res = await query(`DELETE FROM ${tbl} WHERE expires_at < NOW()`).catch(() => ({ rowCount: 0 }));
+    deletedCount += Number(res.rowCount || 0);
+  }
+  return { deletedCount };
 }
 
 
