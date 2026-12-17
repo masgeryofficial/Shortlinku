@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Home,
   Mail,
@@ -22,7 +22,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { confirmPasswordReset, verifyPasswordResetCode } from 'firebase/auth';
-import { auth } from '../lib/firebase';
+import { auth, googleOAuthClientId } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useCurrency } from '../context/CurrencyContext';
 import { useTheme } from '../context/ThemeContext';
@@ -247,6 +247,41 @@ export function AuthPages({
       onSuccess(res);
     }
   };
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !googleOAuthClientId) return;
+    const g = (window as any).google?.accounts?.id;
+    if (!g) return;
+    try {
+      g.initialize({
+        client_id: googleOAuthClientId,
+        callback: async (resp: any) => {
+          if (!resp?.credential || submitLockRef.current || busy) return;
+          const googleMode: 'login' | 'register' = mode === 'register' ? 'register' : 'login';
+          submitLockRef.current = true;
+          setBusy(true);
+          setAuthAction('google');
+          setError(null);
+          try {
+            const res = await signInWithGoogle(refInput.trim() || undefined, googleMode, resp.credential);
+            onSuccess(res);
+          } catch (err: any) {
+            setLastErrorRetryable(isRetryableAuthSyncError(err));
+            setError(formatAuthErrorMessage(err, 'google'));
+          } finally {
+            submitLockRef.current = false;
+            setAuthAction(null);
+            setBusy(false);
+          }
+        },
+        auto_select: false,
+        cancel_on_tap_outside: true,
+      });
+      g.prompt();
+    } catch {
+      // Safe no-op if blocked or unsupported
+    }
+  }, [mode, refInput, busy, onSuccess, signInWithGoogle]);
 
   const handleGoogle = async () => {
     if (submitLockRef.current || busy) return;

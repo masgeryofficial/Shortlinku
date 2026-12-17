@@ -1,5 +1,5 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { getAuth, GoogleAuthProvider, signInWithCredential } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import { getDownloadURL, getStorage, ref, uploadBytes } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -7,7 +7,11 @@ import firebaseConfig from '../../firebase-applet-config.json';
 const resolvedFirebaseConfig = {
   ...firebaseConfig,
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY || firebaseConfig.apiKey,
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || firebaseConfig.authDomain,
+  authDomain:
+    import.meta.env.VITE_FIREBASE_AUTH_DOMAIN &&
+    !import.meta.env.VITE_FIREBASE_AUTH_DOMAIN.includes('firebaseapp.com')
+      ? import.meta.env.VITE_FIREBASE_AUTH_DOMAIN
+      : (firebaseConfig.authDomain || 'getshortlinku.vercel.app'),
   projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || firebaseConfig.projectId,
   storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || firebaseConfig.storageBucket,
   messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || firebaseConfig.messagingSenderId,
@@ -28,6 +32,9 @@ export const firebaseProjectMeta = {
 };
 export const googleAuthProvider = new GoogleAuthProvider();
 googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
+export { signInWithCredential };
+export const googleOAuthClientId =
+  (firebaseConfig as any).oAuthClientId || '400684154403-aono6li40pjv1qek6osq69h11idphmrq.apps.googleusercontent.com';
 
 export async function testFirestoreConnectionReadOnly(): Promise<{
   ok: boolean;

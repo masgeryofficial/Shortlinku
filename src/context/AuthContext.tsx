@@ -9,6 +9,8 @@ import {
   signInWithEmailAndPassword,
   signInWithPopup,
   signInWithRedirect,
+  signInWithCredential,
+  GoogleAuthProvider,
   signOut,
   updateProfile,
 } from 'firebase/auth';
@@ -160,7 +162,7 @@ interface AuthContextValue {
   clearProfileSyncError: () => void;
   needsProfileCompletion: boolean;
   loading: boolean;
-  signInWithGoogle: (referredBy?: string, authMode?: 'login' | 'register') => Promise<AuthResultInfo>;
+  signInWithGoogle: (referredBy?: string, authMode?: 'login' | 'register', googleIdToken?: string) => Promise<AuthResultInfo>;
   loginWithEmail: (email: string, password: string) => Promise<AuthResultInfo>;
   registerWithEmail: (data: {
     fullName: string;
@@ -880,7 +882,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const signInWithGoogle = async (
     referredBy?: string,
-    authMode: 'login' | 'register' = 'login'
+    authMode: 'login' | 'register' = 'login',
+    googleIdToken?: string
   ): Promise<AuthResultInfo> => {
     const latestSettings = await getPlatformSettings({ force: true }).catch(() => platformSettings);
     setPlatformSettings(latestSettings);
@@ -907,15 +910,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     lastSyncOptsRef.current = googleOpts;
     try {
       let cred;
-      try {
-        cred = await signInWithPopup(auth, googleAuthProvider);
-      } catch (popupErr: any) {
-        const popupCode = String(popupErr?.code || '').toLowerCase();
-        if (popupCode.includes('popup-blocked')) {
-          await signInWithRedirect(auth, googleAuthProvider);
-          return { role: 'publisher', isAdmin: false, restricted: null };
+      if (googleIdToken) {
+        cred = await signInWithCredential(auth, GoogleAuthProvider.credential(googleIdToken));
+      } else {
+        try {
+          cred = await signInWithPopup(auth, googleAuthProvider);
+        } catch (popupErr: any) {
+          const popupCode = String(popupErr?.code || '').toLowerCase();
+          if (popupCode.includes('popup-blocked')) {
+            await signInWithRedirect(auth, googleAuthProvider);
+            return { role: 'publisher', isAdmin: false, restricted: null };
+          }
+          throw popupErr;
         }
-        throw popupErr;
       }
       try {
         return await loadAccountData(cred.user, googleOpts);
