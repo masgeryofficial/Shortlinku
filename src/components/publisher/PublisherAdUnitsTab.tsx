@@ -22,14 +22,11 @@ import {
 import { auth } from '../../lib/firebase';
 import { useCurrency } from '../../context/CurrencyContext';
 import { useRealtimeSocket } from '../../lib/useRealtimeSocket';
+import { AdUnitVisualPreviewModal } from './AdUnitVisualPreviewModal';
 import {
-  AdSdkDiagnosticResult,
-  SdkDiagnosticLogLine,
-  buildTestPlacementSnippet,
   buildUniversalAdEmbedSnippet,
   getCachedPublicRuntimeConfig,
   loadPublicRuntimeConfig,
-  runAdSdkDiagnostics,
 } from '../../lib/debug_ad_sdk';
 import { PublisherAdFormat, PublisherAdSize, PublisherAdUnit, Website } from '../../types';
 
@@ -106,18 +103,11 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
   } | null>(null);
 
   const [previewUnit, setPreviewUnit] = useState<PublisherAdUnit | null>(null);
-  const [previewBusy, setPreviewBusy] = useState(false);
-  const [previewLogs, setPreviewLogs] = useState<SdkDiagnosticLogLine[]>([]);
-  const [previewResult, setPreviewResult] = useState<AdSdkDiagnosticResult | null>(null);
-  const previewMountRef = useRef<HTMLDivElement | null>(null);
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [embedPlatform, setEmbedPlatform] = useState<'html' | 'blogger' | 'php'>('html');
   const [embedTestMode, setEmbedTestMode] = useState(false);
   const [regeneratingId, setRegeneratingId] = useState<string | null>(null);
-  const [previewSimMode, setPreviewSimMode] = useState<'desktop' | 'mobile'>('desktop');
-  const [previewMuted, setPreviewMuted] = useState(true);
-  const [previewPlaying, setPreviewPlaying] = useState(true);
   const [runtimeConfig, setRuntimeConfig] = useState(() => getCachedPublicRuntimeConfig());
 
   useEffect(() => {
@@ -361,30 +351,8 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
     }
   };
 
-  const handleOpenAdPreview = async (unit: PublisherAdUnit) => {
+  const handleOpenAdPreview = (unit: PublisherAdUnit) => {
     setPreviewUnit(unit);
-    setPreviewBusy(true);
-    setPreviewLogs([]);
-    setPreviewResult(null);
-
-    // Wait one animation frame for previewMountRef container to mount
-    window.setTimeout(async () => {
-      try {
-        const result = await runAdSdkDiagnostics({
-          targetUrl: `https://${unit.websiteDomain || 'preview.shortlinku.local'}`,
-          unitId: unit.id,
-          format: unit.format,
-          size: unit.size,
-          mountContainer: previewMountRef.current,
-          onLog: (line) => setPreviewLogs((prev) => [...prev.slice(-24), line]),
-        });
-        setPreviewResult(result);
-      } catch (err: any) {
-        onNotify('error', err?.message || 'Gagal menjalankan Ad Preview.');
-      } finally {
-        setPreviewBusy(false);
-      }
-    }, 80);
   };
 
   const handleOpenActionMenu = (e: React.MouseEvent<HTMLButtonElement>, unit: PublisherAdUnit) => {
@@ -1176,210 +1144,9 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
         </div>
       )}
 
-      {/* Live Ad Preview & Format Simulator Modal */}
+      {/* Visual Ad Preview Modal */}
       {previewUnit && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4" onClick={() => setPreviewUnit(null)}>
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl max-w-3xl w-full p-6 space-y-4 max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                  Ad Preview &amp; Format Simulator
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {previewUnit.name} · {AD_FORMATS.find((f) => f.value === previewUnit.format)?.label || previewUnit.format} ({previewUnit.size}) · Domain: {previewUnit.websiteDomain}
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-0.5 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setPreviewSimMode('desktop')}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded cursor-pointer ${
-                      previewSimMode === 'desktop'
-                        ? 'bg-white dark:bg-slate-900 font-bold text-slate-900 dark:text-white shadow-xs'
-                        : 'text-slate-500 dark:text-slate-400'
-                    }`}
-                  >
-                    <Monitor className="w-3.5 h-3.5" />
-                    <span>Desktop</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPreviewSimMode('mobile')}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded cursor-pointer ${
-                      previewSimMode === 'mobile'
-                        ? 'bg-white dark:bg-slate-900 font-bold text-slate-900 dark:text-white shadow-xs'
-                        : 'text-slate-500 dark:text-slate-400'
-                    }`}
-                  >
-                    <Smartphone className="w-3.5 h-3.5" />
-                    <span>Mobile</span>
-                  </button>
-                </div>
-                <button type="button" onClick={() => setPreviewUnit(null)} className="text-slate-400 hover:text-slate-700 cursor-pointer p-1">
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-            </div>
-
-            {/* Interactive Visual Format Preview (9:16 Inline Video, Interstitial, Pop-up, Native) */}
-            {(previewUnit.format === 'video' || previewUnit.format === 'interstitial' || previewUnit.format === 'popup' || previewUnit.format === 'native') && (
-              <div className="p-4 bg-slate-950 rounded-xl border border-slate-800 text-white space-y-3">
-                <div className="flex items-center justify-between text-[11px] font-mono text-slate-300">
-                  <span>
-                    Simulasi Tampilan{' '}
-                    {previewUnit.format === 'video'
-                      ? 'Video Ads · Inline Portrait 9:16'
-                      : previewUnit.format === 'interstitial'
-                      ? 'Interstitial Ads'
-                      : previewUnit.format === 'popup'
-                      ? 'Pop-up Ads'
-                      : 'Native Ads'}
-                  </span>
-                  <span>{previewSimMode === 'mobile' ? 'Mobile Viewport' : 'Desktop Viewport'}</span>
-                </div>
-
-                {previewUnit.format === 'video' ? (
-                  <div className="relative rounded-xl overflow-hidden bg-slate-900/80 border border-white/10 p-4 flex justify-center">
-                    <div className="absolute inset-0 bg-gradient-to-br from-blue-900/40 via-slate-950 to-indigo-950/60 blur-2xl opacity-75 pointer-events-none" />
-                    <div
-                      className={`relative z-10 aspect-[9/16] bg-black rounded-xl overflow-hidden border border-white/15 shadow-2xl flex flex-col justify-between ${
-                        previewSimMode === 'mobile' ? 'w-full max-w-[260px]' : 'w-[220px]'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between p-2.5 text-[10px]">
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => setPreviewPlaying((p) => !p)}
-                            className="w-6 h-6 rounded-full bg-slate-900/80 border border-white/20 flex items-center justify-center cursor-pointer"
-                            title={previewPlaying ? 'Jeda' : 'Putar'}
-                          >
-                            {previewPlaying ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setPreviewMuted((m) => !m)}
-                            className="w-6 h-6 rounded-full bg-slate-900/80 border border-white/20 flex items-center justify-center cursor-pointer"
-                            title={previewMuted ? 'Unmute' : 'Mute'}
-                          >
-                            {previewMuted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
-                          </button>
-                        </div>
-                        <div className="flex items-center gap-1">
-                          <span className="px-2 py-0.5 rounded-full bg-slate-900/85 border border-white/15 font-mono">
-                            Inline 9:16
-                          </span>
-                          <span
-                            title="Fullscreen Expand"
-                            className="w-6 h-6 rounded-full bg-slate-900/85 border border-white/20 flex items-center justify-center"
-                          >
-                            <Maximize2 className="w-3 h-3" />
-                          </span>
-                        </div>
-                      </div>
-                      <div className="px-4 text-center space-y-1.5">
-                        <div className="text-[10px] font-mono uppercase tracking-widest text-blue-300">
-                          Video Ads · 9:16
-                        </div>
-                        <p className="text-xs font-bold">
-                          {previewPlaying ? 'Video Iklan Diputar (Muted Autoplay)' : 'Video Dijeda'}
-                        </p>
-                      </div>
-                      <div className="bg-gradient-to-t from-black via-black/80 to-transparent p-3 space-y-2">
-                        <div className="h-1 bg-white/20 rounded-full overflow-hidden">
-                          <div className="h-full w-2/5 bg-[#1769FF]" />
-                        </div>
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[10px] text-slate-400">Ads by Shortlinku</span>
-                          <span className="px-2.5 py-1 bg-[#1769FF] rounded-lg text-[10px] font-semibold">
-                            Kunjungi Situs
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className={`mx-auto bg-white dark:bg-slate-900 text-slate-900 dark:text-white rounded-xl p-4 border border-slate-700 space-y-2.5 ${previewSimMode === 'mobile' ? 'max-w-[300px]' : 'max-w-md'}`}>
-                    <div className="flex items-center justify-between text-[10px] font-mono text-slate-500">
-                      <span>SPONSORED · {previewUnit.format.toUpperCase()}</span>
-                      <span>Tutup (✕)</span>
-                    </div>
-                    <div className="h-28 rounded-lg bg-gradient-to-br from-blue-600 to-slate-900 text-white p-3.5 flex flex-col justify-end">
-                      <p className="text-sm font-bold">Contoh Materi Iklan Aktif Shortlinku</p>
-                    </div>
-                    <div className="flex items-center justify-between pt-1">
-                      <span className="text-[10px] text-slate-500 font-semibold">Ads by Shortlinku · Laporkan</span>
-                      <span className="px-3 py-1 bg-[#1769FF] text-white rounded-lg text-[11px] font-semibold">
-                        Kunjungi
-                      </span>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-
-            <div className="p-4 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                  Live DOM Container (Rendered by <code>/ads.js</code> &amp; <code>/sdk/adnetwork.js</code>)
-                </span>
-                {previewBusy && <span className="text-[11px] font-mono text-blue-600 dark:text-blue-400">Loading SDK...</span>}
-              </div>
-              <div ref={previewMountRef} className="min-h-[120px] flex items-center justify-center bg-white dark:bg-slate-950 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl p-3" />
-              {previewResult && (
-                <div className="flex flex-wrap gap-3 text-[11px] font-mono text-slate-600 dark:text-slate-300">
-                  <span>CORS: {previewResult.corsServeOk ? 'OK' : 'ERR'}</span>
-                  <span>·</span>
-                  <span>Ping: {previewResult.pingOk ? 'OK' : 'ERR'}</span>
-                  <span>·</span>
-                  <span>Render: {previewResult.clickCallbackReady ? 'FILLED' : 'STANDBY'}</span>
-                  <span>·</span>
-                  <span>Impression Hook: {previewResult.impressionCaptured ? 'CAPTURED' : 'STANDBY'}</span>
-                </div>
-              )}
-            </div>
-
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                  Temporary Test Script (Tempel di Website Anda untuk Pengujian Live)
-                </span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void copySnippet(
-                      buildTestPlacementSnippet(previewUnit.id, previewUnit.size, runtimeConfig?.sdkBaseUrl, previewUnit.format),
-                      `test_${previewUnit.id}`
-                    )
-                  }
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-blue-600 dark:text-blue-400 cursor-pointer"
-                >
-                  {copiedId === `test_${previewUnit.id}` ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>Salin Test Script</span>
-                </button>
-              </div>
-              <pre className="bg-slate-950 text-slate-100 p-3 rounded-xl text-[11px] font-mono overflow-x-auto leading-relaxed">
-                {buildTestPlacementSnippet(previewUnit.id, previewUnit.size, runtimeConfig?.sdkBaseUrl, previewUnit.format)}
-              </pre>
-            </div>
-
-            {previewLogs.length > 0 && (
-              <div className="space-y-1.5">
-                <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                  Live Preview Log
-                </span>
-                <div className="bg-slate-950 text-slate-300 rounded-xl p-3 font-mono text-[11px] max-h-40 overflow-y-auto space-y-1">
-                  {previewLogs.map((l, idx) => (
-                    <div key={idx}>
-                      <span className="text-blue-400">[{l.step}]</span> {l.message}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
+        <AdUnitVisualPreviewModal unit={previewUnit} onClose={() => setPreviewUnit(null)} />
       )}
     </div>
   );
