@@ -2680,7 +2680,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     if (!document.getElementById('slu-video-keyframes')) {
       var stTag = document.createElement('style');
       stTag.id = 'slu-video-keyframes';
-      stTag.textContent = '@keyframes sluSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }';
+      stTag.textContent = '@keyframes sluSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } } @keyframes sluSlideUp { from { transform: translateY(40px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }';
       (document.head || document.documentElement).appendChild(stTag);
     }
     stage.appendChild(loadingOverlay);
@@ -2823,6 +2823,77 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     var modalExpanded = false;
     var modalBackdrop = null;
     var placeholderAnchor = document.createComment('slu-video-anchor');
+    var isStickyActive = false;
+    var stickyContainer = null;
+    var isClosedCompletely = false;
+
+    var closeStickyBtn = document.createElement('button');
+    closeStickyBtn.type = 'button';
+    closeStickyBtn.innerHTML = '&#10005;';
+    closeStickyBtn.title = 'Tutup Iklan';
+    closeStickyBtn.style.cssText = 'background:rgba(15,23,42,0.85);border:1px solid rgba(255,255,255,0.3);border-radius:999px;width:24px;height:24px;color:#ffffff;font-size:11px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;margin-left:4px;';
+    closeStickyBtn.addEventListener('click', function(ev) {
+      ev.stopPropagation();
+      isClosedCompletely = true;
+      try { videoEl.pause(); } catch(_) {}
+      if (stickyContainer && stickyContainer.parentNode) stickyContainer.parentNode.removeChild(stickyContainer);
+      if (outerWrap && outerWrap.parentNode) outerWrap.parentNode.removeChild(outerWrap);
+      if (modalBackdrop && modalBackdrop.parentNode) modalBackdrop.parentNode.removeChild(modalBackdrop);
+      if (scrollObserver) { try { scrollObserver.disconnect(); } catch(_) {} }
+    });
+    topRight.appendChild(closeStickyBtn);
+
+    function makeSticky() {
+      if (isStickyActive || modalExpanded || isClosedCompletely) return;
+      isStickyActive = true;
+      if (stage.parentNode) stage.parentNode.insertBefore(placeholderAnchor, stage);
+
+      stickyContainer = document.createElement('div');
+      var isMobileScreen = typeof window !== 'undefined' && window.innerWidth < 768;
+      if (isMobileScreen) {
+        stickyContainer.style.cssText = 'position:fixed;bottom:12px;left:12px;right:12px;z-index:2147483640;max-height:42vh;box-shadow:0 16px 48px rgba(0,0,0,0.65);border-radius:14px;overflow:hidden;background:#050814;animation:sluSlideUp 0.25s ease-out;';
+        stage.style.maxWidth = '100%';
+      } else {
+        stickyContainer.style.cssText = 'position:fixed;bottom:20px;right:20px;width:300px;z-index:2147483640;box-shadow:0 16px 48px rgba(0,0,0,0.65);border-radius:14px;overflow:hidden;background:#050814;animation:sluSlideUp 0.25s ease-out;';
+        stage.style.maxWidth = '300px';
+      }
+      stickyContainer.appendChild(stage);
+      document.body.appendChild(stickyContainer);
+    }
+
+    function makeInline() {
+      if (!isStickyActive || modalExpanded || isClosedCompletely) return;
+      isStickyActive = false;
+      stage.style.maxWidth = fixedMatch
+        ? 'min(100%, ' + Math.max(200, Math.min(480, Number(fixedMatch[1]) || 320)) + 'px)'
+        : 'min(100%, 405px, calc(85vh * 0.5625))';
+
+      if (placeholderAnchor.parentNode) {
+        placeholderAnchor.parentNode.insertBefore(stage, placeholderAnchor);
+        placeholderAnchor.parentNode.removeChild(placeholderAnchor);
+      } else {
+        outerWrap.appendChild(stage);
+      }
+      if (stickyContainer && stickyContainer.parentNode) {
+        stickyContainer.parentNode.removeChild(stickyContainer);
+      }
+      stickyContainer = null;
+    }
+
+    var scrollObserver = null;
+    if (typeof IntersectionObserver !== 'undefined') {
+      scrollObserver = new IntersectionObserver(function(entries) {
+        if (isClosedCompletely || modalExpanded) return;
+        var entry = entries[0];
+        if (!entry) return;
+        if (entry.isIntersecting && entry.intersectionRatio > 0.05) {
+          makeInline();
+        } else {
+          makeSticky();
+        }
+      }, { threshold: [0, 0.05, 0.5] });
+      scrollObserver.observe(outerWrap);
+    }
 
     function syncMuteUi() {
       var isMuted = videoEl.muted || videoEl.volume === 0;
@@ -2833,6 +2904,10 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     function openFallbackFullscreen() {
       if (modalExpanded) return;
       modalExpanded = true;
+      if (isStickyActive) {
+        if (stickyContainer && stickyContainer.parentNode) stickyContainer.parentNode.removeChild(stickyContainer);
+        stickyContainer = null;
+      }
       if (stage.parentNode) stage.parentNode.insertBefore(placeholderAnchor, stage);
       modalBackdrop = document.createElement('div');
       modalBackdrop.style.cssText = 'position:fixed;inset:0;z-index:2147483645;background:rgba(2,6,23,0.94);display:flex;align-items:center;justify-content:center;padding:16px;';
@@ -2848,15 +2923,24 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       stage.style.maxWidth = fixedMatch
         ? 'min(100%, ' + Math.max(200, Math.min(480, Number(fixedMatch[1]) || 320)) + 'px)'
         : 'min(100%, 405px, calc(85vh * 0.5625))';
-      if (placeholderAnchor.parentNode) {
-        placeholderAnchor.parentNode.insertBefore(stage, placeholderAnchor);
-        placeholderAnchor.parentNode.removeChild(placeholderAnchor);
-      } else {
-        outerWrap.appendChild(stage);
-      }
       if (modalBackdrop && modalBackdrop.parentNode) modalBackdrop.parentNode.removeChild(modalBackdrop);
       modalBackdrop = null;
       expandBtn.textContent = 'Fullscreen';
+      // Re-evaluate viewport intersection
+      if (outerWrap && outerWrap.getBoundingClientRect) {
+        var rect = outerWrap.getBoundingClientRect();
+        var inView = rect.top < window.innerHeight && rect.bottom > 0;
+        if (inView) {
+          isStickyActive = false;
+          if (placeholderAnchor.parentNode) {
+            placeholderAnchor.parentNode.insertBefore(stage, placeholderAnchor);
+            placeholderAnchor.parentNode.removeChild(placeholderAnchor);
+          }
+        } else {
+          isStickyActive = false;
+          makeSticky();
+        }
+      }
     }
 
     function scheduleValidVideoImpression() {

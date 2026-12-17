@@ -22,6 +22,8 @@ export function AdUnitVisualPreviewModal({ unit, onClose }: AdUnitVisualPreviewM
   const [deviceMode, setDeviceMode] = useState<'desktop' | 'mobile'>('desktop');
   const [videoPlaying, setVideoPlaying] = useState(true);
   const [videoMuted, setVideoMuted] = useState(true);
+  const [videoStickyMode, setVideoStickyMode] = useState(false);
+  const [videoClosed, setVideoClosed] = useState(false);
   const [interstitialOpen, setInterstitialOpen] = useState(true);
   const [popupOpen, setPopupOpen] = useState(true);
 
@@ -52,10 +54,26 @@ export function AdUnitVisualPreviewModal({ unit, onClose }: AdUnitVisualPreviewM
       : 'Display / Banner Ads';
 
   const renderAdSlotContent = () => {
-    // 1. Video Ads (9:16 Portrait)
-    if (formatLower === 'video' || formatLower === 'video_ads') {
-      return (
-        <div className="relative w-full max-w-[280px] mx-auto aspect-[9/16] bg-slate-950 rounded-xl overflow-hidden border border-slate-700 shadow-2xl flex flex-col justify-between text-white select-none">
+    // 1. Video Ads (9:16 Portrait) with Floating Sticky preview support
+    if ((formatLower === 'video' || formatLower === 'video_ads')) {
+      if (videoClosed) {
+        return (
+          <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 text-center text-xs text-slate-500 space-y-2">
+            <p>Iklan telah ditutup oleh pengunjung menggunakan tombol Close (X).</p>
+            <button
+              type="button"
+              onClick={() => setVideoClosed(false)}
+              className="px-3 py-1 bg-blue-600 text-white rounded-lg font-semibold cursor-pointer"
+            >
+              Tampilkan Ulang Iklan
+            </button>
+          </div>
+        );
+      }
+
+      const isSticky = videoStickyMode;
+      const content = (
+        <div className={`relative ${isSticky ? 'w-full max-w-[280px] sm:max-w-[300px]' : 'w-full max-w-[280px]'} mx-auto aspect-[9/16] bg-slate-950 rounded-xl overflow-hidden border border-slate-700 shadow-2xl flex flex-col justify-between text-white select-none`}>
           <div className="absolute inset-0 bg-gradient-to-br from-blue-900/30 via-slate-950 to-indigo-950/50 blur-xl opacity-70 pointer-events-none" />
           <div className="relative z-10 flex items-center justify-between p-2.5 text-[10px] bg-black/40">
             <div className="flex items-center gap-1.5">
@@ -74,16 +92,26 @@ export function AdUnitVisualPreviewModal({ unit, onClose }: AdUnitVisualPreviewM
                 {videoMuted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
               </button>
             </div>
-            <span className="px-2 py-0.5 rounded-full bg-slate-900/85 border border-white/15 font-mono text-[9px]">
-              Contoh Tampilan Iklan
-            </span>
+            <div className="flex items-center gap-1">
+              <span className="px-2 py-0.5 rounded-full bg-slate-900/85 border border-white/15 font-mono text-[9px]">
+                {isSticky ? 'Sticky Floating' : 'Inline Ad'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setVideoClosed(true)}
+                className="w-5 h-5 rounded-full bg-slate-950/90 border border-white/30 flex items-center justify-center text-white hover:bg-red-600 transition-colors cursor-pointer"
+                title="Tutup Iklan"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
           </div>
           <div className="relative z-10 flex-1 flex flex-col items-center justify-center p-4 text-center space-y-2">
             <div className="w-12 h-12 rounded-full bg-blue-600/90 flex items-center justify-center text-white shadow-lg animate-pulse">
               <Play className="w-6 h-6 ml-0.5" />
             </div>
             <p className="text-xs font-bold">Video Ads 9:16 Portrait</p>
-            <p className="text-[10px] text-slate-300">Demo Iklan Produk &amp; Layanan Digital</p>
+            <p className="text-[10px] text-slate-300">Google AdSense Style Sticky Player</p>
           </div>
           <div className="relative z-10 bg-gradient-to-t from-black via-black/80 to-transparent p-3 space-y-2">
             <div className="h-1 bg-white/20 rounded-full overflow-hidden">
@@ -98,6 +126,23 @@ export function AdUnitVisualPreviewModal({ unit, onClose }: AdUnitVisualPreviewM
           </div>
         </div>
       );
+
+      if (isSticky) {
+        return (
+          <div className="space-y-3">
+            <div className="text-[11px] text-blue-600 dark:text-blue-400 font-medium italic text-center bg-blue-50 dark:bg-blue-950/40 p-2 rounded-lg">
+              Video terdeteksi keluar dari viewport — otomatis bergeser menjadi Floating Sticky Player.
+            </div>
+            <div className="h-44 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl flex items-center justify-center text-slate-400 text-xs">
+              [Posisi Slot Asli di Dalam Artikel]
+            </div>
+            <div className={`fixed z-50 ${deviceMode === 'mobile' ? 'bottom-4 left-4 right-4 max-h-[42vh]' : 'bottom-6 right-6 w-[300px]'} shadow-2xl rounded-2xl overflow-hidden bg-slate-950 border border-slate-700`}>
+              {content}
+            </div>
+          </div>
+        );
+      }
+      return content;
     }
 
     // 2. Interstitial Ads (Fullscreen Overlay Modal Mockup)
@@ -354,6 +399,40 @@ export function AdUnitVisualPreviewModal({ unit, onClose }: AdUnitVisualPreviewM
             </p>
           </div>
         </div>
+
+        {/* Video Ads Sticky Toggle Bar */}
+        {(formatLower === 'video' || formatLower === 'video_ads') && (
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/50 rounded-xl px-4 py-2.5 text-xs">
+            <span className="font-semibold text-blue-900 dark:text-blue-200">
+              Perilaku Floating Sticky (Google AdSense Style):
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => { setVideoClosed(false); setVideoStickyMode(false); }}
+                className={`px-3 py-1 rounded-lg font-semibold cursor-pointer ${!videoStickyMode && !videoClosed ? 'bg-blue-600 text-white shadow-xs' : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300'}`}
+              >
+                Inline (Posisi Asli)
+              </button>
+              <button
+                type="button"
+                onClick={() => { setVideoClosed(false); setVideoStickyMode(true); }}
+                className={`px-3 py-1 rounded-lg font-semibold cursor-pointer ${videoStickyMode && !videoClosed ? 'bg-blue-600 text-white shadow-xs' : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300'}`}
+              >
+                Sticky Floating (Keluar Viewport)
+              </button>
+              {videoClosed && (
+                <button
+                  type="button"
+                  onClick={() => setVideoClosed(false)}
+                  className="px-3 py-1 bg-emerald-600 text-white rounded-lg font-semibold cursor-pointer"
+                >
+                  Reset Iklan
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Simulated Website Viewport Mockup */}
         <div className="border border-slate-200 dark:border-slate-800 rounded-2xl bg-slate-100 dark:bg-slate-950 p-4 flex justify-center overflow-hidden">
