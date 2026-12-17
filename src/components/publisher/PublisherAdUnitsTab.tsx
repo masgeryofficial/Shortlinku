@@ -6,6 +6,7 @@ import {
   Copy,
   Edit3,
   Eye,
+  Maximize2,
   Monitor,
   MoreVertical,
   Play,
@@ -41,12 +42,12 @@ interface PublisherAdUnitsTabProps {
 const AD_FORMATS: Array<{ value: PublisherAdFormat; label: string }> = [
   { value: 'display_banner', label: 'Display Ads / Banner Ads' },
   { value: 'responsive_banner', label: 'Responsive Ads (Otomatis)' },
-  { value: 'native', label: 'Native Ads (Editorial / Kartu Sponsor)' },
+  { value: 'native', label: 'Native Ads' },
   { value: 'in_article', label: 'In-Article Ads' },
   { value: 'in_feed', label: 'In-Feed Ads' },
-  { value: 'interstitial', label: 'Interstitial Ads (Fullscreen Overlay)' },
-  { value: 'popup', label: 'Pop-up Ads (Terkontrol & Izin Admin)' },
-  { value: 'video', label: 'Video Ads (Fullscreen Portrait 9:16)' },
+  { value: 'interstitial', label: 'Interstitial Ads' },
+  { value: 'popup', label: 'Pop-up Ads' },
+  { value: 'video', label: 'Video Ads' },
   { value: 'sticky', label: 'Sticky Ads' },
   { value: 'anchor', label: 'Anchor Ads' },
   { value: 'multiplex', label: 'Multiplex Ads' },
@@ -372,6 +373,7 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
         const result = await runAdSdkDiagnostics({
           targetUrl: `https://${unit.websiteDomain || 'preview.shortlinku.local'}`,
           unitId: unit.id,
+          format: unit.format,
           size: unit.size,
           mountContainer: previewMountRef.current,
           onLog: (line) => setPreviewLogs((prev) => [...prev.slice(-24), line]),
@@ -501,7 +503,13 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
               </label>
               <select
                 value={format}
-                onChange={(e) => setFormat(e.target.value as PublisherAdFormat)}
+                onChange={(e) => {
+                  const nextFmt = e.target.value as PublisherAdFormat;
+                  setFormat(nextFmt);
+                  if (nextFmt === 'video' || nextFmt === 'responsive_banner') {
+                    setSize('responsive');
+                  }
+                }}
                 className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-xl text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
               >
                 {AD_FORMATS.map((f) => (
@@ -977,7 +985,11 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
                   onChange={(e) => setEmbedTestMode(e.target.checked)}
                   className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                 />
-                <span>Mode Uji (Tampilkan Banner Test, 0 Biaya)</span>
+                <span>
+                  {codeModalUnit.format === 'video'
+                    ? 'Mode Uji (Preview Video Aktif, 0 Biaya)'
+                    : 'Mode Uji (Preview Slot, 0 Biaya)'}
+                </span>
               </label>
             </div>
 
@@ -1000,7 +1012,7 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
                   <p className="font-bold">Cara Pasang di Postingan, Gadget &amp; Tema Blogger:</p>
                   <p>1. <strong>Dalam Postingan Artikel:</strong> Buka Postingan → klik ikon <strong>Pensil</strong> di kiri atas → ganti ke <strong>Tampilan HTML</strong> → tempel kode di posisi yang diinginkan → <strong>Publikasikan</strong>.</p>
                   <p>2. <strong>Sidebar / Tema XML:</strong> Tempel di <strong>Tata Letak → Tambahkan Gadget → HTML/JavaScript</strong> atau di <strong>Tema → Edit HTML</strong> (kode sudah XML-safe tanpa karakter terlarang).</p>
-                  <p>3. Pastikan domain blog Anda (<code>{codeModalUnit.websiteDomain}</code>) terdaftar di <strong>My Website</strong>. Untuk memverifikasi tata letak sebelum kampanye aktif penuh, aktifkan sementara <strong>Mode Uji</strong> lalu nonaktifkan kembali untuk traffic live.</p>
+                  <p>3. Pastikan domain blog Anda (<code>{codeModalUnit.websiteDomain}</code>) terdaftar di <strong>My Website</strong>. Untuk unit <strong>Video Ads</strong>, hanya kampanye Video aktif dengan URL video valid yang dapat tayang (Strict No Fill tanpa fallback banner).</p>
                 </>
               ) : embedPlatform === 'php' ? (
                 <>
@@ -1011,7 +1023,7 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
               ) : (
                 <>
                   <p className="font-bold">Penayangan Lintas Domain Standalone (Blogger / PHP / WordPress / HTML):</p>
-                  <p>Kode embed memuat materi iklan Advertiser aktif langsung secara lintas-domain tanpa terblokir proxy otorisasi, serta mencatat tayangan &amp; klik nyata ke statistik Ad Unit secara real-time. Banner uji hanya muncul jika <strong>Mode Uji</strong> diaktifkan.</p>
+                  <p>Kode embed memuat materi iklan Advertiser aktif sesuai format unit secara lintas-domain dan mencatat tayangan &amp; klik valid secara real-time. Untuk unit <strong>Video Ads</strong>, hanya inventory video valid yang ditayangkan (Strict No Fill tanpa fallback banner).</p>
                 </>
               )}
             </div>
@@ -1174,7 +1186,7 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
                   Ad Preview &amp; Format Simulator
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {previewUnit.name} · {previewUnit.format} ({previewUnit.size}) · Domain: {previewUnit.websiteDomain}
+                  {previewUnit.name} · {AD_FORMATS.find((f) => f.value === previewUnit.format)?.label || previewUnit.format} ({previewUnit.size}) · Domain: {previewUnit.websiteDomain}
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -1210,19 +1222,19 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
               </div>
             </div>
 
-            {/* Interactive Visual Format Preview (9:16 Portrait Video, Interstitial, Pop-up, Native) */}
+            {/* Interactive Visual Format Preview (9:16 Inline Video, Interstitial, Pop-up, Native) */}
             {(previewUnit.format === 'video' || previewUnit.format === 'interstitial' || previewUnit.format === 'popup' || previewUnit.format === 'native') && (
               <div className="p-4 bg-slate-950 rounded-xl border border-slate-800 text-white space-y-3">
                 <div className="flex items-center justify-between text-[11px] font-mono text-slate-300">
                   <span>
                     Simulasi Tampilan{' '}
                     {previewUnit.format === 'video'
-                      ? 'Fullscreen Portrait Video (9:16)'
+                      ? 'Video Ads · Inline Portrait 9:16'
                       : previewUnit.format === 'interstitial'
-                      ? 'Fullscreen Interstitial Overlay'
+                      ? 'Interstitial Ads'
                       : previewUnit.format === 'popup'
-                      ? 'Pop-up Modal Terjadwal (Kebijakan Admin)'
-                      : 'Native Editorial Card'}
+                      ? 'Pop-up Ads'
+                      : 'Native Ads'}
                   </span>
                   <span>{previewSimMode === 'mobile' ? 'Mobile Viewport' : 'Desktop Viewport'}</span>
                 </div>
@@ -1232,7 +1244,7 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
                     <div className="absolute inset-0 bg-gradient-to-br from-blue-900/40 via-slate-950 to-indigo-950/60 blur-2xl opacity-75 pointer-events-none" />
                     <div
                       className={`relative z-10 aspect-[9/16] bg-black rounded-xl overflow-hidden border border-white/15 shadow-2xl flex flex-col justify-between ${
-                        previewSimMode === 'mobile' ? 'w-[240px]' : 'w-[220px]'
+                        previewSimMode === 'mobile' ? 'w-full max-w-[260px]' : 'w-[220px]'
                       }`}
                     >
                       <div className="flex items-center justify-between p-2.5 text-[10px]">
@@ -1254,13 +1266,21 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
                             {previewMuted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
                           </button>
                         </div>
-                        <span className="px-2 py-0.5 rounded-full bg-slate-900/85 border border-white/15 font-mono">
-                          Lewati dalam 5d
-                        </span>
+                        <div className="flex items-center gap-1">
+                          <span className="px-2 py-0.5 rounded-full bg-slate-900/85 border border-white/15 font-mono">
+                            Inline 9:16
+                          </span>
+                          <span
+                            title="Fullscreen Expand"
+                            className="w-6 h-6 rounded-full bg-slate-900/85 border border-white/20 flex items-center justify-center"
+                          >
+                            <Maximize2 className="w-3 h-3" />
+                          </span>
+                        </div>
                       </div>
                       <div className="px-4 text-center space-y-1.5">
                         <div className="text-[10px] font-mono uppercase tracking-widest text-blue-300">
-                          9:16 Vertical Player
+                          Video Ads · 9:16
                         </div>
                         <p className="text-xs font-bold">
                           {previewPlaying ? 'Video Iklan Diputar (Muted Autoplay)' : 'Video Dijeda'}
@@ -1329,7 +1349,7 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
                   type="button"
                   onClick={() =>
                     void copySnippet(
-                      buildTestPlacementSnippet(previewUnit.id, previewUnit.size, runtimeConfig?.sdkBaseUrl),
+                      buildTestPlacementSnippet(previewUnit.id, previewUnit.size, runtimeConfig?.sdkBaseUrl, previewUnit.format),
                       `test_${previewUnit.id}`
                     )
                   }
@@ -1340,7 +1360,7 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
                 </button>
               </div>
               <pre className="bg-slate-950 text-slate-100 p-3 rounded-xl text-[11px] font-mono overflow-x-auto leading-relaxed">
-                {buildTestPlacementSnippet(previewUnit.id, previewUnit.size, runtimeConfig?.sdkBaseUrl)}
+                {buildTestPlacementSnippet(previewUnit.id, previewUnit.size, runtimeConfig?.sdkBaseUrl, previewUnit.format)}
               </pre>
             </div>
 

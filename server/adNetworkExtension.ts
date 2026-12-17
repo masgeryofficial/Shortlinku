@@ -952,6 +952,127 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     return toPublicServeOrigin(clean);
   }
 
+  const VIDEO_EXTENSION_MIME_MAP: Record<string, string> = {
+    '.mp4': 'video/mp4',
+    '.m4v': 'video/mp4',
+    '.webm': 'video/webm',
+    '.mov': 'video/quicktime',
+    '.ogg': 'video/ogg',
+    '.ogv': 'video/ogg',
+    '.m3u8': 'application/vnd.apple.mpegurl',
+  };
+
+  const NON_VIDEO_EXTENSIONS = [
+    '.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg', '.bmp', '.ico', '.avif',
+    '.html', '.htm', '.php', '.asp', '.aspx', '.txt', '.json', '.xml', '.pdf', '.css', '.js',
+  ];
+
+  function isValidVideoCreativeUrl(rawUrl: string): { valid: boolean; mimeType: string; reason?: string } {
+    const clean = String(rawUrl || '').trim();
+    if (!clean) return { valid: false, mimeType: '', reason: 'empty_video_url' };
+    if (/^(javascript|data|vbscript|file):/i.test(clean)) {
+      return { valid: false, mimeType: '', reason: 'unsafe_video_scheme' };
+    }
+    const isInternalPath = clean.startsWith('/api/creatives/') || clean.startsWith('/uploads/');
+    let pathname = clean.split('?')[0].toLowerCase();
+    if (!isInternalPath) {
+      try {
+        const parsed = new URL(clean);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          return { valid: false, mimeType: '', reason: 'invalid_video_protocol' };
+        }
+        pathname = parsed.pathname.toLowerCase();
+      } catch {
+        return { valid: false, mimeType: '', reason: 'malformed_video_url' };
+      }
+    }
+    if (NON_VIDEO_EXTENSIONS.some((ext) => pathname.endsWith(ext))) {
+      return { valid: false, mimeType: '', reason: 'non_video_extension' };
+    }
+    for (const [ext, mime] of Object.entries(VIDEO_EXTENSION_MIME_MAP)) {
+      if (pathname.endsWith(ext)) {
+        return { valid: true, mimeType: mime };
+      }
+    }
+    return { valid: true, mimeType: 'video/mp4' };
+  }
+
+  const videoUrlAccessCache = new Map<string, { ok: boolean; mimeType: string; reason?: string; expiresAt: number }>();
+
+  async function verifyVideoUrlAccessible(
+    resolvedUrl: string
+  ): Promise<{ ok: boolean; mimeType: string; reason?: string }> {
+    const syn = isValidVideoCreativeUrl(resolvedUrl);
+    if (!syn.valid) {
+      return { ok: false, mimeType: '', reason: syn.reason };
+    }
+    const clean = String(resolvedUrl || '').trim();
+    if (clean.startsWith('/api/creatives/') || clean.startsWith('/uploads/')) {
+      return { ok: true, mimeType: syn.mimeType || 'video/mp4' };
+    }
+    const cached = videoUrlAccessCache.get(clean);
+    if (cached && cached.expiresAt > Date.now()) {
+      return { ok: cached.ok, mimeType: cached.mimeType, reason: cached.reason };
+    }
+
+    const cacheResult = (res: { ok: boolean; mimeType: string; reason?: string }) => {
+      videoUrlAccessCache.set(clean, {
+        ...res,
+        expiresAt: Date.now() + (res.ok ? 10 * 60 * 1000 : 60 * 1000),
+      });
+      if (videoUrlAccessCache.size > 1000) {
+        const firstKey = videoUrlAccessCache.keys().next().value;
+        if (firstKey) videoUrlAccessCache.delete(firstKey);
+      }
+      return res;
+    };
+
+    try {
+      let resp = await fetch(clean, {
+        method: 'HEAD',
+        redirect: 'follow',
+        signal: AbortSignal.timeout(3000),
+      });
+      if (resp.status === 405 || resp.status === 501) {
+        resp = await fetch(clean, {
+          method: 'GET',
+          headers: { Range: 'bytes=0-511' },
+          redirect: 'follow',
+          signal: AbortSignal.timeout(3000),
+        });
+      }
+      if (!resp.ok) {
+        return cacheResult({ ok: false, mimeType: '', reason: `video_http_${resp.status}` });
+      }
+      const rawCt = String(resp.headers.get('content-type') || '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      if (
+        rawCt &&
+        (rawCt.startsWith('text/') ||
+          rawCt.startsWith('image/') ||
+          rawCt === 'application/json' ||
+          rawCt === 'application/xml' ||
+          rawCt === 'application/pdf')
+      ) {
+        return cacheResult({ ok: false, mimeType: rawCt, reason: `invalid_video_mime_${rawCt}` });
+      }
+      if (rawCt.startsWith('video/') || rawCt === 'application/vnd.apple.mpegurl' || rawCt === 'application/x-mpegurl') {
+        return cacheResult({ ok: true, mimeType: rawCt });
+      }
+      const hasKnownExt = Object.keys(VIDEO_EXTENSION_MIME_MAP).some((ext) =>
+        clean.split('?')[0].toLowerCase().endsWith(ext)
+      );
+      if (hasKnownExt && (!rawCt || rawCt === 'application/octet-stream' || rawCt === 'binary/octet-stream')) {
+        return cacheResult({ ok: true, mimeType: syn.mimeType || 'video/mp4' });
+      }
+      return cacheResult({ ok: false, mimeType: rawCt || 'unknown', reason: 'unverified_video_mime' });
+    } catch {
+      return cacheResult({ ok: false, mimeType: '', reason: 'video_url_unreachable' });
+    }
+  }
+
   // Ensure extended persistent collections exist cleanly in mirror store
   if (!platformStore.publisherAdUnits) platformStore.publisherAdUnits = {};
   if (!Array.isArray(platformStore.walletTransactions)) platformStore.walletTransactions = [];
@@ -1601,6 +1722,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     excludeCampaignIds?: Set<string>;
     popupAllowed?: boolean;
     interstitialAllowed?: boolean;
+    publicOrigin?: string;
   }) {
     const merged = new Map<string, Record<string, any>>();
     const pgCmpRes = await pgDb
@@ -1764,10 +1886,16 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       if (adFmt === 'interstitial' && params.interstitialAllowed === false) continue;
 
       let formatWeight = 1;
-      if (unitFmt === 'video') {
-        if (adFmt === 'video' && ad.videoUrl) formatWeight = 4.0;
-        else if (ad.videoUrl) formatWeight = 2.4;
-        else formatWeight = 0.5;
+      if (unitFmt === 'video' || unitFmt === 'video_ads') {
+        // Strict Video Ads isolation: NEVER serve banner, display, native, or non-video creatives into Video Ad Units
+        if (adFmt !== 'video' || !String(ad.videoUrl || '').trim()) {
+          continue;
+        }
+        const vidSyn = isValidVideoCreativeUrl(String(ad.videoUrl || ''));
+        if (!vidSyn.valid) {
+          continue;
+        }
+        formatWeight = 4.0;
       } else if (unitFmt === 'popup') {
         if (adFmt === 'popup') formatWeight = 4.0;
         else if (adFmt === 'interstitial') formatWeight = 2.4;
@@ -1832,7 +1960,23 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const pool = scored.length > 0 ? scored : eligibleBeforeFreqCap;
     if (pool.length === 0) return null;
     pool.sort((a, b) => b.score - a.score);
-    const chosen = pool[0].campaign;
+
+    const unitFmtFinal = String(params.unit?.format || '').toLowerCase();
+    let chosen: Record<string, any> | null = null;
+    if (unitFmtFinal === 'video' || unitFmtFinal === 'video_ads') {
+      const pubOrigin = params.publicOrigin || getPublicOrigin(params.req);
+      for (const item of pool) {
+        const resolvedVid = normalizeServeMediaUrl(item.campaign.videoUrl, pubOrigin);
+        const access = await verifyVideoUrlAccessible(resolvedVid);
+        if (access.ok) {
+          chosen = { ...item.campaign, __resolvedVideoMimeType: access.mimeType || 'video/mp4' };
+          break;
+        }
+      }
+      if (!chosen) return null;
+    } else {
+      chosen = pool[0].campaign;
+    }
 
     // Record frequency cap hit
     const capKey = `${params.ipHash}:${chosen.id}`;
@@ -2435,214 +2579,327 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     }, 1050);
   }
 
-  function renderPortraitVideoOverlay(el, unitId, res, debugOn, isTest) {
-    var ad = res.ad;
-    var unitInfo = res.unit || { id: unitId, format: 'video' };
-    var settings = res.settings || {};
-    var skipSec = Math.max(0, Number(ad.skipAfterSeconds !== undefined ? ad.skipAfterSeconds : (settings.skipAdAfterSeconds !== undefined ? settings.skipAdAfterSeconds : 5)));
-    if (!canShowFullscreen('video', settings, isTest)) {
+  function formatSec(sec) {
+    var s = Math.max(0, Math.floor(Number(sec || 0)));
+    var m = Math.floor(s / 60);
+    var r = s % 60;
+    return (m < 10 ? '0' : '') + m + ':' + (r < 10 ? '0' : '') + r;
+  }
+
+  function renderInlinePortraitVideoPlayer(el, unitId, size, res, debugOn, isTest) {
+    var ad = res && res.ad ? res.ad : null;
+    var unitInfo = (res && res.unit) || { id: unitId, format: 'video', size: size };
+    var effSize = String(size && size !== 'auto' ? size : (unitInfo.size || 'responsive')).toLowerCase();
+
+    function handleVideoNoFill(reasonCode, detailMsg) {
+      recordStep(debugOn, 'video_no_fill', { unitId: unitId, reason: reasonCode, detail: detailMsg || '' });
+      if (!isTest) {
+        sendSdkError(unitId, reasonCode, detailMsg || 'Video creative tidak tersedia');
+      }
+      if (typeof hooks.onUnfilled === 'function') {
+        try { hooks.onUnfilled({ unitId: unitId, reason: reasonCode, response: res }); } catch(_) {}
+      }
       el.innerHTML = '';
+      if (debugOn || isTest) {
+        el.style.display = 'block';
+        el.style.width = '100%';
+        var nf = document.createElement('div');
+        nf.style.cssText = 'width:100%;max-width:min(100%,405px);aspect-ratio:9/16;margin:0 auto;border:1px dashed #64748b;border-radius:14px;background:#0f172a;color:#cbd5e1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:18px;text-align:center;font-family:system-ui,-apple-system,sans-serif;box-sizing:border-box;gap:8px;';
+        nf.innerHTML =
+          '<div style="font-size:11px;font-weight:700;letter-spacing:.04em;color:#93c5fd;">SHORTLINKU VIDEO ADS (9:16)</div>' +
+          '<div style="font-size:13px;font-weight:700;color:#ffffff;">Video Tidak Tersedia (No Fill)</div>' +
+          '<div style="font-size:11px;color:#94a3b8;line-height:1.45;">' + escHtml(detailMsg || reasonCode) + '</div>';
+        el.appendChild(nf);
+      } else {
+        el.style.display = 'none';
+      }
+    }
+
+    var vUrlStr = String(ad && ad.videoUrl || '').trim();
+    if (!ad || !vUrlStr || !(vUrlStr.indexOf('https://') === 0 || vUrlStr.indexOf('http://') === 0 || vUrlStr.indexOf('//') === 0 || vUrlStr.indexOf('/') === 0)) {
+      handleVideoNoFill('no_valid_video_url', 'Materi video tidak valid atau tidak tersedia.');
       return;
     }
-    if (!isTest) bumpSessionCap('video');
 
-    el.innerHTML = '<div style="border:1px solid #cbd5e1;border-radius:10px;padding:10px 12px;font-family:system-ui,sans-serif;font-size:11px;color:#475569;background:#f8fafc;display:flex;align-items:center;justify-content:space-between;gap:8px;"><span>Ads by Shortlinku · Portrait Video (9:16)</span><span style="color:#1769FF;font-weight:600;">Active</span></div>';
+    el.innerHTML = '';
+    el.style.display = 'block';
+    el.style.width = '100%';
+    el.style.minWidth = '160px';
+    el.style.minHeight = '1px';
 
-    var backdrop = document.createElement('div');
-    backdrop.style.cssText = 'position:fixed;inset:0;z-index:2147483640;background:#050814;display:flex;align-items:center;justify-content:center;overflow:hidden;font-family:system-ui,-apple-system,sans-serif;';
+    // Container sizing: strict 9:16 Portrait responsive container that adapts to parent width cleanly
+    var outerWrap = document.createElement('div');
+    outerWrap.className = 'slu-video-9-16-wrap';
+    outerWrap.style.cssText = 'width:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;margin:0 auto;box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif;';
 
-    // Blurred ambient backdrop matching vertical video / poster (fills left & right desktop margins & any smartphone margins cleanly)
-    if (ad.videoUrl) {
-      var bgVid = document.createElement('video');
-      bgVid.src = ad.videoUrl;
-      bgVid.muted = true;
-      bgVid.loop = true;
-      bgVid.autoplay = true;
-      bgVid.playsInline = true;
-      bgVid.setAttribute('playsinline', '');
-      bgVid.setAttribute('aria-hidden', 'true');
-      bgVid.style.cssText = 'position:absolute;inset:-24px;width:calc(100% + 48px);height:calc(100% + 48px);object-fit:cover;filter:blur(28px) brightness(0.42) saturate(1.25);transform:scale(1.12);pointer-events:none;';
-      backdrop.appendChild(bgVid);
-    } else if (ad.imageUrl) {
+    var maxStageStyle = 'width:100%;max-width:min(100%, 405px, calc(85vh * 0.5625));aspect-ratio:9/16;';
+    var fixedMatch = new RegExp('^([0-9]+)x([0-9]+)$').exec(effSize);
+    if (fixedMatch) {
+      var fw = Math.max(200, Math.min(480, Number(fixedMatch[1]) || 320));
+      maxStageStyle = 'width:100%;max-width:min(100%, ' + fw + 'px);aspect-ratio:9/16;';
+    }
+
+    var stage = document.createElement('div');
+    stage.className = 'slu-video-9-16-stage';
+    stage.setAttribute('data-format', 'video');
+    stage.setAttribute('data-aspect', '9:16');
+    stage.style.cssText = 'position:relative;' + maxStageStyle + 'background:#050814;border-radius:14px;overflow:hidden;border:1px solid rgba(15,23,42,0.18);box-shadow:0 12px 32px rgba(2,6,23,0.18);display:flex;align-items:center;justify-content:center;box-sizing:border-box;';
+
+    if (ad.imageUrl) {
       var bgImg = document.createElement('img');
       bgImg.src = ad.imageUrl;
       bgImg.alt = '';
+      bgImg.referrerPolicy = 'no-referrer';
       bgImg.setAttribute('aria-hidden', 'true');
-      bgImg.style.cssText = 'position:absolute;inset:-24px;width:calc(100% + 48px);height:calc(100% + 48px);object-fit:cover;filter:blur(28px) brightness(0.42);transform:scale(1.12);pointer-events:none;';
-      backdrop.appendChild(bgImg);
+      bgImg.style.cssText = 'position:absolute;inset:-20px;width:calc(100% + 40px);height:calc(100% + 40px);object-fit:cover;filter:blur(22px) brightness(0.38);transform:scale(1.1);pointer-events:none;';
+      stage.appendChild(bgImg);
     }
-
-    var darkVeil = document.createElement('div');
-    darkVeil.style.cssText = 'position:absolute;inset:0;background:radial-gradient(circle at center, rgba(15,23,42,0.18) 0%, rgba(2,6,23,0.72) 100%);pointer-events:none;';
-    backdrop.appendChild(darkVeil);
-
-    // STRICT 9:16 VERTICAL PORTRAIT CONTAINER ON BOTH MOBILE & DESKTOP
-    var stage = document.createElement('div');
-    var isMobile = window.innerWidth <= 640;
-    stage.style.cssText = isMobile
-      ? 'position:relative;z-index:2;aspect-ratio:9/16;height:100dvh;max-height:100vh;width:min(100vw, 56.25dvh);background:#000;overflow:hidden;display:flex;align-items:center;justify-content:center;box-shadow:0 24px 70px rgba(0,0,0,0.7);'
-      : 'position:relative;z-index:2;aspect-ratio:9/16;height:min(92vh, 840px);width:auto;max-width:calc(100vw - 32px);border-radius:16px;background:#000;overflow:hidden;display:flex;align-items:center;justify-content:center;border:1px solid rgba(255,255,255,0.14);box-shadow:0 28px 80px rgba(0,0,0,0.75);';
 
     var videoEl = document.createElement('video');
     videoEl.src = ad.videoUrl;
     if (ad.imageUrl) videoEl.poster = ad.imageUrl;
     videoEl.muted = true;
+    videoEl.defaultMuted = true;
     videoEl.autoplay = true;
     videoEl.loop = false;
     videoEl.playsInline = true;
     videoEl.preload = 'metadata';
+    videoEl.volume = 0.75;
+    videoEl.setAttribute('muted', '');
     videoEl.setAttribute('playsinline', '');
-    videoEl.style.cssText = 'width:100%;height:100%;object-fit:contain;background:#000;display:block;';
+    videoEl.setAttribute('webkit-playsinline', '');
+    videoEl.style.cssText = 'position:relative;z-index:1;width:100%;height:100%;object-fit:contain;background:#000000;display:block;';
     stage.appendChild(videoEl);
 
-    // Top controls bar
-    var topBar = document.createElement('div');
-    topBar.style.cssText = 'position:absolute;top:0;left:0;right:0;z-index:5;padding:12px 12px 24px;background:linear-gradient(to bottom, rgba(2,6,23,0.82), rgba(2,6,23,0));display:flex;align-items:center;justify-content:space-between;gap:8px;';
+    // Loading state overlay
+    var loadingOverlay = document.createElement('div');
+    loadingOverlay.style.cssText = 'position:absolute;inset:0;z-index:3;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;background:rgba(5,8,20,0.55);color:#f8fafc;pointer-events:none;transition:opacity 0.2s ease;';
+    loadingOverlay.innerHTML =
+      '<div style="width:28px;height:28px;border:3px solid rgba(255,255,255,0.25);border-top-color:#1769FF;border-radius:999px;animation:sluSpin 0.8s linear infinite;"></div>' +
+      '<div style="font-size:11px;font-weight:600;letter-spacing:.02em;">Memuat Video Ads...</div>';
+    if (!document.getElementById('slu-video-keyframes')) {
+      var stTag = document.createElement('style');
+      stTag.id = 'slu-video-keyframes';
+      stTag.textContent = '@keyframes sluSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }';
+      (document.head || document.documentElement).appendChild(stTag);
+    }
+    stage.appendChild(loadingOverlay);
 
-    var leftBadgeWrap = document.createElement('div');
-    leftBadgeWrap.style.cssText = 'display:inline-flex;align-items:center;gap:6px;';
-    var brandBadge = document.createElement('span');
-    brandBadge.style.cssText = 'padding:4px 8px;border-radius:999px;background:rgba(15,23,42,0.75);backdrop-filter:blur(8px);border:1px solid rgba(255,255,255,0.16);color:#fff;font-size:10.5px;font-weight:700;letter-spacing:.02em;white-space:nowrap;';
-    brandBadge.textContent = 'Ads by Shortlinku';
-    leftBadgeWrap.appendChild(brandBadge);
+    // Center tap-to-play overlay shown only if browser blocks autoplay
+    var autoplayBlockedBtn = document.createElement('button');
+    autoplayBlockedBtn.type = 'button';
+    autoplayBlockedBtn.setAttribute('aria-label', 'Putar Video');
+    autoplayBlockedBtn.style.cssText = 'position:absolute;inset:0;z-index:4;display:none;align-items:center;justify-content:center;background:rgba(2,6,23,0.42);border:none;cursor:pointer;color:#ffffff;';
+    autoplayBlockedBtn.innerHTML = '<span style="width:54px;height:54px;border-radius:999px;background:rgba(23,105,255,0.92);display:inline-flex;align-items:center;justify-content:center;box-shadow:0 8px 24px rgba(0,0,0,0.45);font-size:20px;">&#9654;</span>';
+    stage.appendChild(autoplayBlockedBtn);
+
+    // Top overlay bar: Brand label + Report Ad + Test badge if preview
+    var topBar = document.createElement('div');
+    topBar.style.cssText = 'position:absolute;top:0;left:0;right:0;z-index:5;padding:10px 10px 22px;background:linear-gradient(to bottom, rgba(2,6,23,0.82), rgba(2,6,23,0));display:flex;align-items:center;justify-content:space-between;gap:6px;';
+
+    var brandText = document.createElement('span');
+    brandText.style.cssText = 'color:#f8fafc;font-size:10.5px;font-weight:700;letter-spacing:.02em;text-shadow:0 1px 2px rgba(0,0,0,0.7);white-space:nowrap;';
+    brandText.textContent = isTest ? 'Ads by Shortlinku · Mode Uji' : 'Ads by Shortlinku';
+
+    var topRight = document.createElement('div');
+    topRight.style.cssText = 'display:inline-flex;align-items:center;gap:8px;';
 
     var rptBtn = document.createElement('button');
     rptBtn.type = 'button';
     rptBtn.textContent = 'Report Ad';
-    rptBtn.style.cssText = 'padding:4px 8px;border-radius:999px;background:rgba(15,23,42,0.75);border:1px solid rgba(255,255,255,0.2);color:#e2e8f0;font-size:10.5px;font-weight:600;cursor:pointer;white-space:nowrap;';
-    leftBadgeWrap.appendChild(rptBtn);
-    topBar.appendChild(leftBadgeWrap);
+    rptBtn.style.cssText = 'background:rgba(15,23,42,0.72);border:1px solid rgba(255,255,255,0.22);border-radius:6px;padding:3px 7px;color:#f1f5f9;font-size:10px;font-weight:600;cursor:pointer;white-space:nowrap;';
 
-    var rightTopWrap = document.createElement('div');
-    rightTopWrap.style.cssText = 'display:inline-flex;align-items:center;gap:6px;';
+    var expandBtn = document.createElement('button');
+    expandBtn.type = 'button';
+    expandBtn.textContent = 'Fullscreen';
+    expandBtn.title = 'Tampilkan Layar Penuh';
+    expandBtn.style.cssText = 'background:rgba(15,23,42,0.72);border:1px solid rgba(255,255,255,0.22);border-radius:6px;padding:3px 8px;color:#ffffff;font-size:10px;font-weight:700;cursor:pointer;white-space:nowrap;';
 
-    var skipBtn = document.createElement('button');
-    skipBtn.type = 'button';
-    var remainingSkip = skipSec;
-    var skipUnlocked = skipSec <= 0;
-    skipBtn.disabled = !skipUnlocked;
-    skipBtn.textContent = skipUnlocked ? 'Lewati Iklan' : 'Lewati dalam ' + remainingSkip + 's';
-    skipBtn.style.cssText = 'padding:5px 10px;border-radius:999px;border:1px solid rgba(255,255,255,0.28);background:rgba(15,23,42,0.85);color:#fff;font-size:11px;font-weight:700;cursor:' + (skipUnlocked ? 'pointer' : 'not-allowed') + ';opacity:' + (skipUnlocked ? '1' : '0.85') + ';white-space:nowrap;';
-
-    var closeBtn = document.createElement('button');
-    closeBtn.type = 'button';
-    closeBtn.innerHTML = '&#10005;';
-    closeBtn.title = 'Tutup Iklan';
-    closeBtn.disabled = !skipUnlocked;
-    closeBtn.style.cssText = 'width:28px;height:28px;border-radius:999px;border:1px solid rgba(255,255,255,0.28);background:rgba(15,23,42,0.85);color:#fff;font-size:13px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;cursor:' + (skipUnlocked ? 'pointer' : 'not-allowed') + ';opacity:' + (skipUnlocked ? '1' : '0.45') + ';';
-
-    rightTopWrap.appendChild(skipBtn);
-    rightTopWrap.appendChild(closeBtn);
-    topBar.appendChild(rightTopWrap);
+    topRight.appendChild(rptBtn);
+    topRight.appendChild(expandBtn);
+    topBar.appendChild(brandText);
+    topBar.appendChild(topRight);
     stage.appendChild(topBar);
 
-    // Bottom info + video controls
+    // Bottom info + controls scrim
     var botBar = document.createElement('div');
-    botBar.style.cssText = 'position:absolute;bottom:0;left:0;right:0;z-index:5;padding:36px 14px 14px;background:linear-gradient(to top, rgba(2,6,23,0.94) 0%, rgba(2,6,23,0.7) 65%, rgba(2,6,23,0) 100%);color:#fff;';
+    botBar.style.cssText = 'position:absolute;bottom:0;left:0;right:0;z-index:5;padding:32px 12px 10px;background:linear-gradient(to top, rgba(2,6,23,0.94) 0%, rgba(2,6,23,0.72) 68%, rgba(2,6,23,0) 100%);color:#ffffff;';
 
     var infoRow = document.createElement('div');
-    infoRow.style.cssText = 'margin-bottom:10px;';
+    infoRow.style.cssText = 'margin-bottom:8px;';
     infoRow.innerHTML =
-      '<div style="font-size:10.5px;color:#93c5fd;font-weight:600;margin-bottom:2px;">' + escHtml(ad.advertiserName || 'Pengiklan Shortlinku') + '</div>' +
-      '<div style="font-size:14px;font-weight:700;line-height:1.3;margin-bottom:4px;">' + escHtml(ad.title || 'Sponsored Video') + '</div>' +
-      (ad.description ? '<div style="font-size:11.5px;color:#cbd5e1;line-height:1.4;margin-bottom:8px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">' + escHtml(ad.description) + '</div>' : '');
+      '<div style="font-size:10px;color:#93c5fd;font-weight:600;margin-bottom:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + escHtml(ad.advertiserName || 'Pengiklan Shortlinku') + '</div>' +
+      '<div style="font-size:13px;font-weight:700;line-height:1.3;margin-bottom:3px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">' + escHtml(ad.title || 'Sponsored Video') + '</div>' +
+      (ad.description ? '<div style="font-size:11px;color:#cbd5e1;line-height:1.35;margin-bottom:7px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">' + escHtml(ad.description) + '</div>' : '');
 
+    // CTA Click button — ONLY real interaction that fires click tracking
     var ctaBtn = document.createElement('a');
-    ctaBtn.href = ad.clickTrackUrl;
+    ctaBtn.href = ad.clickTrackUrl || ad.destinationUrl || '#';
     ctaBtn.target = '_blank';
     ctaBtn.rel = 'noopener noreferrer sponsored';
-    ctaBtn.textContent = ad.callToAction || 'Kunjungi Sekarang';
-    ctaBtn.style.cssText = 'display:block;width:100%;box-sizing:border-box;text-align:center;padding:10px 14px;background:#1769FF;color:#fff;border-radius:10px;font-size:12.5px;font-weight:700;text-decoration:none;margin-bottom:10px;box-shadow:0 6px 18px rgba(23,105,255,0.4);';
-    ctaBtn.addEventListener('click', function() {
-      sendVerifiedClick(unitId, ad, res, debugOn, 'video_9_16');
+    ctaBtn.textContent = ad.callToAction || 'Kunjungi Situs';
+    ctaBtn.style.cssText = 'display:block;width:100%;box-sizing:border-box;text-align:center;padding:8px 12px;background:#1769FF;color:#ffffff;border-radius:8px;font-size:12px;font-weight:700;text-decoration:none;margin-bottom:8px;box-shadow:0 4px 14px rgba(23,105,255,0.38);';
+    ctaBtn.addEventListener('click', function(ev) {
+      if (isTest) {
+        ev.preventDefault();
+        recordStep(debugOn, 'test_video_clicked', { unitId: unitId, campaignId: ad.id, isTestAd: true, format: 'video' });
+        if (typeof hooks.onClick === 'function') {
+          try { hooks.onClick({ unitId: unitId, campaignId: ad.id, clickTrackUrl: ad.clickTrackUrl }); } catch(_) {}
+        }
+        return;
+      }
+      sendVerifiedClick(unitId, ad, res, debugOn, 'video');
     });
     infoRow.appendChild(ctaBtn);
     botBar.appendChild(infoRow);
 
-    // Progress bar + Player controls row
+    // Seek progress bar
     var progWrap = document.createElement('div');
-    progWrap.style.cssText = 'width:100%;height:5px;border-radius:999px;background:rgba(255,255,255,0.22);cursor:pointer;overflow:hidden;margin-bottom:8px;';
+    progWrap.style.cssText = 'width:100%;height:4px;border-radius:999px;background:rgba(255,255,255,0.24);cursor:pointer;overflow:hidden;margin-bottom:7px;';
     var progFill = document.createElement('div');
     progFill.style.cssText = 'height:100%;width:0%;background:#1769FF;border-radius:999px;transition:width 0.12s linear;';
     progWrap.appendChild(progFill);
     botBar.appendChild(progWrap);
 
+    // Player controls row (Play/Pause, Mute/Unmute, Volume slider, Duration)
     var ctrlRow = document.createElement('div');
-    ctrlRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;';
+    ctrlRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:10.5px;';
 
     var leftCtrls = document.createElement('div');
-    leftCtrls.style.cssText = 'display:inline-flex;align-items:center;gap:6px;';
+    leftCtrls.style.cssText = 'display:inline-flex;align-items:center;gap:5px;min-width:0;';
 
     var playBtn = document.createElement('button');
     playBtn.type = 'button';
     playBtn.textContent = 'Pause';
-    playBtn.style.cssText = 'padding:4px 9px;border-radius:7px;background:rgba(255,255,255,0.14);border:1px solid rgba(255,255,255,0.2);color:#fff;font-size:11px;font-weight:600;cursor:pointer;';
+    playBtn.style.cssText = 'padding:3px 8px;border-radius:6px;background:rgba(255,255,255,0.14);border:1px solid rgba(255,255,255,0.22);color:#ffffff;font-size:10.5px;font-weight:600;cursor:pointer;white-space:nowrap;';
 
     var muteBtn = document.createElement('button');
     muteBtn.type = 'button';
     muteBtn.textContent = 'Unmute';
-    muteBtn.style.cssText = 'padding:4px 9px;border-radius:7px;background:rgba(255,255,255,0.14);border:1px solid rgba(255,255,255,0.2);color:#fff;font-size:11px;font-weight:600;cursor:pointer;';
+    muteBtn.style.cssText = 'padding:3px 8px;border-radius:6px;background:rgba(255,255,255,0.14);border:1px solid rgba(255,255,255,0.22);color:#ffffff;font-size:10.5px;font-weight:600;cursor:pointer;white-space:nowrap;';
 
-    var timeLabel = document.createElement('span');
-    timeLabel.style.cssText = 'font-family:monospace;font-size:11px;color:#e2e8f0;margin-left:2px;';
-    timeLabel.textContent = '00:00 / 00:00';
+    var volSlider = document.createElement('input');
+    volSlider.type = 'range';
+    volSlider.min = '0';
+    volSlider.max = '1';
+    volSlider.step = '0.05';
+    volSlider.value = '0';
+    volSlider.setAttribute('aria-label', 'Volume video');
+    volSlider.style.cssText = 'width:52px;height:4px;accent-color:#1769FF;cursor:pointer;';
 
     leftCtrls.appendChild(playBtn);
     leftCtrls.appendChild(muteBtn);
-    leftCtrls.appendChild(timeLabel);
+    leftCtrls.appendChild(volSlider);
 
-    var fsBtn = document.createElement('button');
-    fsBtn.type = 'button';
-    fsBtn.textContent = 'Fullscreen';
-    fsBtn.style.cssText = 'padding:4px 9px;border-radius:7px;background:rgba(255,255,255,0.14);border:1px solid rgba(255,255,255,0.2);color:#fff;font-size:11px;font-weight:600;cursor:pointer;';
+    var rightCtrls = document.createElement('div');
+    rightCtrls.style.cssText = 'display:inline-flex;align-items:center;gap:6px;flex-shrink:0;';
+
+    var timeLabel = document.createElement('span');
+    timeLabel.style.cssText = 'font-family:monospace;font-size:10px;color:#e2e8f0;white-space:nowrap;';
+    timeLabel.textContent = '00:00 / 00:00';
+
+    var whyLink = document.createElement('a');
+    whyLink.href = origin + '/whythisad?campaignId=' + encodeURIComponent(ad.id) + '&returnTo=' + encodeURIComponent(window.location.href);
+    whyLink.target = '_blank';
+    whyLink.rel = 'noopener noreferrer';
+    whyLink.textContent = 'Info';
+    whyLink.title = 'Why this ad?';
+    whyLink.style.cssText = 'color:#93c5fd;font-size:10px;font-weight:600;text-decoration:none;white-space:nowrap;';
+
+    rightCtrls.appendChild(timeLabel);
+    rightCtrls.appendChild(whyLink);
 
     ctrlRow.appendChild(leftCtrls);
-    ctrlRow.appendChild(fsBtn);
+    ctrlRow.appendChild(rightCtrls);
     botBar.appendChild(ctrlRow);
     stage.appendChild(botBar);
-    backdrop.appendChild(stage);
-    document.body.appendChild(backdrop);
+    outerWrap.appendChild(stage);
+    el.appendChild(outerWrap);
 
     var startedSent = false;
     var completedSent = false;
-    var skipTimer = null;
+    var mediaErrored = false;
+    var impressionScheduled = false;
+    var modalExpanded = false;
+    var modalBackdrop = null;
+    var placeholderAnchor = document.createComment('slu-video-anchor');
 
-    function destroyOverlay(sendSkipEvent) {
-      if (skipTimer) clearInterval(skipTimer);
-      try { videoEl.pause(); } catch(_) {}
-      if (sendSkipEvent && !completedSent && !ad.isFallback) {
-        sendAdEvent(unitId, ad.id, 'video_skip', videoEl.currentTime || 0);
+    function syncMuteUi() {
+      var isMuted = videoEl.muted || videoEl.volume === 0;
+      muteBtn.textContent = isMuted ? 'Unmute' : 'Mute';
+      volSlider.value = isMuted ? '0' : String(videoEl.volume || 0.75);
+    }
+
+    function openFallbackFullscreen() {
+      if (modalExpanded) return;
+      modalExpanded = true;
+      if (stage.parentNode) stage.parentNode.insertBefore(placeholderAnchor, stage);
+      modalBackdrop = document.createElement('div');
+      modalBackdrop.style.cssText = 'position:fixed;inset:0;z-index:2147483645;background:rgba(2,6,23,0.94);display:flex;align-items:center;justify-content:center;padding:16px;';
+      stage.style.maxWidth = 'min(100vw - 32px, calc(92vh * 0.5625))';
+      modalBackdrop.appendChild(stage);
+      document.body.appendChild(modalBackdrop);
+      expandBtn.textContent = 'Tutup Fullscreen';
+    }
+
+    function closeFallbackFullscreen() {
+      if (!modalExpanded) return;
+      modalExpanded = false;
+      stage.style.maxWidth = fixedMatch
+        ? 'min(100%, ' + Math.max(200, Math.min(480, Number(fixedMatch[1]) || 320)) + 'px)'
+        : 'min(100%, 405px, calc(85vh * 0.5625))';
+      if (placeholderAnchor.parentNode) {
+        placeholderAnchor.parentNode.insertBefore(stage, placeholderAnchor);
+        placeholderAnchor.parentNode.removeChild(placeholderAnchor);
+      } else {
+        outerWrap.appendChild(stage);
       }
-      if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+      if (modalBackdrop && modalBackdrop.parentNode) modalBackdrop.parentNode.removeChild(modalBackdrop);
+      modalBackdrop = null;
+      expandBtn.textContent = 'Fullscreen';
     }
 
-    if (!skipUnlocked) {
-      skipTimer = setInterval(function() {
-        remainingSkip -= 1;
-        if (remainingSkip <= 0) {
-          clearInterval(skipTimer);
-          skipUnlocked = true;
-          skipBtn.disabled = false;
-          closeBtn.disabled = false;
-          skipBtn.textContent = 'Lewati Iklan';
-          skipBtn.style.cursor = 'pointer';
-          skipBtn.style.background = '#1769FF';
-          skipBtn.style.borderColor = '#1769FF';
-          closeBtn.style.cursor = 'pointer';
-          closeBtn.style.opacity = '1';
-        } else {
-          skipBtn.textContent = 'Lewati dalam ' + remainingSkip + 's';
-        }
-      }, 1000);
+    function scheduleValidVideoImpression() {
+      if (mediaErrored || impressionScheduled) return;
+      impressionScheduled = true;
+      dispatchImpression(unitId, ad, res, debugOn, stage, isTest);
     }
 
-    skipBtn.addEventListener('click', function() {
-      if (!skipUnlocked) return;
-      destroyOverlay(true);
+    videoEl.addEventListener('loadedmetadata', function() {
+      timeLabel.textContent = formatSec(videoEl.currentTime || 0) + ' / ' + formatSec(videoEl.duration || 0);
     });
-    closeBtn.addEventListener('click', function() {
-      if (!skipUnlocked) return;
-      destroyOverlay(true);
+    videoEl.addEventListener('loadeddata', function() {
+      loadingOverlay.style.opacity = '0';
+      loadingOverlay.style.display = 'none';
+      scheduleValidVideoImpression();
+    });
+    videoEl.addEventListener('canplay', function() {
+      loadingOverlay.style.opacity = '0';
+      loadingOverlay.style.display = 'none';
+      scheduleValidVideoImpression();
+    });
+    videoEl.addEventListener('waiting', function() {
+      if (!mediaErrored) {
+        loadingOverlay.style.display = 'flex';
+        loadingOverlay.style.opacity = '1';
+      }
+    });
+    videoEl.addEventListener('playing', function() {
+      loadingOverlay.style.opacity = '0';
+      loadingOverlay.style.display = 'none';
+      autoplayBlockedBtn.style.display = 'none';
+      playBtn.textContent = 'Pause';
+      scheduleValidVideoImpression();
+    });
+    videoEl.addEventListener('error', function() {
+      mediaErrored = true;
+      closeFallbackFullscreen();
+      handleVideoNoFill('video_media_load_failed', 'Stream video iklan gagal dimuat dari sumber media.');
+    });
+
+    autoplayBlockedBtn.addEventListener('click', function() {
+      autoplayBlockedBtn.style.display = 'none';
+      videoEl.play().catch(function(){});
     });
 
     playBtn.addEventListener('click', function() {
@@ -2656,18 +2913,51 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     });
 
     muteBtn.addEventListener('click', function() {
-      videoEl.muted = !videoEl.muted;
-      muteBtn.textContent = videoEl.muted ? 'Unmute' : 'Mute';
+      if (videoEl.muted || videoEl.volume === 0) {
+        videoEl.muted = false;
+        if (videoEl.volume === 0) videoEl.volume = 0.75;
+      } else {
+        videoEl.muted = true;
+      }
+      syncMuteUi();
     });
 
-    fsBtn.addEventListener('click', function() {
+    volSlider.addEventListener('input', function() {
+      var val = Math.max(0, Math.min(1, Number(volSlider.value || 0)));
+      videoEl.volume = val;
+      videoEl.muted = val <= 0;
+      syncMuteUi();
+    });
+
+    expandBtn.addEventListener('click', function() {
+      if (modalExpanded) {
+        closeFallbackFullscreen();
+        return;
+      }
       try {
-        if (!document.fullscreenElement && stage.requestFullscreen) {
-          stage.requestFullscreen().catch(function(){});
-        } else if (document.exitFullscreen) {
+        if (document.fullscreenElement === stage && document.exitFullscreen) {
           document.exitFullscreen().catch(function(){});
+          expandBtn.textContent = 'Fullscreen';
+          return;
+        }
+        if (stage.requestFullscreen) {
+          stage.requestFullscreen().then(function() {
+            expandBtn.textContent = 'Tutup Fullscreen';
+          }).catch(function() {
+            openFallbackFullscreen();
+          });
+          return;
         }
       } catch(_) {}
+      openFallbackFullscreen();
+    });
+
+    document.addEventListener('fullscreenchange', function() {
+      if (document.fullscreenElement === stage) {
+        expandBtn.textContent = 'Tutup Fullscreen';
+      } else if (!modalExpanded) {
+        expandBtn.textContent = 'Fullscreen';
+      }
     });
 
     progWrap.addEventListener('click', function(ev) {
@@ -2679,7 +2969,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     videoEl.addEventListener('play', function() {
       playBtn.textContent = 'Pause';
-      if (!startedSent && !ad.isFallback) {
+      if (!startedSent && !ad.isFallback && !isTest) {
         startedSent = true;
         sendAdEvent(unitId, ad.id, 'video_start', 0);
       }
@@ -2692,26 +2982,35 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       if (dur > 0) progFill.style.width = Math.min(100, (cur / dur) * 100) + '%';
     });
     videoEl.addEventListener('ended', function() {
-      completedSent = true;
-      skipUnlocked = true;
-      skipBtn.disabled = false;
-      closeBtn.disabled = false;
-      skipBtn.textContent = 'Selesai · Tutup';
-      closeBtn.style.opacity = '1';
-      closeBtn.style.cursor = 'pointer';
-      if (!ad.isFallback) sendAdEvent(unitId, ad.id, 'video_complete', videoEl.duration || 0);
+      if (!completedSent) {
+        completedSent = true;
+        if (!ad.isFallback && !isTest) sendAdEvent(unitId, ad.id, 'video_complete', videoEl.duration || 0);
+      }
+      playBtn.textContent = 'Putar Ulang';
     });
 
     rptBtn.addEventListener('click', function() {
       try { videoEl.pause(); } catch(_) {}
       openReportAdModal(ad, unitInfo, function() {
-        destroyOverlay(false);
+        closeFallbackFullscreen();
+        el.innerHTML = '<div style="padding:12px;text-align:center;font-size:11.5px;color:#475569;background:#f8fafc;border-radius:10px;border:1px solid #e2e8f0;">Iklan video disembunyikan atas permintaan Anda.</div>';
       });
     });
 
-    videoEl.play().catch(function() { playBtn.textContent = 'Play'; });
-    recordStep(debugOn, 'dom_injected', { unitId: unitId, campaignId: ad.id, format: 'video_9_16' });
-    dispatchImpression(unitId, ad, res, debugOn, null, isTest);
+    // Browser-compliant muted autoplay
+    var playPromise = videoEl.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch(function() {
+        loadingOverlay.style.display = 'none';
+        autoplayBlockedBtn.style.display = 'flex';
+        playBtn.textContent = 'Play';
+      });
+    }
+
+    recordStep(debugOn, 'dom_injected', { unitId: unitId, campaignId: ad.id, format: 'video_9_16', mode: 'inline_responsive' });
+    if (typeof hooks.onRender === 'function') {
+      try { hooks.onRender({ unitId: unitId, ad: ad }); } catch(_) {}
+    }
   }
 
   function renderInterstitialOverlay(el, unitId, res, debugOn, isTest) {
@@ -3025,32 +3324,44 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     dispatchImpression(unitId, ad, res, debugOn, card, isTest);
   }
 
-  function renderCreative(el, unitId, size, res, debugOn, isTest) {
+  function renderCreative(el, unitId, size, slotFormat, res, debugOn, isTest) {
     var srcCfg = res && res.adSourceConfig ? res.adSourceConfig : null;
-    if (!isTest && res && res.useGoogleAdSense && srcCfg && renderGoogleAdSenseInSlot(el, srcCfg, size)) {
+    var unitInfo = (res && res.unit) || { id: unitId, format: slotFormat || 'display_banner', size: size };
+    var unitFmt = String(unitInfo.format || slotFormat || '').toLowerCase();
+    var isVideoSlot = unitFmt === 'video' || unitFmt === 'video_ads';
+
+    if (!isTest && !isVideoSlot && res && res.useGoogleAdSense && srcCfg && renderGoogleAdSenseInSlot(el, srcCfg, size)) {
       el.style.display = 'block';
       recordStep(debugOn, 'google_adsense_rendered', { unitId: unitId });
       return;
     }
     if (!res || !res.filled || !res.ad) {
-      if (!isTest && srcCfg && srcCfg.googleReady && srcCfg.adSourcePriority !== 'shortlinku_only') {
+      if (!isTest && !isVideoSlot && srcCfg && srcCfg.googleReady && srcCfg.adSourcePriority !== 'shortlinku_only') {
         if (renderGoogleAdSenseInSlot(el, srcCfg, size)) {
           el.style.display = 'block';
           recordStep(debugOn, 'google_adsense_fallback_rendered', { unitId: unitId });
           return;
         }
       }
-      var reason = (res && res.reason) || 'no_matching_campaign';
-      recordStep(debugOn, 'serve_unfilled', { unitId: unitId, reason: reason });
+      var reason = (res && res.reason) || (isVideoSlot ? 'no_video_inventory' : 'no_matching_campaign');
+      recordStep(debugOn, isVideoSlot ? 'video_no_fill' : 'serve_unfilled', { unitId: unitId, reason: reason, format: unitFmt });
       if (typeof hooks.onUnfilled === 'function') {
         try { hooks.onUnfilled({ unitId: unitId, reason: reason, response: res }); } catch(_) {}
       }
       el.innerHTML = '';
-      if (debugOn) {
+      if (debugOn || (isTest && isVideoSlot)) {
         el.style.display = 'block';
         var box = document.createElement('div');
-        box.style.cssText = 'border:1px dashed #cbd5e1;border-radius:10px;padding:10px 12px;font-family:system-ui,-apple-system,sans-serif;font-size:11px;color:#64748b;background:#f8fafc;text-align:center;';
-        box.textContent = 'Shortlinku Ad Slot (' + size + ' · ' + reason + ')';
+        if (isVideoSlot) {
+          box.style.cssText = 'width:100%;max-width:min(100%,405px);aspect-ratio:9/16;margin:0 auto;border:1px dashed #64748b;border-radius:14px;padding:18px;font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:6px;box-sizing:border-box;';
+          box.innerHTML =
+            '<div style="font-size:11px;font-weight:700;color:#93c5fd;">SHORTLINKU VIDEO ADS (9:16)</div>' +
+            '<div style="font-size:13px;font-weight:700;color:#ffffff;">Tidak Ada Video Ads Tersedia (No Fill)</div>' +
+            '<div style="font-size:11px;color:#94a3b8;">' + escHtml((res && res.message) || reason) + '</div>';
+        } else {
+          box.style.cssText = 'border:1px dashed #cbd5e1;border-radius:10px;padding:10px 12px;font-family:system-ui,-apple-system,sans-serif;font-size:11px;color:#64748b;background:#f8fafc;text-align:center;';
+          box.textContent = 'Shortlinku Ad Slot (' + size + ' · ' + reason + ')';
+        }
         el.appendChild(box);
       } else {
         el.style.display = 'none';
@@ -3060,8 +3371,6 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     var ad = res.ad;
     var isTestBanner = Boolean(res.isTestAd || ad.isTestAd);
-    var unitInfo = res.unit || { id: unitId, format: 'display_banner', size: size };
-    var unitFmt = String(unitInfo.format || '').toLowerCase();
     var adFmt = String(ad.adType || '').toLowerCase();
 
     el.style.display = 'block';
@@ -3069,8 +3378,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     el.style.minWidth = '160px';
     el.style.minHeight = '1px';
 
-    if (!isTestBanner && (unitFmt === 'video' || adFmt === 'video') && ad.videoUrl) {
-      renderPortraitVideoOverlay(el, unitId, res, debugOn, isTest);
+    // Strict Video Renderer gate: NEVER fall back to Banner Renderer for video units or video ads
+    if (isVideoSlot || adFmt === 'video') {
+      renderInlinePortraitVideoPlayer(el, unitId, size, res, debugOn, isTest || isTestBanner);
       return;
     }
     if (!isTestBanner && (unitFmt === 'popup' || adFmt === 'popup')) {
@@ -3095,7 +3405,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     var maxHImg = '220px';
     var isHorizontalBanner = false;
     var effSize = String(size && size !== 'auto' ? size : (unitInfo.size || ad.bannerSize || 'responsive'));
-    if (!isInArticle && !isInFeed && !isInlineNative && !isFluidResponsive && /^(\d+)x(\d+)$/.test(effSize)) {
+    if (!isInArticle && !isInFeed && !isInlineNative && !isFluidResponsive && new RegExp('^([0-9]+)x([0-9]+)$').test(effSize)) {
       var parts = effSize.split('x');
       var wNum = Number(parts[0]) || 320;
       var hNum = Number(parts[1]) || 250;
@@ -3349,13 +3659,14 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     var unitId = el.getAttribute('data-unit') || el.getAttribute('data-ad-unit') || el.getAttribute('data-shortlinku-unit');
     if (!unitId) return;
     el.setAttribute('data-loaded', '1');
-    var size = el.getAttribute('data-size') || el.getAttribute('data-ad-format') || 'responsive';
+    var slotFormat = el.getAttribute('data-format') || el.getAttribute('data-ad-format') || '';
+    var size = el.getAttribute('data-size') || 'responsive';
     var embedToken = el.getAttribute('data-token') || '';
     var debugOn = globalDebug || el.getAttribute('data-debug') === '1';
     var isTest = el.getAttribute('data-test') === '1' || el.getAttribute('data-preview') === '1' || isUrlTestModeActive();
     var pageOrig = safePageOrigin();
 
-    recordStep(debugOn, 'slot_init', { unitId: unitId, size: size, origin: pageOrig, isTest: isTest });
+    recordStep(debugOn, 'slot_init', { unitId: unitId, format: slotFormat || 'auto', size: size, origin: pageOrig, isTest: isTest });
 
     var blockedList = getLocalBlockedIds();
     var afInit = collectAfSignals();
@@ -3381,7 +3692,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         return r.json();
       })
       .then(function(res) {
-        renderCreative(el, unitId, size, res, debugOn, isTest);
+        renderCreative(el, unitId, size, slotFormat, res, debugOn, isTest);
       })
       .catch(function(err) {
         var msg = String(err && err.message || 'CORS or Network fetch error');
@@ -3410,7 +3721,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       var qs = parseScriptQuery(s.getAttribute('src') || '');
       var uId = s.getAttribute('data-ad-unit') || s.getAttribute('data-shortlinku-unit') || s.getAttribute('data-unit') || qs.unit || '';
       if (!uId) continue;
-      var fmt = s.getAttribute('data-ad-format') || s.getAttribute('data-size') || 'responsive';
+      var fmtAttr = s.getAttribute('data-ad-format') || s.getAttribute('data-format') || '';
+      var sizeAttr = s.getAttribute('data-size') || 'responsive';
       var tok = s.getAttribute('data-token') || '';
       var sTest = s.getAttribute('data-test') === '1' || qs.test === '1';
       var sDebug = s.getAttribute('data-debug') === '1' || qs.debug === '1';
@@ -3462,7 +3774,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         target.className = (target.className ? target.className + ' ' : '') + 'shortlinku-ad';
       }
       if (!target.getAttribute('data-unit')) target.setAttribute('data-unit', uId);
-      if (!target.getAttribute('data-size')) target.setAttribute('data-size', fmt);
+      if (fmtAttr && fmtAttr !== 'auto' && !target.getAttribute('data-format')) target.setAttribute('data-format', fmtAttr);
+      if (!target.getAttribute('data-size')) target.setAttribute('data-size', sizeAttr);
       if (tok && !target.getAttribute('data-token')) target.setAttribute('data-token', tok);
       if (sDebug) target.setAttribute('data-debug', '1');
       if (sTest) target.setAttribute('data-test', '1');
@@ -3896,6 +4209,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           )
         : null;
 
+      const unitFormatLow = String(unit.format || '').toLowerCase();
+      const isVideoUnit = unitFormatLow === 'video' || unitFormatLow === 'video_ads';
+
       if (!isPreview && (throttleStatus.throttled || serveAfEval?.shouldServeFallback)) {
         const fbReason = throttleStatus.throttled
           ? throttleStatus.reason || 'unit_temporarily_throttled'
@@ -3920,7 +4236,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
             platformStore,
             pgDb,
             hasDatabaseUrl: hasDatabaseUrl(),
-            isFallbackAd: true,
+            isFallbackAd: !isVideoUnit,
             onNotify: (ev) => {
               dispatchAntiFraudNotification({
                 ...ev,
@@ -3932,14 +4248,16 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           });
         }
         recordSdkRequestHealth({
-          status: 'success',
+          status: isVideoUnit ? 'failed' : 'success',
           eventType: 'serve',
           unitId,
           websiteDomain: registeredDomain,
           origin: visitorHost || serverHost,
           userId: unit.userId,
           reason: fbReason,
-          message: `Melayani fallback non-billable ad karena risiko tinggi/throttle: ${fbReason}`,
+          message: isVideoUnit
+            ? `Video Ad Unit mengembalikan Strict No Fill karena risiko tinggi/throttle (${fbReason}).`
+            : `Melayani fallback non-billable ad karena risiko tinggi/throttle: ${fbReason}`,
           country: visitor.country,
           device: visitor.device,
         });
@@ -3950,8 +4268,26 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           websiteDomain: visitorHost || registeredDomain,
           decision: 'blocked',
           reason: fbReason,
-          diagnostics: { riskScore: serveAfEval?.riskScore ?? 75, fallbackNonBillable: true },
+          diagnostics: { riskScore: serveAfEval?.riskScore ?? 75, fallbackNonBillable: !isVideoUnit, strictVideoNoFill: isVideoUnit },
         }).catch(() => {});
+
+        if (isVideoUnit) {
+          return res.json({
+            filled: false,
+            noFill: true,
+            nonBillable: true,
+            throttled: Boolean(throttleStatus.throttled),
+            format: 'video',
+            unit: { id: unit.id, userId: unit.userId, name: unit.name, format: unit.format, size: unit.size },
+            riskScore: serveAfEval?.riskScore ?? 75,
+            riskCategory: serveAfEval?.riskCategory ?? 'high_risk',
+            reason: fbReason,
+            message: 'Video Ads tidak tersedia untuk permintaan ini (Strict No Fill).',
+            adSourceConfig,
+            useGoogleAdSense: false,
+          });
+        }
+
         return res.json(
           buildFallbackNonBillablePayload(
             fbReason,
@@ -3962,7 +4298,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         );
       }
 
-      if (!isPreview && (adSourceConfig.adSourcePriority === 'google_only' || adSourceConfig.adSourcePriority === 'google_first')) {
+      if (!isPreview && !isVideoUnit && (adSourceConfig.adSourcePriority === 'google_only' || adSourceConfig.adSourcePriority === 'google_first')) {
         if (adSourceConfig.googleReady && adSourceConfig.adSourcePriority === 'google_only') {
           return res.json({
             filled: false,
@@ -3997,7 +4333,6 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         }
       }
 
-      const unitFormatLow = String(unit.format || '').toLowerCase();
       if (!isPreview && unitFormatLow === 'popup' && !popupAllowed) {
         recordSdkRequestHealth({
           status: 'failed',
@@ -4038,9 +4373,45 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         excludeCampaignIds: isPreview ? undefined : excludeCampaignIds,
         popupAllowed: isPreview ? true : popupAllowed,
         interstitialAllowed: isPreview ? true : interstitialAllowed,
+        publicOrigin: origin,
       });
 
       if (!matched) {
+        if (isVideoUnit) {
+          recordSdkRequestHealth({
+            status: 'failed',
+            eventType: 'serve',
+            unitId,
+            websiteDomain: registeredDomain,
+            origin: visitorHost || serverHost,
+            userId: unit.userId,
+            country: visitor.country,
+            device: visitor.device,
+            reason: 'no_video_inventory',
+            message: 'Tidak ada kampanye Video Ads aktif dengan URL & MIME video valid (Strict No Fill).',
+          });
+          void pgDb.pgLogAdServerDecision?.({
+            sourceType: 'publisher_slot',
+            unitId,
+            websiteId: unit.websiteId,
+            websiteDomain: registeredDomain || visitorHost,
+            decision: 'unfilled',
+            reason: 'no_video_inventory',
+            diagnostics: { country: visitor.country, device: visitor.device, format: 'video' },
+          }).catch(() => {});
+          return res.json({
+            filled: false,
+            noFill: true,
+            isTestAd: isPreview,
+            format: 'video',
+            unit: { id: unit.id, userId: unit.userId, name: unit.name, format: unit.format, size: unit.size },
+            reason: 'no_video_inventory',
+            message: 'Tidak ada kampanye Video Ads aktif yang memenuhi syarat penayangan.',
+            adSourceConfig,
+            useGoogleAdSense: false,
+          });
+        }
+
         if (isPreview) {
           return res.json(
             buildTestModeServePayload(
@@ -4082,30 +4453,34 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       const tokenExp = Date.now() + 2 * 60 * 60 * 1000;
       const serveSid = serveAfEval?.sessionId || sanitizeTelemetryText(req.query.sid || '', 96) || '';
       const issuedAtMs = Date.now();
-      const impressionToken = signAdExchangeToken({
-        typ: 'imp',
-        unitId,
-        campaignId: matched.id,
-        ipHash: visitor.ipHash,
-        dom: visitorHost || registeredDomain || '',
-        sid: serveSid,
-        iat: issuedAtMs,
-        jti: crypto.randomBytes(10).toString('hex'),
-        exp: tokenExp,
-      });
-      const clickToken = signAdExchangeToken({
-        typ: 'clk',
-        unitId,
-        campaignId: matched.id,
-        ipHash: visitor.ipHash,
-        dom: visitorHost || registeredDomain || '',
-        sid: serveSid,
-        iat: issuedAtMs,
-        jti: crypto.randomBytes(10).toString('hex'),
-        exp: tokenExp,
-      });
+      const impressionToken = isPreview
+        ? 'test_mode_no_charge'
+        : signAdExchangeToken({
+            typ: 'imp',
+            unitId,
+            campaignId: matched.id,
+            ipHash: visitor.ipHash,
+            dom: visitorHost || registeredDomain || '',
+            sid: serveSid,
+            iat: issuedAtMs,
+            jti: crypto.randomBytes(10).toString('hex'),
+            exp: tokenExp,
+          });
+      const clickToken = isPreview
+        ? 'test_mode_no_charge'
+        : signAdExchangeToken({
+            typ: 'clk',
+            unitId,
+            campaignId: matched.id,
+            ipHash: visitor.ipHash,
+            dom: visitorHost || registeredDomain || '',
+            sid: serveSid,
+            iat: issuedAtMs,
+            jti: crypto.randomBytes(10).toString('hex'),
+            exp: tokenExp,
+          });
 
-      if (serveAfEval) {
+      if (serveAfEval && !isPreview) {
         void recordAntiFraudEvaluation({
           evalResult: serveAfEval,
           input: {
@@ -4152,8 +4527,15 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         diagnostics: { country: visitor.country, device: visitor.device },
       }).catch(() => {});
 
+      const servedVideoUrl = normalizeServeMediaUrl(matched.videoUrl, origin);
+      const servedVideoMime =
+        matched.__resolvedVideoMimeType ||
+        (servedVideoUrl ? isValidVideoCreativeUrl(servedVideoUrl).mimeType : '') ||
+        '';
+
       return res.json({
         filled: true,
+        isTestAd: isPreview,
         domainStatus: effectiveWebsiteStatus,
         unit: { id: unit.id, userId: unit.userId, name: unit.name, format: unit.format, size: unit.size },
         settings: controlSettings,
@@ -4162,6 +4544,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         clickToken,
         ad: {
           id: matched.id,
+          isTestAd: isPreview,
           advertiserId: advDisclosure.advertiserId,
           advertiserName: advDisclosure.advertiserName,
           advertiserUsername: advDisclosure.advertiserUsername,
@@ -4171,14 +4554,17 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           description: matched.description || '',
           callToAction: matched.callToAction || 'Pelajari Selengkapnya',
           imageUrl: normalizeServeMediaUrl(matched.imageUrl, origin),
-          videoUrl: normalizeServeMediaUrl(matched.videoUrl, origin),
+          videoUrl: servedVideoUrl,
+          videoMimeType: servedVideoMime,
           adType: matched.adType,
           bannerSize: matched.bannerSize || unit.size,
           skipAfterSeconds: matched.skipAfterSeconds,
           closeAfterSeconds: matched.closeAfterSeconds,
           displayDurationSeconds: matched.displayDurationSeconds,
           destinationUrl: matched.destinationUrl,
-          clickTrackUrl: `${origin}/api/ad-unit/click-redirect?unitId=${encodeURIComponent(unitId)}&campaignId=${encodeURIComponent(matched.id)}&token=${encodeURIComponent(clickToken)}&dest=${encodeURIComponent(matched.destinationUrl)}`,
+          clickTrackUrl: isPreview
+            ? matched.destinationUrl
+            : `${origin}/api/ad-unit/click-redirect?unitId=${encodeURIComponent(unitId)}&campaignId=${encodeURIComponent(matched.id)}&token=${encodeURIComponent(clickToken)}&dest=${encodeURIComponent(matched.destinationUrl)}`,
         },
       });
     } catch (err: any) {

@@ -169,6 +169,37 @@ import {
   resolveAdvertiserTabFromSubPath,
 } from '../lib/advertiserRoutes';
 
+function formatAdvertiserAdTypeLabel(adType?: string): string {
+  switch (String(adType || '').toLowerCase()) {
+    case 'native':
+      return 'Native Ads';
+    case 'interstitial':
+      return 'Interstitial Ads';
+    case 'popup':
+      return 'Pop-up Ads';
+    case 'video':
+      return 'Video Ads';
+    case 'banner':
+      return 'Display / Banner Ads';
+    case 'display':
+      return 'Display Ads';
+    case 'responsive':
+      return 'Responsive Ads';
+    case 'in_article':
+      return 'In-Article Ads';
+    case 'in_feed':
+      return 'In-Feed Ads';
+    case 'image':
+      return 'Image Ads';
+    case 'text':
+      return 'Text Ads';
+    case 'sponsored_link':
+      return 'Sponsored Link';
+    default:
+      return String(adType || 'banner');
+  }
+}
+
 const ADV_MENU_ITEMS: {
   id: AdvertiserTab;
   label: string;
@@ -4283,7 +4314,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                                     {c.name}
                                   </p>
                                   <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                                    {c.adType} · {c.pricingModel.toUpperCase()} {formatMoney(Number(c.bidRate || 0))}
+                                    {formatAdvertiserAdTypeLabel(c.adType)} · {c.pricingModel.toUpperCase()} {formatMoney(Number(c.bidRate || 0))}
                                     {c.maxBidCap !== undefined && c.maxBidCap !== null
                                       ? ` · Cap ${formatMoney(Number(c.maxBidCap))}`
                                       : ''}
@@ -4678,15 +4709,15 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                     <option value="banner">Display / Banner Ads</option>
                     <option value="display">Display Ads</option>
                     <option value="responsive">Responsive Ads (Otomatis Menyesuaikan Ruang)</option>
-                    <option value="interstitial">Interstitial Ads (Fullscreen Overlay)</option>
-                    <option value="native">Native Ads (Rekomendasi / Pendamping Artikel)</option>
+                    <option value="interstitial">Interstitial Ads</option>
+                    <option value="native">Native Ads</option>
                     <option value="in_article">In-Article Ads (Di Antara Paragraf Artikel)</option>
                     <option value="in_feed">In-Feed Ads (Di Antara Daftar Artikel)</option>
-                    <option value="video">Video Ads (Fullscreen Portrait 9:16)</option>
+                    <option value="video">Video Ads</option>
                     <option value="image">Image Ads</option>
                     <option value="text">Text Ads</option>
                     <option value="sponsored_link">Sponsored Link</option>
-                    {platformSettings.popupAdsEnabled && <option value="popup">Pop-up Ads (Terkontrol)</option>}
+                    {platformSettings.popupAdsEnabled && <option value="popup">Pop-up Ads</option>}
                   </select>
                 </div>
                 <div>
@@ -5281,7 +5312,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                     Pratinjau Kreatif Real-Time
                   </h3>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {adType.toUpperCase()} · {bannerSize} · {campaignObjective.toUpperCase()}
+                    {formatAdvertiserAdTypeLabel(adType)} · {bannerSize} · {campaignObjective.toUpperCase()}
                   </p>
                 </div>
                 <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-0.5 text-[11px]">
@@ -5434,7 +5465,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                         ) : (
                           <div className="w-full h-28 rounded bg-gradient-to-br from-slate-900 via-blue-900 to-blue-700 text-white p-3.5 flex flex-col justify-between">
                             <span className="text-[10px] font-mono uppercase text-blue-200">
-                              Sponsored · {adType.replace('_', '-')} ({bannerSize})
+                              Sponsored · {formatAdvertiserAdTypeLabel(adType)} ({bannerSize})
                             </span>
                             <p className="text-sm font-bold line-clamp-2">
                               {title.trim() || 'Judul Kampanye Iklan Anda'}
@@ -5445,7 +5476,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                           <div className="flex items-center gap-2 text-[10px] text-slate-500 dark:text-slate-400">
                             <span className="font-semibold text-amber-700 dark:text-amber-400">Sponsored</span>
                             <span>·</span>
-                            <span>{adType.replace('_', ' ').toUpperCase()}</span>
+                            <span>{formatAdvertiserAdTypeLabel(adType)}</span>
                           </div>
                           <p className="text-xs font-bold text-slate-900 dark:text-white line-clamp-1">
                             {title.trim() || 'Diskon Layanan & Promo Spesial'}
@@ -6699,7 +6730,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
             <div className="text-xs font-mono space-y-2 border-y border-slate-200 dark:border-slate-700 py-4 text-slate-700 dark:text-slate-300">
               <p>Invoice ID: INV-{invoiceCampaign.id.toUpperCase()}</p>
               <p>Kampanye: {invoiceCampaign.name}</p>
-              <p>Format: {invoiceCampaign.adType} ({invoiceCampaign.bannerSize})</p>
+              <p>Format: {formatAdvertiserAdTypeLabel(invoiceCampaign.adType)} ({invoiceCampaign.bannerSize})</p>
               <p>Model: {invoiceCampaign.pricingModel.toUpperCase()} @ ${invoiceCampaign.bidRate}</p>
               <p>Total Budget: ${Number(invoiceCampaign.totalBudget).toFixed(2)}</p>
               <p>Terpakai: ${Number(invoiceCampaign.spentBudget).toFixed(2)}</p>
