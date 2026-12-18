@@ -88,6 +88,7 @@ import {
   fetchUserClicks,
   fetchUserDirectLinks,
   fetchUserNotifications,
+  fetchPublisherMonetizationData,
   fetchUserShortLinks,
   fetchUserTickets,
   fetchUserWebsites,
@@ -117,6 +118,8 @@ import {
   NotificationItem,
   PublisherAdUnit,
   PublisherEvent,
+  PublisherMonetizationSummary,
+  RevenueValidationItem,
   ShortLink,
   SupportTicket,
   Website,
@@ -395,6 +398,8 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
   const [directLinks, setDirectLinks] = useState<DirectLink[]>([]);
   const [websites, setWebsites] = useState<Website[]>([]);
   const [adUnits, setAdUnits] = useState<PublisherAdUnit[]>([]);
+  const [monetizationSummary, setMonetizationSummary] = useState<PublisherMonetizationSummary | null>(null);
+  const [revenueValidations, setRevenueValidations] = useState<RevenueValidationItem[]>([]);
   const [adsenseList, setAdsenseList] = useState<AdSenseIntegration[]>([]);
   const [clicks, setClicks] = useState<LinkClick[]>([]);
   const [withdrawals, setWithdrawals] = useState<Withdrawal[]>([]);
@@ -481,8 +486,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
       if (firebaseUser.emailVerified || profile?.smtpEmailVerified || profile?.emailVerified) {
         await syncPublisherClicksAndEarnings(firebaseUser.uid);
       }
-      const idToken = await firebaseUser.getIdToken().catch(() => '');
-      const [sl, dl, ws, as, cl, wd, ak, nf, tk, rates, unitsResp, eventsPayload] = await Promise.all([
+      const [sl, dl, ws, as, cl, wd, ak, nf, tk, rates, monetizationResp, eventsPayload] = await Promise.all([
         fetchUserShortLinks(firebaseUser.uid, forceRefresh),
         fetchUserDirectLinks(firebaseUser.uid, forceRefresh),
         fetchUserWebsites(firebaseUser.uid, forceRefresh),
@@ -493,14 +497,12 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
         fetchUserNotifications(firebaseUser.uid, 'publisher'),
         fetchUserTickets(firebaseUser.uid),
         getCountryCpmRates(forceRefresh),
-        idToken
-          ? fetch('/api/publisher/ad-units', {
-              headers: { Authorization: `Bearer ${idToken}` },
-              cache: 'no-store',
-            })
-              .then((r) => (r.ok ? r.json() : { items: [] }))
-              .catch(() => ({ items: [] }))
-          : Promise.resolve({ items: [] }),
+        fetchPublisherMonetizationData(firebaseUser.uid, forceRefresh).catch(() => ({
+          adUnits: [],
+          monetizationSummary: null,
+          revenueValidations: [],
+          adPageviewsCount: 0,
+        })),
         fetchPublisherEventsAndReferral().catch(() => ({ events: [], referralSummary: null })),
       ]);
       setShortLinks(sl);
@@ -526,7 +528,13 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
       setNotifications(syncedNotifs);
       setTickets(tk);
       setCpmRates(rates);
-      setAdUnits(Array.isArray(unitsResp?.items) ? unitsResp.items : []);
+      setAdUnits(Array.isArray(monetizationResp?.adUnits) ? monetizationResp.adUnits : []);
+      setMonetizationSummary(monetizationResp?.monetizationSummary || null);
+      setRevenueValidations(
+        Array.isArray(monetizationResp?.revenueValidations)
+          ? monetizationResp.revenueValidations
+          : []
+      );
       setPublisherEvents(Array.isArray(eventsPayload?.events) ? eventsPayload.events : []);
       setReferralSummary(eventsPayload?.referralSummary || null);
       if (ws.length > 0 && !selectedGuideSiteId) setSelectedGuideSiteId(ws[0].id);
@@ -832,19 +840,41 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
   const yesterdayDate = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
   const monthStr = new Date().toISOString().slice(0, 7);
 
-  const todaysEarnings = clicks.filter((c) => c.createdAt.startsWith(todayStr)).reduce((s, c) => s + (c.earnedAmount || 0), 0);
-  const yesterdaysEarnings = clicks.filter((c) => c.createdAt.startsWith(yesterdayDate)).reduce((s, c) => s + (c.earnedAmount || 0), 0);
-  const monthlyEarnings = clicks.filter((c) => c.createdAt.startsWith(monthStr)).reduce((s, c) => s + (c.earnedAmount || 0), 0);
+  const clickTodayUsd = clicks.filter((c) => c.createdAt.startsWith(todayStr)).reduce((s, c) => s + (c.earnedAmount || 0), 0);
+  const clickYesterdayUsd = clicks.filter((c) => c.createdAt.startsWith(yesterdayDate)).reduce((s, c) => s + (c.earnedAmount || 0), 0);
+  const clickMonthUsd = clicks.filter((c) => c.createdAt.startsWith(monthStr)).reduce((s, c) => s + (c.earnedAmount || 0), 0);
+
+  const todaysEarnings = monetizationSummary ? Number(monetizationSummary.financials.estimatedToday || 0) : clickTodayUsd;
+  const yesterdaysEarnings = monetizationSummary ? Number(monetizationSummary.financials.estimatedYesterday || 0) : clickYesterdayUsd;
+  const monthlyEarnings = monetizationSummary ? Number(monetizationSummary.financials.estimatedThisMonth || 0) : clickMonthUsd;
+  const pendingValidationAmount = monetizationSummary
+    ? Number(monetizationSummary.financials.pendingValidationUsd || 0)
+    : Number(profile.escrowBalance || 0);
+
   const totalUnitImpressions = adUnits.reduce((s, u) => s + Number(u.impressions || 0), 0);
   const totalValidUnitImpressions = adUnits.reduce((s, u) => s + Number(u.validImpressions || 0), 0);
-  const totalUnitClicks = adUnits.reduce((s, u) => s + Number(u.clicks || 0), 0);
-  const totalImpressions = totalUnitImpressions + clicks.length;
-  const validImpressions = totalValidUnitImpressions + clicks.filter((c) => c.isValid).length;
-  const totalClicks = totalUnitClicks + clicks.filter((c) => c.isValid).length;
+  const totalUnitClicks = adUnits.reduce((s, u) => s + Number(u.validClicks ?? u.clicks ?? 0), 0);
+  const totalImpressions = monetizationSummary
+    ? Number(monetizationSummary.funnel.totalImpressions || 0) + clicks.length
+    : totalUnitImpressions + clicks.length;
+  const validImpressions = monetizationSummary
+    ? Number(monetizationSummary.funnel.billableImpressions || 0) + clicks.filter((c) => c.isValid).length
+    : totalValidUnitImpressions + clicks.filter((c) => c.isValid).length;
+  const totalClicks = monetizationSummary
+    ? Number(monetizationSummary.funnel.totalClicks || 0)
+    : totalUnitClicks + clicks.filter((c) => c.isValid).length;
   const ctrPct = totalImpressions > 0 ? (totalClicks / totalImpressions) * 100 : 0;
   const effectiveCpc = totalClicks > 0 ? (profile.totalEarnings || 0) / totalClicks : 0;
-  const effectiveCpm = validImpressions > 0 ? ((profile.totalEarnings || 0) / validImpressions) * 1000 : 0;
-  const effectiveRpm = totalImpressions > 0 ? ((profile.totalEarnings || 0) / totalImpressions) * 1000 : 0;
+  const effectiveCpm = monetizationSummary
+    ? Number(monetizationSummary.funnel.eCPM || 0)
+    : validImpressions > 0
+    ? ((profile.totalEarnings || 0) / validImpressions) * 1000
+    : 0;
+  const effectiveRpm = monetizationSummary
+    ? Number(monetizationSummary.funnel.pageRPM || 0)
+    : totalImpressions > 0
+    ? ((profile.totalEarnings || 0) / totalImpressions) * 1000
+    : 0;
   const avgFillRate = adUnits.length > 0 ? adUnits.reduce((s, u) => s + Number(u.fillRatePct || 98), 0) / adUnits.length : 98.5;
   const activeAdsCount = adUnits.filter((u) => u.status === 'active').length + adsenseList.filter((a) => a.status === 'active').length;
   const activeLinksCount =
@@ -2249,6 +2279,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                 lastPaymentAmount={lastPaidWithdrawal ? lastPaidWithdrawal.amount || 0 : 0}
                 minWithdrawalAmount={minWithdrawalUsd}
                 pendingBalance={profile.pendingBalance}
+                pendingValidationAmount={pendingValidationAmount}
                 totalPaid={profile.totalPaid}
                 formatMoney={formatMoney}
                 onOpenEarnings={() => setTab('earnings')}
@@ -3738,6 +3769,8 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
               adUnits={adUnits}
               shortLinks={shortLinks}
               directLinks={directLinks}
+              monetizationSummary={monetizationSummary}
+              revenueValidations={revenueValidations}
               onOpenTab={setTab}
               onRefresh={async (opts) => {
                 await refreshAccount(opts);

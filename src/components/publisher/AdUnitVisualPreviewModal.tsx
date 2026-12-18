@@ -1,15 +1,12 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   X,
   Monitor,
   Smartphone,
   Play,
-  Pause,
-  Volume2,
-  VolumeX,
-  Maximize2,
   ExternalLink,
   Info,
+  Volume2,
 } from 'lucide-react';
 import { PublisherAdUnit } from '../../types';
 
@@ -20,12 +17,20 @@ interface AdUnitVisualPreviewModalProps {
 
 export function AdUnitVisualPreviewModal({ unit, onClose }: AdUnitVisualPreviewModalProps) {
   const [deviceMode, setDeviceMode] = useState<'desktop' | 'mobile'>('desktop');
-  const [videoPlaying, setVideoPlaying] = useState(true);
-  const [videoMuted, setVideoMuted] = useState(true);
-  const [videoStickyMode, setVideoStickyMode] = useState(false);
+  const [videoOrientation, setVideoOrientation] = useState<'portrait' | 'landscape'>('portrait');
+  const [videoSoundUnlocked, setVideoSoundUnlocked] = useState(true);
+  const [videoCountdown, setVideoCountdown] = useState(5);
   const [videoClosed, setVideoClosed] = useState(false);
   const [interstitialOpen, setInterstitialOpen] = useState(true);
   const [popupOpen, setPopupOpen] = useState(true);
+
+  useEffect(() => {
+    if (videoClosed) return;
+    const id = window.setInterval(() => {
+      setVideoCountdown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [videoClosed]);
 
   const formatLower = String(unit.format || '').toLowerCase();
   const formatLabel =
@@ -54,95 +59,112 @@ export function AdUnitVisualPreviewModal({ unit, onClose }: AdUnitVisualPreviewM
       : 'Display / Banner Ads';
 
   const renderAdSlotContent = () => {
-    // 1. Video Ads (9:16 Portrait) with Floating Sticky preview support
-    if ((formatLower === 'video' || formatLower === 'video_ads')) {
+    // 1. YouTube-Style Video Ads Interstitial (9:16 Portrait & 16:9 Landscape, NO Mute/Volume/Pause)
+    if (formatLower === 'video' || formatLower === 'video_ads') {
       if (videoClosed) {
         return (
           <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 text-center text-xs text-slate-500 space-y-2">
-            <p>Iklan telah ditutup oleh pengunjung menggunakan tombol Close (X).</p>
+            <p>Video Ads Interstitial ditutup setelah countdown selesai.</p>
             <button
               type="button"
-              onClick={() => setVideoClosed(false)}
+              onClick={() => {
+                setVideoClosed(false);
+                setVideoCountdown(5);
+              }}
               className="px-3 py-1 bg-blue-600 text-white rounded-lg font-semibold cursor-pointer"
             >
-              Tampilkan Ulang Iklan
+              Putar Ulang Preview Video Interstitial
             </button>
           </div>
         );
       }
 
-      const isSticky = videoStickyMode;
-      const content = (
-        <div className={`relative ${isSticky ? 'w-full max-w-[280px] sm:max-w-[300px]' : 'w-full max-w-[280px]'} mx-auto aspect-[9/16] bg-slate-950 rounded-xl overflow-hidden border border-slate-700 shadow-2xl flex flex-col justify-between text-white select-none`}>
-          <div className="absolute inset-0 bg-gradient-to-br from-blue-900/30 via-slate-950 to-indigo-950/50 blur-xl opacity-70 pointer-events-none" />
-          <div className="relative z-10 flex items-center justify-between p-2.5 text-[10px] bg-black/40">
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setVideoPlaying((p) => !p)}
-                className="w-6 h-6 rounded-full bg-slate-900/80 border border-white/20 flex items-center justify-center cursor-pointer"
-              >
-                {videoPlaying ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-              </button>
-              <button
-                type="button"
-                onClick={() => setVideoMuted((m) => !m)}
-                className="w-6 h-6 rounded-full bg-slate-900/80 border border-white/20 flex items-center justify-center cursor-pointer"
-              >
-                {videoMuted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
-              </button>
-            </div>
-            <div className="flex items-center gap-1">
-              <span className="px-2 py-0.5 rounded-full bg-slate-900/85 border border-white/15 font-mono text-[9px]">
-                {isSticky ? 'Sticky Floating' : 'Inline Ad'}
+      const isLandscape = videoOrientation === 'landscape';
+      return (
+        <div className="absolute inset-0 z-40 bg-slate-950/88 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5">
+          <div
+            className={`relative bg-black rounded-2xl overflow-hidden border border-white/15 shadow-2xl flex flex-col justify-between text-white select-none ${
+              isLandscape
+                ? 'w-full max-w-[460px] aspect-video'
+                : 'w-full max-w-[230px] aspect-[9/16]'
+            }`}
+          >
+            <div className="absolute inset-0 bg-gradient-to-br from-blue-900/40 via-slate-950 to-indigo-950/60 pointer-events-none" />
+
+            {/* Top Bar: Sponsor badge + Close countdown */}
+            <div className="relative z-10 flex items-center justify-between gap-2 px-3 py-2 text-[10px] font-mono bg-gradient-to-b from-black/80 to-transparent">
+              <span className="px-2 py-0.5 rounded bg-slate-900/85 border border-white/15">
+                YouTube-Style Video Ad · {isLandscape ? '16:9' : '9:16'}
               </span>
               <button
                 type="button"
+                disabled={videoCountdown > 0}
                 onClick={() => setVideoClosed(true)}
-                className="w-5 h-5 rounded-full bg-slate-950/90 border border-white/30 flex items-center justify-center text-white hover:bg-red-600 transition-colors cursor-pointer"
-                title="Tutup Iklan"
+                className={`px-2 py-0.5 rounded border border-white/25 inline-flex items-center gap-1 ${
+                  videoCountdown > 0
+                    ? 'bg-slate-900/75 text-slate-300 cursor-not-allowed'
+                    : 'bg-slate-950/90 text-white hover:bg-red-600 cursor-pointer'
+                }`}
+                title="Tutup Iklan Video"
               >
                 <X className="w-3 h-3" />
+                <span>{videoCountdown > 0 ? `${videoCountdown}d` : 'Tutup'}</span>
               </button>
             </div>
-          </div>
-          <div className="relative z-10 flex-1 flex flex-col items-center justify-center p-4 text-center space-y-2">
-            <div className="w-12 h-12 rounded-full bg-blue-600/90 flex items-center justify-center text-white shadow-lg animate-pulse">
-              <Play className="w-6 h-6 ml-0.5" />
+
+            {/* Center Visual & Sound Prompt (NO Mute/Volume/Pause controls) */}
+            <div className="relative z-10 flex-1 flex flex-col items-center justify-center p-4 text-center space-y-2.5">
+              {!videoSoundUnlocked ? (
+                <button
+                  type="button"
+                  onClick={() => setVideoSoundUnlocked(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#1769FF] hover:bg-blue-600 text-white text-xs font-bold shadow-lg cursor-pointer"
+                >
+                  <Volume2 className="w-4 h-4" />
+                  <span>Play with Sound</span>
+                </button>
+              ) : (
+                <div className="w-11 h-11 rounded-full bg-white/15 border border-white/25 flex items-center justify-center text-white">
+                  <Play className="w-5 h-5 ml-0.5" />
+                </div>
+              )}
+              <p className="text-xs font-bold">
+                {isLandscape ? 'Landscape 16:9 Video Interstitial' : 'Portrait 9:16 Video Interstitial'}
+              </p>
+              <p className="text-[10px] text-slate-300">
+                Centered Overlay · Autoplay Berbasis Progres · object-fit: contain
+              </p>
             </div>
-            <p className="text-xs font-bold">Video Ads 9:16 Portrait</p>
-            <p className="text-[10px] text-slate-300">Google AdSense Style Sticky Player</p>
-          </div>
-          <div className="relative z-10 bg-gradient-to-t from-black via-black/80 to-transparent p-3 space-y-2">
-            <div className="h-1 bg-white/20 rounded-full overflow-hidden">
-              <div className="h-full w-3/5 bg-[#1769FF]" />
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[9px] text-slate-400">Ads by Shortlinku</span>
-              <span className="px-2.5 py-1 bg-[#1769FF] text-white rounded-lg text-[10px] font-semibold">
-                Kunjungi Situs
-              </span>
+
+            {/* Bottom Progress + Skip Ad + CTA */}
+            <div className="relative z-10 bg-gradient-to-t from-black via-black/85 to-transparent p-3 space-y-2">
+              <div className="h-1 bg-white/20 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-[#1769FF] transition-all duration-500"
+                  style={{ width: `${Math.min(100, Math.max(15, ((5 - videoCountdown) / 5) * 100))}%` }}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[9px] text-slate-400">Ads by Shortlinku</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={videoCountdown > 0}
+                    onClick={() => setVideoClosed(true)}
+                    className="px-2 py-1 rounded bg-slate-900/90 border border-white/20 text-[10px] font-semibold text-white disabled:opacity-60 cursor-pointer"
+                  >
+                    {videoCountdown > 0 ? `Skip ${videoCountdown}s` : 'Skip Ad'}
+                  </button>
+                  <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#1769FF] text-white rounded text-[10px] font-semibold">
+                    <span>Kunjungi</span>
+                    <ExternalLink className="w-2.5 h-2.5" />
+                  </span>
+                </div>
+              </div>
             </div>
           </div>
         </div>
       );
-
-      if (isSticky) {
-        return (
-          <div className="space-y-3">
-            <div className="text-[11px] text-blue-600 dark:text-blue-400 font-medium italic text-center bg-blue-50 dark:bg-blue-950/40 p-2 rounded-lg">
-              Video terdeteksi keluar dari viewport — otomatis bergeser menjadi Floating Sticky Player.
-            </div>
-            <div className="h-44 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl flex items-center justify-center text-slate-400 text-xs">
-              [Posisi Slot Asli di Dalam Artikel]
-            </div>
-            <div className={`fixed z-50 ${deviceMode === 'mobile' ? 'bottom-4 left-4 right-4 max-h-[42vh]' : 'bottom-6 right-6 w-[300px]'} shadow-2xl rounded-2xl overflow-hidden bg-slate-950 border border-slate-700`}>
-              {content}
-            </div>
-          </div>
-        );
-      }
-      return content;
     }
 
     // 2. Interstitial Ads (Fullscreen Overlay Modal Mockup)
@@ -400,36 +422,44 @@ export function AdUnitVisualPreviewModal({ unit, onClose }: AdUnitVisualPreviewM
           </div>
         </div>
 
-        {/* Video Ads Sticky Toggle Bar */}
+        {/* Video Ads Interstitial Orientation & Sound Bar */}
         {(formatLower === 'video' || formatLower === 'video_ads') && (
           <div className="flex flex-wrap items-center justify-between gap-2 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/50 rounded-xl px-4 py-2.5 text-xs">
             <span className="font-semibold text-blue-900 dark:text-blue-200">
-              Perilaku Floating Sticky (Google AdSense Style):
+              YouTube-Style Video Ads Interstitial (Auto-Orientasi · Tanpa Mute/Pause):
             </span>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => { setVideoClosed(false); setVideoStickyMode(false); }}
-                className={`px-3 py-1 rounded-lg font-semibold cursor-pointer ${!videoStickyMode && !videoClosed ? 'bg-blue-600 text-white shadow-xs' : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300'}`}
+                onClick={() => {
+                  setVideoClosed(false);
+                  setVideoOrientation('portrait');
+                }}
+                className={`px-3 py-1 rounded-lg font-semibold cursor-pointer ${videoOrientation === 'portrait' && !videoClosed ? 'bg-blue-600 text-white shadow-xs' : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300'}`}
               >
-                Inline (Posisi Asli)
+                Portrait (9:16)
               </button>
               <button
                 type="button"
-                onClick={() => { setVideoClosed(false); setVideoStickyMode(true); }}
-                className={`px-3 py-1 rounded-lg font-semibold cursor-pointer ${videoStickyMode && !videoClosed ? 'bg-blue-600 text-white shadow-xs' : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300'}`}
+                onClick={() => {
+                  setVideoClosed(false);
+                  setVideoOrientation('landscape');
+                }}
+                className={`px-3 py-1 rounded-lg font-semibold cursor-pointer ${videoOrientation === 'landscape' && !videoClosed ? 'bg-blue-600 text-white shadow-xs' : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300'}`}
               >
-                Sticky Floating (Keluar Viewport)
+                Landscape (16:9)
               </button>
-              {videoClosed && (
-                <button
-                  type="button"
-                  onClick={() => setVideoClosed(false)}
-                  className="px-3 py-1 bg-emerald-600 text-white rounded-lg font-semibold cursor-pointer"
-                >
-                  Reset Iklan
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setVideoClosed(false);
+                  setVideoSoundUnlocked(false);
+                  setVideoCountdown(5);
+                }}
+                className="px-3 py-1 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-lg font-semibold cursor-pointer"
+              >
+                Simulasi Play with Sound
+              </button>
             </div>
           </div>
         )}

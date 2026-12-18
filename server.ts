@@ -171,6 +171,11 @@ import {
   pgLinkAdvertiserVideoAssetToCampaign,
   pgDeleteAdvertiserVideoAssetByUrl,
   pgCountCampaignsUsingVideoUrl,
+  pgGetPublisherMonetizationSummary,
+  txRunDailyRevenueSettlement,
+  pgGetRevenueReconciliationReport,
+  txResolveRevenueValidation,
+  pgLogPostgresError,
   getDatabaseProviderInfo,
   type AdvertiserVideoAssetRecord,
 } from './server/db.ts';
@@ -3624,10 +3629,10 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     if (activeDb.connectionString) {
       try {
         const health = await testPostgresConnection();
-        const allowSchemaMigration =
+        const explicitFullMigration =
           String(process.env.ENABLE_POSTGRES_SCHEMA_MIGRATION || 'false').trim().toLowerCase() === 'true';
-        if (allowSchemaMigration) {
-          await runPostgresMigrations();
+        const schemaReadyNow = await ensurePostgresSchemaReady({ forceCheck: explicitFullMigration });
+        if (explicitFullMigration) {
           const allowLegacyImport =
             runtimeEnv === 'production' &&
             String(process.env.ALLOW_LEGACY_JSON_IMPORT || 'true').trim().toLowerCase() !== 'false';
@@ -3642,17 +3647,11 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
                 skippedOrOrphanNotes: [`Legacy JSON import dilewati otomatis pada runtime ${runtimeEnv}.`],
               };
           lastPgMigrationReport = { health, ...migrationReport };
-          await hydratePlatformStoreFromPostgres(platformStore);
-        } else {
-          const schemaReadyNow = await ensurePostgresSchemaReady().catch(() => false);
-          if (schemaReadyNow) {
-            await hydratePlatformStoreFromPostgres(platformStore).catch((err) => {
-              console.warn('[pg] Read-only hydration warning:', err?.message || err);
-            });
-          }
-          console.log(
-            `[pg] Schema migration guard active: database verified read-only (schemaReady=${schemaReadyNow}) without executing DDL.`
-          );
+        }
+        if (schemaReadyNow) {
+          await hydratePlatformStoreFromPostgres(platformStore).catch((err) => {
+            console.warn('[pg] Hydration warning:', err?.message || err);
+          });
         }
         if (hasDatabaseUrl()) {
           const pgInteg = await pgGetKv<PlatformIntegrationsConfig>('integrations').catch(() => null);
@@ -3669,10 +3668,10 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         const hadNoSettingsBefore = !platformStore.settings;
         const hadNoRatesBefore = Object.keys(platformStore.cpmRates || {}).length === 0;
         seedInMemoryDefaults();
-        if (allowSchemaMigration && hadNoSettingsBefore && platformStore.settings) {
+        if (schemaReadyNow && hadNoSettingsBefore && platformStore.settings) {
           await pgUpsertSettings(platformStore.settings);
         }
-        if (allowSchemaMigration && hadNoRatesBefore && Object.keys(platformStore.cpmRates || {}).length > 0) {
+        if (schemaReadyNow && hadNoRatesBefore && Object.keys(platformStore.cpmRates || {}).length > 0) {
           await flushStoreMetadataToPostgres(platformStore);
         }
         syncKycVaultFiles();
@@ -12290,21 +12289,213 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     return tokenUser;
   }
 
+  const buildInMemoryPublisherSummary = (uid: string, days = 30) => {
+    const safeDays = Math.max(7, Math.min(90, Math.trunc(days || 30)));
+    const userRow = platformStore.users?.[uid] || null;
+    const units = (Object.values(platformStore.publisherAdUnits || {}) as any[]).filter((u) => u?.userId === uid);
+    const revRows = (Array.isArray(platformStore.revenueValidations) ? platformStore.revenueValidations : []).filter(
+      (r: any) => r?.publisherId === uid
+    );
+    const wds = (Object.values(platformStore.withdrawals || {}) as any[]).filter((w) => w?.userId === uid);
+    const ledger = (Array.isArray(platformStore.walletTransactions) ? platformStore.walletTransactions : []).filter(
+      (tx: any) => tx?.userId === uid && tx?.roleContext === 'publisher'
+    );
+    const linksClicks = (Object.values(platformStore.clicks || {}) as any[]).filter((c) => c?.ownerId === uid);
+
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const yesterdayStr = new Date(Date.now() - 86400_000).toISOString().slice(0, 10);
+    const monthPrefix = todayStr.slice(0, 7);
+
+    let finalizedToday = 0;
+    let finalizedYesterday = 0;
+    let finalizedMonth = 0;
+    let finalizedAll = 0;
+    for (const tx of ledger) {
+      const amt = Number(tx?.amountUsd || 0);
+      const isFinal = (tx?.type === 'publisher_earning' && tx?.status === 'completed') || tx?.type === 'adjustment';
+      if (!isFinal) continue;
+      finalizedAll += amt;
+      const d = String(tx?.createdAt || '').slice(0, 10);
+      if (d === todayStr) finalizedToday += amt;
+      if (d === yesterdayStr) finalizedYesterday += amt;
+      if (d.startsWith(monthPrefix)) finalizedMonth += amt;
+    }
+
+    let pendingValidationUsd = 0;
+    let pendingToday = 0;
+    let pendingYesterday = 0;
+    let pendingMonth = 0;
+    let invalidTrafficAdjustmentsUsd = 0;
+    let pendingValidationCount = 0;
+    let rejectedValidationCount = 0;
+    for (const rv of revRows) {
+      const amt = Number(rv?.publisherAmountUsd || 0);
+      const st = String(rv?.status || '');
+      const d = String(rv?.createdAt || '').slice(0, 10);
+      if (st === 'pending_validation' || st === 'under_review') {
+        pendingValidationUsd += amt;
+        pendingValidationCount += 1;
+        if (d === todayStr) pendingToday += amt;
+        if (d === yesterdayStr) pendingYesterday += amt;
+        if (d.startsWith(monthPrefix)) pendingMonth += amt;
+      } else if (st === 'rejected' || st === 'reversed') {
+        invalidTrafficAdjustmentsUsd += amt;
+        rejectedValidationCount += 1;
+      }
+    }
+
+    const billableImpressions = units.reduce((s, u) => s + Number(u?.validImpressions ?? u?.impressions ?? 0), 0);
+    const invalidImpressions = units.reduce((s, u) => s + Number(u?.invalidImpressions || 0), 0);
+    const totalImpressions = Math.max(billableImpressions + invalidImpressions, units.reduce((s, u) => s + Number(u?.impressions || 0), 0));
+    const validAdClicks = units.reduce((s, u) => s + Number(u?.validClicks ?? u?.clicks ?? 0), 0);
+    const invalidAdClicks = units.reduce((s, u) => s + Number(u?.invalidClicks || 0), 0);
+    const validLinkClicks = linksClicks.filter((c) => c?.isValid && c?.credited).length;
+    const invalidLinkClicks = linksClicks.filter((c) => !c?.isValid).length;
+    const pageviews = units.reduce((s, u) => s + Number(u?.pageviewsCount || 0), 0) + linksClicks.length;
+    const adUnitEarningsUsd = units.reduce((s, u) => s + Number(u?.earningsUsd || 0), 0);
+    const linkEarningsUsd = linksClicks.reduce((s, c) => s + (c?.isValid && c?.credited ? Number(c?.earnedAmount || 0) : 0), 0);
+    const effectiveFinalizedAll = Math.max(finalizedAll, Number(userRow?.totalEarnings || 0));
+    const effectiveEscrow = Math.max(pendingValidationUsd, Number(userRow?.escrowBalance || 0));
+    const totalEstimatedRevenue = effectiveFinalizedAll + effectiveEscrow;
+
+    const dailySeries: Array<Record<string, any>> = [];
+    const nowDt = new Date();
+    for (let i = safeDays - 1; i >= 0; i -= 1) {
+      const d = new Date(Date.UTC(nowDt.getUTCFullYear(), nowDt.getUTCMonth(), nowDt.getUTCDate() - i));
+      const key = d.toISOString().slice(0, 10);
+      const dayClicks = linksClicks.filter((c) => String(c?.createdAt || '').slice(0, 10) === key);
+      const dayValidClk = dayClicks.filter((c) => c?.isValid && c?.credited).length;
+      const dayInvalidClk = dayClicks.filter((c) => !c?.isValid).length;
+      const dayLinkUsd = dayClicks.reduce((s, c) => s + (c?.isValid && c?.credited ? Number(c?.earnedAmount || 0) : 0), 0);
+      const dayLedgerFinal = ledger
+        .filter((tx: any) => String(tx?.createdAt || '').slice(0, 10) === key && ((tx?.type === 'publisher_earning' && tx?.status === 'completed') || tx?.type === 'adjustment'))
+        .reduce((s: number, tx: any) => s + Number(tx?.amountUsd || 0), 0);
+      const dayAdUsd = Math.max(0, dayLedgerFinal - dayLinkUsd);
+      const dayTot = Math.max(dayLedgerFinal, dayLinkUsd);
+      dailySeries.push({
+        date: key,
+        adImpressions: 0,
+        invalidImpressions: 0,
+        linkClicks: dayValidClk,
+        invalidLinkClicks: dayInvalidClk,
+        pageviews: dayClicks.length,
+        adEarningsUsd: Number(dayAdUsd.toFixed(6)),
+        linkEarningsUsd: Number(dayLinkUsd.toFixed(6)),
+        finalizedEarningsUsd: Number(dayLedgerFinal.toFixed(6)),
+        escrowEarningsUsd: 0,
+        totalEarningsUsd: Number(dayTot.toFixed(6)),
+        rpmUsd: dayClicks.length > 0 ? Number(((dayTot / dayClicks.length) * 1000).toFixed(4)) : 0,
+        eCpmUsd: 0,
+      });
+    }
+
+    return {
+      user: userRow,
+      financials: {
+        estimatedToday: Number(Math.max(0, finalizedToday + pendingToday).toFixed(6)),
+        estimatedYesterday: Number(Math.max(0, finalizedYesterday + pendingYesterday).toFixed(6)),
+        estimatedThisMonth: Number(Math.max(0, finalizedMonth + pendingMonth).toFixed(6)),
+        finalizedEarningsUsd: Number(effectiveFinalizedAll.toFixed(6)),
+        pendingValidationUsd: Number(effectiveEscrow.toFixed(6)),
+        invalidTrafficAdjustmentsUsd: Number(invalidTrafficAdjustmentsUsd.toFixed(6)),
+        availableBalanceUsd: Number(Number(userRow?.availableBalance || 0).toFixed(6)),
+        pendingWithdrawalUsd: Number(
+          Math.max(
+            wds.filter((w) => w?.status === 'pending').reduce((s, w) => s + Number(w?.amount || 0), 0),
+            Number(userRow?.pendingBalance || 0)
+          ).toFixed(6)
+        ),
+        paidEarningsUsd: Number(
+          Math.max(
+            wds.filter((w) => w?.status === 'paid' || w?.status === 'approved').reduce((s, w) => s + Number(w?.amount || 0), 0),
+            Number(userRow?.totalPaid || 0)
+          ).toFixed(6)
+        ),
+        adUnitEarningsUsd: Number(adUnitEarningsUsd.toFixed(6)),
+        linkEarningsUsd: Number(linkEarningsUsd.toFixed(6)),
+        pendingValidationCount,
+        rejectedValidationCount,
+      },
+      funnel: {
+        pageviews,
+        pageviewsToday: 0,
+        adRequests: units.reduce((s, u) => s + Math.max(Number(u?.requestsCount || 0), Number(u?.impressions || 0)), 0),
+        adServed: units.reduce((s, u) => s + Math.max(Number(u?.servedCount || 0), Number(u?.impressions || 0)), 0),
+        adRendered: units.reduce((s, u) => s + Math.max(Number(u?.renderedCount || 0), Number(u?.impressions || 0)), 0),
+        viewableImpressions: units.reduce((s, u) => s + Math.max(Number(u?.viewableImpressions || 0), Number(u?.validImpressions || 0)), 0),
+        billableImpressions,
+        totalImpressions,
+        invalidImpressions,
+        validAdClicks,
+        invalidAdClicks,
+        validLinkClicks,
+        invalidLinkClicks,
+        totalClicks: validAdClicks + validLinkClicks,
+        ctrPct: billableImpressions > 0 ? Number(((validAdClicks / billableImpressions) * 100).toFixed(2)) : 0,
+        eCPM: billableImpressions > 0 ? Number(((adUnitEarningsUsd / billableImpressions) * 1000).toFixed(4)) : 0,
+        overallEcpm: billableImpressions + validLinkClicks > 0 ? Number(((totalEstimatedRevenue / (billableImpressions + validLinkClicks)) * 1000).toFixed(4)) : 0,
+        pageRPM: pageviews > 0 ? Number(((totalEstimatedRevenue / pageviews) * 1000).toFixed(4)) : 0,
+        impressionRPM: totalImpressions > 0 ? Number(((adUnitEarningsUsd / totalImpressions) * 1000).toFixed(4)) : 0,
+      },
+      videoMetrics: {
+        starts: units.reduce((s, u) => s + Number(u?.videoStarts || 0), 0),
+        quartile25: 0,
+        quartile50: 0,
+        quartile75: 0,
+        completes: units.reduce((s, u) => s + Number(u?.videoCompletions || 0), 0),
+        skips: units.reduce((s, u) => s + Number(u?.videoSkips || 0), 0),
+        closes: units.reduce((s, u) => s + Number(u?.interstitialCloses || 0), 0),
+      },
+      unitPerformance: units.map((u) => {
+        const uImp = Number(u?.validImpressions ?? u?.impressions ?? 0);
+        const uClk = Number(u?.validClicks ?? u?.clicks ?? 0);
+        const uEarn = Number(u?.earningsUsd || 0);
+        const uPv = Number(u?.pageviewsCount || 0);
+        return {
+          id: u.id,
+          name: u.name,
+          format: u.format,
+          size: u.size,
+          websiteDomain: u.websiteDomain,
+          status: u.status,
+          requestsCount: Math.max(Number(u?.requestsCount || 0), Number(u?.impressions || 0)),
+          servedCount: Math.max(Number(u?.servedCount || 0), Number(u?.impressions || 0)),
+          renderedCount: Math.max(Number(u?.renderedCount || 0), Number(u?.impressions || 0)),
+          viewableImpressions: Math.max(Number(u?.viewableImpressions || 0), uImp),
+          validImpressions: uImp,
+          invalidImpressions: Number(u?.invalidImpressions || 0),
+          validClicks: uClk,
+          invalidClicks: Number(u?.invalidClicks || 0),
+          ctrPct: uImp > 0 ? Number(((uClk / uImp) * 100).toFixed(2)) : 0,
+          eCPM: uImp > 0 ? Number(((uEarn / uImp) * 1000).toFixed(4)) : 0,
+          pageRPM: uPv > 0 ? Number(((uEarn / uPv) * 1000).toFixed(4)) : 0,
+          earningsUsd: Number(uEarn.toFixed(6)),
+        };
+      }),
+      dailySeries,
+      revenueValidations: revRows.slice(0, 60),
+    };
+  };
+
   app.get('/api/publisher/overview', async (req: Request, res: Response) => {
     try {
       const tokenUser = await resolveOperationalUser(req, res);
       if (!tokenUser) return;
       const uid = tokenUser.uid;
+      const days = Math.max(7, Math.min(90, Number(req.query.days || 30) || 30));
       if (!hasDatabaseUrl()) {
         const [cpmRates, settings] = await Promise.all([
           getCachedCountryCpmRates(),
           getLivePlatformSettings(),
         ]);
+        const adUnits = Object.values(platformStore.publisherAdUnits || {}).filter((x: any) => x?.userId === uid);
+        const monetizationSummary = buildInMemoryPublisherSummary(uid, days);
         return res.json({
           user: platformStore.users[uid] || null,
           shortLinks: Object.values(platformStore.shortLinks || {}).filter((x: any) => x?.userId === uid),
           directLinks: Object.values(platformStore.directLinks || {}).filter((x: any) => x?.userId === uid),
           websites: Object.values(platformStore.websites || {}).filter((x: any) => x?.userId === uid),
+          adUnits,
           adsenseConfigs: Object.values(platformStore.adsenseConfigs || {}).filter((x: any) => x?.userId === uid),
           withdrawals: Object.values(platformStore.withdrawals || {}).filter((x: any) => x?.userId === uid),
           clicks: Object.values(platformStore.clicks || {}).filter((x: any) => x?.ownerId === uid).slice(0, 1000),
@@ -12312,17 +12503,21 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
           identityVerifications: Object.values(platformStore.identityVerifications || {})
             .filter((x: any) => x?.userId === uid)
             .map(enrichKycRecordWithRetention),
+          monetizationSummary,
+          revenueValidations: monetizationSummary.revenueValidations,
+          adPageviewsCount: monetizationSummary.funnel.pageviews,
           cpmRates,
           settings,
           previewIsolated: true,
         });
       }
 
-      const [uRes, slRes, dlRes, wRes, adsRes, wdRes, clkRes, akRes, kycRes, cpmRates, settings] = await Promise.all([
+      const [uRes, slRes, dlRes, wRes, auRes, adsRes, wdRes, clkRes, akRes, kycRes, cpmRates, settings, monetizationSummary] = await Promise.all([
         pgQuery('SELECT * FROM users WHERE uid = $1 LIMIT 1', [uid]),
         pgQuery('SELECT * FROM short_links WHERE user_id = $1 ORDER BY created_at DESC', [uid]),
         pgQuery('SELECT * FROM direct_links WHERE user_id = $1 ORDER BY created_at DESC', [uid]),
         pgQuery('SELECT * FROM websites WHERE user_id = $1 ORDER BY created_at DESC', [uid]),
+        pgQuery('SELECT * FROM ad_units WHERE user_id = $1 ORDER BY created_at DESC', [uid]),
         pgQuery('SELECT * FROM adsense_integrations WHERE user_id = $1 ORDER BY created_at DESC', [uid]),
         pgQuery('SELECT * FROM withdrawals WHERE user_id = $1 ORDER BY created_at DESC', [uid]),
         pgQuery('SELECT * FROM link_clicks WHERE owner_id = $1 ORDER BY created_at DESC LIMIT 1000', [uid]),
@@ -12330,12 +12525,14 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         pgQuery('SELECT * FROM identity_verifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20', [uid]),
         getCachedCountryCpmRates(),
         getLivePlatformSettings(),
+        pgGetPublisherMonetizationSummary(uid, days).catch(() => buildInMemoryPublisherSummary(uid, days)),
       ]);
 
       const userProfile = uRes.rows.length > 0 ? mapUserRow(uRes.rows[0]) : platformStore.users[uid] || null;
       const shortLinks = slRes.rows.map(mapShortLinkRow);
       const directLinks = dlRes.rows.map(mapDirectLinkRow);
       const websites = wRes.rows.map(mapWebsiteRow);
+      const adUnits = auRes.rows.map(mapAdUnitRow);
       const adsenseConfigs = adsRes.rows.map((r: any) => ({
         ...(r.extra_data && typeof r.extra_data === 'object' ? r.extra_data : {}),
         id: String(r.id),
@@ -12372,6 +12569,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       upsertStoreItems(platformStore.shortLinks, shortLinks);
       upsertStoreItems(platformStore.directLinks, directLinks);
       upsertStoreItems(platformStore.websites, websites);
+      upsertStoreItems((platformStore.publisherAdUnits ||= {}), adUnits);
       upsertStoreItems(platformStore.adsenseConfigs, adsenseConfigs);
       upsertStoreItems(platformStore.withdrawals, withdrawals);
 
@@ -12380,17 +12578,226 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         shortLinks,
         directLinks,
         websites,
+        adUnits,
         adsenseConfigs,
         withdrawals,
         clicks,
         apiKeys,
         identityVerifications,
+        monetizationSummary,
+        revenueValidations: monetizationSummary?.revenueValidations || [],
+        adPageviewsCount: monetizationSummary?.funnel?.pageviews || 0,
         cpmRates,
         settings,
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Gagal memuat data publisher.' });
     }
+  });
+
+  app.get('/api/publisher/earnings-summary', async (req: Request, res: Response) => {
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const days = Math.max(7, Math.min(90, Number(req.query.days || 30) || 30));
+      const summary = hasDatabaseUrl()
+        ? await pgGetPublisherMonetizationSummary(tokenUser.uid, days)
+        : buildInMemoryPublisherSummary(tokenUser.uid, days);
+      return res.json({ ok: true, summary });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat ringkasan pendapatan Publisher.' });
+    }
+  });
+
+  const handleInternalDailySettle = async (req: Request, res: Response) => {
+    try {
+      const cronSecret = String(process.env.CRON_SECRET || '').trim();
+      const authHeader = String(req.headers.authorization || '').trim();
+      const bearerMatches = Boolean(cronSecret && authHeader === `Bearer ${cronSecret}`);
+      const adminActor = !bearerMatches ? await resolveAdminActor(req) : null;
+      if (!bearerMatches && !adminActor) {
+        return res.status(403).json({ error: 'Akses settlement otomatis ditolak.' });
+      }
+      if (!hasDatabaseUrl()) {
+        return res.json({ ok: true, previewIsolated: true, alreadySettled: false, releasedCount: 0, rejectedCount: 0 });
+      }
+      const result = await txRunDailyRevenueSettlement({
+        batchDate: req.body?.batchDate || req.query?.batchDate ? String(req.body?.batchDate || req.query?.batchDate) : undefined,
+        triggerSource: bearerMatches ? 'cron' : 'manual',
+        actorId: adminActor?.uid || 'cron_scheduler',
+        forceRun: Boolean(req.body?.forceRun || req.query?.forceRun === '1'),
+      });
+      return res.json({ ok: true, ...result });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menjalankan settlement harian.' });
+    }
+  };
+  app.get('/api/internal/revenue/daily-settle', handleInternalDailySettle);
+  app.post('/api/internal/revenue/daily-settle', handleInternalDailySettle);
+
+  app.post('/api/admin/revenue/daily-settle', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      if (!hasDatabaseUrl()) {
+        return res.json({ ok: true, previewIsolated: true, releasedCount: 0, rejectedCount: 0 });
+      }
+      const result = await txRunDailyRevenueSettlement({
+        batchDate: req.body?.batchDate ? String(req.body.batchDate) : undefined,
+        triggerSource: 'manual',
+        actorId: actor.uid,
+        forceRun: req.body?.forceRun !== false,
+      });
+      return res.json({ ok: true, ...result });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menjalankan batch settlement.' });
+    }
+  });
+
+  app.get('/api/admin/revenue/reconciliation', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      if (!hasDatabaseUrl()) {
+        return res.json({
+          ok: true,
+          previewIsolated: true,
+          parity: {
+            totalAdvertiserSpendUsd: 0,
+            totalPublisherNetUsd: 0,
+            totalPlatformFeeUsd: 0,
+            reconciliationDiffUsd: 0,
+            status: 'matched',
+            escrowHeldUsd: 0,
+            invalidDeductedUsd: 0,
+            validatedCount: 0,
+            pendingCount: 0,
+            rejectedCount: 0,
+            legacyUnlinkedImpressions: 0,
+            postgresErrors24h: 0,
+          },
+          batches: [],
+          pendingEscrowItems: [],
+        });
+      }
+      const limit = Math.max(5, Math.min(100, Number(req.query.limit || 30) || 30));
+      const report = await pgGetRevenueReconciliationReport(limit);
+      return res.json({ ok: true, ...report });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat laporan rekonsiliasi revenue.' });
+    }
+  });
+
+  app.get('/api/admin/revenue/validations', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    try {
+      const status = String(req.query.status || '').trim();
+      const limit = Math.max(10, Math.min(200, Number(req.query.limit || 80) || 80));
+      if (!hasDatabaseUrl()) {
+        const list = (Array.isArray(platformStore.revenueValidations) ? platformStore.revenueValidations : [])
+          .filter((r: any) => !status || r?.status === status)
+          .slice(0, limit);
+        return res.json({ ok: true, items: list });
+      }
+      const q = status
+        ? `SELECT rv.*, u.username AS publisher_username, c.name AS campaign_name
+           FROM revenue_validations rv
+           LEFT JOIN users u ON u.uid = rv.publisher_id
+           LEFT JOIN ad_campaigns c ON c.id = rv.campaign_id
+           WHERE rv.status = $1
+           ORDER BY rv.created_at DESC
+           LIMIT $2`
+        : `SELECT rv.*, u.username AS publisher_username, c.name AS campaign_name
+           FROM revenue_validations rv
+           LEFT JOIN users u ON u.uid = rv.publisher_id
+           LEFT JOIN ad_campaigns c ON c.id = rv.campaign_id
+           ORDER BY rv.created_at DESC
+           LIMIT $1`;
+      const result = await pgQuery(q, status ? [status, limit] : [limit]);
+      return res.json({
+        ok: true,
+        items: result.rows.map((r: any) => ({
+          id: String(r.id),
+          publisherId: String(r.publisher_id || ''),
+          publisherUsername: String(r.publisher_username || ''),
+          advertiserId: String(r.advertiser_id || ''),
+          campaignId: String(r.campaign_id || ''),
+          campaignName: String(r.campaign_name || ''),
+          adUnitId: String(r.ad_unit_id || ''),
+          sourceType: String(r.source_type || ''),
+          grossAdvertiserUsd: Number(r.gross_advertiser_usd || 0),
+          publisherAmountUsd: Number(r.publisher_amount_usd || 0),
+          platformFeeUsd: Number(r.platform_fee_usd || 0),
+          riskScore: Number(r.risk_score || 0),
+          status: String(r.status || 'pending_validation'),
+          reason: String(r.reason || ''),
+          reconciliationId: String(r.reconciliation_id || ''),
+          createdAt: r.created_at ? new Date(r.created_at).toISOString() : '',
+          releasedAt: r.released_at ? new Date(r.released_at).toISOString() : undefined,
+        })),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat daftar validasi revenue.' });
+    }
+  });
+
+  app.post('/api/admin/revenue/validations/:id/resolve', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    const revenueId = String(req.params.id || '').trim();
+    const action = String(req.body?.action || '') as 'release' | 'reject' | 'mark_under_review' | 'reverse';
+    const reason = String(req.body?.reason || `Diselesaikan oleh Admin (${actor.username || actor.uid})`).slice(0, 300);
+    if (!revenueId || !['release', 'reject', 'mark_under_review', 'reverse'].includes(action)) {
+      return res.status(400).json({ error: 'Parameter revenueId atau action tidak valid.' });
+    }
+    try {
+      if (!hasDatabaseUrl()) {
+        return res.json({ ok: true, previewIsolated: true });
+      }
+      const result = await txResolveRevenueValidation({
+        revenueId,
+        action,
+        actorId: actor.uid,
+        actorRole: actor.actorRole,
+        reason,
+      });
+      if (result.pubUser) {
+        platformStore.users[result.pubUser.uid] = result.pubUser;
+        adNetExt.broadcastRealtime(`user:${result.pubUser.uid}`, 'wallet:updated', {
+          availableBalance: result.pubUser.availableBalance,
+          escrowBalance: result.pubUser.escrowBalance,
+          totalEarnings: result.pubUser.totalEarnings,
+        });
+      }
+      if (result.advUser) {
+        platformStore.users[result.advUser.uid] = result.advUser;
+        adNetExt.broadcastRealtime(`user:${result.advUser.uid}`, 'wallet:updated', {
+          advertiserBalance: result.advUser.advertiserBalance,
+        });
+      }
+      return res.json({ ok: true, ...result });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Gagal menyelesaikan validasi revenue.' });
+    }
+  });
+
+  app.get('/api/admin/postgres-errors', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    if (!hasDatabaseUrl()) return res.json({ ok: true, items: [] });
+    const limit = Math.max(10, Math.min(200, Number(req.query.limit || 60) || 60));
+    const r = await pgQuery(`SELECT * FROM postgres_error_logs ORDER BY created_at DESC LIMIT $1`, [limit]).catch(() => ({ rows: [] }));
+    return res.json({ ok: true, items: r.rows });
+  });
+
+  app.get('/api/admin/ad-pipeline-logs', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
+    if (!hasDatabaseUrl()) return res.json({ ok: true, items: [] });
+    const limit = Math.max(10, Math.min(200, Number(req.query.limit || 80) || 80));
+    const r = await pgQuery(`SELECT * FROM ad_pipeline_logs ORDER BY created_at DESC LIMIT $1`, [limit]).catch(() => ({ rows: [] }));
+    return res.json({ ok: true, items: r.rows });
   });
 
   app.post('/api/publisher/sync-earnings', async (req: Request, res: Response) => {
@@ -13147,6 +13554,13 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       destinationUrl: normalizedDest,
       imageUrl: String(body.imageUrl || '').trim(),
       videoUrl: String(body.videoUrl || '').trim(),
+      videoOrientation: String(body.videoOrientation || 'auto'),
+      videoWidth: Math.max(0, Math.round(Number(body.videoWidth || 0))),
+      videoHeight: Math.max(0, Math.round(Number(body.videoHeight || 0))),
+      videoDurationSec: Math.max(0, Number(body.videoDurationSec || 0)),
+      skipAfterSeconds: body.skipAfterSeconds !== undefined ? Math.max(0, Number(body.skipAfterSeconds)) : undefined,
+      closeAfterSeconds: body.closeAfterSeconds !== undefined ? Math.max(0, Number(body.closeAfterSeconds)) : undefined,
+      allowCloseButton: body.allowCloseButton !== false,
       status: initialStatus,
       bidRate: Math.max(0.01, Number(body.bidRate || 1)),
       dailyBudget: Math.max(0, Number(body.dailyBudget || 0)),
@@ -13678,6 +14092,13 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         destinationUrl: nextDest,
         ...(body.imageUrl !== undefined ? { imageUrl: String(body.imageUrl).trim() } : {}),
         ...(body.videoUrl !== undefined ? { videoUrl: String(body.videoUrl).trim() } : {}),
+        ...(body.videoOrientation !== undefined ? { videoOrientation: String(body.videoOrientation) } : {}),
+        ...(body.videoWidth !== undefined ? { videoWidth: Math.max(0, Math.round(Number(body.videoWidth || 0))) } : {}),
+        ...(body.videoHeight !== undefined ? { videoHeight: Math.max(0, Math.round(Number(body.videoHeight || 0))) } : {}),
+        ...(body.videoDurationSec !== undefined ? { videoDurationSec: Math.max(0, Number(body.videoDurationSec || 0)) } : {}),
+        ...(body.skipAfterSeconds !== undefined ? { skipAfterSeconds: Math.max(0, Number(body.skipAfterSeconds)) } : {}),
+        ...(body.closeAfterSeconds !== undefined ? { closeAfterSeconds: Math.max(0, Number(body.closeAfterSeconds)) } : {}),
+        ...(body.allowCloseButton !== undefined ? { allowCloseButton: Boolean(body.allowCloseButton) } : {}),
         ...(body.campaignObjective !== undefined ? { campaignObjective: String(body.campaignObjective) } : {}),
         ...(body.adType !== undefined ? { adType: String(body.adType) } : {}),
         ...(body.bannerSize !== undefined ? { bannerSize: String(body.bannerSize) } : {}),
@@ -24857,6 +25278,16 @@ Tugas evaluasi:
     }
     void sweepExpiredAccountDeletions().catch(() => {});
     void ensureAutoSmtpConfig(false).catch(() => {});
+    if (hasDatabaseUrl()) {
+      void txRunDailyRevenueSettlement({ triggerSource: 'auto' }).catch((err) => {
+        void pgLogPostgresError({
+          pgCode: String(err?.code || ''),
+          operation: 'startup txRunDailyRevenueSettlement',
+          tableName: 'revenue_settlement_batches',
+          message: err?.message || String(err),
+        });
+      });
+    }
   };
   if (pgInitDone) {
     postHydrateInitFn();
@@ -24887,6 +25318,12 @@ Tugas evaluasi:
       void runScheduledEmailReports().catch(() => {});
     }, 6 * 60 * 60 * 1000);
     scheduledReportsTimer.unref?.();
+
+    const dailyRevenueSettleTimer = setInterval(() => {
+      if (!pgInitDone || !hasDatabaseUrl()) return;
+      void txRunDailyRevenueSettlement({ triggerSource: 'auto' }).catch(() => {});
+    }, 6 * 60 * 60 * 1000);
+    dailyRevenueSettleTimer.unref?.();
 
   }
 

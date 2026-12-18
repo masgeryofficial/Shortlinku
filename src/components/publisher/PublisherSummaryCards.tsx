@@ -9,6 +9,7 @@ interface PublisherSummaryCardsProps {
   lastPaymentAmount: number;
   minWithdrawalAmount: number;
   pendingBalance: number;
+  pendingValidationAmount?: number;
   totalPaid: number;
   formatMoney: (amountUsd: number) => string;
   onOpenEarnings: () => void;
@@ -23,6 +24,7 @@ export function PublisherSummaryCards({
   lastPaymentAmount,
   minWithdrawalAmount,
   pendingBalance,
+  pendingValidationAmount = 0,
   totalPaid,
   formatMoney,
   onOpenEarnings,
@@ -311,6 +313,11 @@ export function PublisherSummaryCards({
           <p className="text-3xl sm:text-[34px] lg:text-[36px] font-extrabold font-mono tabular-nums tracking-tight leading-none text-white break-words">
             {formatMoney(availableBalance)}
           </p>
+          {pendingValidationAmount > 0 && (
+            <p className="text-xs font-mono tabular-nums text-blue-100/95">
+              Pending Validation (Escrow): {formatMoney(pendingValidationAmount)}
+            </p>
+          )}
         </div>
 
         <div className="grid grid-cols-2 gap-2.5 sm:gap-3 pt-3 border-t border-white/20">

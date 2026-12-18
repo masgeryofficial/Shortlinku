@@ -396,6 +396,11 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
   const [destinationUrl, setDestinationUrl] = useState('');
   const [imageUrl, setImageUrl] = useState('');
   const [videoUrl, setVideoUrl] = useState('');
+  const [videoOrientation, setVideoOrientation] = useState<'auto' | 'portrait' | 'landscape'>('auto');
+  const [videoWidth, setVideoWidth] = useState<number>(0);
+  const [videoHeight, setVideoHeight] = useState<number>(0);
+  const [videoDurationSec, setVideoDurationSec] = useState<number>(0);
+  const [allowCloseButton, setAllowCloseButton] = useState<boolean>(true);
   const [skipAfterSeconds, setSkipAfterSeconds] = useState('5');
   const [closeAfterSeconds, setCloseAfterSeconds] = useState('5');
   const [displayDurationSeconds, setDisplayDurationSeconds] = useState('8');
@@ -1782,6 +1787,11 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     setDestinationUrl('');
     setImageUrl('');
     setVideoUrl('');
+    setVideoOrientation('auto');
+    setVideoWidth(0);
+    setVideoHeight(0);
+    setVideoDurationSec(0);
+    setAllowCloseButton(true);
     setSkipAfterSeconds('5');
     setCloseAfterSeconds('5');
     setDisplayDurationSeconds('8');
@@ -1849,6 +1859,11 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       previewUrl: cmp.videoUrl || '',
     });
     lastVideoFileRef.current = null;
+    setVideoOrientation(cmp.videoOrientation || 'auto');
+    setVideoWidth(Number(cmp.videoWidth || 0));
+    setVideoHeight(Number(cmp.videoHeight || 0));
+    setVideoDurationSec(Number(cmp.videoDurationSec || 0));
+    setAllowCloseButton(cmp.allowCloseButton !== false);
     setSkipAfterSeconds(String(cmp.skipAfterSeconds ?? 5));
     setCloseAfterSeconds(String(cmp.closeAfterSeconds ?? 5));
     setDisplayDurationSeconds(String(cmp.displayDurationSeconds ?? 8));
@@ -2027,6 +2042,11 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       campaignObjective,
       callToAction: callToAction.trim() || 'Kunjungi Sekarang',
       ...(trimmedVideoUrl ? { videoUrl: trimmedVideoUrl } : {}),
+      videoOrientation,
+      ...(videoWidth > 0 ? { videoWidth } : {}),
+      ...(videoHeight > 0 ? { videoHeight } : {}),
+      ...(videoDurationSec > 0 ? { videoDurationSec } : {}),
+      allowCloseButton,
       skipAfterSeconds: numSkipSec,
       closeAfterSeconds: numCloseSec,
       displayDurationSeconds: numDisplaySec,
@@ -4406,7 +4426,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                               {(Number(c.videoStarts || 0) > 0 || Number(c.interstitialCloses || 0) > 0 || Number(c.nativeEngagements || 0) > 0) && (
                                 <p className="text-[10px] font-normal text-slate-400">
                                   {c.adType === 'video'
-                                    ? `Play ${c.videoStarts || 0} · Fin ${c.videoCompletions || 0}`
+                                    ? `Play ${c.videoStarts || 0} · 25% ${c.quartile25Count || 0} · 50% ${c.quartile50Count || 0} · 75% ${c.quartile75Count || 0} · Fin ${c.videoCompletions || 0} · Skip ${c.videoSkips || 0}`
                                     : c.adType === 'interstitial'
                                     ? `Close ${c.interstitialCloses || 0}`
                                     : `Engage ${c.nativeEngagements || 0}`}
@@ -4781,10 +4801,10 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                      URL Video Portrait 9:16 (MP4/WebM/MOV)
+                      URL Video Ads (Auto 9:16 &amp; 16:9 · MP4/WebM/MOV)
                     </label>
                     <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                      Maks. 500 MB
+                      Maks. 500 MB {videoWidth > 0 && videoHeight > 0 ? `· ${videoWidth}×${videoHeight}` : ''}
                     </span>
                   </div>
                   <div className="flex items-center gap-2">
@@ -4792,7 +4812,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                       type="text"
                       value={videoUrl}
                       onChange={(e) => setVideoUrl(e.target.value)}
-                      placeholder="https://...blob.vercel-storage.com/video-9x16.mp4"
+                      placeholder="https://...blob.vercel-storage.com/video.mp4"
                       className="flex-1 min-w-0 px-3.5 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm"
                     />
                     <label
@@ -4901,9 +4921,16 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                         <div className="pt-1">
                           <video
                             src={videoUploadState.previewUrl || videoUrl.trim()}
-                            controls
-                            muted
+                            autoPlay
                             playsInline
+                            onLoadedMetadata={(e) => {
+                              const el = e.currentTarget;
+                              if (el.videoWidth > 0) setVideoWidth(el.videoWidth);
+                              if (el.videoHeight > 0) setVideoHeight(el.videoHeight);
+                              if (Number.isFinite(el.duration) && el.duration > 0) {
+                                setVideoDurationSec(Math.round(el.duration));
+                              }
+                            }}
                             className="w-full max-h-44 rounded-lg bg-black object-contain border border-slate-200 dark:border-slate-700"
                           />
                         </div>
@@ -4953,46 +4980,79 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
               </div>
 
               {(adType === 'video' || adType === 'interstitial' || adType === 'native') && (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Skip Video (detik)
-                    </label>
-                    <input
-                      type="number"
-                      min="0"
-                      max="60"
-                      value={skipAfterSeconds}
-                      onChange={(e) => setSkipAfterSeconds(e.target.value)}
-                      className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
-                    />
+                <div className="space-y-3 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Skip Video (detik)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        max="60"
+                        value={skipAfterSeconds}
+                        onChange={(e) => setSkipAfterSeconds(e.target.value)}
+                        className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Tutup / Close (detik)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        max="60"
+                        value={closeAfterSeconds}
+                        onChange={(e) => setCloseAfterSeconds(e.target.value)}
+                        className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Orientasi Video Interstitial
+                      </label>
+                      <select
+                        value={videoOrientation}
+                        onChange={(e) => setVideoOrientation(e.target.value as 'auto' | 'portrait' | 'landscape')}
+                        className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm"
+                      >
+                        <option value="auto">Auto (Deteksi Rasio Video)</option>
+                        <option value="portrait">Portrait (9:16)</option>
+                        <option value="landscape">Landscape (16:9)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Durasi Native (detik)
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        max="120"
+                        value={displayDurationSeconds}
+                        onChange={(e) => setDisplayDurationSeconds(e.target.value)}
+                        className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
+                      />
+                    </div>
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Tutup Interstitial (detik)
-                    </label>
-                    <input
-                      type="number"
-                      min="0"
-                      max="60"
-                      value={closeAfterSeconds}
-                      onChange={(e) => setCloseAfterSeconds(e.target.value)}
-                      className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Durasi Native (detik)
-                    </label>
-                    <input
-                      type="number"
-                      min="1"
-                      max="120"
-                      value={displayDurationSeconds}
-                      onChange={(e) => setDisplayDurationSeconds(e.target.value)}
-                      className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm font-mono"
-                    />
-                  </div>
+                  {(adType === 'video' || videoUrl.trim()) && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs pt-1 border-t border-slate-200 dark:border-slate-700">
+                      <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={allowCloseButton}
+                          onChange={(e) => setAllowCloseButton(e.target.checked)}
+                        />
+                        <span>Izinkan tombol Close (X) setelah timer selesai (YouTube-Style Interstitial)</span>
+                      </label>
+                      {videoDurationSec > 0 && (
+                        <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          Terdeteksi: {videoWidth}×{videoHeight} · {videoDurationSec}s
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -5370,7 +5430,11 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                     <span>Shortlinku Ads</span>
                   </div>
                   <div className="p-3 space-y-2.5">
-                    {adType === 'video' || videoUrl.trim() ? (
+                    {adType === 'video' || videoUrl.trim() ? (() => {
+                      const previewLandscape =
+                        videoOrientation === 'landscape' ||
+                        (videoOrientation === 'auto' && videoWidth > 0 && videoHeight > 0 && videoWidth > videoHeight);
+                      return (
                       <div className="relative rounded-xl overflow-hidden bg-slate-950 p-3 flex flex-col items-center">
                         {imageUrl.trim() && (
                           <img
@@ -5382,19 +5446,30 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                           />
                         )}
                         <div className="relative z-10 w-full flex items-center justify-between text-[10px] font-mono text-slate-200 mb-2">
-                          <span>9:16 Portrait Video</span>
-                          <span className="px-2 py-0.5 rounded-full bg-slate-900/90 border border-white/15">
-                            Lewati {skipAfterSeconds || 5}d
+                          <span>{previewLandscape ? '16:9 Landscape' : '9:16 Portrait'} Video Interstitial</span>
+                          <span className="px-2 py-0.5 rounded bg-slate-900/90 border border-white/15">
+                            Skip {skipAfterSeconds || 5}d{allowCloseButton ? ` · ✕ ${closeAfterSeconds || 5}d` : ''}
                           </span>
                         </div>
-                        <div className="relative z-10 aspect-[9/16] w-[180px] bg-black rounded-lg overflow-hidden border border-white/15 shadow-xl flex flex-col justify-between">
+                        <div
+                          className={`relative z-10 bg-black rounded-lg overflow-hidden border border-white/15 shadow-xl flex flex-col justify-between ${
+                            previewLandscape ? 'w-full aspect-video' : 'aspect-[9/16] w-[180px]'
+                          }`}
+                        >
                           {videoUrl.trim() ? (
                             <video
                               src={videoUrl.trim()}
                               poster={imageUrl.trim() || undefined}
                               autoPlay
-                              muted
                               playsInline
+                              onLoadedMetadata={(e) => {
+                                const el = e.currentTarget;
+                                if (el.videoWidth > 0) setVideoWidth(el.videoWidth);
+                                if (el.videoHeight > 0) setVideoHeight(el.videoHeight);
+                                if (Number.isFinite(el.duration) && el.duration > 0) {
+                                  setVideoDurationSec(Math.round(el.duration));
+                                }
+                              }}
                               className="w-full h-full object-contain bg-black"
                             />
                           ) : imageUrl.trim() ? (
@@ -5407,7 +5482,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                           ) : (
                             <div className="w-full h-full flex items-center justify-center p-3 text-center bg-gradient-to-b from-slate-900 to-blue-950 text-white">
                               <span className="text-[11px] font-bold line-clamp-3">
-                                {title.trim() || 'Video Portrait 9:16'}
+                                {title.trim() || (previewLandscape ? 'Video Landscape 16:9' : 'Video Portrait 9:16')}
                               </span>
                             </div>
                           )}
@@ -5424,7 +5499,8 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                           </div>
                         </div>
                       </div>
-                    ) : adType === 'interstitial' ? (
+                      );
+                    })() : adType === 'interstitial' ? (
                       <div className="bg-slate-950/90 p-3 rounded-xl text-white space-y-2">
                         <div className="flex items-center justify-between text-[10px] font-mono text-slate-300">
                           <span>FULLSCREEN INTERSTITIAL</span>

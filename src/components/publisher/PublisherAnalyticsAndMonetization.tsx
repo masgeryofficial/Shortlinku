@@ -72,6 +72,8 @@ import {
   NotificationItem,
   PlatformSettings,
   PublisherAdUnit,
+  PublisherMonetizationSummary,
+  RevenueValidationItem,
   ShortLink,
   SupportAttachment,
   SupportTicket,
@@ -97,6 +99,8 @@ interface SubViewProps {
   adUnits?: PublisherAdUnit[];
   shortLinks?: ShortLink[];
   directLinks?: DirectLink[];
+  monetizationSummary?: PublisherMonetizationSummary | null;
+  revenueValidations?: RevenueValidationItem[];
   onOpenTab?: (tab: PubTab) => void;
   onRefresh: (opts?: { keepInDashboard?: boolean }) => Promise<void>;
   onTicketUpdated?: (ticket: SupportTicket) => void;
@@ -123,6 +127,8 @@ export function PublisherAnalyticsAndMonetization({
   adUnits = [],
   shortLinks = [],
   directLinks = [],
+  monetizationSummary = null,
+  revenueValidations = [],
   onOpenTab,
   onRefresh,
   onTicketUpdated,
@@ -136,6 +142,8 @@ export function PublisherAnalyticsAndMonetization({
   const [notifFilter, setNotifFilter] = useState<'all' | 'unread' | 'withdrawal' | 'kyc' | 'system'>('all');
   const [analyticsTimeframe, setAnalyticsTimeframe] = useState<'daily' | 'weekly' | 'monthly'>('daily');
   const [analyticsSectionMode, setAnalyticsSectionMode] = useState<'overview' | 'reports'>('overview');
+  const [validationStatusFilter, setValidationStatusFilter] = useState<string>('all');
+  const [validationSearch, setValidationSearch] = useState<string>('');
   const { isAdmin } = useAuth();
   const { formatMoney } = useCurrency();
   const isPrivilegedAdmin = Boolean(
@@ -243,18 +251,24 @@ export function PublisherAnalyticsAndMonetization({
     const botCount = clicks.filter((c) => c.isBot).length;
     const duplicateCount = Math.max(0, clicks.length - validLinkClicks - botCount);
 
-    const adUnitImpressions = adUnits.reduce((s, u) => s + Number(u.impressions || 0), 0);
-    const adUnitClicks = adUnits.reduce((s, u) => s + Number(u.clicks || 0), 0);
-    const adUnitEarnings = adUnits.reduce((s, u) => s + Number(u.earningsUsd || 0), 0);
+    const funnel = monetizationSummary?.funnel;
+    const adUnitImpressions = funnel
+      ? funnel.billableImpressions
+      : adUnits.reduce((s, u) => s + Number(u.validImpressions || u.impressions || 0), 0);
+    const adUnitClicks = funnel
+      ? funnel.validAdClicks
+      : adUnits.reduce((s, u) => s + Number(u.validClicks ?? u.clicks ?? 0), 0);
+    const adUnitEarnings = monetizationSummary?.financials
+      ? monetizationSummary.financials.adUnitEarningsUsd
+      : adUnits.reduce((s, u) => s + Number(u.earningsUsd || 0), 0);
     const clickEarnings = clicks.reduce((s, c) => s + Number(c.earnedAmount || 0), 0);
 
-    const totalImpressions = adUnitImpressions + clicks.length;
-    const totalClicks = adUnitClicks + validLinkClicks;
+    const totalImpressions = funnel ? funnel.totalImpressions + clicks.length : adUnitImpressions + clicks.length;
+    const totalClicks = funnel ? funnel.totalClicks : adUnitClicks + validLinkClicks;
     const overallCtr = totalImpressions > 0 ? (totalClicks / totalImpressions) * 100 : 0;
-    const estimatedRevenueUsd = Math.max(
-      Number(profile.totalEarnings || 0),
-      adUnitEarnings + clickEarnings
-    );
+    const estimatedRevenueUsd = monetizationSummary?.financials
+      ? Number((monetizationSummary.financials.finalizedEarningsUsd + monetizationSummary.financials.pendingValidationUsd).toFixed(6))
+      : Math.max(Number(profile.totalEarnings || 0), adUnitEarnings + clickEarnings);
 
     // Daily (14 hari), Weekly (8 minggu), Monthly (6 bulan) real performance series from clicks
     const perfSeries = (() => {
@@ -300,15 +314,21 @@ export function PublisherAnalyticsAndMonetization({
         });
       }
 
+      const serverByDay = new Map((monetizationSummary?.dailySeries || []).map((row) => [row.date, row]));
       return Array.from({ length: 14 }).map((_, i) => {
         const d = new Date(Date.now() - (13 - i) * 86400000).toISOString().slice(0, 10);
         const dayClicks = clicks.filter((c) => c.createdAt.startsWith(d));
-        const dayValid = dayClicks.filter((c) => c.isValid).length;
-        const dayEarned = dayClicks.reduce((s, c) => s + Number(c.earnedAmount || 0), 0);
-        const dayCtr = dayClicks.length > 0 ? Number(((dayValid / dayClicks.length) * 100).toFixed(1)) : 0;
+        const srv = serverByDay.get(d);
+        const dayValid = Math.max(dayClicks.filter((c) => c.isValid).length, Number(srv?.linkClicks || 0)) + Number(srv?.adImpressions || 0);
+        const dayTotal = Math.max(dayClicks.length, Number(srv?.linkClicks || 0) + Number(srv?.invalidLinkClicks || 0)) + Number(srv?.adImpressions || 0) + Number(srv?.invalidImpressions || 0);
+        const dayEarned = Math.max(
+          dayClicks.reduce((s, c) => s + Number(c.earnedAmount || 0), 0),
+          Number(srv?.totalEarningsUsd || 0)
+        );
+        const dayCtr = dayTotal > 0 ? Number(((dayValid / dayTotal) * 100).toFixed(1)) : 0;
         return {
           label: d.slice(5),
-          impressions: dayClicks.length,
+          impressions: dayTotal,
           validClicks: dayValid,
           ctrPct: dayCtr,
           earningsUsd: Number(dayEarned.toFixed(4)),
@@ -471,13 +491,56 @@ export function PublisherAnalyticsAndMonetization({
                   <ShieldAlert className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
                 </div>
                 <p className="text-2xl font-bold text-red-700 dark:text-red-400 mt-1.5 font-mono tabular-nums">
-                  {(botCount + duplicateCount).toLocaleString('id-ID')}
+                  {(botCount + duplicateCount + Number(funnel?.invalidImpressions || 0) + Number(funnel?.invalidAdClicks || 0)).toLocaleString('id-ID')}
                 </p>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                  Bot: {botCount} · Ganda: {duplicateCount}
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 font-mono tabular-nums">
+                  Imp: {funnel?.invalidImpressions ?? 0} · Klik: {botCount + duplicateCount + Number(funnel?.invalidAdClicks || 0)}
                 </p>
               </div>
             </div>
+
+            {funnel && (
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
+                    Ad Delivery Funnel &amp; Yield (Pageviews → Billable Impressions → eCPM / RPM)
+                  </h2>
+                  <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    eCPM: {formatMoney(funnel.eCPM)} · Page RPM: {formatMoney(funnel.pageRPM)} · Impr RPM: {formatMoney(funnel.impressionRPM)}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5 text-xs">
+                  {[
+                    { label: 'Pageviews', value: funnel.pageviews },
+                    { label: 'Ad Requests', value: funnel.adRequests },
+                    { label: 'Ad Served', value: funnel.adServed },
+                    { label: 'Ad Rendered', value: funnel.adRendered },
+                    { label: 'Viewable Impr.', value: funnel.viewableImpressions },
+                    { label: 'Billable Impr.', value: funnel.billableImpressions },
+                    { label: 'Valid Ad Clicks', value: funnel.validAdClicks },
+                  ].map((step) => (
+                    <div key={step.label} className="rounded-lg border border-slate-200 dark:border-slate-800 p-2.5 bg-slate-50/70 dark:bg-slate-800/40">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{step.label}</p>
+                      <p className="text-base font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
+                        {Number(step.value || 0).toLocaleString('id-ID')}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+                {monetizationSummary?.videoMetrics && (monetizationSummary.videoMetrics.starts > 0 || adUnits.some((u) => u.format === 'video')) && (
+                  <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center gap-4 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                    <span className="font-sans font-semibold text-slate-700 dark:text-slate-200">Video Interstitial Telemetry:</span>
+                    <span>Starts {monetizationSummary.videoMetrics.starts}</span>
+                    <span>25% {monetizationSummary.videoMetrics.quartile25}</span>
+                    <span>50% {monetizationSummary.videoMetrics.quartile50}</span>
+                    <span>75% {monetizationSummary.videoMetrics.quartile75}</span>
+                    <span className="text-emerald-700 dark:text-emerald-400">Complete {monetizationSummary.videoMetrics.completes}</span>
+                    <span>Skip {monetizationSummary.videoMetrics.skips}</span>
+                    <span>Close {monetizationSummary.videoMetrics.closes}</span>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Daily / Weekly / Monthly Performance Chart */}
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
@@ -519,7 +582,7 @@ export function PublisherAnalyticsAndMonetization({
                 </div>
               </div>
 
-              {clicks.length === 0 ? (
+              {clicks.length === 0 && periodImpressions === 0 ? (
                 <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 p-8 text-center space-y-2">
                   <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
                     Belum Ada Aktivitas Trafik pada Periode Ini
@@ -768,18 +831,44 @@ export function PublisherAnalyticsAndMonetization({
   // --- EARNINGS TAB (Publisher Earnings & Taxes — /publisher/earning) ---
   if (tab === 'earnings') {
     const todayPrefix = new Date().toISOString().slice(0, 10);
-    const weekCutoff = Date.now() - 7 * 86400000;
+    const yesterdayPrefix = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
     const monthPrefix = new Date().toISOString().slice(0, 7);
-    const yearPrefix = new Date().toISOString().slice(0, 4);
 
-    const dailyEarned = clicks.filter((c) => c.createdAt.startsWith(todayPrefix)).reduce((s, c) => s + (c.earnedAmount || 0), 0);
-    const weeklyEarned = clicks.filter((c) => new Date(c.createdAt).getTime() >= weekCutoff).reduce((s, c) => s + (c.earnedAmount || 0), 0);
-    const monthlyEarned = clicks.filter((c) => c.createdAt.startsWith(monthPrefix)).reduce((s, c) => s + (c.earnedAmount || 0), 0);
-    const yearlyEarned = clicks.filter((c) => c.createdAt.startsWith(yearPrefix)).reduce((s, c) => s + (c.earnedAmount || 0), 0);
-    const invalidClicksCount = clicks.filter((c) => !c.isValid).length;
-    const avgCpm = cpmRates[0]?.cpmRate || 1.0;
-    const invalidTrafficDeductionEst = Number(((invalidClicksCount / 1000) * avgCpm * (platformSettings.publisherRevenueSharePct / 100)).toFixed(4));
-    const approvedPaid = withdrawals.filter((w) => w.status === 'paid' || w.status === 'approved').reduce((s, w) => s + w.amount, 0);
+    const fin = monetizationSummary?.financials;
+    const fun = monetizationSummary?.funnel;
+
+    const estimatedToday = fin
+      ? fin.estimatedToday
+      : clicks.filter((c) => c.createdAt.startsWith(todayPrefix)).reduce((s, c) => s + (c.earnedAmount || 0), 0);
+    const estimatedYesterday = fin
+      ? fin.estimatedYesterday
+      : clicks.filter((c) => c.createdAt.startsWith(yesterdayPrefix)).reduce((s, c) => s + (c.earnedAmount || 0), 0);
+    const estimatedThisMonth = fin
+      ? fin.estimatedThisMonth
+      : clicks.filter((c) => c.createdAt.startsWith(monthPrefix)).reduce((s, c) => s + (c.earnedAmount || 0), 0);
+    const finalizedEarnings = fin ? fin.finalizedEarningsUsd : Number(profile.totalEarnings || 0);
+    const pendingValidationUsd = fin ? fin.pendingValidationUsd : Number(profile.escrowBalance || 0);
+    const invalidTrafficAdjustments = fin ? fin.invalidTrafficAdjustmentsUsd : 0;
+    const availableBalanceUsd = fin ? fin.availableBalanceUsd : Number(profile.availableBalance || 0);
+    const pendingWithdrawalUsd = fin ? fin.pendingWithdrawalUsd : Number(profile.pendingBalance || 0);
+    const paidEarningsUsd = fin
+      ? fin.paidEarningsUsd
+      : withdrawals.filter((w) => w.status === 'paid' || w.status === 'approved').reduce((s, w) => s + w.amount, 0);
+
+    const validationsList =
+      revenueValidations.length > 0
+        ? revenueValidations
+        : monetizationSummary?.revenueValidations || [];
+
+    const filteredValidations = validationsList.filter((rv) => {
+      if (validationStatusFilter !== 'all' && rv.status !== validationStatusFilter) return false;
+      if (validationSearch.trim()) {
+        const q = validationSearch.trim().toLowerCase();
+        const hay = `${rv.id} ${rv.reconciliationId || ''} ${rv.adUnitId || ''} ${rv.campaignId || ''} ${rv.sourceType} ${rv.reason || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
 
     const handleSaveAutoPayoutTax = async (e: React.FormEvent) => {
       e.preventDefault();
@@ -815,7 +904,7 @@ export function PublisherAnalyticsAndMonetization({
           <div>
             <h1 className="text-xl font-bold text-slate-900 dark:text-white">Publisher Earnings &amp; Taxes</h1>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Ringkasan pendapatan Publisher, riwayat penghasilan &amp; pembayaran, potongan invalid traffic, serta konfigurasi Automatic Payout &amp; NPWP/Tax ID ({platformSettings.publisherRevenueSharePct}% bagi hasil).
+              Monetisasi AdSense-grade: pemisahan Estimated Earnings, Escrow Pending Validation, Finalized Earnings, penyesuaian Invalid Traffic terverifikasi, eCPM, dan RPM ({platformSettings.publisherRevenueSharePct}% bagi hasil Publisher).
             </p>
           </div>
           {onOpenTab && (
@@ -840,48 +929,213 @@ export function PublisherAnalyticsAndMonetization({
           )}
         </div>
 
+        {/* AdSense-Style Financial States */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-            <p className="text-xs text-slate-500 dark:text-slate-400">Harian (Hari Ini)</p>
-            <p className="text-xl font-bold text-slate-900 dark:text-white mt-1 font-mono tabular-nums">{formatMoney(dailyEarned)}</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">Estimated Earnings (Today)</p>
+            <p className="text-xl font-bold text-slate-900 dark:text-white mt-1 font-mono tabular-nums">{formatMoney(estimatedToday)}</p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 font-mono tabular-nums">
+              Kemarin: {formatMoney(estimatedYesterday)}
+            </p>
           </div>
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-            <p className="text-xs text-slate-500 dark:text-slate-400">Mingguan (7 Hari)</p>
-            <p className="text-xl font-bold text-slate-900 dark:text-white mt-1 font-mono tabular-nums">{formatMoney(weeklyEarned)}</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">Estimated This Month ({monthPrefix})</p>
+            <p className="text-xl font-bold text-slate-900 dark:text-white mt-1 font-mono tabular-nums">{formatMoney(estimatedThisMonth)}</p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 font-mono tabular-nums">
+              Ad Units: {formatMoney(fin?.adUnitEarningsUsd ?? 0)}
+            </p>
           </div>
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-            <p className="text-xs text-slate-500 dark:text-slate-400">Bulanan ({monthPrefix})</p>
-            <p className="text-xl font-bold text-slate-900 dark:text-white mt-1 font-mono tabular-nums">{formatMoney(monthlyEarned)}</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">Finalized Earnings</p>
+            <p className="text-xl font-bold text-emerald-700 dark:text-emerald-400 mt-1 font-mono tabular-nums">{formatMoney(finalizedEarnings)}</p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">Traffic tervalidasi buku besar</p>
           </div>
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-            <p className="text-xs text-slate-500 dark:text-slate-400">Tahunan ({yearPrefix})</p>
-            <p className="text-xl font-bold text-slate-900 dark:text-white mt-1 font-mono tabular-nums">{formatMoney(yearlyEarned)}</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">Available Balance (Siap Tarik)</p>
+            <p className="text-xl font-bold text-blue-700 dark:text-blue-400 mt-1 font-mono tabular-nums">{formatMoney(availableBalanceUsd)}</p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 font-mono tabular-nums">
+              Pending WD: {formatMoney(pendingWithdrawalUsd)} · Paid: {formatMoney(paidEarningsUsd)}
+            </p>
           </div>
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-            <p className="text-xs text-slate-500 dark:text-slate-400">Finalized / Total Earnings</p>
-            <p className="text-xl font-bold text-emerald-700 dark:text-emerald-400 mt-1 font-mono tabular-nums">{formatMoney(profile.totalEarnings)}</p>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Pending Validation (Escrow Suspicious Traffic)</p>
+            <p className="text-lg font-bold text-amber-700 dark:text-amber-400 mt-1 font-mono tabular-nums">
+              {formatMoney(pendingValidationUsd)}
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono tabular-nums">
+              {fin?.pendingValidationCount ?? 0} event menunggu rekonsiliasi
+            </p>
           </div>
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-            <p className="text-xs text-slate-500 dark:text-slate-400">Available Balance</p>
-            <p className="text-xl font-bold text-blue-700 dark:text-blue-400 mt-1 font-mono tabular-nums">{formatMoney(profile.availableBalance)}</p>
-            {(profile.escrowBalance || 0) > 0 && (
-              <p className="text-[11px] text-amber-700 dark:text-amber-400 mt-1 font-mono tabular-nums">
-                Escrow Validasi: {formatMoney(profile.escrowBalance || 0)}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Invalid Traffic Adjustments (Ditolak / Ditarik)</p>
+            <p className="text-lg font-bold text-red-700 dark:text-red-400 mt-1 font-mono tabular-nums">
+              -{formatMoney(invalidTrafficAdjustments)}
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono tabular-nums">
+              {fin?.rejectedValidationCount ?? 0} transaksi tercatat resmi
+            </p>
+          </div>
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+            <p className="text-xs text-slate-500 dark:text-slate-400">Yield Benchmark (eCPM / Page RPM / Impr RPM)</p>
+            <p className="text-lg font-bold text-slate-900 dark:text-white mt-1 font-mono tabular-nums">
+              {formatMoney(fun?.eCPM ?? 0)} / {formatMoney(fun?.pageRPM ?? 0)}
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono tabular-nums">
+              Impr RPM: {formatMoney(fun?.impressionRPM ?? 0)} · CTR: {(fun?.ctrPct ?? 0).toFixed(2)}%
+            </p>
+          </div>
+        </div>
+
+        {/* AdSense Funnel & Per-Ad-Unit Monetization Performance */}
+        {monetizationSummary && (
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Performa Monetisasi per Ad Unit ({monetizationSummary.unitPerformance.length})
+                </h2>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Pemisahan Ad Requests → Served → Rendered → Viewable → Billable Impressions → Valid Clicks → eCPM.
+                </p>
+              </div>
+              <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                Pageviews: {fun?.pageviews.toLocaleString('id-ID')} · Billable: {fun?.billableImpressions.toLocaleString('id-ID')}
+              </span>
+            </div>
+            {monetizationSummary.unitPerformance.length === 0 ? (
+              <p className="p-5 text-xs text-slate-500 dark:text-slate-400">
+                Belum ada unit iklan aktif yang mencatat tayangan atau klik.
               </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                    <tr>
+                      <th className="py-2.5 px-4">Ad Unit</th>
+                      <th className="py-2.5 px-3 text-right">Requests</th>
+                      <th className="py-2.5 px-3 text-right">Rendered</th>
+                      <th className="py-2.5 px-3 text-right">Billable Impr.</th>
+                      <th className="py-2.5 px-3 text-right">Valid Clicks</th>
+                      <th className="py-2.5 px-3 text-right">CTR</th>
+                      <th className="py-2.5 px-3 text-right">eCPM</th>
+                      <th className="py-2.5 px-4 text-right">Revenue</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {monetizationSummary.unitPerformance.map((u) => (
+                      <tr key={u.id}>
+                        <td className="py-2.5 px-4">
+                          <p className="font-semibold text-slate-900 dark:text-white">{u.name}</p>
+                          <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                            {u.format} · {u.size} · {u.websiteDomain}
+                          </p>
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">{u.requestsCount.toLocaleString('id-ID')}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">{u.renderedCount.toLocaleString('id-ID')}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">{u.validImpressions.toLocaleString('id-ID')}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">{u.validClicks.toLocaleString('id-ID')}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">{u.ctrPct.toFixed(2)}%</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatMoney(u.eCPM)}</td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-blue-700 dark:text-blue-400">
+                          {formatMoney(u.earningsUsd)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             )}
           </div>
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-            <p className="text-xs text-slate-500 dark:text-slate-400">Pending / Paid Out</p>
-            <p className="text-xl font-bold text-amber-700 dark:text-amber-400 mt-1 font-mono tabular-nums">
-              {formatMoney(profile.pendingBalance)} / {formatMoney(approvedPaid)}
-            </p>
+        )}
+
+        {/* Revenue Validation & Escrow Ledger */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                Revenue Validation &amp; Escrow Ledger ({filteredValidations.length})
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Audit setiap transaksi CPM, CPC, Shortlink, status escrow, dan penyesuaian invalid traffic dengan Reconciliation ID.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={validationSearch}
+                onChange={(e) => setValidationSearch(e.target.value)}
+                placeholder="Cari ID / Reconciliation ID..."
+                className="px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs"
+              />
+              <select
+                value={validationStatusFilter}
+                onChange={(e) => setValidationStatusFilter(e.target.value)}
+                className="px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs"
+              >
+                <option value="all">Semua Status</option>
+                <option value="validated">Validated</option>
+                <option value="pending_validation">Pending Validation</option>
+                <option value="rejected">Rejected</option>
+                <option value="reversed">Reversed</option>
+              </select>
+            </div>
           </div>
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-            <p className="text-xs text-slate-500 dark:text-slate-400">Potongan Invalid Traffic ({invalidClicksCount} klik)</p>
-            <p className="text-xl font-bold text-red-700 dark:text-red-400 mt-1 font-mono tabular-nums">
-              -{formatMoney(invalidTrafficDeductionEst)}
+          {filteredValidations.length === 0 ? (
+            <p className="p-5 text-xs text-slate-500 dark:text-slate-400">
+              Belum ada catatan validasi pendapatan untuk filter ini.
             </p>
-          </div>
+          ) : (
+            <div className="overflow-x-auto max-h-80 overflow-y-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                  <tr>
+                    <th className="py-2.5 px-4">Waktu &amp; Reconciliation ID</th>
+                    <th className="py-2.5 px-3">Sumber Event</th>
+                    <th className="py-2.5 px-3 text-right">Publisher Net</th>
+                    <th className="py-2.5 px-3 text-right">Risk</th>
+                    <th className="py-2.5 px-3">Status</th>
+                    <th className="py-2.5 px-4">Keterangan</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {filteredValidations.slice(0, 50).map((rv) => (
+                    <tr key={rv.id}>
+                      <td className="py-2.5 px-4 font-mono tabular-nums whitespace-nowrap">
+                        <div className="text-slate-700 dark:text-slate-300">
+                          {rv.createdAt ? new Date(rv.createdAt).toLocaleString('id-ID') : '-'}
+                        </div>
+                        <div className="text-[10px] text-slate-400">{rv.reconciliationId || rv.id}</div>
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-[11px] uppercase">{rv.sourceType}</td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold">
+                        {formatMoney(rv.publisherAmountUsd)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">{rv.riskScore}</td>
+                      <td className="py-2.5 px-3 font-mono text-[11px] uppercase font-bold">
+                        <span
+                          className={
+                            rv.status === 'validated'
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : rv.status === 'pending_validation' || rv.status === 'under_review'
+                              ? 'text-amber-700 dark:text-amber-400'
+                              : 'text-red-700 dark:text-red-400'
+                          }
+                        >
+                          {rv.status}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-4 max-w-[260px] truncate text-slate-600 dark:text-slate-300">
+                        {rv.reason || '-'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
 
         {/* Auto Payout & Tax Info Form */}

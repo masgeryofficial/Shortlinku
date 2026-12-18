@@ -21,11 +21,19 @@ import {
   exportPrintablePdfReport,
 } from '../../lib/exportUtils';
 import {
+  fetchAdminAdPipelineLogs,
+  fetchAdminPostgresErrors,
+  fetchAdminRevenueReconciliation,
+  resolveAdminRevenueValidation,
+  triggerAdminDailySettle,
+} from '../../lib/dbService';
+import {
   AdminRoleDefinition,
   FraudAlert,
   PremiumPlan,
   PremiumSubscription,
   PublisherAdUnit,
+  RevenueReconciliationReport,
   TrafficAppeal,
   UserProfile,
   WalletTransaction,
@@ -87,6 +95,11 @@ export function AdminNetworkControlTabs({
   const [promoNote, setPromoNote] = useState('Bonus saldo kampanye dari Admin');
   const [promoBusy, setPromoBusy] = useState(false);
   const [refundBusyId, setRefundBusyId] = useState<string | null>(null);
+  const [reconciliation, setReconciliation] = useState<RevenueReconciliationReport | null>(null);
+  const [pgErrors, setPgErrors] = useState<any[]>([]);
+  const [pipelineLogs, setPipelineLogs] = useState<any[]>([]);
+  const [settlingDaily, setSettlingDaily] = useState(false);
+  const [resolvingRevId, setResolvingRevId] = useState<string | null>(null);
 
   // Fraud & Appeals state
   const [appealDrafts, setAppealDrafts] = useState<
@@ -129,10 +142,20 @@ export function AdminNetworkControlTabs({
     if (!headers['x-admin-token'] && !headers.Authorization) return;
     setLoading(true);
     try {
-      const resp = await fetch('/api/admin/network-overview', { headers });
+      const [resp, recon, errs, pLogs] = await Promise.all([
+        fetch('/api/admin/network-overview', { headers }),
+        tab === 'finance_ledger' ? fetchAdminRevenueReconciliation(20).catch(() => null) : Promise.resolve(null),
+        tab === 'finance_ledger' ? fetchAdminPostgresErrors(25).catch(() => []) : Promise.resolve([]),
+        tab === 'finance_ledger' ? fetchAdminAdPipelineLogs(40).catch(() => []) : Promise.resolve([]),
+      ]);
       const json = await resp.json().catch(() => null);
       if (!resp.ok) throw new Error(json?.error || 'Gagal memuat data jaringan admin.');
       setData(json as NetworkOverviewResponse);
+      if (tab === 'finance_ledger') {
+        setReconciliation(recon);
+        setPgErrors(Array.isArray(errs) ? errs : []);
+        setPipelineLogs(Array.isArray(pLogs) ? pLogs : []);
+      }
 
       if (Array.isArray(json?.roles)) {
         const nextDrafts: Record<
@@ -153,7 +176,7 @@ export function AdminNetworkControlTabs({
     } finally {
       setLoading(false);
     }
-  }, [buildAdminHeaders, onNotify]);
+  }, [buildAdminHeaders, onNotify, tab]);
 
   useEffect(() => {
     void loadOverview();
@@ -264,6 +287,49 @@ export function AdminNetworkControlTabs({
       onNotify('error', err?.message || 'Gagal memproses permintaan refund.');
     } finally {
       setRefundBusyId(null);
+    }
+  };
+
+  const handleRunDailySettle = async () => {
+    setSettlingDaily(true);
+    try {
+      const res = await triggerAdminDailySettle();
+      onNotify(
+        'success',
+        `Daily settlement selesai: ${res?.releasedCount ?? 0} escrow dirilis, ${res?.rejectedCount ?? 0} ditolak.`
+      );
+      await Promise.all([loadOverview(), onRefresh()]);
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal menjalankan daily revenue settlement.');
+    } finally {
+      setSettlingDaily(false);
+    }
+  };
+
+  const handleResolveEscrow = async (
+    id: string,
+    decision: 'validated' | 'rejected' | 'reversed'
+  ) => {
+    setResolvingRevId(id);
+    try {
+      await resolveAdminRevenueValidation(
+        id,
+        decision,
+        decision === 'validated'
+          ? 'Diverifikasi dan dirilis oleh Admin'
+          : 'Ditolak / ditarik oleh Admin (Invalid Traffic)'
+      );
+      onNotify(
+        'success',
+        decision === 'validated'
+          ? 'Pendapatan escrow dirilis ke Available Balance Publisher.'
+          : 'Transaksi ditandai invalid & saldo disesuaikan.'
+      );
+      await Promise.all([loadOverview(), onRefresh()]);
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal memproses validasi escrow.');
+    } finally {
+      setResolvingRevId(null);
     }
   };
 
@@ -715,6 +781,224 @@ export function AdminNetworkControlTabs({
               </table>
             </div>
           )}
+        </div>
+
+        {/* AdSense Revenue Reconciliation & Daily Settlement */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Revenue Reconciliation &amp; Daily Settlement Control
+              </h3>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Verifikasi kesesuaian Advertiser Spend = Publisher Net + Platform Fee, antrean escrow mencurigakan, dan batch rekonsiliasi harian.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={settlingDaily}
+              onClick={() => void handleRunDailySettle()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${settlingDaily ? 'animate-spin' : ''}`} />
+              <span>{settlingDaily ? 'Memproses Settlement...' : 'Run Daily Settlement Now'}</span>
+            </button>
+          </div>
+
+          {reconciliation && (
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
+                <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                  <p className="text-slate-500 dark:text-slate-400">Advertiser Spend</p>
+                  <p className="font-mono tabular-nums font-bold text-slate-900 dark:text-white mt-0.5">
+                    {formatMoney(reconciliation.parity.totalAdvertiserSpendUsd)}
+                  </p>
+                </div>
+                <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                  <p className="text-slate-500 dark:text-slate-400">Publisher Net</p>
+                  <p className="font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-400 mt-0.5">
+                    {formatMoney(reconciliation.parity.totalPublisherNetUsd)}
+                  </p>
+                </div>
+                <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                  <p className="text-slate-500 dark:text-slate-400">Platform Fee</p>
+                  <p className="font-mono tabular-nums font-bold text-blue-700 dark:text-blue-400 mt-0.5">
+                    {formatMoney(reconciliation.parity.totalPlatformFeeUsd)}
+                  </p>
+                </div>
+                <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                  <p className="text-slate-500 dark:text-slate-400">Ledger Parity Diff</p>
+                  <p
+                    className={`font-mono tabular-nums font-bold mt-0.5 ${
+                      reconciliation.parity.status === 'matched'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-red-700 dark:text-red-400'
+                    }`}
+                  >
+                    {formatMoney(reconciliation.parity.reconciliationDiffUsd)} ({reconciliation.parity.status})
+                  </p>
+                </div>
+                <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                  <p className="text-slate-500 dark:text-slate-400">Escrow Pending</p>
+                  <p className="font-mono tabular-nums font-bold text-amber-700 dark:text-amber-400 mt-0.5">
+                    {formatMoney(reconciliation.parity.escrowHeldUsd)} ({reconciliation.parity.pendingCount})
+                  </p>
+                </div>
+                <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                  <p className="text-slate-500 dark:text-slate-400">Invalid Reversed</p>
+                  <p className="font-mono tabular-nums font-bold text-red-700 dark:text-red-400 mt-0.5">
+                    {formatMoney(reconciliation.parity.invalidDeductedUsd)} ({reconciliation.parity.rejectedCount})
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+                  <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-900 dark:text-white">
+                    Pending Escrow Validations ({reconciliation.pendingEscrowItems.length})
+                  </div>
+                  {reconciliation.pendingEscrowItems.length === 0 ? (
+                    <p className="p-4 text-xs text-slate-500 dark:text-slate-400">
+                      Tidak ada transaksi escrow yang menunggu validasi manual.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-72 overflow-y-auto text-xs">
+                      {reconciliation.pendingEscrowItems.map((rv) => (
+                        <div key={rv.id} className="p-3.5 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-900 dark:text-white">
+                              @{rv.publisherUsername || rv.publisherId?.slice(0, 10)} · {rv.sourceType}
+                            </span>
+                            <span className="font-mono tabular-nums font-bold text-amber-700 dark:text-amber-400">
+                              {formatMoney(rv.publisherAmountUsd)} (Risk {rv.riskScore})
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            {rv.campaignName || rv.campaignId || '-'} · {rv.reason || 'Suspicious traffic escrow'}
+                          </p>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={resolvingRevId === rv.id}
+                              onClick={() => void handleResolveEscrow(rv.id, 'validated')}
+                              className="px-2.5 py-1 bg-emerald-700 hover:bg-emerald-800 text-white rounded text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+                            >
+                              Validate &amp; Release
+                            </button>
+                            <button
+                              type="button"
+                              disabled={resolvingRevId === rv.id}
+                              onClick={() => void handleResolveEscrow(rv.id, 'rejected')}
+                              className="px-2.5 py-1 border border-red-200 dark:border-red-900 text-red-700 dark:text-red-400 rounded text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+                            >
+                              Reject / Reverse
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+                  <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-900 dark:text-white">
+                    Recent Daily Settlement Batches ({reconciliation.batches.length})
+                  </div>
+                  {reconciliation.batches.length === 0 ? (
+                    <p className="p-4 text-xs text-slate-500 dark:text-slate-400">
+                      Belum ada batch settlement harian yang dijalankan.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-72 overflow-y-auto text-xs">
+                      {reconciliation.batches.map((b) => (
+                        <div key={b.id} className="p-3.5 flex items-center justify-between gap-2">
+                          <div>
+                            <p className="font-mono font-bold text-slate-900 dark:text-white">
+                              {b.batch_date} · {b.status}
+                            </p>
+                            <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                              Rel: {b.released_count} · Rej: {b.rejected_count} · Val: {b.validated_count}
+                            </p>
+                          </div>
+                          <div className="text-right font-mono tabular-nums">
+                            <p className="font-bold text-emerald-700 dark:text-emerald-400">
+                              {formatMoney(Number(b.publisher_net_usd || 0))}
+                            </p>
+                            <p className="text-[10px] text-slate-400">
+                              Diff {formatMoney(Number(b.reconciliation_diff_usd || 0))}
+                            </p>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Neon Postgres Error Logs & Ad Pipeline Execution Traces */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Ad Pipeline Stage Traces ({pipelineLogs.length})
+              </h3>
+              <span className="text-[11px] font-mono text-slate-400">Request → Serve → Render → Impression → Credit</span>
+            </div>
+            {pipelineLogs.length === 0 ? (
+              <p className="p-5 text-xs text-slate-500 dark:text-slate-400">Belum ada jejak pipeline tercatat.</p>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-64 overflow-y-auto text-xs">
+                {pipelineLogs.slice(0, 30).map((log: any) => (
+                  <div key={log.id} className="p-3 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="font-mono font-semibold text-slate-900 dark:text-white truncate">
+                        {log.stage} · {log.status}
+                      </p>
+                      <p className="font-mono text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                        unit={log.ad_unit_id || '-'} · cmp={log.campaign_id || '-'} · {log.detail || ''}
+                      </p>
+                    </div>
+                    <span className="font-mono tabular-nums text-[10px] text-slate-400 shrink-0">
+                      {log.created_at ? new Date(log.created_at).toLocaleTimeString('id-ID') : ''}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Neon PostgreSQL Error Diagnostics ({pgErrors.length})
+              </h3>
+              <span className="text-[11px] font-mono text-slate-400">Auto-healed &amp; surfaced errors</span>
+            </div>
+            {pgErrors.length === 0 ? (
+              <p className="p-5 text-xs text-emerald-700 dark:text-emerald-400">
+                Tidak ada error PostgreSQL tercatat — seluruh tabel dan transaksi berjalan normal.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-64 overflow-y-auto text-xs">
+                {pgErrors.slice(0, 25).map((er: any) => (
+                  <div key={er.id} className="p-3 space-y-1">
+                    <div className="flex items-center justify-between font-mono">
+                      <span className="font-bold text-red-700 dark:text-red-400">
+                        [{er.pg_code || 'ERR'}] {er.operation}
+                      </span>
+                      <span className="text-[10px] text-slate-400 tabular-nums">
+                        {er.created_at ? new Date(er.created_at).toLocaleString('id-ID') : ''}
+                      </span>
+                    </div>
+                    <p className="font-mono text-[11px] text-slate-600 dark:text-slate-300 truncate">{er.message}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       </div>
     );

@@ -2,12 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ExternalLink,
   Monitor,
-  Pause,
-  Play,
   Smartphone,
   Sparkles,
   Volume2,
-  VolumeX,
   X,
   ShieldCheck,
 } from 'lucide-react';
@@ -23,21 +20,34 @@ export function CampaignPreviewModal({ campaign, onClose }: CampaignPreviewModal
   const [viewport, setViewport] = useState<'desktop' | 'mobile'>('desktop');
   const [imgFailed, setImgFailed] = useState(false);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
-  const [videoPlaying, setVideoPlaying] = useState(true);
-  const [videoMuted, setVideoMuted] = useState(true);
+  const [soundBlocked, setSoundBlocked] = useState(false);
+  const [detectedLandscape, setDetectedLandscape] = useState(false);
+  const [videoClosed, setVideoClosed] = useState(false);
   const [skipLeft, setSkipLeft] = useState(5);
+  const [closeLeft, setCloseLeft] = useState(5);
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
     setImgFailed(false);
     setFeedbackOpen(false);
-    setVideoPlaying(true);
-    setVideoMuted(true);
+    setSoundBlocked(false);
+    setVideoClosed(false);
+    const orient = campaign?.videoOrientation || 'auto';
+    if (orient === 'landscape') {
+      setDetectedLandscape(true);
+    } else if (orient === 'portrait') {
+      setDetectedLandscape(false);
+    } else {
+      const w = Number(campaign?.videoWidth || 0);
+      const h = Number(campaign?.videoHeight || 0);
+      setDetectedLandscape(w > 0 && h > 0 ? w > h : false);
+    }
     setSkipLeft(
       campaign?.adType === 'interstitial'
         ? Number(campaign?.closeAfterSeconds ?? 5)
         : Number(campaign?.skipAfterSeconds ?? 5)
     );
+    setCloseLeft(Number(campaign?.closeAfterSeconds ?? 5));
     setViewport(
       campaign?.bannerSize === '320x100' || campaign?.bannerSize === '320x50'
         ? 'mobile'
@@ -47,8 +57,14 @@ export function CampaignPreviewModal({ campaign, onClose }: CampaignPreviewModal
 
   useEffect(() => {
     if (!campaign) return;
+    const isVideo = campaign.adType === 'video' || Boolean(campaign.videoUrl && campaign.videoUrl.trim());
     const id = window.setInterval(() => {
+      if (isVideo) {
+        const v = videoRef.current;
+        if (v && v.paused) return;
+      }
       setSkipLeft((prev) => (prev > 0 ? prev - 1 : 0));
+      setCloseLeft((prev) => (prev > 0 ? prev - 1 : 0));
     }, 1000);
     return () => window.clearInterval(id);
   }, [campaign]);
@@ -66,25 +82,6 @@ export function CampaignPreviewModal({ campaign, onClose }: CampaignPreviewModal
       return campaign.destinationUrl || 'shortlinku.site';
     }
   })();
-
-  const toggleVideoPlay = () => {
-    const v = videoRef.current;
-    if (!v) return;
-    if (v.paused) {
-      void v.play().catch(() => {});
-      setVideoPlaying(true);
-    } else {
-      v.pause();
-      setVideoPlaying(false);
-    }
-  };
-
-  const toggleVideoMute = () => {
-    const v = videoRef.current;
-    const nextMuted = !videoMuted;
-    if (v) v.muted = nextMuted;
-    setVideoMuted(nextMuted);
-  };
 
   const renderAdCreative = (isMobile: boolean) => {
     if (isInterstitialOrPopup) {
@@ -167,11 +164,31 @@ export function CampaignPreviewModal({ campaign, onClose }: CampaignPreviewModal
       );
     }
 
-    // STRICT 9:16 PORTRAIT VIDEO AD PLAYER (Mobile & Desktop)
+    // YOUTUBE-STYLE VIDEO ADS INTERSTITIAL (Auto 9:16 Portrait & 16:9 Landscape, NO Mute/Volume/Pause)
     if (campaign.adType === 'video' || (campaign.videoUrl && campaign.videoUrl.trim())) {
+      const allowClose = campaign.allowCloseButton !== false;
+      if (videoClosed) {
+        return (
+          <div className="rounded-xl bg-slate-950 border border-slate-800 p-6 text-center text-xs text-slate-300 space-y-2">
+            <p>Video Ads Interstitial ditutup setelah countdown selesai.</p>
+            <button
+              type="button"
+              onClick={() => {
+                setVideoClosed(false);
+                setSkipLeft(Number(campaign.skipAfterSeconds ?? 5));
+                setCloseLeft(Number(campaign.closeAfterSeconds ?? 5));
+              }}
+              className="px-3 py-1.5 bg-[#1769FF] text-white rounded-lg font-semibold cursor-pointer"
+            >
+              Putar Ulang Pratinjau
+            </button>
+          </div>
+        );
+      }
+
       return (
         <div className="relative rounded-xl overflow-hidden bg-slate-950 border border-slate-800 p-3 sm:p-5 flex flex-col items-center justify-center">
-          {/* Blurred Ambient Backdrop for Desktop & Margin Fill */}
+          {/* Ambient Blurred Backdrop */}
           {hasImage ? (
             <img
               src={campaign.imageUrl}
@@ -190,17 +207,42 @@ export function CampaignPreviewModal({ campaign, onClose }: CampaignPreviewModal
           {/* Top Bar */}
           <div className="relative z-10 w-full flex items-center justify-between gap-2 mb-3 text-[11px] font-mono text-slate-200">
             <span className="px-2 py-0.5 rounded bg-slate-900/80 border border-white/10">
-              9:16 Portrait Video · {isMobile ? 'Mobile Full' : 'Desktop Centered'}
+              {detectedLandscape ? '16:9 Landscape' : '9:16 Portrait'} YouTube-Style Interstitial ·{' '}
+              {isMobile ? 'Mobile' : 'Desktop'}
             </span>
-            <span className="px-2.5 py-1 rounded-full bg-slate-900/90 border border-white/15 font-semibold">
-              {skipLeft > 0 ? `Lewati dalam ${skipLeft}d` : 'Lewati Iklan ✕'}
-            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={skipLeft > 0}
+                onClick={() => setVideoClosed(true)}
+                className="px-2.5 py-1 rounded bg-slate-900/90 border border-white/15 font-semibold disabled:opacity-70 cursor-pointer"
+              >
+                {skipLeft > 0 ? `Lewati dalam ${skipLeft}d` : 'Skip Ad'}
+              </button>
+              {allowClose && (
+                <button
+                  type="button"
+                  disabled={closeLeft > 0}
+                  onClick={() => setVideoClosed(true)}
+                  className="px-2 py-1 rounded bg-slate-900/90 border border-white/15 font-semibold disabled:opacity-70 cursor-pointer"
+                  title="Close Video Interstitial"
+                >
+                  {closeLeft > 0 ? `✕ ${closeLeft}d` : '✕'}
+                </button>
+              )}
+            </div>
           </div>
 
-          {/* STRICT 9:16 VERTICAL STAGE */}
+          {/* ADAPTIVE 9:16 OR 16:9 STAGE */}
           <div
-            className={`relative z-10 aspect-[9/16] bg-black rounded-xl overflow-hidden border border-white/15 shadow-2xl flex flex-col justify-between ${
-              isMobile ? 'w-full max-w-[260px]' : 'w-[240px]'
+            className={`relative z-10 bg-black rounded-xl overflow-hidden border border-white/15 shadow-2xl flex flex-col justify-between ${
+              detectedLandscape
+                ? isMobile
+                  ? 'w-full aspect-video'
+                  : 'w-full max-w-[460px] aspect-video'
+                : isMobile
+                ? 'w-full max-w-[260px] aspect-[9/16]'
+                : 'w-[240px] aspect-[9/16]'
             }`}
           >
             {campaign.videoUrl && campaign.videoUrl.trim() ? (
@@ -209,10 +251,24 @@ export function CampaignPreviewModal({ campaign, onClose }: CampaignPreviewModal
                 src={campaign.videoUrl}
                 poster={hasImage ? campaign.imageUrl : undefined}
                 autoPlay
-                muted={videoMuted}
                 playsInline
-                onPlay={() => setVideoPlaying(true)}
-                onPause={() => setVideoPlaying(false)}
+                onLoadedMetadata={(e) => {
+                  if ((campaign.videoOrientation || 'auto') === 'auto') {
+                    const el = e.currentTarget;
+                    if (el.videoWidth > 0 && el.videoHeight > 0) {
+                      setDetectedLandscape(el.videoWidth > el.videoHeight);
+                    }
+                  }
+                }}
+                onPlay={() => setSoundBlocked(false)}
+                onError={() => setSoundBlocked(false)}
+                onLoadedData={(e) => {
+                  const el = e.currentTarget;
+                  el.muted = false;
+                  void el.play().catch(() => {
+                    setSoundBlocked(true);
+                  });
+                }}
                 className="w-full h-full object-contain bg-black"
               />
             ) : hasImage ? (
@@ -226,35 +282,34 @@ export function CampaignPreviewModal({ campaign, onClose }: CampaignPreviewModal
             ) : (
               <div className="w-full h-full flex flex-col items-center justify-center px-4 text-center bg-gradient-to-b from-slate-900 to-blue-950 text-white">
                 <span className="text-[10px] font-mono uppercase tracking-widest text-blue-300 mb-2">
-                  Portrait 9:16 Video
+                  {detectedLandscape ? 'Landscape 16:9 Video' : 'Portrait 9:16 Video'}
                 </span>
                 <p className="text-sm font-bold line-clamp-3">{campaign.title}</p>
               </div>
             )}
 
-            {/* Video Controls Top-Left */}
-            {campaign.videoUrl && campaign.videoUrl.trim() && (
-              <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 z-20">
+            {/* Play with Sound Fallback Prompt (strictly NO Mute/Volume/Pause controls) */}
+            {soundBlocked && campaign.videoUrl && campaign.videoUrl.trim() && (
+              <div className="absolute inset-0 z-20 bg-black/55 flex items-center justify-center p-3">
                 <button
                   type="button"
-                  onClick={toggleVideoPlay}
-                  aria-label={videoPlaying ? 'Jeda video' : 'Putar video'}
-                  className="w-7 h-7 rounded-full bg-slate-950/75 text-white flex items-center justify-center border border-white/20 cursor-pointer"
+                  onClick={() => {
+                    const v = videoRef.current;
+                    if (v) {
+                      v.muted = false;
+                      void v.play().catch(() => {});
+                    }
+                    setSoundBlocked(false);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#1769FF] hover:bg-blue-600 text-white text-xs font-bold shadow-lg cursor-pointer"
                 >
-                  {videoPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={toggleVideoMute}
-                  aria-label={videoMuted ? 'Aktifkan suara' : 'Bisukan suara'}
-                  className="w-7 h-7 rounded-full bg-slate-950/75 text-white flex items-center justify-center border border-white/20 cursor-pointer"
-                >
-                  {videoMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                  <Volume2 className="w-4 h-4" />
+                  <span>Play with Sound</span>
                 </button>
               </div>
             )}
 
-            {/* Bottom Portrait Overlay Copy & CTA */}
+            {/* Bottom Overlay Copy & CTA */}
             <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/75 to-transparent p-3 space-y-2 text-white">
               <p className="text-xs font-bold line-clamp-1">{campaign.title}</p>
               <p className="text-[11px] text-slate-300 line-clamp-2">

@@ -21,6 +21,10 @@ import {
   NotificationItem,
   NotificationRoleContext,
   PlatformSettings,
+  PublisherAdUnit,
+  PublisherMonetizationSummary,
+  RevenueReconciliationReport,
+  RevenueValidationItem,
   ShortLink,
   SupportAttachment,
   SupportTicket,
@@ -181,6 +185,40 @@ async function fetchPublisherOverview(userId: string, force = false): Promise<an
   } finally {
     publisherOverviewInFlight.delete(userId);
   }
+}
+
+export async function fetchPublisherMonetizationData(
+  userId: string,
+  force = false
+): Promise<{
+  adUnits: PublisherAdUnit[];
+  monetizationSummary: PublisherMonetizationSummary | null;
+  revenueValidations: RevenueValidationItem[];
+  adPageviewsCount: number;
+}> {
+  const data = await fetchPublisherOverview(userId, force);
+  return {
+    adUnits: Array.isArray(data?.adUnits) ? (data.adUnits as PublisherAdUnit[]) : [],
+    monetizationSummary: (data?.monetizationSummary || null) as PublisherMonetizationSummary | null,
+    revenueValidations: Array.isArray(data?.revenueValidations)
+      ? (data.revenueValidations as RevenueValidationItem[])
+      : [],
+    adPageviewsCount: Number(data?.adPageviewsCount || 0),
+  };
+}
+
+export async function fetchPublisherEarningsSummary(days = 30): Promise<PublisherMonetizationSummary | null> {
+  const headers = await getUserBearerHeaders();
+  if (!headers.Authorization) return null;
+  const resp = await fetch(`/api/publisher/earnings-summary?days=${encodeURIComponent(String(days))}`, {
+    headers,
+    cache: 'no-store',
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.error || 'Gagal memuat ringkasan pendapatan publisher.');
+  }
+  return (data?.summary || null) as PublisherMonetizationSummary | null;
 }
 
 export async function getPlatformSettings(opts?: { force?: boolean }): Promise<PlatformSettings> {
@@ -2597,3 +2635,71 @@ export async function deleteWebsiteThemeApi(
   }
   return normalizeGlobalWebsiteThemeStatePayload(data.state);
 }
+
+export async function fetchAdminRevenueReconciliation(limit = 30): Promise<RevenueReconciliationReport | null> {
+  const headers = await getAdminAuthHeaders();
+  const resp = await fetch(`/api/admin/revenue/reconciliation?limit=${encodeURIComponent(String(limit))}`, {
+    headers,
+    cache: 'no-store',
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.error || 'Gagal memuat laporan rekonsiliasi pendapatan.');
+  }
+  return (data?.report || null) as RevenueReconciliationReport | null;
+}
+
+export async function triggerAdminDailySettle(batchDate?: string): Promise<any> {
+  const headers = await getAdminAuthHeaders();
+  const resp = await fetch('/api/admin/revenue/daily-settle', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(batchDate ? { batchDate } : {}),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.error || 'Gagal menjalankan settlement harian.');
+  }
+  return data?.result || data;
+}
+
+export async function resolveAdminRevenueValidation(
+  id: string,
+  decision: 'validated' | 'rejected' | 'reversed',
+  reason = ''
+): Promise<any> {
+  const headers = await getAdminAuthHeaders();
+  const resp = await fetch(`/api/admin/revenue/validations/${encodeURIComponent(id)}/resolve`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ decision, reason }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.error || 'Gagal memproses validasi escrow pendapatan.');
+  }
+  return data;
+}
+
+export async function fetchAdminPostgresErrors(limit = 50): Promise<any[]> {
+  const headers = await getAdminAuthHeaders();
+  const resp = await fetch(`/api/admin/postgres-errors?limit=${encodeURIComponent(String(limit))}`, {
+    headers,
+    cache: 'no-store',
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) return [];
+  return Array.isArray(data?.items) ? data.items : [];
+}
+
+export async function fetchAdminAdPipelineLogs(limit = 80): Promise<any[]> {
+  const headers = await getAdminAuthHeaders();
+  const resp = await fetch(`/api/admin/ad-pipeline-logs?limit=${encodeURIComponent(String(limit))}`, {
+    headers,
+    cache: 'no-store',
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) return [];
+  return Array.isArray(data?.items) ? data.items : [];
+}
+

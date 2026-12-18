@@ -529,7 +529,7 @@ export function Cat06AdvertisingSection({
           />
         </div>
         <div>
-          <label className="block text-xs font-medium mb-1">Skip Video (detik)</label>
+          <label className="block text-xs font-medium mb-1">Skip Video Interstitial (detik)</label>
           <input
             type="number"
             value={formSettings.skipAdAfterSeconds ?? 5}
@@ -538,7 +538,7 @@ export function Cat06AdvertisingSection({
           />
         </div>
         <div>
-          <label className="block text-xs font-medium mb-1">Close Interstitial (detik)</label>
+          <label className="block text-xs font-medium mb-1">Close Video / Interstitial (detik)</label>
           <input
             type="number"
             value={formSettings.interstitialCloseAfterSeconds ?? 5}

@@ -631,6 +631,11 @@ export const EXPECTED_SHORTLINKU_TABLES: readonly string[] = [
   'fraud_blacklist',
   'fraud_investigations',
   'fraud_audit_logs',
+  'ad_pageviews',
+  'video_ad_events',
+  'revenue_settlement_batches',
+  'ad_pipeline_logs',
+  'postgres_error_logs',
 ];
 
 export interface ReadOnlyPostgresInspection {
@@ -752,7 +757,7 @@ function genId(prefix: string): string {
 }
 
 // --- Idempotent Schema Migration (All 14 Core Tables + Supporting Operational Tables) ---
-const MIGRATION_STATEMENTS: string[] = [
+export const MIGRATION_STATEMENTS: string[] = [
   // 1. users
   `CREATE TABLE IF NOT EXISTS users (
     uid TEXT PRIMARY KEY,
@@ -2129,9 +2134,205 @@ const MIGRATION_STATEMENTS: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_fraud_audit_logs_created ON fraud_audit_logs (created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_fraud_audit_logs_target ON fraud_audit_logs (target_type, target_id)`,
+
+  // 72. Additive AdSense-style funnel, video metrics & reconciliation columns (safe on live production DBs)
+  `ALTER TABLE ad_impressions ADD COLUMN IF NOT EXISTS validation_status TEXT NOT NULL DEFAULT 'validated'`,
+  `ALTER TABLE ad_impressions ADD COLUMN IF NOT EXISTS revenue_validation_id TEXT DEFAULT ''`,
+  `ALTER TABLE ad_impressions ADD COLUMN IF NOT EXISTS reconciliation_id TEXT DEFAULT ''`,
+  `ALTER TABLE ad_impressions ADD COLUMN IF NOT EXISTS reconciliation_batch_id TEXT DEFAULT ''`,
+  `ALTER TABLE ad_impressions ADD COLUMN IF NOT EXISTS render_stage TEXT NOT NULL DEFAULT 'viewable_impression'`,
+  `ALTER TABLE ad_impressions ADD COLUMN IF NOT EXISTS risk_score INTEGER NOT NULL DEFAULT 0`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_impressions_pub_valid_created ON ad_impressions (publisher_id, is_valid, created_at DESC)`,
+
+  `ALTER TABLE ad_clicks ADD COLUMN IF NOT EXISTS validation_status TEXT NOT NULL DEFAULT 'validated'`,
+  `ALTER TABLE ad_clicks ADD COLUMN IF NOT EXISTS revenue_validation_id TEXT DEFAULT ''`,
+  `ALTER TABLE ad_clicks ADD COLUMN IF NOT EXISTS reconciliation_id TEXT DEFAULT ''`,
+  `ALTER TABLE ad_clicks ADD COLUMN IF NOT EXISTS reconciliation_batch_id TEXT DEFAULT ''`,
+  `ALTER TABLE ad_clicks ADD COLUMN IF NOT EXISTS render_stage TEXT NOT NULL DEFAULT 'click'`,
+  `ALTER TABLE ad_clicks ADD COLUMN IF NOT EXISTS risk_score INTEGER NOT NULL DEFAULT 0`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_clicks_pub_valid_created ON ad_clicks (publisher_id, is_valid, created_at DESC)`,
+
+  `ALTER TABLE ad_units ADD COLUMN IF NOT EXISTS requests_count BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE ad_units ADD COLUMN IF NOT EXISTS served_count BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE ad_units ADD COLUMN IF NOT EXISTS rendered_count BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE ad_units ADD COLUMN IF NOT EXISTS viewable_impressions BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE ad_units ADD COLUMN IF NOT EXISTS pageviews_count BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE ad_units ADD COLUMN IF NOT EXISTS video_starts BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE ad_units ADD COLUMN IF NOT EXISTS video_completions BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE ad_units ADD COLUMN IF NOT EXISTS video_skips BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE ad_units ADD COLUMN IF NOT EXISTS interstitial_closes BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE ad_units ADD COLUMN IF NOT EXISTS native_engagements BIGINT NOT NULL DEFAULT 0`,
+
+  `ALTER TABLE ad_campaigns ADD COLUMN IF NOT EXISTS video_orientation TEXT NOT NULL DEFAULT 'auto'`,
+  `ALTER TABLE ad_campaigns ADD COLUMN IF NOT EXISTS video_width INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE ad_campaigns ADD COLUMN IF NOT EXISTS video_height INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE ad_campaigns ADD COLUMN IF NOT EXISTS video_duration_sec NUMERIC(10, 2) NOT NULL DEFAULT 0`,
+  `ALTER TABLE ad_campaigns ADD COLUMN IF NOT EXISTS skip_after_seconds INTEGER NOT NULL DEFAULT 5`,
+  `ALTER TABLE ad_campaigns ADD COLUMN IF NOT EXISTS close_after_seconds INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE ad_campaigns ADD COLUMN IF NOT EXISTS allow_close_button BOOLEAN NOT NULL DEFAULT true`,
+
+  `ALTER TABLE wallet_ledger ADD COLUMN IF NOT EXISTS reconciliation_id TEXT DEFAULT ''`,
+  `ALTER TABLE wallet_ledger ADD COLUMN IF NOT EXISTS revenue_validation_id TEXT DEFAULT ''`,
+  `ALTER TABLE wallet_ledger ADD COLUMN IF NOT EXISTS settlement_batch_id TEXT DEFAULT ''`,
+  `CREATE INDEX IF NOT EXISTS idx_wallet_ledger_reconciliation ON wallet_ledger (reconciliation_id) WHERE reconciliation_id <> ''`,
+
+  `ALTER TABLE revenue_validations ADD COLUMN IF NOT EXISTS reconciliation_id TEXT DEFAULT ''`,
+  `ALTER TABLE revenue_validations ADD COLUMN IF NOT EXISTS settlement_batch_id TEXT DEFAULT ''`,
+  `ALTER TABLE revenue_validations ADD COLUMN IF NOT EXISTS hourly_dedup_key TEXT DEFAULT ''`,
+  `CREATE INDEX IF NOT EXISTS idx_revenue_validations_reconciliation ON revenue_validations (reconciliation_id) WHERE reconciliation_id <> ''`,
+  `CREATE INDEX IF NOT EXISTS idx_revenue_validations_batch ON revenue_validations (settlement_batch_id) WHERE settlement_batch_id <> ''`,
+
+  // 73. ad_pageviews (Pageviews for Page RPM calculation & publisher funnel diagnostics)
+  `CREATE TABLE IF NOT EXISTS ad_pageviews (
+    id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    publisher_id TEXT NOT NULL DEFAULT '',
+    website_id TEXT NOT NULL DEFAULT '',
+    website_domain TEXT NOT NULL DEFAULT '',
+    ad_unit_id TEXT NOT NULL DEFAULT '',
+    page_url TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '',
+    ip_hash TEXT NOT NULL DEFAULT '',
+    country TEXT NOT NULL DEFAULT 'ID',
+    device TEXT NOT NULL DEFAULT 'desktop',
+    is_valid BOOLEAN NOT NULL DEFAULT true,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_pageviews_pub_created ON ad_pageviews (publisher_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_pageviews_unit_created ON ad_pageviews (ad_unit_id, created_at DESC)`,
+
+  // 74. video_ad_events (Granular YouTube-style interstitial video telemetry)
+  `CREATE TABLE IF NOT EXISTS video_ad_events (
+    id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    publisher_id TEXT NOT NULL DEFAULT '',
+    website_id TEXT NOT NULL DEFAULT '',
+    website_domain TEXT NOT NULL DEFAULT '',
+    ad_unit_id TEXT NOT NULL DEFAULT '',
+    campaign_id TEXT NOT NULL DEFAULT '',
+    advertiser_id TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL,
+    video_orientation TEXT NOT NULL DEFAULT 'portrait',
+    playback_sec NUMERIC(10, 2) NOT NULL DEFAULT 0,
+    duration_sec NUMERIC(10, 2) NOT NULL DEFAULT 0,
+    muted BOOLEAN NOT NULL DEFAULT false,
+    session_id TEXT NOT NULL DEFAULT '',
+    ip_hash TEXT NOT NULL DEFAULT '',
+    country TEXT NOT NULL DEFAULT 'ID',
+    device TEXT NOT NULL DEFAULT 'desktop',
+    metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_video_ad_events_cmp_created ON video_ad_events (campaign_id, event_type, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_video_ad_events_pub_created ON video_ad_events (publisher_id, event_type, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_video_ad_events_unit_created ON video_ad_events (ad_unit_id, created_at DESC)`,
+
+  // 75. revenue_settlement_batches (Automated daily settlement & ledger reconciliation runs)
+  `CREATE TABLE IF NOT EXISTS revenue_settlement_batches (
+    id TEXT PRIMARY KEY,
+    batch_date TEXT NOT NULL UNIQUE,
+    trigger_source TEXT NOT NULL DEFAULT 'auto',
+    actor_id TEXT NOT NULL DEFAULT 'system',
+    status TEXT NOT NULL DEFAULT 'completed',
+    released_count INTEGER NOT NULL DEFAULT 0,
+    released_pub_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    released_adv_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    rejected_count INTEGER NOT NULL DEFAULT 0,
+    rejected_pub_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    total_advertiser_spend_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    total_publisher_net_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    total_platform_fee_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    reconciliation_diff_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    reconciliation_status TEXT NOT NULL DEFAULT 'matched',
+    summary_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    error_message TEXT NOT NULL DEFAULT '',
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    completed_at TIMESTAMPTZ NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_rev_batches_created ON revenue_settlement_batches (created_at DESC)`,
+
+  // 76. ad_pipeline_logs (Structured end-to-end Ad Serving -> Anti-Fraud -> Revenue Ledger trace)
+  `CREATE TABLE IF NOT EXISTS ad_pipeline_logs (
+    id TEXT PRIMARY KEY,
+    stage TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ok',
+    event_type TEXT NOT NULL DEFAULT '',
+    unit_id TEXT NOT NULL DEFAULT '',
+    publisher_id TEXT NOT NULL DEFAULT '',
+    website_id TEXT NOT NULL DEFAULT '',
+    website_domain TEXT NOT NULL DEFAULT '',
+    campaign_id TEXT NOT NULL DEFAULT '',
+    advertiser_id TEXT NOT NULL DEFAULT '',
+    request_id TEXT NOT NULL DEFAULT '',
+    idempotency_key TEXT NOT NULL DEFAULT '',
+    risk_score INTEGER NOT NULL DEFAULT 0,
+    amount_usd NUMERIC(18, 6) NOT NULL DEFAULT 0,
+    message TEXT NOT NULL DEFAULT '',
+    payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_pipeline_logs_created ON ad_pipeline_logs (created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_pipeline_logs_pub ON ad_pipeline_logs (publisher_id, stage, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_ad_pipeline_logs_unit ON ad_pipeline_logs (unit_id, created_at DESC)`,
+
+  // 77. postgres_error_logs (Structured Neon PostgreSQL & 42P01 auto-heal diagnostics)
+  `CREATE TABLE IF NOT EXISTS postgres_error_logs (
+    id TEXT PRIMARY KEY,
+    pg_code TEXT NOT NULL DEFAULT '',
+    operation TEXT NOT NULL DEFAULT '',
+    table_name TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    context_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    auto_healed BOOLEAN NOT NULL DEFAULT false,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_pg_error_logs_created ON postgres_error_logs (created_at DESC)`,
 ];
 
-export const POSTGRES_SCHEMA_VERSION = '2026_12_17_anti_fraud_traffic_quality_v1';
+export const POSTGRES_SCHEMA_VERSION = '2026_12_18_adsense_video_revenue_v2';
+
+export function assertAdditiveStatementsOnly(statements: string[]): void {
+  const forbidden = /\b(DROP\s+TABLE|DROP\s+COLUMN|DROP\s+DATABASE|DROP\s+SCHEMA|TRUNCATE\s+TABLE|TRUNCATE\s+|DELETE\s+FROM)\b/i;
+  for (const stmt of statements) {
+    if (forbidden.test(stmt)) {
+      throw new Error(`Migration safety guard blocked non-additive statement: ${stmt.slice(0, 120)}`);
+    }
+  }
+}
+
+export async function pgLogPostgresError(params: {
+  pgCode?: string;
+  operation: string;
+  tableName?: string;
+  message: string;
+  detail?: string;
+  context?: Record<string, any>;
+  autoHealed?: boolean;
+}): Promise<void> {
+  const msg = String(params.message || 'unknown postgres error').slice(0, 1000);
+  console.error(`[pg-error] op=${params.operation} code=${params.pgCode || 'ERR'} table=${params.tableName || '-'} msg=${msg}`);
+  if (!hasDatabaseUrl()) return;
+  try {
+    await getPool().query(
+      `INSERT INTO postgres_error_logs (id, pg_code, operation, table_name, message, detail, context_json, auto_healed, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,NOW())`,
+      [
+        genId('pgerr'),
+        String(params.pgCode || '').slice(0, 32),
+        String(params.operation || 'unknown').slice(0, 120),
+        String(params.tableName || '').slice(0, 120),
+        msg,
+        String(params.detail || '').slice(0, 1000),
+        JSON.stringify(params.context || {}),
+        Boolean(params.autoHealed),
+      ]
+    );
+  } catch {
+    // Ignore logging recursion if DB or error table is unavailable
+  }
+}
 
 export async function runPostgresMigrations(targetPool?: Pool): Promise<void> {
   const activePool = targetPool || getPool();
@@ -2139,8 +2340,10 @@ export async function runPostgresMigrations(targetPool?: Pool): Promise<void> {
     throw new Error('DATABASE_URL tidak ditemukan. Tidak dapat menjalankan migrasi PostgreSQL.');
   }
 
-  // Fast-path: on warm/serverless cold starts where all expected tables + current schema version
-  // are already present, skip running 180+ DDL statements & full-table duplicate checks.
+  // Strictly block any accidental DROP / TRUNCATE / DELETE inside schema migrations
+  assertAdditiveStatementsOnly(MIGRATION_STATEMENTS);
+
+  // Fast-path: ONLY skip DDL when ALL expected tables (including revenue_validations) AND current schema version match
   try {
     const fastCheck = await activePool.query<{ table_cnt: number; schema_ver: string | null }>(
       `SELECT
@@ -2161,7 +2364,7 @@ export async function runPostgresMigrations(targetPool?: Pool): Promise<void> {
       recordPostgresAuthFailure(fastErr);
       throw fastErr;
     }
-    // Fresh DB without platform_state_kv yet — proceed with full idempotent migration
+    // Missing table(s) or platform_state_kv — proceed with full idempotent additive migration
   }
 
   const MIGRATION_LOCK_KEY = 8842101;
@@ -2267,6 +2470,7 @@ export async function runPostgresMigrations(targetPool?: Pool): Promise<void> {
     }
 
     if (!targetPool) schemaInitialized = true;
+    console.log(`[pg] Safe idempotent migrations verified (${EXPECTED_SHORTLINKU_TABLES.length} tables, version=${POSTGRES_SCHEMA_VERSION}).`);
   } finally {
     if (lockAcquired) {
       await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY]).catch(() => {});
@@ -2280,37 +2484,42 @@ export function isSchemaReady(): boolean {
 }
 
 let inFlightSchemaReadyPromise: Promise<void> | null = null;
-export async function ensurePostgresSchemaReady(): Promise<boolean> {
+export async function ensurePostgresSchemaReady(opts?: { forceCheck?: boolean }): Promise<boolean> {
   if (!hasDatabaseUrl()) return false;
-  if (schemaInitialized) return true;
+  if (schemaInitialized && !opts?.forceCheck) return true;
+  if (opts?.forceCheck) {
+    schemaInitialized = false;
+  }
 
-  // Fast check: if tables already exist, mark schema ready immediately
+  // Verify ALL expected tables (including revenue_validations) AND current schema version exist before marking ready
   try {
-    const res = await query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`
+    const res = await query<{ table_cnt: number; schema_ver: string | null }>(
+      `SELECT
+         (SELECT COUNT(*)::int FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name = ANY($1::text[])) AS table_cnt,
+         (SELECT value->>'version' FROM platform_state_kv WHERE key = 'pg_schema_version' LIMIT 1) AS schema_ver`,
+      [[...EXPECTED_SHORTLINKU_TABLES]]
     );
-    if (Number(res.rows[0]?.cnt || 0) >= 10) {
+    const row = res.rows[0];
+    if (
+      Number(row?.table_cnt || 0) >= EXPECTED_SHORTLINKU_TABLES.length &&
+      String(row?.schema_ver || '') === POSTGRES_SCHEMA_VERSION
+    ) {
       schemaInitialized = true;
       return true;
     }
+    console.warn(
+      `[pg] Schema drift detected (tables=${Number(row?.table_cnt || 0)}/${EXPECTED_SHORTLINKU_TABLES.length}, version=${row?.schema_ver || 'none'} -> ${POSTGRES_SCHEMA_VERSION}). Running safe additive migrations...`
+    );
   } catch {
-    // ignore query failure and proceed to run migrations
+    // Missing platform_state_kv or missing tables — proceed to additive migrations
   }
 
-  const allowSchemaMigration =
-    String(process.env.ENABLE_POSTGRES_SCHEMA_MIGRATION || 'true').trim().toLowerCase() !== 'false';
-  if (!allowSchemaMigration) {
-    try {
-      const res = await query<{ cnt: number }>(
-        `SELECT COUNT(*)::int AS cnt FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`
-      );
-      if (Number(res.rows[0]?.cnt || 0) > 0) {
-        schemaInitialized = true;
-        return true;
-      }
-    } catch {}
+  const disableAutoMigration =
+    String(process.env.DISABLE_AUTO_SCHEMA_MIGRATION || 'false').trim().toLowerCase() === 'true';
+  if (disableAutoMigration) {
     return false;
   }
+
   if (!inFlightSchemaReadyPromise) {
     inFlightSchemaReadyPromise = runPostgresMigrations().finally(() => {
       inFlightSchemaReadyPromise = null;
@@ -2325,9 +2534,37 @@ export async function ensurePostgresSchemaReady(): Promise<boolean> {
         return false;
       }
     }
+    void pgLogPostgresError({
+      pgCode: String(err?.code || ''),
+      operation: 'ensurePostgresSchemaReady',
+      message: err?.message || String(err),
+      detail: err?.detail || '',
+      autoHealed: false,
+    });
     throw err;
   }
   return schemaInitialized;
+}
+
+export async function runWithSchemaAutoHeal<T>(operation: string, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err: any) {
+    if (String(err?.code || '') === '42P01') {
+      console.warn(`[pg] Caught 42P01 during "${operation}". Triggering additive schema auto-heal...`);
+      await ensurePostgresSchemaReady({ forceCheck: true });
+      const res = await fn();
+      void pgLogPostgresError({
+        pgCode: '42P01',
+        operation,
+        message: err?.message || 'undefined_table auto-healed',
+        detail: err?.detail || '',
+        autoHealed: true,
+      });
+      return res;
+    }
+    throw err;
+  }
 }
 
 export async function getUsersSyncSchemaStatus(): Promise<{
@@ -2596,6 +2833,16 @@ export function mapAdUnitRow(row: QueryResultRow): Record<string, any> {
     clicks: toInt(row.clicks, 0),
     validClicks: toInt(row.valid_clicks, 0),
     invalidClicks: toInt(row.invalid_clicks, 0),
+    requestsCount: toInt(row.requests_count, 0),
+    servedCount: toInt(row.served_count, 0),
+    renderedCount: toInt(row.rendered_count, 0),
+    viewableImpressions: toInt(row.viewable_impressions, 0),
+    pageviewsCount: toInt(row.pageviews_count, 0),
+    videoStarts: toInt(row.video_starts, 0),
+    videoCompletions: toInt(row.video_completions, 0),
+    videoSkips: toInt(row.video_skips, 0),
+    interstitialCloses: toInt(row.interstitial_closes, 0),
+    nativeEngagements: toInt(row.native_engagements, 0),
     fillRatePct: toNum(row.fill_rate_pct, 100),
     earningsUsd: toNum(row.earnings_usd, 0),
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
@@ -2633,6 +2880,13 @@ export function mapCampaignRow(row: QueryResultRow): Record<string, any> {
     destinationUrl: String(row.destination_url || ''),
     imageUrl: String(row.image_url || ''),
     videoUrl: String(row.video_url || ''),
+    videoOrientation: String(row.video_orientation || extra.videoOrientation || 'auto'),
+    videoWidth: toInt(row.video_width ?? extra.videoWidth, 0),
+    videoHeight: toInt(row.video_height ?? extra.videoHeight, 0),
+    videoDurationSec: toNum(row.video_duration_sec ?? extra.videoDurationSec, 0),
+    skipAfterSeconds: toInt(row.skip_after_seconds ?? extra.skipAfterSeconds, 5),
+    closeAfterSeconds: toInt(row.close_after_seconds ?? extra.closeAfterSeconds, 0),
+    allowCloseButton: row.allow_close_button !== undefined ? Boolean(row.allow_close_button) : (extra.allowCloseButton !== false),
     status: String(row.status || 'pending_review'),
     rejectionReason: String(row.rejection_reason || ''),
     bidRate: toNum(row.bid_rate, 1),
@@ -2710,6 +2964,9 @@ export function mapLedgerRow(row: QueryResultRow): Record<string, any> {
     referenceId: String(row.reference_id || ''),
     description: String(row.description || ''),
     status: String(row.status || 'completed'),
+    ...(row.reconciliation_id ? { reconciliationId: String(row.reconciliation_id) } : {}),
+    ...(row.revenue_validation_id ? { revenueValidationId: String(row.revenue_validation_id) } : {}),
+    ...(row.settlement_batch_id ? { settlementBatchId: String(row.settlement_batch_id) } : {}),
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
   });
 }
@@ -3927,7 +4184,9 @@ export async function pgUpsertAdUnit(item: Record<string, any>, runner?: SqlRunn
   const extra = extractExtra(item, [
     'id', 'userId', 'websiteId', 'websiteName', 'websiteDomain', 'name', 'format', 'size',
     'category', 'status', 'approvalStatus', 'embedToken', 'codeVersion', 'impressions', 'validImpressions',
-    'invalidImpressions', 'clicks', 'validClicks', 'invalidClicks', 'fillRatePct', 'earningsUsd',
+    'invalidImpressions', 'clicks', 'validClicks', 'invalidClicks', 'requestsCount', 'servedCount',
+    'renderedCount', 'viewableImpressions', 'pageviewsCount', 'videoStarts', 'videoCompletions',
+    'videoSkips', 'interstitialCloses', 'nativeEngagements', 'fillRatePct', 'earningsUsd',
     'createdAt', 'updatedAt',
   ]);
   let websiteIdParam: string | null = item.websiteId ? String(item.websiteId) : null;
@@ -3939,9 +4198,11 @@ export async function pgUpsertAdUnit(item: Record<string, any>, runner?: SqlRunn
     `INSERT INTO ad_units (
       id, user_id, website_id, website_name, website_domain, name, format, size,
       category, status, approval_status, embed_token, code_version, impressions, valid_impressions,
-      invalid_impressions, clicks, valid_clicks, invalid_clicks, fill_rate_pct, earnings_usd,
+      invalid_impressions, clicks, valid_clicks, invalid_clicks, requests_count, served_count,
+      rendered_count, viewable_impressions, pageviews_count, video_starts, video_completions,
+      video_skips, interstitial_closes, native_engagements, fill_rate_pct, earnings_usd,
       extra_data, created_at, updated_at
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22::jsonb,$23,$24)
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32::jsonb,$33,$34)
     ON CONFLICT (id) DO UPDATE SET
       website_id = COALESCE(EXCLUDED.website_id, ad_units.website_id),
       website_name = EXCLUDED.website_name,
@@ -3976,6 +4237,16 @@ export async function pgUpsertAdUnit(item: Record<string, any>, runner?: SqlRunn
       toInt(item.clicks, 0),
       toInt(item.validClicks, 0),
       toInt(item.invalidClicks, 0),
+      toInt(item.requestsCount, 0),
+      toInt(item.servedCount, 0),
+      toInt(item.renderedCount, 0),
+      toInt(item.viewableImpressions, 0),
+      toInt(item.pageviewsCount, 0),
+      toInt(item.videoStarts, 0),
+      toInt(item.videoCompletions, 0),
+      toInt(item.videoSkips, 0),
+      toInt(item.interstitialCloses, 0),
+      toInt(item.nativeEngagements, 0),
       toNum(item.fillRatePct, 100),
       roundMoney(toNum(item.earningsUsd, 0)),
       JSON.stringify(extra),
@@ -3992,6 +4263,8 @@ export async function pgUpsertCampaign(item: Record<string, any>, runner?: SqlRu
   const extra = extractExtra(item, [
     'id', 'advertiserId', 'name', 'campaignObjective', 'adType', 'bannerSize', 'pricingModel',
     'title', 'description', 'callToAction', 'destinationUrl', 'imageUrl', 'videoUrl',
+    'videoOrientation', 'videoWidth', 'videoHeight', 'videoDurationSec', 'skipAfterSeconds',
+    'closeAfterSeconds', 'allowCloseButton',
     'status', 'rejectionReason', 'bidRate', 'maxBidCap', 'dailyBudget', 'totalBudget', 'spentBudget',
     'impressions', 'validClicks', 'invalidImpressions', 'invalidClicks', 'conversions',
     'priorityWeight', 'qualityScore', 'geoTargetingMode', 'geoTargetCountries', 'startDate', 'endDate',
@@ -4001,6 +4274,7 @@ export async function pgUpsertCampaign(item: Record<string, any>, runner?: SqlRu
     `INSERT INTO ad_campaigns (
       id, advertiser_id, name, campaign_objective, ad_type, banner_size, pricing_model,
       title, description, call_to_action, destination_url, image_url, video_url,
+      video_orientation, video_width, video_height, video_duration_sec, skip_after_seconds, close_after_seconds, allow_close_button,
       status, rejection_reason, bid_rate, max_bid_cap, daily_budget, total_budget, spent_budget,
       impressions, valid_clicks, invalid_impressions, invalid_clicks, conversions,
       priority_weight, quality_score, geo_targeting_mode, geo_target_countries, start_date, end_date,
@@ -4009,9 +4283,10 @@ export async function pgUpsertCampaign(item: Record<string, any>, runner?: SqlRu
       $1,$2,$3,$4,$5,$6,$7,
       $8,$9,$10,$11,$12,$13,
       $14,$15,$16,$17,$18,$19,$20,
-      $21,$22,$23,$24,$25,
-      $26,$27,$28,$29::jsonb,$30,$31,
-      $32::jsonb,$33,$34
+      $21,$22,$23,$24,$25,$26,$27,
+      $28,$29,$30,$31,$32,
+      $33,$34,$35,$36::jsonb,$37,$38,
+      $39::jsonb,$40,$41
     )
     ON CONFLICT (id) DO UPDATE SET
       name = EXCLUDED.name,
@@ -4025,6 +4300,13 @@ export async function pgUpsertCampaign(item: Record<string, any>, runner?: SqlRu
       destination_url = EXCLUDED.destination_url,
       image_url = EXCLUDED.image_url,
       video_url = EXCLUDED.video_url,
+      video_orientation = EXCLUDED.video_orientation,
+      video_width = EXCLUDED.video_width,
+      video_height = EXCLUDED.video_height,
+      video_duration_sec = EXCLUDED.video_duration_sec,
+      skip_after_seconds = EXCLUDED.skip_after_seconds,
+      close_after_seconds = EXCLUDED.close_after_seconds,
+      allow_close_button = EXCLUDED.allow_close_button,
       status = EXCLUDED.status,
       rejection_reason = EXCLUDED.rejection_reason,
       bid_rate = EXCLUDED.bid_rate,
@@ -4053,6 +4335,13 @@ export async function pgUpsertCampaign(item: Record<string, any>, runner?: SqlRu
       String(item.destinationUrl || ''),
       String(item.imageUrl || ''),
       String(item.videoUrl || ''),
+      String(item.videoOrientation || 'auto'),
+      toInt(item.videoWidth, 0),
+      toInt(item.videoHeight, 0),
+      toNum(item.videoDurationSec, 0),
+      toInt(item.skipAfterSeconds, 5),
+      toInt(item.closeAfterSeconds, 0),
+      item.allowCloseButton !== false,
       String(item.status || 'pending_review'),
       String(item.rejectionReason || ''),
       roundMoney(toNum(item.bidRate, 1)),
@@ -4085,13 +4374,15 @@ export async function pgInsertLedger(entry: Record<string, any>, runner?: SqlRun
   const sqlRunner = runner || getPool();
   const extra = extractExtra(entry, [
     'id', 'userId', 'roleContext', 'type', 'amountUsd', 'platformFeeUsd',
-    'balanceAfterUsd', 'referenceId', 'description', 'status', 'createdAt',
+    'balanceAfterUsd', 'referenceId', 'description', 'status', 'reconciliationId',
+    'revenueValidationId', 'settlementBatchId', 'createdAt',
   ]);
   await sqlRunner.query(
     `INSERT INTO wallet_ledger (
       id, user_id, role_context, type, amount_usd, platform_fee_usd,
-      balance_after_usd, reference_id, description, status, extra_data, created_at
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12)
+      balance_after_usd, reference_id, description, status,
+      reconciliation_id, revenue_validation_id, settlement_batch_id, extra_data, created_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15)
     ON CONFLICT (id) DO NOTHING`,
     [
       id,
@@ -4104,6 +4395,9 @@ export async function pgInsertLedger(entry: Record<string, any>, runner?: SqlRun
       String(entry.referenceId || ''),
       String(entry.description || ''),
       String(entry.status || 'completed'),
+      String(entry.reconciliationId || ''),
+      String(entry.revenueValidationId || ''),
+      String(entry.settlementBatchId || ''),
       JSON.stringify(extra),
       createdAt,
     ]
@@ -5449,9 +5743,12 @@ export async function txRecordClickAndCredit(params: {
   clickRecord: Record<string, any>;
   updatedOwner?: Record<string, any>;
 }> {
-  return withTransaction(async (client) => {
+  return runWithSchemaAutoHeal('txRecordClickAndCredit', () =>
+    withTransaction(async (client) => {
     const now = new Date().toISOString();
     const clickId = genId('clk');
+    const revId = genId('rev');
+    const reconId = genId('recon');
     const isRealOwner = Boolean(params.ownerId && params.ownerId !== 'guest');
     const isEscrow = Boolean(params.escrowHold);
     const earned = params.visitor.isValid && isRealOwner ? roundMoney(toNum(params.earnedAmount, 0)) : 0;
@@ -5498,11 +5795,11 @@ export async function txRecordClickAndCredit(params: {
           await client.query(
             `INSERT INTO revenue_validations (
               id, validation_id, idempotency_key, publisher_id, advertiser_id, campaign_id, ad_unit_id, link_id,
-              source_type, gross_advertiser_usd, publisher_amount_usd, platform_fee_usd, risk_score, status, reason, created_at, updated_at
-            ) VALUES ($1,$2,$3,$4,'','','',$5,'link_click',0,$6,0,$7,'pending_validation',$8,$9,$9)
+              source_type, gross_advertiser_usd, publisher_amount_usd, platform_fee_usd, risk_score, status, reason, reconciliation_id, created_at, updated_at
+            ) VALUES ($1,$2,$3,$4,'','','',$5,'link_click',0,$6,0,$7,'pending_validation',$8,$9,$10,$10)
             ON CONFLICT (idempotency_key) DO NOTHING`,
             [
-              genId('rev'),
+              revId,
               params.validationId || null,
               params.idempotencyKey || `rev_clk_${clickId}`,
               params.ownerId,
@@ -5510,6 +5807,7 @@ export async function txRecordClickAndCredit(params: {
               earned,
               toInt(params.riskScore, 40),
               params.visitor.fraudReason || 'suspicious_traffic_escrow',
+              reconId,
               now,
             ]
           );
@@ -5524,6 +5822,8 @@ export async function txRecordClickAndCredit(params: {
               platformFeeUsd: 0,
               balanceAfterUsd: updatedOwner.availableBalance,
               referenceId: params.linkId,
+              reconciliationId: reconId,
+              revenueValidationId: revId,
               description: `Pendapatan ditahan (Escrow Validasi) ${params.linkType === 'direct' ? 'Direct Link' : 'Shortlink'} (${params.visitor.country}/${params.visitor.device})`,
               status: 'pending',
               createdAt: now,
@@ -5546,17 +5846,18 @@ export async function txRecordClickAndCredit(params: {
           await client.query(
             `INSERT INTO revenue_validations (
               id, validation_id, idempotency_key, publisher_id, advertiser_id, campaign_id, ad_unit_id, link_id,
-              source_type, gross_advertiser_usd, publisher_amount_usd, platform_fee_usd, risk_score, status, reason, released_at, created_at, updated_at
-            ) VALUES ($1,$2,$3,$4,'','','',$5,'link_click',0,$6,0,$7,'validated','valid_traffic',$8,$8,$8)
+              source_type, gross_advertiser_usd, publisher_amount_usd, platform_fee_usd, risk_score, status, reason, reconciliation_id, released_at, created_at, updated_at
+            ) VALUES ($1,$2,$3,$4,'','','',$5,'link_click',0,$6,0,$7,'validated','valid_traffic',$8,$9,$9,$9)
             ON CONFLICT (idempotency_key) DO NOTHING`,
             [
-              genId('rev'),
+              revId,
               params.validationId || null,
               params.idempotencyKey || `rev_clk_${clickId}`,
               params.ownerId,
               params.linkId,
               earned,
               toInt(params.riskScore, 0),
+              reconId,
               now,
             ]
           );
@@ -5571,6 +5872,8 @@ export async function txRecordClickAndCredit(params: {
               platformFeeUsd: 0,
               balanceAfterUsd: updatedOwner.availableBalance,
               referenceId: params.linkId,
+              reconciliationId: reconId,
+              revenueValidationId: revId,
               description: `Klik valid ${params.linkType === 'direct' ? 'Direct Link' : 'Shortlink'} (${params.visitor.country}/${params.visitor.device})`,
               status: 'completed',
               createdAt: now,
@@ -5628,7 +5931,8 @@ export async function txRecordClickAndCredit(params: {
     );
 
     return { clickRecord, updatedOwner };
-  });
+  })
+  );
 }
 
 export async function txReconcileUncreditedClicks(uid: string): Promise<{ creditedCount: number; creditedUsd: number; user?: Record<string, any> }> {
@@ -6138,15 +6442,18 @@ export async function txProcessAdExchangeSettlement(params: {
   hourlyDedupKey?: string;
   websiteId?: string;
   websiteDomain?: string;
+  sourceDomain?: string;
   sessionId?: string;
   ipHash?: string;
   country?: string;
   device?: string;
   viewMs?: number;
+  viewDurationMs?: number;
   fraudReason?: string;
   escrowHold?: boolean;
   riskScore?: number;
   validationId?: string;
+  reconciliationId?: string;
 }): Promise<{
   campaign?: Record<string, any>;
   unit?: Record<string, any>;
@@ -6156,8 +6463,11 @@ export async function txProcessAdExchangeSettlement(params: {
   deduplicated?: boolean;
   blockedReason?: string;
   escrowHeld?: boolean;
+  reconciliationId?: string;
+  revenueValidationId?: string;
 }> {
-  return withTransaction(async (client) => {
+  return runWithSchemaAutoHeal('txProcessAdExchangeSettlement', () =>
+    withTransaction(async (client) => {
     const now = new Date().toISOString();
     const uRes = await client.query('SELECT * FROM ad_units WHERE id = $1 FOR UPDATE', [params.unitId]);
     const cRes = await client.query('SELECT * FROM ad_campaigns WHERE id = $1 FOR UPDATE', [params.campaignId]);
@@ -6172,6 +6482,10 @@ export async function txProcessAdExchangeSettlement(params: {
     const targetTable = params.eventType === 'impression' ? 'ad_impressions' : 'ad_clicks';
     const idemKey = String(params.idempotencyKey || `${params.eventType}:${params.unitId}:${params.campaignId}:${genId('ev')}`);
     const hourlyKey = params.isValid && !params.escrowHold && params.hourlyDedupKey ? String(params.hourlyDedupKey).trim().slice(0, 200) : null;
+    const revId = genId('rev');
+    const reconId = String(params.reconciliationId || genId('recon'));
+    const resolvedDomain = String(params.websiteDomain || params.sourceDomain || unit.websiteDomain || '');
+    const effectiveViewMs = toInt(params.viewMs ?? params.viewDurationMs, 0);
 
     // Idempotency & persistent hourly visitor deduplication guard BEFORE any balance/counter mutation
     const existingEvt = hourlyKey
@@ -6193,14 +6507,26 @@ export async function txProcessAdExchangeSettlement(params: {
       shareUsd: number,
       profitUsd: number,
       reasonText: string,
-      dedupKeyOrNull: string | null = null
+      dedupKeyOrNull: string | null = null,
+      valStatus = validFlag ? 'validated' : 'invalid',
+      linkedRevId = '',
+      linkedReconId = ''
     ): Promise<boolean> => {
+      const renderStage =
+        params.eventType === 'click'
+          ? validFlag
+            ? 'billable_click'
+            : 'invalid_click'
+          : validFlag
+          ? 'billable_impression'
+          : 'viewable_impression';
       const insRes = await client.query(
         `INSERT INTO ${targetTable} (
           id, idempotency_key, source_type, slot_position, unit_id, website_id, website_domain,
           publisher_id, campaign_id, advertiser_id, session_id, ip_hash, country, device,
-          view_ms, is_valid, fraud_reason, pricing_model, advertiser_cost, pub_share, platform_profit, hourly_dedup_key, created_at
-        ) VALUES ($1,$2,'publisher_slot',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+          view_ms, is_valid, fraud_reason, pricing_model, advertiser_cost, pub_share, platform_profit, hourly_dedup_key,
+          validation_status, revenue_validation_id, reconciliation_id, render_stage, risk_score, created_at
+        ) VALUES ($1,$2,'publisher_slot',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)
         ON CONFLICT DO NOTHING
         RETURNING id`,
         [
@@ -6209,7 +6535,7 @@ export async function txProcessAdExchangeSettlement(params: {
           String(unit.format || 'display_banner'),
           unit.id,
           String(params.websiteId || unit.websiteId || ''),
-          String(params.websiteDomain || unit.websiteDomain || ''),
+          resolvedDomain,
           pubUid,
           campaign.id,
           advUid,
@@ -6217,7 +6543,7 @@ export async function txProcessAdExchangeSettlement(params: {
           String(params.ipHash || ''),
           String(params.country || 'ID'),
           String(params.device || 'desktop'),
-          toInt(params.viewMs, 0),
+          effectiveViewMs,
           validFlag,
           String(reasonText || ''),
           String(campaign.pricingModel || 'cpm'),
@@ -6225,6 +6551,11 @@ export async function txProcessAdExchangeSettlement(params: {
           roundMoney(shareUsd),
           roundMoney(profitUsd),
           dedupKeyOrNull,
+          valStatus,
+          linkedRevId,
+          linkedReconId,
+          renderStage,
+          toInt(params.riskScore, 0),
           now,
         ]
       );
@@ -6232,7 +6563,7 @@ export async function txProcessAdExchangeSettlement(params: {
     };
 
     if (!params.isValid) {
-      const inserted = await recordAuditEvent(false, 0, 0, 0, params.fraudReason || 'invalid_traffic', null);
+      const inserted = await recordAuditEvent(false, 0, 0, 0, params.fraudReason || 'invalid_traffic', null, 'invalid', '', '');
       if (!inserted) {
         return { unit, campaign, ledgerEntries: [], deduplicated: true };
       }
@@ -6262,7 +6593,17 @@ export async function txProcessAdExchangeSettlement(params: {
 
     // Suspicious traffic (Risk 30-69): hold Publisher potential share in escrow without deducting Advertiser balance yet
     if (params.escrowHold) {
-      const insertedEscrow = await recordAuditEvent(false, 0, 0, 0, params.fraudReason || 'suspicious_traffic_escrow', null);
+      const insertedEscrow = await recordAuditEvent(
+        false,
+        0,
+        0,
+        0,
+        params.fraudReason || 'suspicious_traffic_escrow',
+        null,
+        'pending_validation',
+        revId,
+        reconId
+      );
       if (!insertedEscrow) {
         return { unit, campaign, ledgerEntries: [], deduplicated: true };
       }
@@ -6293,6 +6634,8 @@ export async function txProcessAdExchangeSettlement(params: {
                 platformFeeUsd: profitPotential,
                 balanceAfterUsd: nextPub.availableBalance,
                 referenceId: unit.id,
+                reconciliationId: reconId,
+                revenueValidationId: revId,
                 description: `Escrow validasi (${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} mencurigakan) unit "${unit.name}"`,
                 status: 'pending',
                 createdAt: now,
@@ -6306,11 +6649,11 @@ export async function txProcessAdExchangeSettlement(params: {
       await client.query(
         `INSERT INTO revenue_validations (
           id, validation_id, idempotency_key, publisher_id, advertiser_id, campaign_id, ad_unit_id, link_id,
-          source_type, gross_advertiser_usd, publisher_amount_usd, platform_fee_usd, risk_score, status, reason, created_at, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,'',$8,$9,$10,$11,$12,'pending_validation',$13,$14,$14)
+          source_type, gross_advertiser_usd, publisher_amount_usd, platform_fee_usd, risk_score, status, reason, reconciliation_id, created_at, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,'',$8,$9,$10,$11,$12,'pending_validation',$13,$14,$15,$15)
         ON CONFLICT (idempotency_key) DO NOTHING`,
         [
-          genId('rev'),
+          revId,
           params.validationId || null,
           `rev_${idemKey}`,
           pubUid,
@@ -6323,6 +6666,7 @@ export async function txProcessAdExchangeSettlement(params: {
           profitPotential,
           toInt(params.riskScore, 45),
           params.fraudReason || 'suspicious_traffic_escrow',
+          reconId,
           now,
         ]
       );
@@ -6333,6 +6677,8 @@ export async function txProcessAdExchangeSettlement(params: {
         pubUser: nextPub,
         ledgerEntries,
         escrowHeld: true,
+        reconciliationId: reconId,
+        revenueValidationId: revId,
       };
     }
 
@@ -6361,7 +6707,7 @@ export async function txProcessAdExchangeSettlement(params: {
         `UPDATE ad_campaigns SET status = 'completed', updated_at = $2 WHERE id = $1 RETURNING *`,
         [params.campaignId, now]
       );
-      await recordAuditEvent(false, 0, 0, 0, 'total_budget_exhausted', null);
+      await recordAuditEvent(false, 0, 0, 0, 'total_budget_exhausted', null, 'blocked');
       return { unit: nextUnit, campaign: mapCampaignRow(completedRes.rows[0]), advUser: nextAdv, pubUser: nextPub, ledgerEntries, blockedReason: 'total_budget_exhausted' };
     }
 
@@ -6376,7 +6722,7 @@ export async function txProcessAdExchangeSettlement(params: {
       );
       const spentToday = toNum(todaySpendRes.rows[0]?.spent_today, 0);
       if (spentToday + advCost > dailyBudget + 1e-6) {
-        await recordAuditEvent(false, 0, 0, 0, 'daily_budget_reached', null);
+        await recordAuditEvent(false, 0, 0, 0, 'daily_budget_reached', null, 'blocked');
         return { unit: nextUnit, campaign: nextCmp, advUser: nextAdv, pubUser: nextPub, ledgerEntries, blockedReason: 'daily_budget_reached' };
       }
     }
@@ -6386,7 +6732,7 @@ export async function txProcessAdExchangeSettlement(params: {
         ? roundMoney(toNum(nextAdv.promoCreditBalance, 0) + toNum(nextAdv.advertiserBalance, 0))
         : 0;
       if (!nextAdv || totalAdvFunds + 1e-9 < advCost) {
-        await recordAuditEvent(false, 0, 0, 0, 'insufficient_advertiser_balance', null);
+        await recordAuditEvent(false, 0, 0, 0, 'insufficient_advertiser_balance', null, 'blocked');
         const pausedRes = await client.query(
           `UPDATE ad_campaigns SET status = 'paused', updated_at = $2 WHERE id = $1 RETURNING *`,
           [params.campaignId, now]
@@ -6402,7 +6748,17 @@ export async function txProcessAdExchangeSettlement(params: {
       }
     }
 
-    const insertedValid = await recordAuditEvent(true, advCost, pubShare, platformProfit, '', hourlyKey);
+    const insertedValid = await recordAuditEvent(
+      true,
+      advCost,
+      pubShare,
+      platformProfit,
+      '',
+      hourlyKey,
+      'validated',
+      revId,
+      reconId
+    );
     if (!insertedValid) {
       return { unit: nextUnit, campaign: nextCmp, advUser: nextAdv, pubUser: nextPub, ledgerEntries: [], deduplicated: true };
     }
@@ -6411,6 +6767,7 @@ export async function txProcessAdExchangeSettlement(params: {
       `UPDATE ad_units SET
          impressions = impressions + $2,
          valid_impressions = valid_impressions + $2,
+         viewable_impressions = viewable_impressions + $2,
          clicks = clicks + $3,
          valid_clicks = valid_clicks + $3,
          earnings_usd = ROUND((earnings_usd + $4)::numeric, 6),
@@ -6459,7 +6816,9 @@ export async function txProcessAdExchangeSettlement(params: {
             platformFeeUsd: platformProfit,
             balanceAfterUsd: nextAdv.advertiserBalance,
             referenceId: campaign.id,
-            description: `${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} valid iklan "${campaign.name}" (${params.websiteDomain || unit.websiteDomain || unit.name})`,
+            reconciliationId: reconId,
+            revenueValidationId: revId,
+            description: `${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} valid iklan "${campaign.name}" (${resolvedDomain || unit.name})`,
             status: 'completed',
             createdAt: now,
           },
@@ -6489,6 +6848,8 @@ export async function txProcessAdExchangeSettlement(params: {
             platformFeeUsd: platformProfit,
             balanceAfterUsd: nextPub.availableBalance,
             referenceId: unit.id,
+            reconciliationId: reconId,
+            revenueValidationId: revId,
             description: `${params.eventType === 'impression' ? 'Tayangan' : 'Klik'} valid pada unit "${unit.name}"`,
             status: 'completed',
             createdAt: now,
@@ -6502,11 +6863,11 @@ export async function txProcessAdExchangeSettlement(params: {
       await client.query(
         `INSERT INTO revenue_validations (
           id, validation_id, idempotency_key, publisher_id, advertiser_id, campaign_id, ad_unit_id, link_id,
-          source_type, gross_advertiser_usd, publisher_amount_usd, platform_fee_usd, risk_score, status, reason, released_at, created_at, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,'',$8,$9,$10,$11,$12,'validated','valid_traffic',$13,$13,$13)
+          source_type, gross_advertiser_usd, publisher_amount_usd, platform_fee_usd, risk_score, status, reason, reconciliation_id, hourly_dedup_key, released_at, created_at, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,'',$8,$9,$10,$11,$12,'validated','valid_traffic',$13,$14,$15,$15,$15)
         ON CONFLICT (idempotency_key) DO NOTHING`,
         [
-          genId('rev'),
+          revId,
           params.validationId || null,
           `rev_${idemKey}`,
           pubUid,
@@ -6518,13 +6879,24 @@ export async function txProcessAdExchangeSettlement(params: {
           pubShare,
           platformProfit,
           toInt(params.riskScore, 0),
+          reconId,
+          hourlyKey || '',
           now,
         ]
       );
     }
 
-    return { unit: nextUnit, campaign: nextCmp, advUser: nextAdv, pubUser: nextPub, ledgerEntries };
-  });
+    return {
+      unit: nextUnit,
+      campaign: nextCmp,
+      advUser: nextAdv,
+      pubUser: nextPub,
+      ledgerEntries,
+      reconciliationId: reconId,
+      revenueValidationId: revId,
+    };
+  })
+  );
 }
 
 export async function txProcessMonetizedGateSpend(params: {
@@ -10678,7 +11050,8 @@ export async function txResolveRevenueValidation(params: {
   advUser?: Record<string, any>;
   ledgerEntries: Record<string, any>[];
 }> {
-  return withTransaction(async (client) => {
+  return runWithSchemaAutoHeal('txResolveRevenueValidation', () =>
+    withTransaction(async (client) => {
     const now = new Date().toISOString();
     const rRes = await client.query('SELECT * FROM revenue_validations WHERE id = $1 FOR UPDATE', [params.revenueId]);
     if (rRes.rows.length === 0) {
@@ -10903,7 +11276,8 @@ export async function txResolveRevenueValidation(params: {
       ]
     );
     return { revenueValidation: upd.rows[0], pubUser, advUser, ledgerEntries };
-  });
+    })
+  );
 }
 
 export async function pgPruneExpiredAntiFraudLogs(): Promise<{ deletedCount: number }> {
@@ -10915,6 +11289,903 @@ export async function pgPruneExpiredAntiFraudLogs(): Promise<{ deletedCount: num
     deletedCount += Number(res.rowCount || 0);
   }
   return { deletedCount };
+}
+
+// --- AdSense-Style Monetization, Pageviews, Video Telemetry, Pipeline Logs & Automated Settlement ---
+export async function pgIncrementAdUnitStage(
+  unitId: string,
+  stage: 'request' | 'served' | 'rendered' | 'pageview' | 'viewable'
+): Promise<void> {
+  if (!unitId || !hasDatabaseUrl()) return;
+  const colMap: Record<string, string> = {
+    request: 'requests_count',
+    served: 'served_count',
+    rendered: 'rendered_count',
+    pageview: 'pageviews_count',
+    viewable: 'viewable_impressions',
+  };
+  const col = colMap[stage];
+  if (!col) return;
+  await runWithSchemaAutoHeal(`pgIncrementAdUnitStage:${stage}`, () =>
+    query(`UPDATE ad_units SET ${col} = ${col} + 1, updated_at = NOW() WHERE id = $1`, [String(unitId)])
+  ).catch((err) => {
+    void pgLogPostgresError({
+      pgCode: String(err?.code || ''),
+      operation: `pgIncrementAdUnitStage:${stage}`,
+      tableName: 'ad_units',
+      message: err?.message || String(err),
+    });
+  });
+}
+
+export async function pgRecordAdPageview(params: {
+  idempotencyKey: string;
+  publisherId: string;
+  websiteId?: string;
+  websiteDomain?: string;
+  adUnitId?: string;
+  pageUrl?: string;
+  sessionId?: string;
+  ipHash?: string;
+  country?: string;
+  device?: string;
+  isValid?: boolean;
+}): Promise<{ recorded: boolean }> {
+  if (!hasDatabaseUrl() || !params.idempotencyKey) return { recorded: false };
+  return runWithSchemaAutoHeal('pgRecordAdPageview', async () => {
+    const ins = await query<{ id: string }>(
+      `INSERT INTO ad_pageviews (
+        id, idempotency_key, publisher_id, website_id, website_domain, ad_unit_id, page_url, session_id, ip_hash, country, device, is_valid, created_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW())
+      ON CONFLICT (idempotency_key) DO NOTHING
+      RETURNING id`,
+      [
+        genId('pv'),
+        String(params.idempotencyKey).slice(0, 200),
+        String(params.publisherId || ''),
+        String(params.websiteId || ''),
+        String(params.websiteDomain || ''),
+        String(params.adUnitId || ''),
+        String(params.pageUrl || '').slice(0, 500),
+        String(params.sessionId || ''),
+        String(params.ipHash || ''),
+        String(params.country || 'ID'),
+        String(params.device || 'desktop'),
+        params.isValid !== false,
+      ]
+    );
+    const recorded = ins.rows.length > 0;
+    if (recorded && params.adUnitId) {
+      await query(
+        `UPDATE ad_units SET pageviews_count = pageviews_count + 1, updated_at = NOW() WHERE id = $1`,
+        [String(params.adUnitId)]
+      ).catch(() => {});
+    }
+    return { recorded };
+  });
+}
+
+export async function pgRecordVideoAdEvent(params: {
+  idempotencyKey: string;
+  publisherId?: string;
+  websiteId?: string;
+  websiteDomain?: string;
+  adUnitId?: string;
+  campaignId?: string;
+  advertiserId?: string;
+  eventType: string;
+  videoOrientation?: string;
+  playbackSec?: number;
+  durationSec?: number;
+  muted?: boolean;
+  sessionId?: string;
+  ipHash?: string;
+  country?: string;
+  device?: string;
+  metadata?: Record<string, any>;
+}): Promise<{ recorded: boolean }> {
+  if (!hasDatabaseUrl() || !params.idempotencyKey) return { recorded: false };
+  return runWithSchemaAutoHeal('pgRecordVideoAdEvent', async () => {
+    const ins = await query<{ id: string }>(
+      `INSERT INTO video_ad_events (
+        id, idempotency_key, publisher_id, website_id, website_domain, ad_unit_id, campaign_id, advertiser_id,
+        event_type, video_orientation, playback_sec, duration_sec, muted, session_id, ip_hash, country, device, metadata_json, created_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,NOW())
+      ON CONFLICT (idempotency_key) DO NOTHING
+      RETURNING id`,
+      [
+        genId('vidv'),
+        String(params.idempotencyKey).slice(0, 200),
+        String(params.publisherId || ''),
+        String(params.websiteId || ''),
+        String(params.websiteDomain || ''),
+        String(params.adUnitId || ''),
+        String(params.campaignId || ''),
+        String(params.advertiserId || ''),
+        String(params.eventType || 'video_start'),
+        String(params.videoOrientation || 'portrait'),
+        roundMoney(toNum(params.playbackSec, 0), 2),
+        roundMoney(toNum(params.durationSec, 0), 2),
+        Boolean(params.muted),
+        String(params.sessionId || ''),
+        String(params.ipHash || ''),
+        String(params.country || 'ID'),
+        String(params.device || 'desktop'),
+        JSON.stringify(params.metadata || {}),
+      ]
+    );
+    return { recorded: ins.rows.length > 0 };
+  });
+}
+
+export async function pgLogAdPipelineStage(params: {
+  stage: string;
+  status?: 'ok' | 'blocked' | 'error' | 'escrow';
+  eventType?: string;
+  unitId?: string;
+  publisherId?: string;
+  websiteId?: string;
+  websiteDomain?: string;
+  campaignId?: string;
+  advertiserId?: string;
+  requestId?: string;
+  idempotencyKey?: string;
+  riskScore?: number;
+  amountUsd?: number;
+  message?: string;
+  payload?: Record<string, any>;
+}): Promise<void> {
+  if (!hasDatabaseUrl()) return;
+  await runWithSchemaAutoHeal('pgLogAdPipelineStage', () =>
+    query(
+      `INSERT INTO ad_pipeline_logs (
+        id, stage, status, event_type, unit_id, publisher_id, website_id, website_domain,
+        campaign_id, advertiser_id, request_id, idempotency_key, risk_score, amount_usd, message, payload_json, created_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,NOW())`,
+      [
+        genId('plog'),
+        String(params.stage || 'UNKNOWN').slice(0, 64),
+        String(params.status || 'ok').slice(0, 24),
+        String(params.eventType || '').slice(0, 40),
+        String(params.unitId || ''),
+        String(params.publisherId || ''),
+        String(params.websiteId || ''),
+        String(params.websiteDomain || ''),
+        String(params.campaignId || ''),
+        String(params.advertiserId || ''),
+        String(params.requestId || ''),
+        String(params.idempotencyKey || ''),
+        toInt(params.riskScore, 0),
+        roundMoney(toNum(params.amountUsd, 0)),
+        String(params.message || '').slice(0, 500),
+        JSON.stringify(params.payload || {}),
+      ]
+    )
+  ).catch(() => {});
+}
+
+export async function pgGetPublisherMonetizationSummary(uid: string, days = 30): Promise<Record<string, any>> {
+  const safeDays = Math.max(7, Math.min(90, Math.trunc(days || 30)));
+  return runWithSchemaAutoHeal('pgGetPublisherMonetizationSummary', async () => {
+    const [
+      userRes,
+      ledgerAggRes,
+      revAggRes,
+      wdAggRes,
+      unitsRes,
+      impAggRes,
+      clkAggRes,
+      linkClkAggRes,
+      pvAggRes,
+      vidAggRes,
+      dailyLedgerRes,
+      dailyAdRes,
+      dailyLinkRes,
+      dailyPvRes,
+      recentRevRes,
+    ] = await Promise.all([
+      query(`SELECT * FROM users WHERE uid = $1 LIMIT 1`, [uid]),
+      query(
+        `SELECT
+           COALESCE(SUM(CASE WHEN (type = 'publisher_earning' AND status = 'completed') OR type = 'adjustment' THEN amount_usd ELSE 0 END) FILTER (WHERE created_at >= date_trunc('day', NOW())), 0) AS finalized_today,
+           COALESCE(SUM(CASE WHEN (type = 'publisher_earning' AND status = 'completed') OR type = 'adjustment' THEN amount_usd ELSE 0 END) FILTER (WHERE created_at >= date_trunc('day', NOW() - INTERVAL '1 day') AND created_at < date_trunc('day', NOW())), 0) AS finalized_yesterday,
+           COALESCE(SUM(CASE WHEN (type = 'publisher_earning' AND status = 'completed') OR type = 'adjustment' THEN amount_usd ELSE 0 END) FILTER (WHERE created_at >= date_trunc('month', NOW())), 0) AS finalized_month,
+           COALESCE(SUM(CASE WHEN (type = 'publisher_earning' AND status = 'completed') OR type = 'adjustment' THEN amount_usd ELSE 0 END), 0) AS finalized_all
+         FROM wallet_ledger
+         WHERE user_id = $1 AND role_context = 'publisher'`,
+        [uid]
+      ),
+      query(
+        `SELECT
+           COALESCE(SUM(publisher_amount_usd) FILTER (WHERE status IN ('pending_validation','under_review')), 0) AS pending_validation,
+           COALESCE(SUM(publisher_amount_usd) FILTER (WHERE status IN ('pending_validation','under_review') AND created_at >= date_trunc('day', NOW())), 0) AS pending_today,
+           COALESCE(SUM(publisher_amount_usd) FILTER (WHERE status IN ('pending_validation','under_review') AND created_at >= date_trunc('day', NOW() - INTERVAL '1 day') AND created_at < date_trunc('day', NOW())), 0) AS pending_yesterday,
+           COALESCE(SUM(publisher_amount_usd) FILTER (WHERE status IN ('pending_validation','under_review') AND created_at >= date_trunc('month', NOW())), 0) AS pending_month,
+           COALESCE(SUM(publisher_amount_usd) FILTER (WHERE status IN ('rejected','reversed')), 0) AS invalid_adjustments,
+           COALESCE(SUM(publisher_amount_usd) FILTER (WHERE status = 'validated'), 0) AS validated_rev_total,
+           COALESCE(SUM(publisher_amount_usd) FILTER (WHERE status = 'validated' AND source_type IN ('ad_impression','ad_click')), 0) AS ad_unit_rev_validated,
+           COUNT(*) FILTER (WHERE status IN ('pending_validation','under_review'))::int AS pending_count,
+           COUNT(*) FILTER (WHERE status IN ('rejected','reversed'))::int AS rejected_count
+         FROM revenue_validations
+         WHERE publisher_id = $1`,
+        [uid]
+      ),
+      query(
+        `SELECT
+           COALESCE(SUM(amount) FILTER (WHERE status = 'pending'), 0) AS pending_wd,
+           COALESCE(SUM(amount) FILTER (WHERE status IN ('paid','approved')), 0) AS paid_wd
+         FROM withdrawals
+         WHERE user_id = $1`,
+        [uid]
+      ),
+      query(`SELECT * FROM ad_units WHERE user_id = $1 ORDER BY created_at DESC`, [uid]),
+      query(
+        `SELECT
+           COUNT(*)::int AS total_impressions,
+           COUNT(*) FILTER (WHERE is_valid = true)::int AS valid_impressions,
+           COUNT(*) FILTER (WHERE is_valid = false)::int AS invalid_impressions,
+           COUNT(*) FILTER (WHERE is_valid = true AND created_at >= date_trunc('day', NOW()))::int AS valid_imp_today,
+           COALESCE(SUM(pub_share) FILTER (WHERE is_valid = true), 0) AS imp_earnings_total,
+           COALESCE(SUM(pub_share) FILTER (WHERE is_valid = true AND created_at >= date_trunc('day', NOW())), 0) AS imp_earnings_today
+         FROM ad_impressions
+         WHERE publisher_id = $1`,
+        [uid]
+      ),
+      query(
+        `SELECT
+           COUNT(*)::int AS total_clicks,
+           COUNT(*) FILTER (WHERE is_valid = true)::int AS valid_clicks,
+           COUNT(*) FILTER (WHERE is_valid = false)::int AS invalid_clicks,
+           COUNT(*) FILTER (WHERE is_valid = true AND created_at >= date_trunc('day', NOW()))::int AS valid_clk_today,
+           COALESCE(SUM(pub_share) FILTER (WHERE is_valid = true), 0) AS clk_earnings_total,
+           COALESCE(SUM(pub_share) FILTER (WHERE is_valid = true AND created_at >= date_trunc('day', NOW())), 0) AS clk_earnings_today
+         FROM ad_clicks
+         WHERE publisher_id = $1`,
+        [uid]
+      ),
+      query(
+        `SELECT
+           COUNT(*)::int AS total_link_clicks,
+           COUNT(*) FILTER (WHERE is_valid = true AND credited = true)::int AS valid_link_clicks,
+           COUNT(*) FILTER (WHERE is_valid = false)::int AS invalid_link_clicks,
+           COALESCE(SUM(earned_amount) FILTER (WHERE is_valid = true AND credited = true), 0) AS link_earnings_total
+         FROM link_clicks
+         WHERE owner_id = $1`,
+        [uid]
+      ),
+      query(
+        `SELECT
+           COUNT(*)::int AS total_pageviews,
+           COUNT(*) FILTER (WHERE created_at >= date_trunc('day', NOW()))::int AS pageviews_today
+         FROM ad_pageviews
+         WHERE publisher_id = $1 AND is_valid = true`,
+        [uid]
+      ),
+      query(
+        `SELECT
+           COUNT(*) FILTER (WHERE event_type = 'video_start')::int AS video_starts,
+           COUNT(*) FILTER (WHERE event_type = 'quartile_25')::int AS quartile_25,
+           COUNT(*) FILTER (WHERE event_type = 'quartile_50')::int AS quartile_50,
+           COUNT(*) FILTER (WHERE event_type = 'quartile_75')::int AS quartile_75,
+           COUNT(*) FILTER (WHERE event_type = 'video_complete')::int AS video_completes,
+           COUNT(*) FILTER (WHERE event_type = 'video_skip')::int AS video_skips,
+           COUNT(*) FILTER (WHERE event_type = 'video_close')::int AS video_closes
+         FROM video_ad_events
+         WHERE publisher_id = $1`,
+        [uid]
+      ),
+      query(
+        `SELECT
+           to_char(date_trunc('day', created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
+           COALESCE(SUM(CASE WHEN (type = 'publisher_earning' AND status = 'completed') OR type = 'adjustment' THEN amount_usd ELSE 0 END), 0) AS finalized_usd,
+           COALESCE(SUM(CASE WHEN type = 'publisher_earning' AND status = 'pending' THEN amount_usd ELSE 0 END), 0) AS escrow_usd
+         FROM wallet_ledger
+         WHERE user_id = $1 AND role_context = 'publisher' AND created_at >= NOW() - ($2::text || ' days')::interval
+         GROUP BY 1
+         ORDER BY 1 ASC`,
+        [uid, safeDays]
+      ),
+      query(
+        `SELECT
+           to_char(date_trunc('day', created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
+           COUNT(*) FILTER (WHERE is_valid = true)::int AS valid_imp,
+           COUNT(*) FILTER (WHERE is_valid = false)::int AS invalid_imp,
+           COALESCE(SUM(pub_share) FILTER (WHERE is_valid = true), 0) AS ad_imp_usd
+         FROM ad_impressions
+         WHERE publisher_id = $1 AND created_at >= NOW() - ($2::text || ' days')::interval
+         GROUP BY 1
+         ORDER BY 1 ASC`,
+        [uid, safeDays]
+      ),
+      query(
+        `SELECT
+           to_char(date_trunc('day', created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
+           COUNT(*) FILTER (WHERE is_valid = true)::int AS valid_clk,
+           COUNT(*) FILTER (WHERE is_valid = false)::int AS invalid_clk,
+           COALESCE(SUM(earned_amount) FILTER (WHERE is_valid = true AND credited = true), 0) AS link_usd
+         FROM link_clicks
+         WHERE owner_id = $1 AND created_at >= NOW() - ($2::text || ' days')::interval
+         GROUP BY 1
+         ORDER BY 1 ASC`,
+        [uid, safeDays]
+      ),
+      query(
+        `SELECT
+           to_char(date_trunc('day', created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
+           COUNT(*)::int AS pv
+         FROM ad_pageviews
+         WHERE publisher_id = $1 AND is_valid = true AND created_at >= NOW() - ($2::text || ' days')::interval
+         GROUP BY 1
+         ORDER BY 1 ASC`,
+        [uid, safeDays]
+      ),
+      query(
+        `SELECT id, source_type, ad_unit_id, campaign_id, link_id, gross_advertiser_usd, publisher_amount_usd, platform_fee_usd, risk_score, status, reason, reconciliation_id, created_at, released_at, reversed_at
+         FROM revenue_validations
+         WHERE publisher_id = $1
+         ORDER BY created_at DESC
+         LIMIT 60`,
+        [uid]
+      ),
+    ]);
+
+    const userRow = userRes.rows[0] ? mapUserRow(userRes.rows[0]) : null;
+    const units = unitsRes.rows.map(mapAdUnitRow);
+    const ledgerAgg = ledgerAggRes.rows[0] || {};
+    const revAgg = revAggRes.rows[0] || {};
+    const wdAgg = wdAggRes.rows[0] || {};
+    const impAgg = impAggRes.rows[0] || {};
+    const clkAgg = clkAggRes.rows[0] || {};
+    const lClkAgg = linkClkAggRes.rows[0] || {};
+    const pvAgg = pvAggRes.rows[0] || {};
+    const vidAgg = vidAggRes.rows[0] || {};
+
+    const adRequests = units.reduce((s, u) => s + toInt(u.requestsCount, 0), 0);
+    const adServed = units.reduce((s, u) => s + toInt(u.servedCount, 0), 0);
+    const adRendered = units.reduce((s, u) => s + toInt(u.renderedCount, 0), 0);
+    const unitViewable = units.reduce((s, u) => s + toInt(u.viewableImpressions, 0), 0);
+    const unitPageviews = units.reduce((s, u) => s + toInt(u.pageviewsCount, 0), 0);
+
+    const validImpRows = toInt(impAgg.valid_impressions, 0);
+    const invalidImpRows = toInt(impAgg.invalid_impressions, 0);
+    const validClkRows = toInt(clkAgg.valid_clicks, 0);
+    const invalidClkRows = toInt(clkAgg.invalid_clicks, 0);
+
+    const unitValidImp = units.reduce((s, u) => s + toInt(u.validImpressions, 0), 0);
+    const unitInvalidImp = units.reduce((s, u) => s + toInt(u.invalidImpressions, 0), 0);
+    const unitValidClk = units.reduce((s, u) => s + toInt(u.validClicks, 0), 0);
+    const unitInvalidClk = units.reduce((s, u) => s + toInt(u.invalidClicks, 0), 0);
+
+    const billableImpressions = Math.max(validImpRows, unitValidImp);
+    const invalidImpressions = Math.max(invalidImpRows, unitInvalidImp);
+    const totalImpressions = Math.max(toInt(impAgg.total_impressions, 0), billableImpressions + invalidImpressions);
+    const viewableImpressions = Math.max(unitViewable, billableImpressions);
+
+    const validAdClicks = Math.max(validClkRows, unitValidClk);
+    const invalidAdClicks = Math.max(invalidClkRows, unitInvalidClk);
+    const validLinkClicks = toInt(lClkAgg.valid_link_clicks, 0);
+    const invalidLinkClicks = toInt(lClkAgg.invalid_link_clicks, 0);
+    const totalLinkClicks = toInt(lClkAgg.total_link_clicks, 0);
+
+    const pageviews = Math.max(toInt(pvAgg.total_pageviews, 0), unitPageviews) + totalLinkClicks;
+    const finalizedToday = roundMoney(toNum(ledgerAgg.finalized_today, 0));
+    const finalizedYesterday = roundMoney(toNum(ledgerAgg.finalized_yesterday, 0));
+    const finalizedThisMonth = roundMoney(toNum(ledgerAgg.finalized_month, 0));
+    const finalizedAll = roundMoney(Math.max(toNum(ledgerAgg.finalized_all, 0), toNum(userRow?.totalEarnings, 0)));
+
+    const pendingValidationUsd = roundMoney(Math.max(toNum(revAgg.pending_validation, 0), toNum(userRow?.escrowBalance, 0)));
+    const pendingToday = roundMoney(toNum(revAgg.pending_today, 0));
+    const pendingYesterday = roundMoney(toNum(revAgg.pending_yesterday, 0));
+    const pendingMonth = roundMoney(toNum(revAgg.pending_month, 0));
+
+    const estimatedToday = roundMoney(Math.max(0, finalizedToday + pendingToday));
+    const estimatedYesterday = roundMoney(Math.max(0, finalizedYesterday + pendingYesterday));
+    const estimatedThisMonth = roundMoney(Math.max(0, finalizedThisMonth + pendingMonth));
+
+    const invalidTrafficAdjustmentsUsd = roundMoney(toNum(revAgg.invalid_adjustments, 0));
+    const availableBalanceUsd = roundMoney(toNum(userRow?.availableBalance, 0));
+    const pendingWithdrawalUsd = roundMoney(Math.max(toNum(wdAgg.pending_wd, 0), toNum(userRow?.pendingBalance, 0)));
+    const paidEarningsUsd = roundMoney(Math.max(toNum(wdAgg.paid_wd, 0), toNum(userRow?.totalPaid, 0)));
+
+    const adUnitEarningsTotal = roundMoney(
+      Math.max(
+        toNum(impAgg.imp_earnings_total, 0) + toNum(clkAgg.clk_earnings_total, 0),
+        units.reduce((s, u) => s + toNum(u.earningsUsd, 0), 0),
+        toNum(revAgg.ad_unit_rev_validated, 0)
+      )
+    );
+    const linkEarningsTotal = roundMoney(toNum(lClkAgg.link_earnings_total, 0));
+    const totalEstimatedRevenue = roundMoney(finalizedAll + pendingValidationUsd);
+
+    const ctrPct = billableImpressions > 0 ? Number(((validAdClicks / billableImpressions) * 100).toFixed(2)) : 0;
+    const effectiveCpm = billableImpressions > 0 ? roundMoney((adUnitEarningsTotal / billableImpressions) * 1000, 4) : 0;
+    const overallEcpm = billableImpressions + validLinkClicks > 0
+      ? roundMoney((totalEstimatedRevenue / (billableImpressions + validLinkClicks)) * 1000, 4)
+      : 0;
+    const pageRPM = pageviews > 0 ? roundMoney((totalEstimatedRevenue / pageviews) * 1000, 4) : 0;
+    const impressionRPM = totalImpressions > 0 ? roundMoney((adUnitEarningsTotal / totalImpressions) * 1000, 4) : 0;
+
+    // Build continuous UTC daily series for last `safeDays`
+    const ledgerByDay = new Map<string, { finalized: number; escrow: number }>();
+    for (const r of dailyLedgerRes.rows) {
+      ledgerByDay.set(String(r.day), { finalized: toNum(r.finalized_usd, 0), escrow: toNum(r.escrow_usd, 0) });
+    }
+    const adByDay = new Map<string, { validImp: number; invalidImp: number; adUsd: number }>();
+    for (const r of dailyAdRes.rows) {
+      adByDay.set(String(r.day), { validImp: toInt(r.valid_imp, 0), invalidImp: toInt(r.invalid_imp, 0), adUsd: toNum(r.ad_imp_usd, 0) });
+    }
+    const linkByDay = new Map<string, { validClk: number; invalidClk: number; linkUsd: number }>();
+    for (const r of dailyLinkRes.rows) {
+      linkByDay.set(String(r.day), { validClk: toInt(r.valid_clk, 0), invalidClk: toInt(r.invalid_clk, 0), linkUsd: toNum(r.link_usd, 0) });
+    }
+    const pvByDay = new Map<string, number>();
+    for (const r of dailyPvRes.rows) {
+      pvByDay.set(String(r.day), toInt(r.pv, 0));
+    }
+
+    const dailySeries: Array<Record<string, any>> = [];
+    const todayDate = new Date();
+    for (let i = safeDays - 1; i >= 0; i -= 1) {
+      const d = new Date(Date.UTC(todayDate.getUTCFullYear(), todayDate.getUTCMonth(), todayDate.getUTCDate() - i));
+      const key = d.toISOString().slice(0, 10);
+      const l = ledgerByDay.get(key) || { finalized: 0, escrow: 0 };
+      const a = adByDay.get(key) || { validImp: 0, invalidImp: 0, adUsd: 0 };
+      const lk = linkByDay.get(key) || { validClk: 0, invalidClk: 0, linkUsd: 0 };
+      const pv = (pvByDay.get(key) || 0) + lk.validClk + lk.invalidClk;
+      const totalDayEarn = roundMoney(Math.max(l.finalized, a.adUsd + lk.linkUsd));
+      dailySeries.push({
+        date: key,
+        adImpressions: a.validImp,
+        invalidImpressions: a.invalidImp,
+        linkClicks: lk.validClk,
+        invalidLinkClicks: lk.invalidClk,
+        pageviews: pv,
+        adEarningsUsd: roundMoney(a.adUsd),
+        linkEarningsUsd: roundMoney(lk.linkUsd),
+        finalizedEarningsUsd: roundMoney(l.finalized),
+        escrowEarningsUsd: roundMoney(l.escrow),
+        totalEarningsUsd: totalDayEarn,
+        rpmUsd: pv > 0 ? roundMoney((totalDayEarn / pv) * 1000, 4) : 0,
+        eCpmUsd: a.validImp > 0 ? roundMoney((a.adUsd / a.validImp) * 1000, 4) : 0,
+      });
+    }
+
+    return {
+      user: userRow,
+      financials: {
+        estimatedToday,
+        estimatedYesterday,
+        estimatedThisMonth,
+        finalizedEarningsUsd: finalizedAll,
+        pendingValidationUsd,
+        invalidTrafficAdjustmentsUsd,
+        availableBalanceUsd,
+        pendingWithdrawalUsd,
+        paidEarningsUsd,
+        adUnitEarningsUsd: adUnitEarningsTotal,
+        linkEarningsUsd: linkEarningsTotal,
+        pendingValidationCount: toInt(revAgg.pending_count, 0),
+        rejectedValidationCount: toInt(revAgg.rejected_count, 0),
+      },
+      funnel: {
+        pageviews,
+        pageviewsToday: toInt(pvAgg.pageviews_today, 0),
+        adRequests: Math.max(adRequests, adServed, totalImpressions),
+        adServed: Math.max(adServed, totalImpressions),
+        adRendered: Math.max(adRendered, totalImpressions),
+        viewableImpressions,
+        billableImpressions,
+        totalImpressions,
+        invalidImpressions,
+        validAdClicks,
+        invalidAdClicks,
+        validLinkClicks,
+        invalidLinkClicks,
+        totalClicks: validAdClicks + validLinkClicks,
+        ctrPct,
+        eCPM: effectiveCpm,
+        overallEcpm,
+        pageRPM,
+        impressionRPM,
+      },
+      videoMetrics: {
+        starts: Math.max(toInt(vidAgg.video_starts, 0), units.reduce((s, u) => s + toInt(u.videoStarts, 0), 0)),
+        quartile25: toInt(vidAgg.quartile_25, 0),
+        quartile50: toInt(vidAgg.quartile_50, 0),
+        quartile75: toInt(vidAgg.quartile_75, 0),
+        completes: Math.max(toInt(vidAgg.video_completes, 0), units.reduce((s, u) => s + toInt(u.videoCompletions, 0), 0)),
+        skips: Math.max(toInt(vidAgg.video_skips, 0), units.reduce((s, u) => s + toInt(u.videoSkips, 0), 0)),
+        closes: Math.max(toInt(vidAgg.video_closes, 0), units.reduce((s, u) => s + toInt(u.interstitialCloses, 0), 0)),
+      },
+      unitPerformance: units.map((u) => {
+        const uImp = toInt(u.validImpressions, 0);
+        const uClk = toInt(u.validClicks, 0);
+        const uEarn = toNum(u.earningsUsd, 0);
+        const uPv = toInt(u.pageviewsCount, 0);
+        return {
+          id: u.id,
+          name: u.name,
+          format: u.format,
+          size: u.size,
+          websiteDomain: u.websiteDomain,
+          status: u.status,
+          requestsCount: Math.max(toInt(u.requestsCount, 0), toInt(u.impressions, 0)),
+          servedCount: Math.max(toInt(u.servedCount, 0), toInt(u.impressions, 0)),
+          renderedCount: Math.max(toInt(u.renderedCount, 0), toInt(u.impressions, 0)),
+          viewableImpressions: Math.max(toInt(u.viewableImpressions, 0), uImp),
+          validImpressions: uImp,
+          invalidImpressions: toInt(u.invalidImpressions, 0),
+          validClicks: uClk,
+          invalidClicks: toInt(u.invalidClicks, 0),
+          ctrPct: uImp > 0 ? Number(((uClk / uImp) * 100).toFixed(2)) : 0,
+          eCPM: uImp > 0 ? roundMoney((uEarn / uImp) * 1000, 4) : 0,
+          pageRPM: uPv > 0 ? roundMoney((uEarn / uPv) * 1000, 4) : 0,
+          earningsUsd: roundMoney(uEarn),
+        };
+      }),
+      dailySeries,
+      revenueValidations: recentRevRes.rows.map((r: any) => ({
+        id: String(r.id),
+        sourceType: String(r.source_type || 'ad_impression'),
+        adUnitId: String(r.ad_unit_id || ''),
+        campaignId: String(r.campaign_id || ''),
+        linkId: String(r.link_id || ''),
+        grossAdvertiserUsd: toNum(r.gross_advertiser_usd, 0),
+        publisherAmountUsd: toNum(r.publisher_amount_usd, 0),
+        platformFeeUsd: toNum(r.platform_fee_usd, 0),
+        riskScore: toInt(r.risk_score, 0),
+        status: String(r.status || 'validated'),
+        reason: String(r.reason || ''),
+        reconciliationId: String(r.reconciliation_id || ''),
+        createdAt: r.created_at ? new Date(r.created_at).toISOString() : '',
+        releasedAt: r.released_at ? new Date(r.released_at).toISOString() : undefined,
+        reversedAt: r.reversed_at ? new Date(r.reversed_at).toISOString() : undefined,
+      })),
+    };
+  });
+}
+
+export async function txRunDailyRevenueSettlement(params: {
+  batchDate?: string;
+  triggerSource?: 'auto' | 'cron' | 'manual';
+  actorId?: string;
+  forceRun?: boolean;
+}): Promise<Record<string, any>> {
+  const batchDate = String(params.batchDate || new Date().toISOString().slice(0, 10)).slice(0, 32);
+  const triggerSource = params.triggerSource || 'auto';
+  const actorId = String(params.actorId || 'system');
+
+  return runWithSchemaAutoHeal('txRunDailyRevenueSettlement', () =>
+    withTransaction(async (client) => {
+      const existingBatch = await client.query(
+        `SELECT * FROM revenue_settlement_batches WHERE batch_date = $1 FOR UPDATE`,
+        [batchDate]
+      );
+      if (existingBatch.rows.length > 0 && !params.forceRun) {
+        return {
+          alreadySettled: true,
+          batch: existingBatch.rows[0],
+        };
+      }
+
+      const now = new Date().toISOString();
+      const batchId = existingBatch.rows[0]?.id ? String(existingBatch.rows[0].id) : genId('batch');
+      let releasedCount = 0;
+      let releasedPubUsd = 0;
+      let releasedAdvUsd = 0;
+      let rejectedCount = 0;
+      let rejectedPubUsd = 0;
+
+      // 1. Auto-release aged low/moderate-risk escrow rows (>= 2 hours old with risk_score < 50)
+      const releaseCandidates = await client.query(
+        `SELECT * FROM revenue_validations
+         WHERE status = 'pending_validation'
+           AND risk_score < 50
+           AND created_at <= NOW() - INTERVAL '2 hours'
+         ORDER BY created_at ASC
+         LIMIT 250
+         FOR UPDATE SKIP LOCKED`
+      );
+
+      for (const row of releaseCandidates.rows) {
+        const revId = String(row.id);
+        const pubUid = String(row.publisher_id || '');
+        const advUid = String(row.advertiser_id || '');
+        const cmpId = String(row.campaign_id || '');
+        const unitId = String(row.ad_unit_id || '');
+        const pubAmt = roundMoney(toNum(row.publisher_amount_usd, 0));
+        const advGross = roundMoney(toNum(row.gross_advertiser_usd, 0));
+        const platFee = roundMoney(toNum(row.platform_fee_usd, 0));
+        const reconId = String(row.reconciliation_id || genId('recon'));
+
+        const uidsToLock = Array.from(new Set([pubUid, advUid].filter(Boolean))).sort();
+        const locked = new Map<string, Record<string, any>>();
+        for (const u of uidsToLock) {
+          const uRes = await client.query(`SELECT * FROM users WHERE uid = $1 FOR UPDATE`, [u]);
+          if (uRes.rows.length > 0) locked.set(u, mapUserRow(uRes.rows[0]));
+        }
+
+        if (advUid && advGross > 0 && locked.has(advUid)) {
+          const a = locked.get(advUid)!;
+          const availAdv = roundMoney(toNum(a.promoCreditBalance, 0) + toNum(a.advertiserBalance, 0));
+          if (availAdv + 1e-9 < advGross) {
+            // Insufficient advertiser budget: reject escrow item cleanly without leaving phantom balance
+            if (pubUid && locked.has(pubUid) && pubAmt > 0) {
+              const p = locked.get(pubUid)!;
+              const nextEscrow = roundMoney(Math.max(0, toNum(p.escrowBalance, 0) - pubAmt));
+              await client.query(`UPDATE users SET escrow_balance = $2, updated_at = $3 WHERE uid = $1`, [pubUid, nextEscrow, now]);
+            }
+            await client.query(
+              `UPDATE revenue_validations SET status = 'rejected', review_note = 'Auto-settled: insufficient advertiser balance', reviewed_by = $2, settlement_batch_id = $3, reversed_at = $4, updated_at = $4 WHERE id = $1`,
+              [revId, actorId, batchId, now]
+            );
+            rejectedCount += 1;
+            rejectedPubUsd = roundMoney(rejectedPubUsd + pubAmt);
+            continue;
+          }
+
+          let rem = advGross;
+          let nextPromo = toNum(a.promoCreditBalance, 0);
+          if (nextPromo > 0) {
+            const used = Math.min(nextPromo, rem);
+            nextPromo = roundMoney(nextPromo - used);
+            rem = roundMoney(rem - used);
+          }
+          const nextAdvBal = roundMoney(Math.max(0, toNum(a.advertiserBalance, 0) - rem));
+          await client.query(`UPDATE users SET advertiser_balance = $2, promo_credit_balance = $3, updated_at = $4 WHERE uid = $1`, [advUid, nextAdvBal, nextPromo, now]);
+          await pgInsertLedger(
+            {
+              id: genId('tx'),
+              userId: advUid,
+              roleContext: 'advertiser',
+              type: 'ad_spend',
+              amountUsd: -advGross,
+              platformFeeUsd: platFee,
+              balanceAfterUsd: nextAdvBal,
+              referenceId: cmpId || revId,
+              reconciliationId: reconId,
+              revenueValidationId: revId,
+              settlementBatchId: batchId,
+              description: `Daily settlement otomatis iklan (${batchDate})`,
+              status: 'completed',
+              createdAt: now,
+            },
+            client
+          );
+          if (cmpId) {
+            await client.query(
+              `UPDATE ad_campaigns SET spent_budget = ROUND((spent_budget + $2)::numeric, 6), updated_at = $3 WHERE id = $1`,
+              [cmpId, advGross, now]
+            ).catch(() => {});
+          }
+        }
+
+        if (pubUid && locked.has(pubUid)) {
+          const p = locked.get(pubUid)!;
+          const nextEscrow = roundMoney(Math.max(0, toNum(p.escrowBalance, 0) - pubAmt));
+          const pUpd = await client.query(
+            `UPDATE users SET
+               escrow_balance = $2,
+               available_balance = ROUND((available_balance + $3)::numeric, 6),
+               total_earnings = ROUND((total_earnings + $3)::numeric, 6),
+               updated_at = $4
+             WHERE uid = $1 RETURNING *`,
+            [pubUid, nextEscrow, pubAmt, now]
+          );
+          const nextPub = mapUserRow(pUpd.rows[0]);
+          if (pubAmt > 0) {
+            await pgInsertLedger(
+              {
+                id: genId('tx'),
+                userId: pubUid,
+                roleContext: 'publisher',
+                type: 'publisher_earning',
+                amountUsd: pubAmt,
+                platformFeeUsd: platFee,
+                balanceAfterUsd: nextPub.availableBalance,
+                referenceId: unitId || revId,
+                reconciliationId: reconId,
+                revenueValidationId: revId,
+                settlementBatchId: batchId,
+                description: `Daily settlement otomatis escrow valid (${batchDate})`,
+                status: 'completed',
+                createdAt: now,
+              },
+              client
+            );
+          }
+        }
+
+        await client.query(
+          `UPDATE revenue_validations SET status = 'validated', review_note = 'Auto-settled clean after hold window', reviewed_by = $2, settlement_batch_id = $3, reconciliation_id = $4, released_at = $5, updated_at = $5 WHERE id = $1`,
+          [revId, actorId, batchId, reconId, now]
+        );
+        releasedCount += 1;
+        releasedPubUsd = roundMoney(releasedPubUsd + pubAmt);
+        releasedAdvUsd = roundMoney(releasedAdvUsd + advGross);
+      }
+
+      // 2. Reject confirmed high-risk escrow holds >= 24h old
+      const rejectCandidates = await client.query(
+        `SELECT * FROM revenue_validations
+         WHERE status = 'pending_validation'
+           AND risk_score >= 70
+           AND created_at <= NOW() - INTERVAL '24 hours'
+         ORDER BY created_at ASC
+         LIMIT 250
+         FOR UPDATE SKIP LOCKED`
+      );
+      for (const row of rejectCandidates.rows) {
+        const revId = String(row.id);
+        const pubUid = String(row.publisher_id || '');
+        const pubAmt = roundMoney(toNum(row.publisher_amount_usd, 0));
+        if (pubUid && pubAmt > 0) {
+          await client.query(
+            `UPDATE users SET escrow_balance = ROUND(GREATEST(0, escrow_balance - $2)::numeric, 6), updated_at = $3 WHERE uid = $1`,
+            [pubUid, pubAmt, now]
+          );
+        }
+        await client.query(
+          `UPDATE revenue_validations SET status = 'rejected', review_note = 'Auto-rejected high risk invalid traffic', reviewed_by = $2, settlement_batch_id = $3, reversed_at = $4, updated_at = $4 WHERE id = $1`,
+          [revId, actorId, batchId, now]
+        );
+        rejectedCount += 1;
+        rejectedPubUsd = roundMoney(rejectedPubUsd + pubAmt);
+      }
+
+      // 3. Audit Advertiser-Publisher ledger parity across validated ad exchange rows
+      const parityRes = await client.query(
+        `SELECT
+           COALESCE(SUM(gross_advertiser_usd), 0) AS total_adv,
+           COALESCE(SUM(publisher_amount_usd), 0) AS total_pub,
+           COALESCE(SUM(platform_fee_usd), 0) AS total_fee
+         FROM revenue_validations
+         WHERE status = 'validated' AND advertiser_id <> ''`
+      );
+      const totalAdv = roundMoney(toNum(parityRes.rows[0]?.total_adv, 0));
+      const totalPub = roundMoney(toNum(parityRes.rows[0]?.total_pub, 0));
+      const totalFee = roundMoney(toNum(parityRes.rows[0]?.total_fee, 0));
+      const reconDiff = roundMoney(totalAdv - (totalPub + totalFee));
+      const reconStatus = Math.abs(reconDiff) <= 0.01 ? 'matched' : 'discrepancy_detected';
+
+      const batchInsert = await client.query(
+        `INSERT INTO revenue_settlement_batches (
+          id, batch_date, trigger_source, actor_id, status,
+          released_count, released_pub_usd, released_adv_usd, rejected_count, rejected_pub_usd,
+          total_advertiser_spend_usd, total_publisher_net_usd, total_platform_fee_usd, reconciliation_diff_usd, reconciliation_status,
+          summary_json, started_at, completed_at, created_at
+        ) VALUES ($1,$2,$3,$4,'completed',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$16,$16)
+        ON CONFLICT (batch_date) DO UPDATE SET
+          trigger_source = EXCLUDED.trigger_source,
+          actor_id = EXCLUDED.actor_id,
+          released_count = revenue_settlement_batches.released_count + EXCLUDED.released_count,
+          released_pub_usd = ROUND((revenue_settlement_batches.released_pub_usd + EXCLUDED.released_pub_usd)::numeric, 6),
+          released_adv_usd = ROUND((revenue_settlement_batches.released_adv_usd + EXCLUDED.released_adv_usd)::numeric, 6),
+          rejected_count = revenue_settlement_batches.rejected_count + EXCLUDED.rejected_count,
+          rejected_pub_usd = ROUND((revenue_settlement_batches.rejected_pub_usd + EXCLUDED.rejected_pub_usd)::numeric, 6),
+          total_advertiser_spend_usd = EXCLUDED.total_advertiser_spend_usd,
+          total_publisher_net_usd = EXCLUDED.total_publisher_net_usd,
+          total_platform_fee_usd = EXCLUDED.total_platform_fee_usd,
+          reconciliation_diff_usd = EXCLUDED.reconciliation_diff_usd,
+          reconciliation_status = EXCLUDED.reconciliation_status,
+          summary_json = EXCLUDED.summary_json,
+          completed_at = EXCLUDED.completed_at
+        RETURNING *`,
+        [
+          batchId,
+          batchDate,
+          triggerSource,
+          actorId,
+          releasedCount,
+          releasedPubUsd,
+          releasedAdvUsd,
+          rejectedCount,
+          rejectedPubUsd,
+          totalAdv,
+          totalPub,
+          totalFee,
+          reconDiff,
+          reconStatus,
+          JSON.stringify({ releasedCount, releasedPubUsd, releasedAdvUsd, rejectedCount, rejectedPubUsd, totalAdv, totalPub, totalFee, reconDiff, reconStatus }),
+          now,
+        ]
+      );
+
+      return {
+        alreadySettled: false,
+        batch: batchInsert.rows[0],
+        releasedCount,
+        releasedPubUsd,
+        releasedAdvUsd,
+        rejectedCount,
+        rejectedPubUsd,
+        reconciliation: {
+          totalAdvertiserSpendUsd: totalAdv,
+          totalPublisherNetUsd: totalPub,
+          totalPlatformFeeUsd: totalFee,
+          reconciliationDiffUsd: reconDiff,
+          status: reconStatus,
+        },
+      };
+    })
+  );
+}
+
+export async function pgGetRevenueReconciliationReport(limit = 30): Promise<Record<string, any>> {
+  const safeLimit = Math.max(5, Math.min(100, Math.trunc(limit || 30)));
+  return runWithSchemaAutoHeal('pgGetRevenueReconciliationReport', async () => {
+    const [batchesRes, parityRes, escrowRes, unlinkedRes, pipelineErrRes] = await Promise.all([
+      query(`SELECT * FROM revenue_settlement_batches ORDER BY created_at DESC LIMIT $1`, [safeLimit]),
+      query(
+        `SELECT
+           COALESCE(SUM(gross_advertiser_usd) FILTER (WHERE status = 'validated' AND advertiser_id <> ''), 0) AS adv_spend,
+           COALESCE(SUM(publisher_amount_usd) FILTER (WHERE status = 'validated' AND advertiser_id <> ''), 0) AS pub_net,
+           COALESCE(SUM(platform_fee_usd) FILTER (WHERE status = 'validated' AND advertiser_id <> ''), 0) AS platform_fee,
+           COALESCE(SUM(publisher_amount_usd) FILTER (WHERE status IN ('pending_validation','under_review')), 0) AS escrow_held,
+           COALESCE(SUM(publisher_amount_usd) FILTER (WHERE status IN ('rejected','reversed')), 0) AS invalid_deducted,
+           COUNT(*) FILTER (WHERE status = 'validated')::int AS validated_count,
+           COUNT(*) FILTER (WHERE status IN ('pending_validation','under_review'))::int AS pending_count,
+           COUNT(*) FILTER (WHERE status IN ('rejected','reversed'))::int AS rejected_count
+         FROM revenue_validations`
+      ),
+      query(
+        `SELECT rv.*, u.username AS publisher_username, c.name AS campaign_name
+         FROM revenue_validations rv
+         LEFT JOIN users u ON u.uid = rv.publisher_id
+         LEFT JOIN ad_campaigns c ON c.id = rv.campaign_id
+         WHERE rv.status IN ('pending_validation', 'under_review')
+         ORDER BY rv.created_at DESC
+         LIMIT 50`
+      ),
+      query(
+        `SELECT COUNT(*)::int AS cnt FROM ad_impressions WHERE is_valid = true AND COALESCE(reconciliation_id, '') = ''`
+      ),
+      query(
+        `SELECT COUNT(*)::int AS err_cnt FROM postgres_error_logs WHERE created_at >= NOW() - INTERVAL '24 hours'`
+      ),
+    ]);
+
+    const p = parityRes.rows[0] || {};
+    const advSpend = roundMoney(toNum(p.adv_spend, 0));
+    const pubNet = roundMoney(toNum(p.pub_net, 0));
+    const platFee = roundMoney(toNum(p.platform_fee, 0));
+    const diffUsd = roundMoney(advSpend - (pubNet + platFee));
+
+    return {
+      parity: {
+        totalAdvertiserSpendUsd: advSpend,
+        totalPublisherNetUsd: pubNet,
+        totalPlatformFeeUsd: platFee,
+        reconciliationDiffUsd: diffUsd,
+        status: Math.abs(diffUsd) <= 0.01 ? 'matched' : 'discrepancy_detected',
+        escrowHeldUsd: roundMoney(toNum(p.escrow_held, 0)),
+        invalidDeductedUsd: roundMoney(toNum(p.invalid_deducted, 0)),
+        validatedCount: toInt(p.validated_count, 0),
+        pendingCount: toInt(p.pending_count, 0),
+        rejectedCount: toInt(p.rejected_count, 0),
+        legacyUnlinkedImpressions: toInt(unlinkedRes.rows[0]?.cnt, 0),
+        postgresErrors24h: toInt(pipelineErrRes.rows[0]?.err_cnt, 0),
+      },
+      batches: batchesRes.rows,
+      pendingEscrowItems: escrowRes.rows.map((r: any) => ({
+        id: String(r.id),
+        publisherId: String(r.publisher_id || ''),
+        publisherUsername: String(r.publisher_username || ''),
+        advertiserId: String(r.advertiser_id || ''),
+        campaignId: String(r.campaign_id || ''),
+        campaignName: String(r.campaign_name || ''),
+        adUnitId: String(r.ad_unit_id || ''),
+        sourceType: String(r.source_type || ''),
+        grossAdvertiserUsd: toNum(r.gross_advertiser_usd, 0),
+        publisherAmountUsd: toNum(r.publisher_amount_usd, 0),
+        platformFeeUsd: toNum(r.platform_fee_usd, 0),
+        riskScore: toInt(r.risk_score, 0),
+        status: String(r.status || 'pending_validation'),
+        reason: String(r.reason || ''),
+        createdAt: r.created_at ? new Date(r.created_at).toISOString() : '',
+      })),
+    };
+  });
 }
 
 

@@ -397,7 +397,13 @@ export interface PublisherAdUnit {
   impressions: number;
   validImpressions: number;
   invalidImpressions?: number;
+  requestsCount?: number;
+  servedCount?: number;
+  renderedCount?: number;
+  viewableImpressions?: number;
+  pageviewsCount?: number;
   clicks: number;
+  validClicks?: number;
   invalidClicks?: number;
   videoStarts?: number;
   videoCompletions?: number;
@@ -536,9 +542,17 @@ export interface AdCampaign {
   invalidImpressions?: number;
   invalidClicks?: number;
   videoStarts?: number;
+  quartile25Count?: number;
+  quartile50Count?: number;
+  quartile75Count?: number;
   videoCompletions?: number;
   videoSkips?: number;
   videoDurationSumSec?: number;
+  videoOrientation?: 'auto' | 'portrait' | 'landscape';
+  videoWidth?: number;
+  videoHeight?: number;
+  videoDurationSec?: number;
+  allowCloseButton?: boolean;
   interstitialCloses?: number;
   nativeEngagements?: number;
   skipAfterSeconds?: number;
@@ -1635,4 +1649,142 @@ export interface PublisherEvent {
   createdAt: string;
   updatedAt: string;
 }
+
+export interface RevenueValidationItem {
+  id: string;
+  sourceType: 'ad_impression' | 'ad_click' | 'shortlink_click' | 'direct_link_click' | string;
+  adUnitId?: string;
+  campaignId?: string;
+  linkId?: string;
+  publisherId?: string;
+  publisherUsername?: string;
+  campaignName?: string;
+  grossAdvertiserUsd: number;
+  publisherAmountUsd: number;
+  platformFeeUsd: number;
+  riskScore: number;
+  status: 'validated' | 'pending_validation' | 'under_review' | 'rejected' | 'reversed' | string;
+  reason?: string;
+  reconciliationId?: string;
+  createdAt: string;
+  releasedAt?: string;
+  reversedAt?: string;
+}
+
+export interface PublisherMonetizationSummary {
+  financials: {
+    estimatedToday: number;
+    estimatedYesterday: number;
+    estimatedThisMonth: number;
+    finalizedEarningsUsd: number;
+    pendingValidationUsd: number;
+    invalidTrafficAdjustmentsUsd: number;
+    availableBalanceUsd: number;
+    pendingWithdrawalUsd: number;
+    paidEarningsUsd: number;
+    adUnitEarningsUsd: number;
+    linkEarningsUsd: number;
+    pendingValidationCount: number;
+    rejectedValidationCount: number;
+  };
+  funnel: {
+    pageviews: number;
+    pageviewsToday: number;
+    adRequests: number;
+    adServed: number;
+    adRendered: number;
+    viewableImpressions: number;
+    billableImpressions: number;
+    totalImpressions: number;
+    invalidImpressions: number;
+    validAdClicks: number;
+    invalidAdClicks: number;
+    validLinkClicks: number;
+    invalidLinkClicks: number;
+    totalClicks: number;
+    ctrPct: number;
+    eCPM: number;
+    overallEcpm: number;
+    pageRPM: number;
+    impressionRPM: number;
+  };
+  videoMetrics: {
+    starts: number;
+    quartile25: number;
+    quartile50: number;
+    quartile75: number;
+    completes: number;
+    skips: number;
+    closes: number;
+  };
+  unitPerformance: Array<{
+    id: string;
+    name: string;
+    format: string;
+    size: string;
+    websiteDomain: string;
+    status: string;
+    requestsCount: number;
+    servedCount: number;
+    renderedCount: number;
+    viewableImpressions: number;
+    validImpressions: number;
+    invalidImpressions: number;
+    validClicks: number;
+    invalidClicks: number;
+    ctrPct: number;
+    eCPM: number;
+    pageRPM: number;
+    earningsUsd: number;
+  }>;
+  dailySeries: Array<{
+    date: string;
+    adImpressions: number;
+    invalidImpressions: number;
+    linkClicks: number;
+    invalidLinkClicks: number;
+    pageviews: number;
+    adEarningsUsd: number;
+    linkEarningsUsd: number;
+    finalizedEarningsUsd: number;
+    escrowEarningsUsd: number;
+    totalEarningsUsd: number;
+    rpmUsd: number;
+    eCpmUsd: number;
+  }>;
+  revenueValidations: RevenueValidationItem[];
+}
+
+export interface RevenueReconciliationReport {
+  parity: {
+    totalAdvertiserSpendUsd: number;
+    totalPublisherNetUsd: number;
+    totalPlatformFeeUsd: number;
+    reconciliationDiffUsd: number;
+    status: 'matched' | 'discrepancy_detected' | string;
+    escrowHeldUsd: number;
+    invalidDeductedUsd: number;
+    validatedCount: number;
+    pendingCount: number;
+    rejectedCount: number;
+    legacyUnlinkedImpressions: number;
+    postgresErrors24h: number;
+  };
+  batches: Array<{
+    id: string;
+    batch_date: string;
+    status: string;
+    validated_count: number;
+    released_count: number;
+    rejected_count: number;
+    gross_advertiser_usd: number;
+    publisher_net_usd: number;
+    platform_fee_usd: number;
+    reconciliation_diff_usd: number;
+    notes?: string;
+    created_at: string;
+  }>;
+  pendingEscrowItems: RevenueValidationItem[];
+}
+
 
