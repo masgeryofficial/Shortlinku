@@ -262,9 +262,9 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
     };
   }
 
-  // Strict vercel-preview deployment mode: ONLY DATABASE_URL_PREVIEW is allowed, never fallback to DATABASE_URL Production
+  // Strict vercel-preview deployment mode: ONLY DATABASE_URL_PREVIEW is allowed, never fallback to DATABASE_URL Production (Fail-Closed)
   if (deploymentMode === 'vercel-preview') {
-    const previewUrl = String(process.env.DATABASE_URL_PREVIEW || process.env.DATABASE_URL || process.env.POSTGRES_URL || '').trim();
+    const previewUrl = String(process.env.DATABASE_URL_PREVIEW || '').trim();
     if (!previewUrl) {
       return {
         deploymentMode,
@@ -273,15 +273,30 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
         connectionString: '',
         isolatedFromProduction: true,
         blockedReason:
-          'DATABASE_URL_PREVIEW maupun DATABASE_URL belum diisi pada Vercel Environment Variables.',
+          'DATABASE_URL_PREVIEW belum dikonfigurasi pada Vercel Preview. Akses diblokir secara fail-closed untuk melindungi database Production.',
       };
+    }
+    let isIsolated = true;
+    if (prodUrl) {
+      try {
+        const uPrev = new URL(previewUrl);
+        const uProd = new URL(prodUrl);
+        if (
+          normalizeNeonHost(uPrev.hostname) === normalizeNeonHost(uProd.hostname) &&
+          uPrev.pathname.replace(/^\/+/, '').toLowerCase() === uProd.pathname.replace(/^\/+/, '').toLowerCase()
+        ) {
+          isIsolated = false;
+        }
+      } catch {
+        if (previewUrl === prodUrl) isIsolated = false;
+      }
     }
     return {
       deploymentMode,
       runtimeEnv,
-      envVarUsed: process.env.DATABASE_URL_PREVIEW ? 'DATABASE_URL_PREVIEW' : 'DATABASE_URL',
+      envVarUsed: 'DATABASE_URL_PREVIEW',
       connectionString: previewUrl,
-      isolatedFromProduction: false,
+      isolatedFromProduction: isIsolated,
       blockedReason: null,
     };
   }
