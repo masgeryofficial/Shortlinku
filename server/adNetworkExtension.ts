@@ -5331,17 +5331,24 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     if (!isEventValid) {
       const heldPotential = Number(((bidRate / 1000) * (revSharePct / 100)).toFixed(6));
+      const alertSeverity: 'low' | 'medium' | 'high' | 'critical' = evalRes.isBot ? 'high' : 'medium';
+      const penaltyWeight = alertSeverity === 'high' ? 15 : 10;
       const alertItem = {
         id: idGen('frd'),
         targetUserId: unit.userId,
         targetUsername: pubUser.username || unit.userId,
         websiteId: unit.websiteId,
+        websiteDomain: sourceDomain || unit.websiteDomain || '',
         adUnitId: unit.id,
         campaignId: campaign.id,
-        severity: evalRes.isBot ? 'high' : 'medium',
+        severity: alertSeverity,
         reason: fraudReason,
         qualityScore,
+        penaltyWeight,
+        scoreRestored: false,
         heldAmountUsd: heldPotential,
+        refundedAmountUsd: 0,
+        remainingHeldUsd: heldPotential,
         ipMasked: evalRes.ipHash.slice(0, 12) + '***',
         country: visitor.country,
         status: 'open',
@@ -6746,66 +6753,441 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   });
 
   // --- 4. Publisher Fraud Alerts, Appeals & Webhooks & Ledger ---
+  const roundMoney6 = (v: unknown): number => {
+    const n = Number(v || 0);
+    return Number.isFinite(n) ? Number(n.toFixed(6)) : 0;
+  };
+
+  const getAlertPenaltyWeight = (alert: any): number => {
+    const stored = Number(alert?.penaltyWeight);
+    if (Number.isFinite(stored) && stored > 0) {
+      return Math.max(1, Math.min(40, Math.round(stored)));
+    }
+    const sev = String(alert?.severity || 'medium').toLowerCase();
+    if (sev === 'critical') return 20;
+    if (sev === 'high') return 15;
+    if (sev === 'low') return 5;
+    return 10;
+  };
+
+  const isSafeEvidenceUrl = (rawUrl: string): boolean => {
+    if (!rawUrl) return true;
+    try {
+      const parsed = new URL(rawUrl);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  };
+
+  const computePublisherTrafficScore = (alerts: any[], appeals: any[]) => {
+    const sortedApproved = appeals
+      .filter((ap) => ap.status === 'approved' && Number(ap.scoreDelta || 0) > 0)
+      .sort((a, b) => new Date(b.reviewedAt || b.updatedAt || b.createdAt).getTime() - new Date(a.reviewedAt || a.updatedAt || a.createdAt).getTime());
+
+    let unresolvedPenalty = 0;
+    let hasPendingAlert = false;
+    let hasHighRiskOpen = false;
+    for (const al of alerts) {
+      const st = String(al.status || 'open').toLowerCase();
+      const restored = Boolean(al.scoreRestored) || st === 'approved';
+      if (!restored) {
+        unresolvedPenalty += getAlertPenaltyWeight(al);
+        if (st === 'appealed') hasPendingAlert = true;
+        if ((st === 'open' || st === 'investigating') && (al.severity === 'high' || al.severity === 'critical')) {
+          hasHighRiskOpen = true;
+        }
+      }
+    }
+    const hasPendingAppeal = hasPendingAlert || appeals.some((ap) => ap.status === 'pending');
+    const qualityScore = Math.max(0, Math.min(100, 100 - unresolvedPenalty));
+    const lastApprovedDelta = sortedApproved.length > 0 ? Number(sortedApproved[0].scoreDelta || 0) : 0;
+    const scoreStatus: 'Meningkat' | 'Stabil' | 'Perlu Perhatian' =
+      lastApprovedDelta > 0 ? 'Meningkat' : qualityScore >= 85 ? 'Stabil' : 'Perlu Perhatian';
+    const trafficStatus: 'Aman' | 'Menunggu Peninjauan' | 'Perlu Perhatian' =
+      hasPendingAppeal && qualityScore < 85
+        ? 'Menunggu Peninjauan'
+        : qualityScore >= 85 && !hasHighRiskOpen
+        ? 'Aman'
+        : hasPendingAppeal
+        ? 'Menunggu Peninjauan'
+        : 'Perlu Perhatian';
+
+    return {
+      qualityScore,
+      unresolvedPenalty,
+      lastApprovedDelta,
+      scoreStatus,
+      trafficStatus,
+      hasPendingAppeal,
+    };
+  };
+
+  const mergeAlertWithAppealState = (rawAlert: any, appeals: any[]) => {
+    const matching = appeals
+      .filter((ap) => ap.fraudAlertId === rawAlert.id)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    const active = matching.find((ap) => ap.status === 'pending' || ap.status === 'approved') || matching[0];
+    const held = roundMoney6(rawAlert.heldAmountUsd);
+    const refunded = roundMoney6(
+      rawAlert.refundedAmountUsd ?? (active?.status === 'approved' ? active?.refundedUsd || 0 : 0)
+    );
+    const remaining = roundMoney6(
+      rawAlert.remainingHeldUsd ?? Math.max(0, held - refunded)
+    );
+    return {
+      ...rawAlert,
+      heldAmountUsd: held,
+      refundedAmountUsd: refunded,
+      remainingHeldUsd: remaining,
+      penaltyWeight: getAlertPenaltyWeight(rawAlert),
+      scoreRestored: Boolean(rawAlert.scoreRestored) || rawAlert.status === 'approved',
+      ...(active
+        ? {
+            activeAppealId: active.id,
+            activeAppealStatus: active.status,
+          }
+        : {}),
+    };
+  };
+
   app.get('/api/publisher/fraud-appeals', async (req: Request, res: Response) => {
-    const u = await requireVerifiedUser(req, res);
-    if (!u) return;
-    const alerts = (platformStore.fraudAlerts || []).filter((a: any) => a.targetUserId === u.uid);
-    const appeals = (platformStore.trafficAppeals || []).filter((a: any) => a.userId === u.uid);
-    const avgQuality =
-      alerts.length === 0
-        ? 98
-        : Math.max(
-            40,
-            Math.round(alerts.slice(0, 20).reduce((s: number, a: any) => s + Number(a.qualityScore || 75), 0) / Math.min(20, alerts.length))
-          );
-    res.json({ qualityScore: avgQuality, alerts, appeals });
+    try {
+      const u = await requireVerifiedUser(req, res);
+      if (!u) return;
+
+      let rawAlerts: any[] = [];
+      let rawAppeals: any[] = [];
+      let refundRows: any[] = [];
+
+      if (hasDatabaseUrl()) {
+        const [aRes, apRes, txRes] = await Promise.all([
+          pgDb.query(
+            `SELECT id, status, severity, data, created_at, updated_at
+             FROM fraud_alerts
+             WHERE target_user_id = $1
+             ORDER BY created_at DESC
+             LIMIT 300`,
+            [u.uid]
+          ),
+          pgDb.query(
+            `SELECT id, status, fraud_alert_id, data, created_at, updated_at
+             FROM traffic_appeals
+             WHERE user_id = $1
+             ORDER BY created_at DESC
+             LIMIT 300`,
+            [u.uid]
+          ),
+          pgDb.query(
+            `SELECT *
+             FROM wallet_ledger
+             WHERE user_id = $1
+               AND (idempotency_key LIKE 'appeal_refund:%' OR extra_data->>'isAppealRefund' = 'true')
+             ORDER BY created_at DESC
+             LIMIT 200`,
+            [u.uid]
+          ),
+        ]);
+        rawAlerts = aRes.rows.map((r: any) => ({
+          ...(r.data && typeof r.data === 'object' ? r.data : {}),
+          id: String(r.id),
+          targetUserId: u.uid,
+          severity: String(r.severity || r.data?.severity || 'medium'),
+          status: String(r.status || r.data?.status || 'open'),
+          createdAt: r.created_at ? new Date(r.created_at).toISOString() : r.data?.createdAt || new Date().toISOString(),
+          updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : r.data?.updatedAt || new Date().toISOString(),
+        }));
+        rawAppeals = apRes.rows.map((r: any) => ({
+          ...(r.data && typeof r.data === 'object' ? r.data : {}),
+          id: String(r.id),
+          userId: u.uid,
+          fraudAlertId: String(r.fraud_alert_id || r.data?.fraudAlertId || '') || undefined,
+          status: String(r.status || r.data?.status || 'pending'),
+          createdAt: r.created_at ? new Date(r.created_at).toISOString() : r.data?.createdAt || new Date().toISOString(),
+          updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : r.data?.updatedAt || new Date().toISOString(),
+        }));
+        refundRows = txRes.rows.map((r: any) => {
+          const mapped = pgDb.mapLedgerRow(r);
+          const appealMatch = rawAppeals.find((ap) => ap.id === mapped.referenceId);
+          return {
+            id: mapped.id,
+            appealId: String(mapped.appealId || mapped.referenceId || ''),
+            fraudAlertId: String(mapped.fraudAlertId || appealMatch?.fraudAlertId || '') || undefined,
+            amountUsd: roundMoney6(mapped.amountUsd),
+            heldAmountUsd: roundMoney6(mapped.heldAmountUsd ?? appealMatch?.heldAmountUsd ?? mapped.amountUsd),
+            remainingHeldUsd: roundMoney6(mapped.remainingHeldUsd ?? appealMatch?.remainingHeldUsd ?? 0),
+            status: 'completed' as const,
+            description: String(mapped.description || 'Pengembalian dana dari banding trafik yang disetujui Admin.'),
+            refundedAt: mapped.createdAt,
+          };
+        });
+      } else {
+        rawAlerts = (platformStore.fraudAlerts || []).filter((a: any) => a.targetUserId === u.uid);
+        rawAppeals = (platformStore.trafficAppeals || []).filter((a: any) => a.userId === u.uid);
+        refundRows = (platformStore.walletTransactions || [])
+          .filter((t: any) => t.userId === u.uid && (String(t.idempotencyKey || '').startsWith('appeal_refund:') || t.isAppealRefund))
+          .map((t: any) => ({
+            id: t.id,
+            appealId: String(t.appealId || t.referenceId || ''),
+            fraudAlertId: t.fraudAlertId,
+            amountUsd: roundMoney6(t.amountUsd),
+            heldAmountUsd: roundMoney6(t.heldAmountUsd ?? t.amountUsd),
+            remainingHeldUsd: roundMoney6(t.remainingHeldUsd ?? 0),
+            status: 'completed' as const,
+            description: String(t.description || 'Pengembalian dana dari banding trafik yang disetujui Admin.'),
+            refundedAt: t.createdAt,
+          }));
+      }
+
+      const alerts = rawAlerts.map((a) => mergeAlertWithAppealState(a, rawAppeals));
+      const scoreInfo = computePublisherTrafficScore(alerts, rawAppeals);
+      const totalHeldUsd = roundMoney6(
+        alerts.reduce((sum, a) => sum + Number(a.remainingHeldUsd || 0), 0)
+      );
+      const totalRefundedUsd = roundMoney6(
+        refundRows.reduce((sum, r) => sum + Number(r.amountUsd || 0), 0)
+      );
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        qualityScore: scoreInfo.qualityScore,
+        lastApprovedDelta: scoreInfo.lastApprovedDelta,
+        scoreStatus: scoreInfo.scoreStatus,
+        trafficStatus: scoreInfo.trafficStatus,
+        totalHeldUsd,
+        totalRefundedUsd,
+        alerts,
+        appeals: rawAppeals,
+        refunds: refundRows,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Gagal memuat data kualitas trafik dan banding.' });
+    }
   });
 
   app.post('/api/publisher/appeals', async (req: Request, res: Response) => {
     try {
       const u = await requireVerifiedUser(req, res);
       if (!u) return;
-      const { fraudAlertId, websiteDomain, message, evidenceUrl } = req.body || {};
-      if (!message || String(message).trim().length < 10) {
-        return res.status(400).json({ error: 'Penjelasan banding minimal 10 karakter.' });
+      const { fraudAlertId, websiteDomain, message, evidenceUrl, evidenceNote } = req.body || {};
+      const cleanMessage = String(message || '').trim().slice(0, 2000);
+      const cleanEvidenceUrl = String(evidenceUrl || '').trim().slice(0, 512);
+      const cleanEvidenceNote = String(evidenceNote || '').trim().slice(0, 1000);
+      const cleanAlertId = String(fraudAlertId || '').trim();
+
+      if (cleanMessage.length < 10) {
+        return res.status(400).json({ error: 'Alasan pengajuan banding minimal 10 karakter.' });
       }
+      if (!isSafeEvidenceUrl(cleanEvidenceUrl)) {
+        return res.status(400).json({ error: 'URL bukti pendukung wajib menggunakan format http:// atau https:// yang valid.' });
+      }
+
       const now = new Date().toISOString();
       const userDoc = platformStore.users?.[u.uid] || {};
-      const appeal = {
-        id: idGen('apl'),
-        userId: u.uid,
-        username: userDoc.username || u.email || u.uid,
-        fraudAlertId: fraudAlertId ? String(fraudAlertId) : undefined,
-        websiteDomain: websiteDomain ? String(websiteDomain).trim() : undefined,
-        message: String(message).trim().slice(0, 2000),
-        evidenceUrl: evidenceUrl ? String(evidenceUrl).trim().slice(0, 512) : undefined,
-        status: 'pending',
-        createdAt: now,
-        updatedAt: now,
-      };
-      platformStore.trafficAppeals.unshift(appeal);
+      const usernameLabel = String(userDoc.username || u.email || u.uid);
+      const fullNameLabel = String(userDoc.fullName || usernameLabel);
+      const appealId = idGen('apl');
+
+      let createdAppeal: Record<string, any> | null = null;
+
       if (hasDatabaseUrl()) {
-        await pgDb.query(
-          `INSERT INTO traffic_appeals (id, user_id, status, data, created_at, updated_at)
-           VALUES ($1,$2,$3,$4::jsonb,$5,$6) ON CONFLICT (id) DO UPDATE SET status=EXCLUDED.status, data=EXCLUDED.data, updated_at=EXCLUDED.updated_at`,
-          [appeal.id, appeal.userId, appeal.status, JSON.stringify(appeal), appeal.createdAt, appeal.updatedAt]
-        );
-      }
-      if (fraudAlertId) {
-        const targetAlert = platformStore.fraudAlerts.find((a: any) => a.id === fraudAlertId && a.targetUserId === u.uid);
+        createdAppeal = await pgDb.withTransaction(async (client: any) => {
+          let targetAlert: any = null;
+          if (cleanAlertId) {
+            const aRes = await client.query(
+              `SELECT id, target_user_id, severity, status, data, created_at
+               FROM fraud_alerts
+               WHERE id = $1
+               FOR UPDATE`,
+              [cleanAlertId]
+            );
+            if (aRes.rows.length === 0) {
+              const notFound: any = new Error('Data deteksi invalid traffic tidak ditemukan.');
+              notFound.statusCode = 404;
+              throw notFound;
+            }
+            const row = aRes.rows[0];
+            if (String(row.target_user_id) !== u.uid) {
+              const forbidden: any = new Error('Anda hanya dapat mengajukan banding untuk kasus milik Anda sendiri.');
+              forbidden.statusCode = 403;
+              throw forbidden;
+            }
+            const dupRes = await client.query(
+              `SELECT id, status FROM traffic_appeals
+               WHERE (fraud_alert_id = $1 OR data->>'fraudAlertId' = $1)
+                 AND status IN ('pending', 'approved')
+               LIMIT 1`,
+              [cleanAlertId]
+            );
+            if (dupRes.rows.length > 0) {
+              const dupErr: any = new Error(
+                dupRes.rows[0].status === 'approved'
+                  ? 'Kasus ini sudah disetujui dan tidak dapat diajukan banding ulang.'
+                  : 'Pengajuan banding untuk kasus ini sedang menunggu peninjauan Admin.'
+              );
+              dupErr.statusCode = 409;
+              throw dupErr;
+            }
+            targetAlert = {
+              ...(row.data && typeof row.data === 'object' ? row.data : {}),
+              id: String(row.id),
+              severity: String(row.severity || row.data?.severity || 'medium'),
+              status: String(row.status || row.data?.status || 'open'),
+              createdAt: row.created_at ? new Date(row.created_at).toISOString() : row.data?.createdAt || now,
+            };
+          }
+
+          const heldUsd = targetAlert ? roundMoney6(targetAlert.heldAmountUsd) : 0;
+          const penaltyWeight = targetAlert ? getAlertPenaltyWeight(targetAlert) : 0;
+          const uDb = await client.query('SELECT username, full_name FROM users WHERE uid = $1 LIMIT 1', [u.uid]);
+          const dbUsername = String(uDb.rows[0]?.username || usernameLabel);
+          const dbFullName = String(uDb.rows[0]?.full_name || fullNameLabel);
+
+          const appeal = {
+            id: appealId,
+            userId: u.uid,
+            username: dbUsername,
+            fullName: dbFullName,
+            fraudAlertId: cleanAlertId || undefined,
+            websiteDomain: String(websiteDomain || targetAlert?.websiteDomain || '').trim() || undefined,
+            violationType: targetAlert ? String(targetAlert.reason || 'invalid_traffic') : 'general_traffic_review',
+            severity: targetAlert ? targetAlert.severity : undefined,
+            eventCreatedAt: targetAlert ? targetAlert.createdAt : undefined,
+            heldAmountUsd: heldUsd,
+            penaltyWeight,
+            message: cleanMessage,
+            evidenceUrl: cleanEvidenceUrl || undefined,
+            evidenceNote: cleanEvidenceNote || undefined,
+            status: 'pending' as const,
+            refundedUsd: 0,
+            remainingHeldUsd: heldUsd,
+            statusHistory: [
+              {
+                status: 'pending',
+                label: 'Menunggu Peninjauan Admin',
+                note: 'Pengajuan banding dikirim oleh Publisher.',
+                actor: dbUsername,
+                at: now,
+              },
+            ],
+            createdAt: now,
+            updatedAt: now,
+          };
+
+          const idemKey = cleanAlertId ? `appeal_alert:${cleanAlertId}:${now}` : `appeal_gen:${appealId}`;
+          await client.query(
+            `INSERT INTO traffic_appeals (id, user_id, status, fraud_alert_id, idempotency_key, data, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)`,
+            [appeal.id, appeal.userId, appeal.status, cleanAlertId, idemKey, JSON.stringify(appeal), now, now]
+          );
+
+          if (targetAlert) {
+            const nextAlertData = {
+              ...targetAlert,
+              penaltyWeight,
+              status: 'appealed',
+              activeAppealId: appeal.id,
+              activeAppealStatus: 'pending',
+              updatedAt: now,
+            };
+            await client.query(
+              `UPDATE fraud_alerts SET status = 'appealed', data = $2::jsonb, updated_at = $3 WHERE id = $1`,
+              [cleanAlertId, JSON.stringify(nextAlertData), now]
+            );
+          }
+
+          await client.query(
+            `INSERT INTO fraud_audit_logs (id, actor_id, actor_role, action, target_type, target_id, publisher_id, advertiser_id, campaign_id, reason, amount_usd, created_at)
+             VALUES ($1,$2,'publisher','APPEAL_SUBMITTED','traffic_appeal',$3,$2,'',$4,$5,$6,$7)`,
+            [idGen('faud'), u.uid, appeal.id, String(targetAlert?.campaignId || ''), cleanMessage.slice(0, 300), heldUsd, now]
+          );
+
+          return appeal;
+        });
+      } else {
+        const targetAlert = cleanAlertId
+          ? (platformStore.fraudAlerts || []).find((a: any) => a.id === cleanAlertId)
+          : undefined;
+        if (cleanAlertId && !targetAlert) {
+          return res.status(404).json({ error: 'Data deteksi invalid traffic tidak ditemukan.' });
+        }
+        if (targetAlert && targetAlert.targetUserId !== u.uid) {
+          return res.status(403).json({ error: 'Anda hanya dapat mengajukan banding untuk kasus milik Anda sendiri.' });
+        }
+        if (
+          cleanAlertId &&
+          (platformStore.trafficAppeals || []).some(
+            (ap: any) => ap.fraudAlertId === cleanAlertId && (ap.status === 'pending' || ap.status === 'approved')
+          )
+        ) {
+          return res.status(409).json({ error: 'Pengajuan banding untuk kasus ini sedang diproses atau sudah disetujui.' });
+        }
+        const heldUsd = targetAlert ? roundMoney6(targetAlert.heldAmountUsd) : 0;
+        const penaltyWeight = targetAlert ? getAlertPenaltyWeight(targetAlert) : 0;
+        createdAppeal = {
+          id: appealId,
+          userId: u.uid,
+          username: usernameLabel,
+          fullName: fullNameLabel,
+          fraudAlertId: cleanAlertId || undefined,
+          websiteDomain: String(websiteDomain || targetAlert?.websiteDomain || '').trim() || undefined,
+          violationType: targetAlert ? String(targetAlert.reason || 'invalid_traffic') : 'general_traffic_review',
+          severity: targetAlert ? targetAlert.severity : undefined,
+          eventCreatedAt: targetAlert ? targetAlert.createdAt : undefined,
+          heldAmountUsd: heldUsd,
+          penaltyWeight,
+          message: cleanMessage,
+          evidenceUrl: cleanEvidenceUrl || undefined,
+          evidenceNote: cleanEvidenceNote || undefined,
+          status: 'pending',
+          refundedUsd: 0,
+          remainingHeldUsd: heldUsd,
+          statusHistory: [
+            {
+              status: 'pending',
+              label: 'Menunggu Peninjauan Admin',
+              note: 'Pengajuan banding dikirim oleh Publisher.',
+              actor: usernameLabel,
+              at: now,
+            },
+          ],
+          createdAt: now,
+          updatedAt: now,
+        };
         if (targetAlert) {
           targetAlert.status = 'appealed';
+          targetAlert.penaltyWeight = penaltyWeight;
+          targetAlert.activeAppealId = appealId;
+          targetAlert.activeAppealStatus = 'pending';
           targetAlert.updatedAt = now;
-          if (hasDatabaseUrl()) {
-            void pgDb.query(`UPDATE fraud_alerts SET status = 'appealed', updated_at = $2 WHERE id = $1`, [fraudAlertId, now]).catch(() => {});
-          }
         }
       }
+
+      if (createdAppeal) {
+        platformStore.trafficAppeals = Array.isArray(platformStore.trafficAppeals) ? platformStore.trafficAppeals : [];
+        platformStore.trafficAppeals.unshift(createdAppeal);
+        const memAlert = cleanAlertId
+          ? (platformStore.fraudAlerts || []).find((a: any) => a.id === cleanAlertId && a.targetUserId === u.uid)
+          : null;
+        if (memAlert) {
+          memAlert.status = 'appealed';
+          memAlert.activeAppealId = createdAppeal.id;
+          memAlert.activeAppealStatus = 'pending';
+          memAlert.updatedAt = now;
+        }
+      }
+
       scheduleSaveStore();
-      broadcastRealtime('admin', 'fraud:alert', { appeal });
-      res.json({ appeal });
+      broadcastRealtime('admin', 'fraud:alert', { appeal: createdAppeal });
+      res.status(201).json({ appeal: createdAppeal });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Gagal mengajukan banding.' });
+      const code = Number(err?.statusCode || (err?.code === '23505' ? 409 : 500));
+      res.status(code).json({
+        error:
+          err?.code === '23505'
+            ? 'Pengajuan banding untuk kasus ini sudah ada dan sedang diproses.'
+            : err?.message || 'Gagal mengajukan banding.',
+      });
     }
   });
 
@@ -8618,6 +9000,49 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const totalPromoGranted = txs.filter((t) => t.type === 'promo_credit').reduce((s, t) => s + Number(t.amountUsd || 0), 0);
     const pendingRefunds = txs.filter((t) => t.type === 'refund' && t.status === 'pending');
 
+    let adminFraudAlerts: any[] = (platformStore.fraudAlerts || []).slice(0, 200);
+    let adminAppeals: any[] = (platformStore.trafficAppeals || []).slice(0, 200);
+    if (hasDatabaseUrl()) {
+      try {
+        const [faRes, taRes] = await Promise.all([
+          pgDb.query(
+            `SELECT id, target_user_id, severity, status, data, created_at, updated_at
+             FROM fraud_alerts ORDER BY created_at DESC LIMIT 200`
+          ),
+          pgDb.query(
+            `SELECT ta.id, ta.user_id, ta.status, ta.fraud_alert_id, ta.data, ta.created_at, ta.updated_at,
+                    u.username AS db_username, u.full_name AS db_full_name
+             FROM traffic_appeals ta
+             LEFT JOIN users u ON u.uid = ta.user_id
+             ORDER BY ta.created_at DESC LIMIT 200`
+          ),
+        ]);
+        adminFraudAlerts = faRes.rows.map((r: any) => ({
+          ...(r.data && typeof r.data === 'object' ? r.data : {}),
+          id: String(r.id),
+          targetUserId: String(r.target_user_id || r.data?.targetUserId || ''),
+          severity: String(r.severity || r.data?.severity || 'medium'),
+          status: String(r.status || r.data?.status || 'open'),
+          createdAt: r.created_at ? new Date(r.created_at).toISOString() : r.data?.createdAt || new Date().toISOString(),
+          updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : r.data?.updatedAt || new Date().toISOString(),
+        }));
+        adminAppeals = taRes.rows.map((r: any) => ({
+          ...(r.data && typeof r.data === 'object' ? r.data : {}),
+          id: String(r.id),
+          userId: String(r.user_id || r.data?.userId || ''),
+          username: String(r.db_username || r.data?.username || r.user_id || ''),
+          fullName: String(r.db_full_name || r.data?.fullName || r.db_username || r.user_id || ''),
+          fraudAlertId: String(r.fraud_alert_id || r.data?.fraudAlertId || '') || undefined,
+          status: String(r.status || r.data?.status || 'pending'),
+          createdAt: r.created_at ? new Date(r.created_at).toISOString() : r.data?.createdAt || new Date().toISOString(),
+          updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : r.data?.updatedAt || new Date().toISOString(),
+        }));
+      } catch {
+        // Keep in-memory fallback only if DB read transiently fails
+      }
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       financialSummary: {
         totalPlatformProfit: Number(totalPlatformProfit.toFixed(4)),
@@ -8628,8 +9053,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       },
       ledger: txs.slice(0, 250),
       adUnits: Object.values(platformStore.publisherAdUnits || {}),
-      fraudAlerts: (platformStore.fraudAlerts || []).slice(0, 200),
-      appeals: (platformStore.trafficAppeals || []).slice(0, 200),
+      fraudAlerts: adminFraudAlerts,
+      appeals: adminAppeals,
       roles: Object.values(platformStore.adminRoles || {}),
       premiumPlans: Object.values(platformStore.premiumPlans || {}),
       premiumSubscriptions: (platformStore.premiumSubscriptions || []).slice(0, 100),
@@ -8751,78 +9176,406 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   app.post('/api/admin/appeals/:appealId/review', async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
     if (!actor?.authorized) return res.status(403).json({ error: 'Akses ditolak.' });
-    const appealId = String(req.params.appealId || '');
+    const appealId = String(req.params.appealId || '').trim();
     const { decision, adminNote, releaseUsd } = req.body || {};
-    let appeal = (platformStore.trafficAppeals || []).find((a: any) => a.id === appealId);
-    if (!appeal) {
-      const aRes = await pgDb.query('SELECT data FROM traffic_appeals WHERE id = $1 LIMIT 1', [appealId]).catch(() => ({ rows: [] }));
-      if (aRes.rows.length > 0) {
-        appeal = aRes.rows[0].data;
-        platformStore.trafficAppeals.unshift(appeal);
-      }
+
+    if (decision !== 'approved' && decision !== 'rejected') {
+      return res.status(400).json({ error: 'Keputusan banding harus approved atau rejected.' });
     }
-    if (!appeal) return res.status(404).json({ error: 'Banding tidak ditemukan.' });
-
-    appeal.status = decision === 'approved' ? 'approved' : 'rejected';
-    appeal.adminNote = String(adminNote || '').slice(0, 600);
-    appeal.reviewedBy = actor.username;
-    appeal.updatedAt = new Date().toISOString();
-
-    const releaseNum = Number(releaseUsd || 0);
+    const cleanAdminNote = String(adminNote || '').trim().slice(0, 600);
+    if (decision === 'rejected' && cleanAdminNote.length < 5) {
+      return res.status(400).json({ error: 'Alasan penolakan banding wajib diisi (minimal 5 karakter).' });
+    }
     if (!hasDatabaseUrl()) {
-      return res.status(503).json({ error: 'DATABASE_URL_DEVELOPMENT belum dikonfigurasi untuk memproses review banding dengan pelepasan dana.' });
+      return res.status(503).json({
+        error: 'Database Neon PostgreSQL belum dikonfigurasi untuk memproses keputusan banding dan pengembalian dana secara atomik.',
+      });
     }
-    await pgDb.withTransaction(async (client: any) => {
-      await client.query(
-        `UPDATE traffic_appeals SET status = $2, data = $3::jsonb, updated_at = $4 WHERE id = $1`,
-        [appeal.id, appeal.status, JSON.stringify(appeal), appeal.updatedAt]
-      );
-      if (appeal.fraudAlertId) {
-        await client.query(`UPDATE fraud_alerts SET status = 'resolved', updated_at = $2 WHERE id = $1`, [
-          appeal.fraudAlertId,
-          appeal.updatedAt,
-        ]);
-        const alert = (platformStore.fraudAlerts || []).find((a: any) => a.id === appeal.fraudAlertId);
-        if (alert) {
-          alert.status = 'resolved';
-          alert.updatedAt = appeal.updatedAt;
+
+    const now = new Date().toISOString();
+    try {
+      const txOut = await pgDb.withTransaction(async (client: any) => {
+        const aRes = await client.query(
+          `SELECT id, user_id, status, fraud_alert_id, data, created_at
+           FROM traffic_appeals
+           WHERE id = $1
+           FOR UPDATE`,
+          [appealId]
+        );
+        if (aRes.rows.length === 0) {
+          const e: any = new Error('Pengajuan banding tidak ditemukan.');
+          e.statusCode = 404;
+          throw e;
         }
-      }
-      if (decision === 'approved' && releaseNum > 0) {
-        const uRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [appeal.userId]);
-        if (uRes.rows.length > 0) {
-          const pubUser = pgDb.mapUserRow(uRes.rows[0]);
-          pubUser.availableBalance = Number((Number(pubUser.availableBalance || 0) + releaseNum).toFixed(6));
-          pubUser.totalEarnings = Number((Number(pubUser.totalEarnings || 0) + releaseNum).toFixed(6));
-          pubUser.updatedAt = appeal.updatedAt;
-          await client.query(
-            'UPDATE users SET available_balance = $2, total_earnings = $3, updated_at = $4 WHERE uid = $1',
-            [appeal.userId, pubUser.availableBalance, pubUser.totalEarnings, pubUser.updatedAt]
+        const row = aRes.rows[0];
+        const prevStatus = String(row.status || row.data?.status || 'pending');
+        if (prevStatus === 'approved' || prevStatus === 'rejected') {
+          const e: any = new Error(
+            `Banding ini sudah berstatus ${prevStatus === 'approved' ? 'Banding Disetujui' : 'Banding Ditolak'} dan tidak dapat diproses ulang.`
           );
-          platformStore.users[appeal.userId] = pubUser;
-          const le = await pgDb.pgInsertLedger(
+          e.statusCode = 409;
+          throw e;
+        }
+
+        const appeal: Record<string, any> = {
+          ...(row.data && typeof row.data === 'object' ? row.data : {}),
+          id: String(row.id),
+          userId: String(row.user_id || row.data?.userId || ''),
+          fraudAlertId: String(row.fraud_alert_id || row.data?.fraudAlertId || '') || undefined,
+          createdAt: row.created_at ? new Date(row.created_at).toISOString() : row.data?.createdAt || now,
+        };
+
+        let targetAlert: any = null;
+        if (appeal.fraudAlertId) {
+          const fRes = await client.query(
+            `SELECT id, target_user_id, severity, status, data, created_at
+             FROM fraud_alerts
+             WHERE id = $1
+             FOR UPDATE`,
+            [appeal.fraudAlertId]
+          );
+          if (fRes.rows.length > 0) {
+            const fRow = fRes.rows[0];
+            if (String(fRow.target_user_id) !== appeal.userId) {
+              const e: any = new Error('Relasi kepemilikan alert fraud tidak cocok dengan pengajuan banding.');
+              e.statusCode = 409;
+              throw e;
+            }
+            targetAlert = {
+              ...(fRow.data && typeof fRow.data === 'object' ? fRow.data : {}),
+              id: String(fRow.id),
+              targetUserId: String(fRow.target_user_id),
+              severity: String(fRow.severity || fRow.data?.severity || 'medium'),
+              status: String(fRow.status || fRow.data?.status || 'appealed'),
+              createdAt: fRow.created_at ? new Date(fRow.created_at).toISOString() : fRow.data?.createdAt || now,
+            };
+          }
+        }
+
+        const allAlertsRes = await client.query(
+          `SELECT id, severity, status, data FROM fraud_alerts WHERE target_user_id = $1`,
+          [appeal.userId]
+        );
+        const allUserAlerts = allAlertsRes.rows.map((r: any) => ({
+          ...(r.data && typeof r.data === 'object' ? r.data : {}),
+          id: String(r.id),
+          severity: String(r.severity || r.data?.severity || 'medium'),
+          status: String(r.status || r.data?.status || 'open'),
+        }));
+
+        const scoreBefore = computePublisherTrafficScore(allUserAlerts, []).qualityScore;
+        const heldCap = roundMoney6(Math.max(0, Number(targetAlert?.heldAmountUsd ?? appeal.heldAmountUsd ?? 0)));
+        const existingHistory = Array.isArray(appeal.statusHistory) ? appeal.statusHistory : [];
+
+        let refundedUsd = 0;
+        let remainingHeldUsd = heldCap;
+        let refundTxId = '';
+        let refundedAt = '';
+        let scoreAfter = scoreBefore;
+        let scoreDelta = 0;
+        let updatedPubUser: Record<string, any> | undefined;
+        let ledgerEntry: Record<string, any> | undefined;
+
+        if (decision === 'approved') {
+          const hasExplicitRelease = releaseUsd !== undefined && releaseUsd !== null && String(releaseUsd).trim() !== '';
+          const requestedRefund = hasExplicitRelease ? Number(releaseUsd) : heldCap;
+          if (!Number.isFinite(requestedRefund) || requestedRefund < 0) {
+            const e: any = new Error('Nominal pengembalian dana tidak valid.');
+            e.statusCode = 400;
+            throw e;
+          }
+          if (requestedRefund > heldCap + 1e-6) {
+            const e: any = new Error(
+              `Nominal pengembalian (${requestedRefund.toFixed(6)}) melebihi dana yang benar-benar ditahan (${heldCap.toFixed(6)}).`
+            );
+            e.statusCode = 400;
+            throw e;
+          }
+          refundedUsd = roundMoney6(Math.min(heldCap, requestedRefund));
+          remainingHeldUsd = roundMoney6(Math.max(0, heldCap - refundedUsd));
+
+          // Restore exact penalty weight of this specific alert once (never auto-100 if other violations remain)
+          if (targetAlert && !targetAlert.scoreRestored && targetAlert.status !== 'approved') {
+            const restoredWeight = getAlertPenaltyWeight(targetAlert);
+            const updatedAlertsList = allUserAlerts.map((al: any) =>
+              al.id === targetAlert.id
+                ? { ...al, status: 'approved', scoreRestored: true, penaltyWeight: restoredWeight }
+                : al
+            );
+            scoreAfter = computePublisherTrafficScore(updatedAlertsList, []).qualityScore;
+            scoreDelta = Math.max(0, scoreAfter - scoreBefore);
+          }
+
+          if (refundedUsd > 0) {
+            const refundIdemKey = `appeal_refund:${appeal.id}`;
+            const dupLedger = await client.query(
+              `SELECT id FROM wallet_ledger WHERE idempotency_key = $1 OR (reference_id = $2 AND extra_data->>'isAppealRefund' = 'true') LIMIT 1`,
+              [refundIdemKey, appeal.id]
+            );
+            if (dupLedger.rows.length > 0) {
+              const e: any = new Error('Pengembalian dana untuk banding ini sudah pernah diproses sebelumnya.');
+              e.statusCode = 409;
+              throw e;
+            }
+
+            const uRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [appeal.userId]);
+            if (uRes.rows.length === 0) {
+              const e: any = new Error('Akun Publisher tidak ditemukan.');
+              e.statusCode = 404;
+              throw e;
+            }
+            const nextUserRes = await client.query(
+              `UPDATE users SET
+                 available_balance = ROUND((available_balance + $2)::numeric, 6),
+                 total_earnings = ROUND((total_earnings + $2)::numeric, 6),
+                 updated_at = $3
+               WHERE uid = $1
+               RETURNING *`,
+              [appeal.userId, refundedUsd, now]
+            );
+            updatedPubUser = pgDb.mapUserRow(nextUserRes.rows[0]);
+            refundTxId = idGen('tx');
+            refundedAt = now;
+            const refundDescription =
+              remainingHeldUsd > 0
+                ? 'Pengembalian dana dari banding trafik yang disetujui Admin (pengembalian sebagian).'
+                : 'Pengembalian dana dari banding trafik yang disetujui Admin.';
+
+            ledgerEntry = await pgDb.pgInsertLedger(
+              {
+                id: refundTxId,
+                userId: appeal.userId,
+                roleContext: 'publisher',
+                type: 'publisher_earning',
+                amountUsd: refundedUsd,
+                platformFeeUsd: 0,
+                balanceAfterUsd: updatedPubUser.availableBalance,
+                referenceId: appeal.id,
+                idempotencyKey: refundIdemKey,
+                appealId: appeal.id,
+                fraudAlertId: appeal.fraudAlertId || '',
+                heldAmountUsd: heldCap,
+                remainingHeldUsd,
+                isAppealRefund: true,
+                description: refundDescription,
+                status: 'completed',
+                createdAt: now,
+              },
+              client
+            );
+          }
+
+          if (targetAlert) {
+            const nextAlertData = {
+              ...targetAlert,
+              status: 'approved',
+              penaltyWeight: getAlertPenaltyWeight(targetAlert),
+              scoreRestored: true,
+              refundedAmountUsd: refundedUsd,
+              remainingHeldUsd,
+              activeAppealId: appeal.id,
+              activeAppealStatus: 'approved',
+              updatedAt: now,
+            };
+            await client.query(
+              `UPDATE fraud_alerts SET status = 'approved', data = $2::jsonb, updated_at = $3 WHERE id = $1`,
+              [targetAlert.id, JSON.stringify(nextAlertData), now]
+            );
+          }
+
+          appeal.status = 'approved';
+          appeal.adminNote = cleanAdminNote || 'Banding disetujui setelah pemeriksaan trafik oleh Admin.';
+          appeal.reviewedBy = actor.username;
+          appeal.reviewedAt = now;
+          appeal.updatedAt = now;
+          appeal.heldAmountUsd = heldCap;
+          appeal.refundedUsd = refundedUsd;
+          appeal.remainingHeldUsd = remainingHeldUsd;
+          appeal.refundTxId = refundTxId || undefined;
+          appeal.refundedAt = refundedAt || undefined;
+          appeal.scoreBefore = scoreBefore;
+          appeal.scoreAfter = scoreAfter;
+          appeal.scoreDelta = scoreDelta;
+          appeal.statusHistory = [
+            ...existingHistory,
             {
-              id: idGen('tx'),
+              status: 'approved',
+              label: 'Banding Disetujui',
+              note: appeal.adminNote,
+              actor: actor.username,
+              at: now,
+            },
+          ];
+
+          await client.query(
+            `UPDATE traffic_appeals SET status = 'approved', data = $2::jsonb, updated_at = $3 WHERE id = $1`,
+            [appeal.id, JSON.stringify(appeal), now]
+          );
+
+          await client.query(
+            `INSERT INTO fraud_audit_logs (id, actor_id, actor_role, action, target_type, target_id, publisher_id, advertiser_id, campaign_id, reason, amount_usd, created_at)
+             VALUES ($1,$2,$3,'APPEAL_APPROVED','traffic_appeal',$4,$5,'',$6,$7,$8,$9)`,
+            [
+              idGen('faud'),
+              actor.uid || actor.username,
+              actor.actorRole || 'admin',
+              appeal.id,
+              appeal.userId,
+              String(targetAlert?.campaignId || ''),
+              `${appeal.adminNote} (Skor: ${scoreBefore} -> ${scoreAfter}${scoreDelta > 0 ? `, +${scoreDelta}` : ''})`.slice(0, 400),
+              refundedUsd,
+              now,
+            ]
+          );
+
+          await pgDb.pgUpsertNotification(
+            {
+              id: idGen('ntf'),
               userId: appeal.userId,
               roleContext: 'publisher',
-              type: 'publisher_earning',
-              amountUsd: releaseNum,
-              platformFeeUsd: 0,
-              balanceAfterUsd: pubUser.availableBalance,
-              referenceId: appeal.id,
-              description: `Pelepasan dana banding trafik disetujui (${actor.username})`,
-              status: 'completed',
-              createdAt: appeal.updatedAt,
+              category: 'finance',
+              targetTab: 'fraud_appeals',
+              relatedId: appeal.id,
+              type: 'success',
+              title: refundedUsd > 0 ? 'Banding Disetujui & Dana Dikembalikan' : 'Banding Trafik Disetujui',
+              message:
+                refundedUsd > 0
+                  ? remainingHeldUsd > 0
+                    ? `Dana yang ditahan telah dikembalikan sebagian ke saldo Anda. Sisa dana ditahan tetap mengikuti hasil pemeriksaan.`
+                    : `Dana yang ditahan telah dikembalikan ke saldo Anda.`
+                  : `Banding trafik Anda disetujui Admin${scoreDelta > 0 ? ` dan Traffic Quality Score meningkat +${scoreDelta}.` : '.'}`,
+              createdAt: now,
             },
             client
           );
-          platformStore.walletTransactions.unshift(le);
-          broadcastRealtime(`user:${appeal.userId}`, 'wallet:updated', { availableBalance: pubUser.availableBalance });
+        } else {
+          // Rejected: funds remain held, score does not increase
+          if (targetAlert) {
+            const nextAlertData = {
+              ...targetAlert,
+              status: 'rejected',
+              scoreRestored: false,
+              refundedAmountUsd: 0,
+              remainingHeldUsd: heldCap,
+              activeAppealId: appeal.id,
+              activeAppealStatus: 'rejected',
+              updatedAt: now,
+            };
+            await client.query(
+              `UPDATE fraud_alerts SET status = 'rejected', data = $2::jsonb, updated_at = $3 WHERE id = $1`,
+              [targetAlert.id, JSON.stringify(nextAlertData), now]
+            );
+          }
+
+          appeal.status = 'rejected';
+          appeal.adminNote = cleanAdminNote;
+          appeal.reviewedBy = actor.username;
+          appeal.reviewedAt = now;
+          appeal.updatedAt = now;
+          appeal.heldAmountUsd = heldCap;
+          appeal.refundedUsd = 0;
+          appeal.remainingHeldUsd = heldCap;
+          appeal.scoreBefore = scoreBefore;
+          appeal.scoreAfter = scoreBefore;
+          appeal.scoreDelta = 0;
+          appeal.statusHistory = [
+            ...existingHistory,
+            {
+              status: 'rejected',
+              label: 'Banding Ditolak',
+              note: cleanAdminNote,
+              actor: actor.username,
+              at: now,
+            },
+          ];
+
+          await client.query(
+            `UPDATE traffic_appeals SET status = 'rejected', data = $2::jsonb, updated_at = $3 WHERE id = $1`,
+            [appeal.id, JSON.stringify(appeal), now]
+          );
+
+          await client.query(
+            `INSERT INTO fraud_audit_logs (id, actor_id, actor_role, action, target_type, target_id, publisher_id, advertiser_id, campaign_id, reason, amount_usd, created_at)
+             VALUES ($1,$2,$3,'APPEAL_REJECTED','traffic_appeal',$4,$5,'',$6,$7,0,$8)`,
+            [
+              idGen('faud'),
+              actor.uid || actor.username,
+              actor.actorRole || 'admin',
+              appeal.id,
+              appeal.userId,
+              String(targetAlert?.campaignId || ''),
+              cleanAdminNote.slice(0, 400),
+              now,
+            ]
+          );
+
+          await pgDb.pgUpsertNotification(
+            {
+              id: idGen('ntf'),
+              userId: appeal.userId,
+              roleContext: 'publisher',
+              category: 'security',
+              targetTab: 'fraud_appeals',
+              relatedId: appeal.id,
+              type: 'warning',
+              title: 'Banding Trafik Ditolak',
+              message: `Pengajuan banding Anda ditolak Admin. Alasan: ${cleanAdminNote}`,
+              createdAt: now,
+            },
+            client
+          );
+        }
+
+        return { appeal, updatedPubUser, ledgerEntry, targetAlertId: targetAlert?.id || null };
+      });
+
+      // Mirror updates into in-memory cache for immediate realtime consistency
+      platformStore.trafficAppeals = Array.isArray(platformStore.trafficAppeals) ? platformStore.trafficAppeals : [];
+      const memAppealIdx = platformStore.trafficAppeals.findIndex((a: any) => a.id === txOut.appeal.id);
+      if (memAppealIdx >= 0) platformStore.trafficAppeals[memAppealIdx] = txOut.appeal;
+      else platformStore.trafficAppeals.unshift(txOut.appeal);
+
+      if (txOut.targetAlertId) {
+        const memAlert = (platformStore.fraudAlerts || []).find((a: any) => a.id === txOut.targetAlertId);
+        if (memAlert) {
+          memAlert.status = txOut.appeal.status;
+          memAlert.activeAppealStatus = txOut.appeal.status;
+          memAlert.scoreRestored = txOut.appeal.status === 'approved';
+          memAlert.refundedAmountUsd = txOut.appeal.refundedUsd || 0;
+          memAlert.remainingHeldUsd = txOut.appeal.remainingHeldUsd ?? memAlert.heldAmountUsd;
+          memAlert.updatedAt = txOut.appeal.updatedAt;
         }
       }
-    });
-    scheduleSaveStore();
-    res.json({ ok: true, appeal });
+      if (txOut.updatedPubUser) {
+        platformStore.users[txOut.appeal.userId] = txOut.updatedPubUser;
+        broadcastRealtime(`user:${txOut.appeal.userId}`, 'wallet:updated', {
+          availableBalance: txOut.updatedPubUser.availableBalance,
+          totalEarnings: txOut.updatedPubUser.totalEarnings,
+        });
+      }
+      if (txOut.ledgerEntry) {
+        platformStore.walletTransactions = Array.isArray(platformStore.walletTransactions)
+          ? platformStore.walletTransactions
+          : [];
+        platformStore.walletTransactions.unshift(txOut.ledgerEntry);
+      }
+      broadcastRealtime(`user:${txOut.appeal.userId}`, 'fraud:alert', { appeal: txOut.appeal });
+      scheduleSaveStore();
+      return res.json({
+        ok: true,
+        appeal: txOut.appeal,
+        refundTransaction: txOut.ledgerEntry || null,
+        availableBalance: txOut.updatedPubUser?.availableBalance,
+      });
+    } catch (err: any) {
+      const status = Number(err?.statusCode || (err?.code === '23505' ? 409 : 500));
+      return res.status(status).json({
+        error:
+          err?.code === '23505'
+            ? 'Pengembalian dana untuk banding ini sudah diproses sebelumnya.'
+            : err?.message || 'Gagal memproses keputusan banding trafik.',
+      });
+    }
   });
 
   app.get('/api/admin/roles', async (req: Request, res: Response) => {

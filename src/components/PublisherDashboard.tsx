@@ -227,7 +227,7 @@ const PUBLISHER_SIDEBAR_NAV: SidebarNavGroup[] = [
     matchTabs: ['traffic_quality', 'fraud_appeals', 'api'],
     children: [
       { id: 'traffic_quality', label: 'Traffic Quality' },
-      { id: 'fraud_appeals', label: 'Traffic & Compliance' },
+      { id: 'fraud_appeals', label: 'Kualitas Trafik & Pengajuan Banding' },
       { id: 'api', label: 'API Management' },
     ],
   },
@@ -3526,6 +3526,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
             <PublisherFraudAppealsTab
               websites={websites}
               onNotify={onNotify}
+              onBalanceRefresh={() => void refreshAccount({ keepInDashboard: true })}
             />
           )}
 

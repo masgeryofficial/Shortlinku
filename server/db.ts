@@ -2304,9 +2304,15 @@ export const MIGRATION_STATEMENTS: string[] = [
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
   `CREATE INDEX IF NOT EXISTS idx_pg_error_logs_created ON postgres_error_logs (created_at DESC)`,
+
+  // 78. Additive appeal & refund idempotency hardening (preserves all historical rows)
+  `ALTER TABLE traffic_appeals ADD COLUMN IF NOT EXISTS fraud_alert_id TEXT DEFAULT ''`,
+  `ALTER TABLE traffic_appeals ADD COLUMN IF NOT EXISTS idempotency_key TEXT DEFAULT ''`,
+  `CREATE INDEX IF NOT EXISTS idx_traffic_appeals_alert_id ON traffic_appeals (fraud_alert_id) WHERE fraud_alert_id <> ''`,
+  `ALTER TABLE wallet_ledger ADD COLUMN IF NOT EXISTS idempotency_key TEXT DEFAULT ''`,
 ];
 
-export const POSTGRES_SCHEMA_VERSION = '2026_12_18_fk_parent_atomic_v3';
+export const POSTGRES_SCHEMA_VERSION = '2026_12_18_traffic_appeals_refund_v4';
 
 export function assertAdditiveStatementsOnly(statements: string[]): void {
   const forbidden = /\b(DROP\s+TABLE|DROP\s+COLUMN|DROP\s+DATABASE|DROP\s+SCHEMA|TRUNCATE\s+TABLE|TRUNCATE\s+|DELETE\s+FROM)\b/i;
@@ -2478,6 +2484,41 @@ export async function runPostgresMigrations(targetPool?: Pool): Promise<void> {
       await pgBackfillMissingRevenueValidationParents(client);
     } catch (bkfErr: any) {
       console.warn('[pg] Non-fatal revenue_validations parent backfill warning:', bkfErr?.message || bkfErr);
+    }
+
+    // Safely add partial unique indexes for appeal deduplication & double-refund prevention
+    try {
+      const dupAppeals = await client.query<{ cnt: number }>(`
+        SELECT COUNT(*)::int AS cnt FROM (
+          SELECT fraud_alert_id FROM traffic_appeals
+          WHERE COALESCE(fraud_alert_id, '') <> '' AND status IN ('pending', 'approved')
+          GROUP BY fraud_alert_id HAVING COUNT(*) > 1
+        ) d
+      `);
+      if (Number(dupAppeals.rows[0]?.cnt || 0) === 0) {
+        await client.query(`
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_traffic_appeals_active_alert
+          ON traffic_appeals (fraud_alert_id)
+          WHERE COALESCE(fraud_alert_id, '') <> '' AND status IN ('pending', 'approved')
+        `);
+      }
+
+      const dupLedgerIdem = await client.query<{ cnt: number }>(`
+        SELECT COUNT(*)::int AS cnt FROM (
+          SELECT idempotency_key FROM wallet_ledger
+          WHERE COALESCE(idempotency_key, '') <> ''
+          GROUP BY idempotency_key HAVING COUNT(*) > 1
+        ) d
+      `);
+      if (Number(dupLedgerIdem.rows[0]?.cnt || 0) === 0) {
+        await client.query(`
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_wallet_ledger_idempotency_key
+          ON wallet_ledger (idempotency_key)
+          WHERE COALESCE(idempotency_key, '') <> ''
+        `);
+      }
+    } catch (aplIdxErr: any) {
+      console.warn('[pg] Non-fatal appeal/ledger unique index warning:', aplIdxErr?.message || aplIdxErr);
     }
 
     try {
@@ -2989,6 +3030,7 @@ export function mapLedgerRow(row: QueryResultRow): Record<string, any> {
     ...(row.reconciliation_id ? { reconciliationId: String(row.reconciliation_id) } : {}),
     ...(row.revenue_validation_id ? { revenueValidationId: String(row.revenue_validation_id) } : {}),
     ...(row.settlement_batch_id ? { settlementBatchId: String(row.settlement_batch_id) } : {}),
+    ...(row.idempotency_key ? { idempotencyKey: String(row.idempotency_key) } : {}),
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
   });
 }
@@ -4397,14 +4439,14 @@ export async function pgInsertLedger(entry: Record<string, any>, runner?: SqlRun
   const extra = extractExtra(entry, [
     'id', 'userId', 'roleContext', 'type', 'amountUsd', 'platformFeeUsd',
     'balanceAfterUsd', 'referenceId', 'description', 'status', 'reconciliationId',
-    'revenueValidationId', 'settlementBatchId', 'createdAt',
+    'revenueValidationId', 'settlementBatchId', 'idempotencyKey', 'createdAt',
   ]);
   await sqlRunner.query(
     `INSERT INTO wallet_ledger (
       id, user_id, role_context, type, amount_usd, platform_fee_usd,
       balance_after_usd, reference_id, description, status,
-      reconciliation_id, revenue_validation_id, settlement_batch_id, extra_data, created_at
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15)
+      reconciliation_id, revenue_validation_id, settlement_batch_id, idempotency_key, extra_data, created_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16)
     ON CONFLICT (id) DO NOTHING`,
     [
       id,
@@ -4420,6 +4462,7 @@ export async function pgInsertLedger(entry: Record<string, any>, runner?: SqlRun
       String(entry.reconciliationId || ''),
       String(entry.revenueValidationId || ''),
       String(entry.settlementBatchId || ''),
+      String(entry.idempotencyKey || ''),
       JSON.stringify(extra),
       createdAt,
     ]

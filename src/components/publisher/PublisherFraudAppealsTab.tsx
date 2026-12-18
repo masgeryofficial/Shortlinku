@@ -1,43 +1,185 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { ShieldAlert, Send } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  CheckCircle2,
+  Clock,
+  ExternalLink,
+  MoreVertical,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  TrendingUp,
+  Wallet,
+  X,
+  XCircle,
+} from 'lucide-react';
 import { auth } from '../../lib/firebase';
 import { useCurrency } from '../../context/CurrencyContext';
-import { FraudAlert, TrafficAppeal, Website } from '../../types';
+import {
+  AppealRefundRecord,
+  FraudAlert,
+  TrafficAppeal,
+  Website,
+} from '../../types';
 
 interface PublisherFraudAppealsTabProps {
   websites: Website[];
   onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
+  onBalanceRefresh?: () => void;
 }
 
-export function PublisherFraudAppealsTab({ websites, onNotify }: PublisherFraudAppealsTabProps) {
+function getSafeHttpUrl(raw?: string): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function formatDateTimeId(value?: string): string {
+  if (!value) return '-';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '-';
+  return d.toLocaleString('id-ID', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function getAlertStatusMeta(alert: FraudAlert): {
+  label: string;
+  colorClass: string;
+  icon: React.ReactNode;
+} {
+  if (alert.activeAppealStatus === 'pending' || alert.status === 'appealed') {
+    return {
+      label: 'Menunggu Peninjauan Admin',
+      colorClass: 'text-amber-700 dark:text-amber-400',
+      icon: <Clock className="w-3.5 h-3.5 shrink-0" />,
+    };
+  }
+  if (alert.activeAppealStatus === 'approved' || alert.status === 'approved' || alert.status === 'resolved') {
+    return {
+      label: 'Banding Disetujui',
+      colorClass: 'text-emerald-700 dark:text-emerald-400',
+      icon: <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />,
+    };
+  }
+  if (alert.activeAppealStatus === 'rejected' || alert.status === 'rejected') {
+    return {
+      label: 'Banding Ditolak',
+      colorClass: 'text-red-700 dark:text-red-400',
+      icon: <XCircle className="w-3.5 h-3.5 shrink-0" />,
+    };
+  }
+  if (alert.status === 'investigating') {
+    return {
+      label: 'Dalam Pemeriksaan',
+      colorClass: 'text-amber-700 dark:text-amber-400',
+      icon: <Clock className="w-3.5 h-3.5 shrink-0" />,
+    };
+  }
+  return {
+    label: 'Perlu Peninjauan',
+    colorClass: 'text-red-700 dark:text-red-400',
+    icon: <AlertTriangle className="w-3.5 h-3.5 shrink-0" />,
+  };
+}
+
+function getAppealStatusMeta(status: TrafficAppeal['status']): {
+  label: string;
+  colorClass: string;
+  icon: React.ReactNode;
+} {
+  if (status === 'approved') {
+    return {
+      label: 'Banding Disetujui',
+      colorClass: 'text-emerald-700 dark:text-emerald-400',
+      icon: <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />,
+    };
+  }
+  if (status === 'rejected') {
+    return {
+      label: 'Banding Ditolak',
+      colorClass: 'text-red-700 dark:text-red-400',
+      icon: <XCircle className="w-3.5 h-3.5 shrink-0" />,
+    };
+  }
+  return {
+    label: 'Menunggu Peninjauan',
+    colorClass: 'text-amber-700 dark:text-amber-400',
+    icon: <Clock className="w-3.5 h-3.5 shrink-0" />,
+  };
+}
+
+export function PublisherFraudAppealsTab({
+  websites: _websites,
+  onNotify,
+  onBalanceRefresh,
+}: PublisherFraudAppealsTabProps) {
   const { formatMoney } = useCurrency();
-  const [qualityScore, setQualityScore] = useState(98);
+  const [qualityScore, setQualityScore] = useState<number>(100);
+  const [lastApprovedDelta, setLastApprovedDelta] = useState<number>(0);
+  const [scoreStatus, setScoreStatus] = useState<string>('Stabil');
+  const [trafficStatus, setTrafficStatus] = useState<string>('Aman');
+  const [totalHeldUsd, setTotalHeldUsd] = useState<number>(0);
+  const [totalRefundedUsd, setTotalRefundedUsd] = useState<number>(0);
   const [alerts, setAlerts] = useState<FraudAlert[]>([]);
   const [appeals, setAppeals] = useState<TrafficAppeal[]>([]);
+  const [refunds, setRefunds] = useState<AppealRefundRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [fraudAlertId, setFraudAlertId] = useState('');
-  const [websiteDomain, setWebsiteDomain] = useState('');
-  const [message, setMessage] = useState('');
+  // Dropdown action menu state
+  const [openMenuAlertId, setOpenMenuAlertId] = useState<string | null>(null);
+  const menuContainerRef = useRef<HTMLDivElement | null>(null);
+
+  // Modal state
+  const [selectedAlert, setSelectedAlert] = useState<FraudAlert | null>(null);
+  const [reasonText, setReasonText] = useState('');
   const [evidenceUrl, setEvidenceUrl] = useState('');
+  const [evidenceNote, setEvidenceNote] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const loadData = useCallback(async () => {
     if (!auth.currentUser) return;
     setLoading(true);
+    setLoadError(null);
     try {
       const idToken = await auth.currentUser.getIdToken();
       const resp = await fetch('/api/publisher/fraud-appeals', {
         headers: { Authorization: `Bearer ${idToken}` },
+        cache: 'no-store',
       });
-      if (resp.ok) {
-        const data = await resp.json();
-        setQualityScore(Number(data?.qualityScore ?? 98));
-        setAlerts(Array.isArray(data?.alerts) ? data.alerts : []);
-        setAppeals(Array.isArray(data?.appeals) ? data.appeals : []);
+      if (!resp.ok) {
+        const errJson = await resp.json().catch(() => null);
+        throw new Error(errJson?.error || 'Gagal memuat data kualitas trafik.');
       }
-    } catch {
-      // ignore transient errors
+      const data = await resp.json();
+      setQualityScore(Number(data?.qualityScore ?? 100));
+      setLastApprovedDelta(Number(data?.lastApprovedDelta ?? 0));
+      setScoreStatus(String(data?.scoreStatus || 'Stabil'));
+      setTrafficStatus(String(data?.trafficStatus || 'Aman'));
+      setTotalHeldUsd(Number(data?.totalHeldUsd ?? 0));
+      setTotalRefundedUsd(Number(data?.totalRefundedUsd ?? 0));
+      setAlerts(Array.isArray(data?.alerts) ? data.alerts : []);
+      setAppeals(Array.isArray(data?.appeals) ? data.appeals : []);
+      setRefunds(Array.isArray(data?.refunds) ? data.refunds : []);
+    } catch (err: any) {
+      setLoadError(err?.message || 'Gagal memuat data kualitas trafik.');
     } finally {
       setLoading(false);
     }
@@ -47,10 +189,82 @@ export function PublisherFraudAppealsTab({ websites, onNotify }: PublisherFraudA
     void loadData();
   }, [loadData]);
 
-  const handleSubmitAppeal = async (e: React.FormEvent) => {
+  // Close 3-dot dropdown on outside click or Escape key
+  useEffect(() => {
+    if (!openMenuAlertId) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (
+        menuContainerRef.current &&
+        !menuContainerRef.current.contains(e.target as Node)
+      ) {
+        setOpenMenuAlertId(null);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpenMenuAlertId(null);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [openMenuAlertId]);
+
+  // Close modal on Escape key when not submitting
+  useEffect(() => {
+    if (!selectedAlert) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) {
+        closeModal();
+      }
+    };
+    document.addEventListener('keydown', handleEsc);
+    return () => document.removeEventListener('keydown', handleEsc);
+  });
+
+  const openAppealModal = (alert: FraudAlert) => {
+    setOpenMenuAlertId(null);
+    setSelectedAlert(alert);
+    setReasonText('');
+    setEvidenceUrl('');
+    setEvidenceNote('');
+    setFormError(null);
+    setConfirming(false);
+  };
+
+  const closeModal = () => {
+    if (submitting) return;
+    setSelectedAlert(null);
+    setFormError(null);
+    setConfirming(false);
+  };
+
+  const handlePrepareConfirm = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!auth.currentUser) return;
+    setFormError(null);
+
+    const trimmedReason = reasonText.trim();
+    if (trimmedReason.length < 10) {
+      setFormError('Alasan pengajuan banding minimal 10 karakter.');
+      return;
+    }
+
+    const trimmedUrl = evidenceUrl.trim();
+    if (trimmedUrl && !getSafeHttpUrl(trimmedUrl)) {
+      setFormError('URL bukti pendukung harus diawali http:// atau https://.');
+      return;
+    }
+
+    setConfirming(true);
+  };
+
+  const handleConfirmSubmit = async () => {
+    if (!selectedAlert || !auth.currentUser) return;
     setSubmitting(true);
+    setFormError(null);
     try {
       const idToken = await auth.currentUser.getIdToken();
       const resp = await fetch('/api/publisher/appeals', {
@@ -60,121 +274,564 @@ export function PublisherFraudAppealsTab({ websites, onNotify }: PublisherFraudA
           Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({
-          fraudAlertId: fraudAlertId || undefined,
-          websiteDomain: websiteDomain.trim() || undefined,
-          message: message.trim(),
+          fraudAlertId: selectedAlert.id,
+          websiteDomain: selectedAlert.websiteDomain || undefined,
+          message: reasonText.trim(),
           evidenceUrl: evidenceUrl.trim() || undefined,
+          evidenceNote: evidenceNote.trim() || undefined,
         }),
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data?.error || 'Gagal mengirim banding.');
-      setFraudAlertId('');
-      setMessage('');
-      setEvidenceUrl('');
+      const json = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        throw new Error(json?.error || 'Gagal mengirim pengajuan banding.');
+      }
+
+      setSelectedAlert(null);
+      setConfirming(false);
       await loadData();
-      onNotify('success', 'Pengajuan banding trafik telah dikirim untuk ditinjau Admin.');
+      onBalanceRefresh?.();
+      onNotify(
+        'success',
+        'Pengajuan banding berhasil dikirim dan berstatus Menunggu Peninjauan Admin.'
+      );
     } catch (err: any) {
-      onNotify('error', err?.message || 'Gagal mengajukan banding.');
+      setFormError(err?.message || 'Gagal mengirim pengajuan banding.');
+      setConfirming(false);
     } finally {
       setSubmitting(false);
     }
   };
 
-  const totalHeldUsd = alerts
-    .filter((a) => a.status !== 'resolved')
-    .reduce((s, a) => s + Number(a.heldAmountUsd || 0), 0);
+  const scoreToneClass = useMemo(() => {
+    if (lastApprovedDelta > 0 || qualityScore >= 80) {
+      return 'text-emerald-700 dark:text-emerald-400';
+    }
+    if (qualityScore >= 55) {
+      return 'text-amber-700 dark:text-amber-400';
+    }
+    return 'text-red-700 dark:text-red-400';
+  }, [lastApprovedDelta, qualityScore]);
+
+  const trafficStatusMeta = useMemo(() => {
+    const normalized = trafficStatus.toLowerCase();
+    if (normalized.includes('aman')) {
+      return {
+        label: 'Trafik Aman',
+        colorClass: 'text-emerald-700 dark:text-emerald-400',
+        icon: <ShieldCheck className="w-5 h-5 shrink-0" />,
+      };
+    }
+    if (normalized.includes('menunggu') || normalized.includes('peninjauan')) {
+      return {
+        label: 'Menunggu Peninjauan',
+        colorClass: 'text-amber-700 dark:text-amber-400',
+        icon: <Clock className="w-5 h-5 shrink-0" />,
+      };
+    }
+    return {
+      label: trafficStatus || 'Perlu Perhatian',
+      colorClass: 'text-red-700 dark:text-red-400',
+      icon: <ShieldAlert className="w-5 h-5 shrink-0" />,
+    };
+  }, [trafficStatus]);
 
   return (
     <div className="space-y-6">
+      {/* 1. Page Title */}
       <div>
-        <h1 className="text-xl font-bold text-slate-900 dark:text-white">
-          Traffic &amp; Compliance — Kualitas Trafik &amp; Pengajuan Banding
+        <h1 className="text-xl font-bold text-slate-900 dark:text-white tracking-tight">
+          Kualitas Trafik &amp; Pengajuan Banding
         </h1>
-        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-          Pantau skor kualitas lalu lintas website Anda, kepatuhan kebijakan iklan, potongan invalid traffic, serta ajukan banding jika mendeteksi false positive.
+        <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
+          Pantau skor kualitas trafik akun Anda, dana yang sedang ditahan, riwayat pengajuan banding, serta pengembalian dana yang disetujui Admin.
         </p>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-          <p className="text-xs text-slate-500 dark:text-slate-400">Traffic Quality Score</p>
-          <p
-            className={`text-2xl font-bold mt-1 font-mono tabular-nums ${
-              qualityScore >= 80
-                ? 'text-emerald-700 dark:text-emerald-400'
-                : qualityScore >= 55
-                ? 'text-amber-700 dark:text-amber-400'
-                : 'text-red-700 dark:text-red-400'
-            }`}
+      {loadError && (
+        <div className="bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-xl px-4 py-3 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-3">
+          <span>{loadError}</span>
+          <button
+            type="button"
+            onClick={() => void loadData()}
+            className="font-semibold underline hover:no-underline cursor-pointer shrink-0"
           >
-            {qualityScore} / 100
-          </p>
+            Muat ulang
+          </button>
         </div>
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-          <p className="text-xs text-slate-500 dark:text-slate-400">Dana Ditahan (Invalid Traffic Hold)</p>
-          <p className="text-2xl font-bold text-amber-700 dark:text-amber-400 mt-1 font-mono tabular-nums">
-            {formatMoney(totalHeldUsd)}
-          </p>
+      )}
+
+      {/* 2, 3, 4. Three Summary Cards */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        {/* Card: Traffic Quality Score */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Traffic Quality Score
+            </p>
+            {lastApprovedDelta > 0 && (
+              <span className="inline-flex items-center gap-0.5 text-xs font-bold text-emerald-700 dark:text-emerald-400 font-mono tabular-nums">
+                <TrendingUp className="w-3.5 h-3.5" />
+                +{lastApprovedDelta}
+              </span>
+            )}
+          </div>
+          {loading ? (
+            <div className="h-8 w-28 bg-slate-100 dark:bg-slate-800 rounded animate-pulse mt-2" />
+          ) : (
+            <div className="mt-2">
+              <p className={`text-2xl font-bold font-mono tabular-nums ${scoreToneClass}`}>
+                {qualityScore}/100
+              </p>
+              <p
+                className={`text-xs font-medium mt-1 ${
+                  lastApprovedDelta > 0 || scoreStatus === 'Meningkat'
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                Status: {scoreStatus}
+              </p>
+            </div>
+          )}
         </div>
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-          <p className="text-xs text-slate-500 dark:text-slate-400">Total Peringatan / Banding</p>
-          <p className="text-2xl font-bold text-slate-900 dark:text-white mt-1 font-mono tabular-nums">
-            {alerts.length} / {appeals.length}
+
+        {/* Card: Dana Ditahan */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Dana Ditahan
+            </p>
+            <Wallet className="w-4 h-4 text-slate-400 dark:text-slate-500" />
+          </div>
+          {loading ? (
+            <div className="h-8 w-32 bg-slate-100 dark:bg-slate-800 rounded animate-pulse mt-2" />
+          ) : (
+            <div className="mt-2">
+              <p
+                className={`text-2xl font-bold font-mono tabular-nums ${
+                  totalHeldUsd > 0
+                    ? 'text-amber-700 dark:text-amber-400'
+                    : 'text-slate-900 dark:text-white'
+                }`}
+              >
+                {formatMoney(totalHeldUsd)}
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                {totalRefundedUsd > 0 ? (
+                  <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                    Dana Dikembalikan: {formatMoney(totalRefundedUsd)}
+                  </span>
+                ) : totalHeldUsd > 0 ? (
+                  'Menunggu validasi atau hasil banding'
+                ) : (
+                  'Tidak ada saldo yang ditahan'
+                )}
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* Card: Status Trafik */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between">
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Status Trafik
           </p>
+          {loading ? (
+            <div className="h-8 w-36 bg-slate-100 dark:bg-slate-800 rounded animate-pulse mt-2" />
+          ) : (
+            <div className="mt-2">
+              <div className={`flex items-center gap-2 text-lg font-bold ${trafficStatusMeta.colorClass}`}>
+                {trafficStatusMeta.icon}
+                <span>{trafficStatusMeta.label}</span>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                {alerts.filter((a) => a.activeAppealStatus === 'pending').length > 0
+                  ? `${alerts.filter((a) => a.activeAppealStatus === 'pending').length} kasus sedang ditinjau Admin`
+                  : totalHeldUsd > 0
+                  ? 'Ajukan banding pada log jika terjadi false positive'
+                  : 'Seluruh trafik terpantau sesuai kebijakan'}
+              </p>
+            </div>
+          )}
         </div>
       </div>
 
-      {/* Fraud Alerts List */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+      {/* 5. Tabel Log Deteksi Invalid Traffic */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-visible">
         <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2 font-semibold text-sm text-slate-900 dark:text-white">
-          <ShieldAlert className="w-4 h-4 text-amber-600" />
-          <span>Log Deteksi Invalid Traffic ({alerts.length})</span>
+          <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+          <h2>Log Deteksi Invalid Traffic</h2>
         </div>
+
         {loading ? (
-          <p className="p-5 text-xs text-slate-500">Memuat data deteksi fraud...</p>
+          <div className="p-5 space-y-3">
+            <div className="h-9 bg-slate-100 dark:bg-slate-800 rounded animate-pulse" />
+            <div className="h-9 bg-slate-100 dark:bg-slate-800 rounded animate-pulse" />
+          </div>
         ) : alerts.length === 0 ? (
-          <p className="p-5 text-xs text-slate-500 dark:text-slate-400">
-            Bersih! Tidak ada peringatan invalid traffic atau penyalahgunaan klik pada akun Anda.
-          </p>
+          <div className="p-6 text-center space-y-1">
+            <p className="text-sm font-medium text-slate-700 dark:text-slate-200">
+              Tidak ada deteksi invalid traffic
+            </p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Akun Anda bersih dari peringatan invalid traffic atau penahanan saldo.
+            </p>
+          </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
+            <table className="w-full text-left text-xs min-w-[680px]">
               <thead>
-                <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
-                  <th className="py-2.5 px-4">Waktu</th>
-                  <th className="py-2.5 px-4">Alasan Deteksi</th>
-                  <th className="py-2.5 px-4">Negara / IP</th>
-                  <th className="py-2.5 px-4 text-right">Dana Ditahan</th>
-                  <th className="py-2.5 px-4">Status</th>
-                  <th className="py-2.5 px-4 text-right">Aksi</th>
+                <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 font-semibold">
+                  <th className="py-3 px-4">Waktu</th>
+                  <th className="py-3 px-4">ID &amp; Jenis Pelanggaran</th>
+                  <th className="py-3 px-4">Negara / IP</th>
+                  <th className="py-3 px-4 text-right">Dana Ditahan</th>
+                  <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-4 text-right">Aksi</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {alerts.map((a) => (
-                  <tr key={a.id}>
-                    <td className="py-2.5 px-4 font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                      {new Date(a.createdAt).toLocaleString('id-ID')}
-                    </td>
-                    <td className="py-2.5 px-4 font-semibold text-slate-900 dark:text-white">
-                      {a.reason} ({a.severity.toUpperCase()})
-                    </td>
-                    <td className="py-2.5 px-4 font-mono text-slate-600 dark:text-slate-300">
-                      {a.country} · {a.ipMasked}
-                    </td>
-                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-amber-700 dark:text-amber-400">
-                      {formatMoney(a.heldAmountUsd)}
-                    </td>
-                    <td className="py-2.5 px-4 uppercase font-semibold">{a.status}</td>
-                    <td className="py-2.5 px-4 text-right">
-                      {a.status === 'open' && (
-                        <button
-                          type="button"
-                          onClick={() => setFraudAlertId(a.id)}
-                          className="text-blue-700 dark:text-blue-400 hover:underline font-semibold cursor-pointer"
+                {alerts.map((alert) => {
+                  const statusMeta = getAlertStatusMeta(alert);
+                  const heldValue = Number(alert.remainingHeldUsd ?? alert.heldAmountUsd ?? 0);
+                  const canAppeal =
+                    alert.activeAppealStatus !== 'pending' &&
+                    alert.activeAppealStatus !== 'approved' &&
+                    alert.status !== 'appealed' &&
+                    alert.status !== 'approved';
+                  const disabledReason =
+                    alert.activeAppealStatus === 'pending' || alert.status === 'appealed'
+                      ? 'Menunggu Peninjauan Admin'
+                      : alert.activeAppealStatus === 'approved' || alert.status === 'approved'
+                      ? 'Sudah Disetujui'
+                      : null;
+                  const isMenuOpen = openMenuAlertId === alert.id;
+
+                  return (
+                    <tr
+                      key={alert.id}
+                      className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
+                    >
+                      <td className="py-3 px-4 font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        {formatDateTimeId(alert.createdAt)}
+                      </td>
+                      <td className="py-3 px-4">
+                        <p className="font-semibold text-slate-900 dark:text-white">
+                          {alert.reason}
+                        </p>
+                        <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          {alert.id}
+                          {alert.websiteDomain ? ` · ${alert.websiteDomain}` : ''}
+                          {alert.severity ? ` · ${alert.severity.toUpperCase()}` : ''}
+                        </p>
+                      </td>
+                      <td className="py-3 px-4 font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        {alert.country || '-'} · {alert.ipMasked || '-'}
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <p
+                          className={`font-mono font-semibold tabular-nums ${
+                            heldValue > 0
+                              ? 'text-amber-700 dark:text-amber-400'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }`}
                         >
-                          Banding Alert Ini
-                        </button>
+                          {formatMoney(heldValue)}
+                        </p>
+                        {Number(alert.refundedAmountUsd || 0) > 0 && (
+                          <p className="text-[11px] text-emerald-700 dark:text-emerald-400 font-mono tabular-nums">
+                            +{formatMoney(Number(alert.refundedAmountUsd || 0))} dikembalikan
+                          </p>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        <span
+                          className={`inline-flex items-center gap-1.5 font-semibold ${statusMeta.colorClass}`}
+                        >
+                          {statusMeta.icon}
+                          <span>{statusMeta.label}</span>
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <div
+                          className="relative inline-block text-left"
+                          ref={isMenuOpen ? menuContainerRef : undefined}
+                        >
+                          <button
+                            type="button"
+                            aria-label={`Menu aksi untuk ${alert.id}`}
+                            aria-expanded={isMenuOpen}
+                            aria-haspopup="menu"
+                            onClick={() =>
+                              setOpenMenuAlertId(isMenuOpen ? null : alert.id)
+                            }
+                            className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/40 cursor-pointer"
+                          >
+                            <MoreVertical className="w-4 h-4" />
+                          </button>
+
+                          {isMenuOpen && (
+                            <div
+                              role="menu"
+                              className="absolute right-0 mt-1 w-52 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-lg py-1.5 z-30"
+                            >
+                              <button
+                                type="button"
+                                role="menuitem"
+                                disabled={!canAppeal}
+                                onClick={() => {
+                                  if (canAppeal) openAppealModal(alert);
+                                }}
+                                className={`w-full text-left px-3.5 py-2.5 text-xs flex flex-col gap-0.5 transition-colors ${
+                                  canAppeal
+                                    ? 'text-slate-800 dark:text-slate-100 hover:bg-blue-50 dark:hover:bg-slate-800 cursor-pointer'
+                                    : 'text-slate-400 dark:text-slate-500 cursor-not-allowed'
+                                }`}
+                              >
+                                <span className="font-semibold">Banding Alert</span>
+                                {disabledReason && (
+                                  <span className="text-[11px] font-normal">
+                                    {disabledReason}
+                                  </span>
+                                )}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* 6. Riwayat Pengajuan Banding */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2 font-semibold text-sm text-slate-900 dark:text-white">
+          <Clock className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
+          <h2>Riwayat Pengajuan Banding</h2>
+        </div>
+
+        {loading ? (
+          <div className="p-5">
+            <div className="h-12 bg-slate-100 dark:bg-slate-800 rounded animate-pulse" />
+          </div>
+        ) : appeals.length === 0 ? (
+          <p className="p-6 text-xs text-slate-500 dark:text-slate-400">
+            Belum ada riwayat pengajuan banding trafik. Gunakan tombol aksi (⋮) pada log deteksi jika ingin mengajukan banding.
+          </p>
+        ) : (
+          <div className="divide-y divide-slate-100 dark:divide-slate-800">
+            {appeals.map((appeal) => {
+              const stMeta = getAppealStatusMeta(appeal.status);
+              const safeEvidenceUrl = getSafeHttpUrl(appeal.evidenceUrl);
+              const hasScoreChange =
+                typeof appeal.scoreDelta === 'number' && appeal.scoreDelta > 0;
+
+              return (
+                <div key={appeal.id} className="p-5 space-y-3 text-xs">
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <p className="font-semibold text-slate-900 dark:text-white">
+                        {appeal.violationType || 'Invalid Traffic'}
+                      </p>
+                      <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                        Banding: {appeal.id}
+                        {appeal.fraudAlertId ? ` · Deteksi: ${appeal.fraudAlertId}` : ''}
+                        {appeal.websiteDomain ? ` · ${appeal.websiteDomain}` : ''}
+                      </p>
+                    </div>
+                    <div className="flex flex-col sm:items-end gap-0.5 shrink-0">
+                      <span
+                        className={`inline-flex items-center gap-1.5 font-semibold ${stMeta.colorClass}`}
+                      >
+                        {stMeta.icon}
+                        <span>{stMeta.label}</span>
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        Diajukan: {formatDateTimeId(appeal.createdAt)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                    {appeal.message}
+                  </p>
+
+                  {(safeEvidenceUrl || appeal.evidenceNote) && (
+                    <div className="space-y-1 text-[11px] text-slate-600 dark:text-slate-400">
+                      {safeEvidenceUrl && (
+                        <a
+                          href={safeEvidenceUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-400 hover:underline font-medium break-all"
+                        >
+                          <ExternalLink className="w-3 h-3 shrink-0" />
+                          <span>{safeEvidenceUrl}</span>
+                        </a>
                       )}
+                      {appeal.evidenceNote && (
+                        <p className="text-slate-600 dark:text-slate-400">
+                          Catatan bukti: {appeal.evidenceNote}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Score & Refund Summary on Approved */}
+                  {appeal.status === 'approved' && (
+                    <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 pt-1 text-[11px]">
+                      {hasScoreChange && (
+                        <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400 font-mono tabular-nums">
+                          <ArrowUpRight className="w-3.5 h-3.5" />
+                          Skor: {appeal.scoreBefore ?? '-'} → {appeal.scoreAfter ?? '-'} (+
+                          {appeal.scoreDelta})
+                        </span>
+                      )}
+                      {Number(appeal.refundedUsd || 0) > 0 && (
+                        <span className="font-semibold text-emerald-700 dark:text-emerald-400 font-mono tabular-nums">
+                          Dana Dikembalikan: {formatMoney(Number(appeal.refundedUsd || 0))}
+                        </span>
+                      )}
+                      {Number(appeal.remainingHeldUsd || 0) > 0 && (
+                        <span className="text-amber-700 dark:text-amber-400 font-mono tabular-nums">
+                          Sisa Ditahan: {formatMoney(Number(appeal.remainingHeldUsd || 0))}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Admin Decision Note / Rejection Reason */}
+                  {appeal.adminNote && (
+                    <div
+                      className={`pt-2 border-t border-slate-100 dark:border-slate-800 ${
+                        appeal.status === 'rejected'
+                          ? 'text-red-700 dark:text-red-400'
+                          : 'text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      <span className="font-semibold">
+                        {appeal.status === 'rejected'
+                          ? 'Alasan Penolakan Admin'
+                          : 'Keputusan Admin'}
+                        {appeal.reviewedBy ? ` (${appeal.reviewedBy})` : ''}:{' '}
+                      </span>
+                      <span>{appeal.adminNote}</span>
+                      {appeal.reviewedAt && (
+                        <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono tabular-nums">
+                          Ditinjau: {formatDateTimeId(appeal.reviewedAt)}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Status History Timeline */}
+                  {Array.isArray(appeal.statusHistory) && appeal.statusHistory.length > 0 && (
+                    <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
+                      <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        Riwayat Status
+                      </p>
+                      <ol className="space-y-1">
+                        {appeal.statusHistory.map((ev, idx) => (
+                          <li
+                            key={`${appeal.id}-hist-${idx}`}
+                            className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-1 text-[11px]"
+                          >
+                            <span
+                              className={
+                                ev.status === 'approved'
+                                  ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                                  : ev.status === 'rejected'
+                                  ? 'text-red-700 dark:text-red-400 font-medium'
+                                  : 'text-amber-700 dark:text-amber-400 font-medium'
+                              }
+                            >
+                              {ev.label}
+                              {ev.note ? ` — ${ev.note}` : ''}
+                            </span>
+                            <span className="font-mono text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+                              {formatDateTimeId(ev.at)}
+                            </span>
+                          </li>
+                        ))}
+                      </ol>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* 7. Rincian Pengembalian Dana */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2 font-semibold text-sm text-slate-900 dark:text-white">
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+          <h2>Rincian Pengembalian Dana</h2>
+        </div>
+
+        {refunds.length > 0 && (
+          <div className="px-5 py-3 bg-emerald-50/70 dark:bg-emerald-950/30 border-b border-emerald-200/70 dark:border-emerald-900/50 text-xs font-medium text-emerald-800 dark:text-emerald-300">
+            Dana yang ditahan telah dikembalikan ke saldo Anda.
+          </div>
+        )}
+
+        {loading ? (
+          <div className="p-5">
+            <div className="h-10 bg-slate-100 dark:bg-slate-800 rounded animate-pulse" />
+          </div>
+        ) : refunds.length === 0 ? (
+          <p className="p-6 text-xs text-slate-500 dark:text-slate-400">
+            Belum ada pengembalian dana dari banding trafik yang disetujui Admin.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs min-w-[640px]">
+              <thead>
+                <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 font-semibold">
+                  <th className="py-3 px-4">ID Transaksi</th>
+                  <th className="py-3 px-4">Tanggal</th>
+                  <th className="py-3 px-4">Keterangan</th>
+                  <th className="py-3 px-4 text-right">Dana Dikembalikan</th>
+                  <th className="py-3 px-4 text-right">Sisa Ditahan</th>
+                  <th className="py-3 px-4">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {refunds.map((ref) => (
+                  <tr key={ref.id}>
+                    <td className="py-3 px-4 font-mono text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                      {ref.id}
+                    </td>
+                    <td className="py-3 px-4 font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                      {formatDateTimeId(ref.refundedAt)}
+                    </td>
+                    <td className="py-3 px-4 text-slate-700 dark:text-slate-300">
+                      {ref.description ||
+                        'Pengembalian dana dari banding trafik yang disetujui Admin.'}
+                      {ref.appealId && (
+                        <span className="block font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          Banding: {ref.appealId}
+                          {ref.fraudAlertId ? ` · Deteksi: ${ref.fraudAlertId}` : ''}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                      {formatMoney(ref.amountUsd)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                      {formatMoney(ref.remainingHeldUsd)}
+                    </td>
+                    <td className="py-3 px-4 whitespace-nowrap">
+                      <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>Berhasil</span>
+                      </span>
                     </td>
                   </tr>
                 ))}
@@ -184,112 +841,196 @@ export function PublisherFraudAppealsTab({ websites, onNotify }: PublisherFraudA
         )}
       </div>
 
-      {/* Appeal Submission Form */}
-      <form
-        onSubmit={handleSubmitAppeal}
-        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4"
-      >
-        <h2 className="text-sm font-bold text-slate-900 dark:text-white">Ajukan Banding Trafik ke Admin</h2>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-              Website / Domain Terkait
-            </label>
-            <select
-              value={websiteDomain}
-              onChange={(e) => setWebsiteDomain(e.target.value)}
-              className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
-            >
-              <option value="">Semua Domain / Umum</option>
-              {websites.map((w) => (
-                <option key={w.id} value={w.domain}>
-                  {w.domain}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-              ID Peringatan Fraud (Opsional)
-            </label>
-            <input
-              type="text"
-              value={fraudAlertId}
-              onChange={(e) => setFraudAlertId(e.target.value)}
-              placeholder="frd_..."
-              className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm font-mono bg-white dark:bg-slate-800 dark:text-slate-100"
-            />
-          </div>
-        </div>
-        <div>
-          <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-            Bukti / URL Referensi Sumber Trafik (Google Search Console / Analytics - Opsional)
-          </label>
-          <input
-            type="url"
-            value={evidenceUrl}
-            onChange={(e) => setEvidenceUrl(e.target.value)}
-            placeholder="https://..."
-            className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
-          />
-        </div>
-        <div>
-          <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-            Penjelasan Lengkap Sumber Trafik *
-          </label>
-          <textarea
-            rows={3}
-            required
-            minLength={10}
-            value={message}
-            onChange={(e) => setMessage(e.target.value)}
-            placeholder="Jelaskan asal lonjakan trafik (misal kampanye media sosial organik, artikel viral, dsb.)..."
-            className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 dark:text-slate-100"
-          />
-        </div>
-        <button
-          type="submit"
-          disabled={submitting}
-          className="inline-flex items-center gap-1.5 px-5 py-2.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+      {/* Modal: Ajukan Banding Trafik ke Admin */}
+      {selectedAlert && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/60 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="appeal-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeModal();
+          }}
         >
-          <Send className="w-3.5 h-3.5" />
-          <span>{submitting ? 'Mengirim...' : 'Kirim Banding'}</span>
-        </button>
-      </form>
+          <div className="w-full max-w-lg max-h-[90vh] flex flex-col bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-2xl overflow-hidden">
+            {/* Modal Header */}
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
+              <h3
+                id="appeal-modal-title"
+                className="text-base font-bold text-slate-900 dark:text-white"
+              >
+                Ajukan Banding Trafik ke Admin
+              </h3>
+              <button
+                type="button"
+                aria-label="Tutup modal"
+                disabled={submitting}
+                onClick={closeModal}
+                className="inline-flex items-center justify-center w-9 h-9 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
 
-      {/* Appeal History */}
-      {appeals.length > 0 && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 font-semibold text-sm text-slate-900 dark:text-white">
-            Riwayat Banding Anda
-          </div>
-          <div className="divide-y divide-slate-100 dark:divide-slate-800">
-            {appeals.map((ap) => (
-              <div key={ap.id} className="p-4 space-y-1">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-mono font-bold text-slate-700 dark:text-slate-200">
-                    {ap.id} {ap.websiteDomain ? `· ${ap.websiteDomain}` : ''}
+            {/* Modal Body */}
+            <form
+              onSubmit={handlePrepareConfirm}
+              className="flex flex-col flex-1 overflow-y-auto px-5 py-4 space-y-4 text-xs"
+            >
+              {/* Detection Snapshot */}
+              <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl p-3.5 space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400">
+                    ID Deteksi Invalid Traffic
                   </span>
-                  <span
-                    className={`font-bold uppercase ${
-                      ap.status === 'approved'
-                        ? 'text-emerald-700 dark:text-emerald-400'
-                        : ap.status === 'rejected'
-                        ? 'text-red-700 dark:text-red-400'
-                        : 'text-amber-700 dark:text-amber-400'
-                    }`}
-                  >
-                    {ap.status}
+                  <span className="font-mono font-semibold text-slate-900 dark:text-white text-right">
+                    {selectedAlert.id}
                   </span>
                 </div>
-                <p className="text-xs text-slate-600 dark:text-slate-300">{ap.message}</p>
-                {ap.adminNote && (
-                  <p className="text-xs text-blue-700 dark:text-blue-400 font-medium">
-                    Catatan Admin ({ap.reviewedBy || 'Admin'}): {ap.adminNote}
+                <div className="flex items-start justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400">
+                    Jenis Pelanggaran
+                  </span>
+                  <span className="font-semibold text-slate-900 dark:text-white text-right">
+                    {selectedAlert.reason} ({selectedAlert.severity.toUpperCase()})
+                  </span>
+                </div>
+                <div className="flex items-start justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400">
+                    Tanggal &amp; Waktu Kejadian
+                  </span>
+                  <span className="font-mono tabular-nums text-slate-800 dark:text-slate-200 text-right">
+                    {formatDateTimeId(selectedAlert.createdAt)}
+                  </span>
+                </div>
+                <div className="flex items-start justify-between gap-2 pt-1 border-t border-slate-200/80 dark:border-slate-700">
+                  <span className="text-slate-500 dark:text-slate-400">
+                    Nominal Dana Ditahan
+                  </span>
+                  <span className="font-mono font-bold tabular-nums text-amber-700 dark:text-amber-400 text-right">
+                    {formatMoney(
+                      Number(selectedAlert.remainingHeldUsd ?? selectedAlert.heldAmountUsd ?? 0)
+                    )}
+                  </span>
+                </div>
+              </div>
+
+              {formError && (
+                <div className="bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-lg px-3 py-2.5 text-red-700 dark:text-red-300 font-medium">
+                  {formError}
+                </div>
+              )}
+
+              {confirming ? (
+                <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 rounded-xl p-4 space-y-2 text-amber-900 dark:text-amber-200">
+                  <p className="font-semibold text-sm">Konfirmasi Pengiriman Banding</p>
+                  <p className="leading-relaxed">
+                    Pengajuan banding ini akan diteruskan kepada Admin Shortlinku untuk ditinjau. Selama proses peninjauan berlangsung, Anda tidak dapat mengajukan banding ulang untuk kasus yang sama.
                   </p>
+                </div>
+              ) : (
+                <>
+                  <div>
+                    <label
+                      htmlFor="appeal-reason-input"
+                      className="block font-semibold text-slate-700 dark:text-slate-200 mb-1.5"
+                    >
+                      Alasan Pengajuan Banding *
+                    </label>
+                    <textarea
+                      id="appeal-reason-input"
+                      rows={3}
+                      required
+                      minLength={10}
+                      value={reasonText}
+                      onChange={(e) => setReasonText(e.target.value)}
+                      placeholder="Jelaskan sumber trafik sebenarnya atau alasan Anda menilai deteksi ini adalah false positive..."
+                      className="w-full px-3 py-2.5 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="appeal-evidence-url"
+                      className="block font-semibold text-slate-700 dark:text-slate-200 mb-1.5"
+                    >
+                      Tautan Bukti Pendukung (Opsional)
+                    </label>
+                    <input
+                      id="appeal-evidence-url"
+                      type="url"
+                      value={evidenceUrl}
+                      onChange={(e) => setEvidenceUrl(e.target.value)}
+                      placeholder="https://..."
+                      className="w-full px-3 py-2.5 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                    />
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                      Contoh: tautan Google Analytics, Search Console, atau laporan kampanye yang dapat diakses.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="appeal-evidence-note"
+                      className="block font-semibold text-slate-700 dark:text-slate-200 mb-1.5"
+                    >
+                      Catatan Bukti Pendukung (Opsional)
+                    </label>
+                    <textarea
+                      id="appeal-evidence-note"
+                      rows={2}
+                      value={evidenceNote}
+                      onChange={(e) => setEvidenceNote(e.target.value)}
+                      placeholder="Ringkasan tambahan mengenai bukti yang Anda lampirkan..."
+                      className="w-full px-3 py-2.5 border border-slate-300 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                    />
+                  </div>
+                </>
+              )}
+
+              {/* Modal Actions */}
+              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2">
+                {confirming ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => setConfirming(false)}
+                      className="min-h-[44px] sm:min-h-[38px] px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-lg font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+                    >
+                      Kembali
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => void handleConfirmSubmit()}
+                      className="min-h-[44px] sm:min-h-[38px] inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white rounded-lg font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>{submitting ? 'Mengirim...' : 'Ya, Kirim Banding'}</span>
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={closeModal}
+                      className="min-h-[44px] sm:min-h-[38px] px-4 py-2 border border-slate-300 dark:border-slate-700 rounded-lg font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="submit"
+                      className="min-h-[44px] sm:min-h-[38px] inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white rounded-lg font-semibold cursor-pointer"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>Ajukan Banding</span>
+                    </button>
+                  </>
                 )}
               </div>
-            ))}
+            </form>
           </div>
         </div>
       )}

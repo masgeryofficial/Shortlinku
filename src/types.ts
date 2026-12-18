@@ -756,32 +756,75 @@ export interface FraudAlert {
   targetUserId: string;
   targetUsername?: string;
   websiteId?: string;
+  websiteDomain?: string;
   adUnitId?: string;
   campaignId?: string;
   severity: 'low' | 'medium' | 'high' | 'critical';
   reason: string;
   qualityScore: number;
+  penaltyWeight?: number;
+  scoreRestored?: boolean;
   heldAmountUsd: number;
+  refundedAmountUsd?: number;
+  remainingHeldUsd?: number;
   ipMasked?: string;
   country?: string;
-  status: 'open' | 'investigating' | 'resolved' | 'appealed';
+  status: 'open' | 'investigating' | 'resolved' | 'appealed' | 'approved' | 'rejected';
+  activeAppealId?: string;
+  activeAppealStatus?: 'pending' | 'approved' | 'rejected';
   createdAt: string;
   updatedAt: string;
+}
+
+export interface TrafficAppealStatusEvent {
+  status: 'pending' | 'approved' | 'rejected';
+  label: string;
+  note?: string;
+  actor?: string;
+  at: string;
 }
 
 export interface TrafficAppeal {
   id: string;
   userId: string;
   username?: string;
+  fullName?: string;
   fraudAlertId?: string;
   websiteDomain?: string;
+  violationType?: string;
+  severity?: 'low' | 'medium' | 'high' | 'critical';
+  eventCreatedAt?: string;
+  heldAmountUsd?: number;
+  penaltyWeight?: number;
   message: string;
   evidenceUrl?: string;
+  evidenceNote?: string;
   status: 'pending' | 'approved' | 'rejected';
   adminNote?: string;
   reviewedBy?: string;
+  reviewedAt?: string;
+  scoreBefore?: number;
+  scoreAfter?: number;
+  scoreDelta?: number;
+  refundedUsd?: number;
+  remainingHeldUsd?: number;
+  refundTxId?: string;
+  refundedAt?: string;
+  statusHistory?: TrafficAppealStatusEvent[];
   createdAt: string;
   updatedAt: string;
+}
+
+export interface AppealRefundRecord {
+  id: string;
+  appealId: string;
+  fraudAlertId?: string;
+  amountUsd: number;
+  heldAmountUsd: number;
+  remainingHeldUsd: number;
+  status: 'completed';
+  description: string;
+  refundedAt: string;
 }
 
 export interface PremiumPlan {
