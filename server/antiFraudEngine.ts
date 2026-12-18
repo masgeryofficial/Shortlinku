@@ -1099,6 +1099,40 @@ export function evaluateTrafficRisk(
   };
 }
 
+export function buildTrafficValidationParentInput(
+  evalResult: TrafficEvaluationResult,
+  input: TrafficEvaluationInput
+) {
+  return {
+    id: evalResult.validationId,
+    nonce: evalResult.nonce,
+    idempotencyKey: evalResult.idempotencyKey,
+    eventScope: input.eventScope,
+    trafficSource: input.trafficSource,
+    publisherId: String(input.publisherId || ''),
+    websiteId: String(input.websiteId || ''),
+    adUnitId: String(input.adUnitId || ''),
+    campaignId: String(input.campaignId || ''),
+    advertiserId: String(input.advertiserId || ''),
+    linkId: String(input.linkId || ''),
+    sessionId: evalResult.sessionId,
+    ipHash: evalResult.ipHash,
+    country: String(input.country || 'ID'),
+    device: String(input.device || 'desktop'),
+    referrerDomain: normalizeHost(String(input.referrer || '')),
+    signatureValid: evalResult.signatureValid,
+    replayBlocked: evalResult.replayBlocked,
+    riskScore: evalResult.riskScore,
+    riskCategory: evalResult.riskCategory,
+    validationStatus: evalResult.validationStatus,
+    decision: evalResult.decision,
+    detectionReasons: evalResult.detectionReasons,
+    metadata: { primaryReason: evalResult.primaryReason },
+    expiresAt: evalResult.expiresAt,
+    createdAt: evalResult.createdAt,
+  };
+}
+
 export async function recordAntiFraudEvaluation(params: {
   evalResult: TrafficEvaluationResult;
   input: TrafficEvaluationInput;
@@ -1108,6 +1142,7 @@ export async function recordAntiFraudEvaluation(params: {
   advertiserCostUsd?: number;
   publisherShareUsd?: number;
   isFallbackAd?: boolean;
+  prePersistedValidationId?: string;
   onNotify?: (event: {
     triggerType:
       | 'publisher_spike'
@@ -1135,7 +1170,7 @@ export async function recordAntiFraudEvaluation(params: {
   const pubShare = Number(Number(params.publisherShareUsd || 0).toFixed(6));
 
   const valRec = {
-    id: evalResult.validationId,
+    id: params.prePersistedValidationId || evalResult.validationId,
     nonce: evalResult.nonce,
     idempotencyKey: evalResult.idempotencyKey,
     eventScope: input.eventScope,
@@ -1185,11 +1220,12 @@ export async function recordAntiFraudEvaluation(params: {
   platformStore.trafficRiskAssessments.unshift(asmRec);
   if (platformStore.trafficRiskAssessments.length > 2000) platformStore.trafficRiskAssessments.length = 2000;
 
+  const pendingFraudEvents: Array<Record<string, any>> = [];
   if (evalResult.matchedSignals.length > 0 && evalResult.riskScore >= 30) {
     for (const sig of evalResult.matchedSignals.slice(0, 3)) {
       const fe = {
         id: `fev_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
-        validationId: evalResult.validationId,
+        validationId: valRec.id,
         signalType: sig.ruleKey,
         severity: sig.severity,
         riskScore: evalResult.riskScore,
@@ -1211,48 +1247,16 @@ export async function recordAntiFraudEvaluation(params: {
       };
       platformStore.fraudEvents.unshift(fe);
       if (platformStore.fraudEvents.length > 2000) platformStore.fraudEvents.length = 2000;
-
-      if (hasDatabaseUrl && pgDb) {
-        void pgDb
-          .query(
-            `INSERT INTO fraud_events (
-              id, validation_id, signal_type, severity, risk_score, publisher_id, website_id, ad_unit_id,
-              campaign_id, advertiser_id, traffic_source, session_id, ip_hash, country, action_taken,
-              reason, evidence_json, review_status, expires_at, created_at
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18,$19,$20)
-            ON CONFLICT (id) DO NOTHING`,
-            [
-              fe.id,
-              fe.validationId,
-              fe.signalType,
-              fe.severity,
-              fe.riskScore,
-              fe.publisherId,
-              fe.websiteId,
-              fe.adUnitId,
-              fe.campaignId,
-              fe.advertiserId,
-              fe.trafficSource,
-              fe.sessionId,
-              fe.ipHash,
-              fe.country,
-              fe.actionTaken,
-              fe.reason,
-              JSON.stringify(fe.evidence),
-              fe.reviewStatus,
-              fe.expiresAt,
-              fe.createdAt,
-            ]
-          )
-          .catch(() => {});
-      }
+      pendingFraudEvents.push(fe);
     }
   }
 
+  let pendingImpValidation: Record<string, any> | null = null;
+  let pendingClickValidation: Record<string, any> | null = null;
   if (input.eventScope === 'ad_impression') {
     const iv = {
       id: `impv_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
-      validationId: evalResult.validationId,
+      validationId: valRec.id,
       idempotencyKey: evalResult.idempotencyKey,
       publisherId: pubId,
       websiteId: String(input.websiteId || ''),
@@ -1275,27 +1279,11 @@ export async function recordAntiFraudEvaluation(params: {
     };
     platformStore.impressionValidations.unshift(iv);
     if (platformStore.impressionValidations.length > 1500) platformStore.impressionValidations.length = 1500;
-    if (hasDatabaseUrl && pgDb) {
-      void pgDb
-        .query(
-          `INSERT INTO impression_validations (
-            id, validation_id, idempotency_key, publisher_id, website_id, ad_unit_id, campaign_id, advertiser_id,
-            ad_format, session_id, ip_hash, view_ms, viewport_visible, risk_score, status, fraud_reason,
-            advertiser_cost_usd, publisher_share_usd, is_fallback_ad, expires_at, created_at
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
-          ON CONFLICT (idempotency_key) DO NOTHING`,
-          [
-            iv.id, iv.validationId, iv.idempotencyKey, iv.publisherId, iv.websiteId, iv.adUnitId, iv.campaignId, iv.advertiserId,
-            iv.adFormat, iv.sessionId, iv.ipHash, iv.viewMs, iv.viewportVisible, iv.riskScore, iv.status, iv.fraudReason,
-            iv.advertiserCostUsd, iv.publisherShareUsd, iv.isFallbackAd, iv.expiresAt, iv.createdAt,
-          ]
-        )
-        .catch(() => {});
-    }
+    pendingImpValidation = iv;
   } else if (input.eventScope === 'ad_click' || input.eventScope === 'short_link' || input.eventScope === 'direct_link') {
     const cv = {
       id: `clkv_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
-      validationId: evalResult.validationId,
+      validationId: valRec.id,
       idempotencyKey: evalResult.idempotencyKey,
       clickScope: input.eventScope,
       publisherId: pubId,
@@ -1317,23 +1305,7 @@ export async function recordAntiFraudEvaluation(params: {
     };
     platformStore.clickValidations.unshift(cv);
     if (platformStore.clickValidations.length > 1500) platformStore.clickValidations.length = 1500;
-    if (hasDatabaseUrl && pgDb) {
-      void pgDb
-        .query(
-          `INSERT INTO click_validations (
-            id, validation_id, idempotency_key, click_scope, publisher_id, website_id, ad_unit_id, link_id,
-            campaign_id, advertiser_id, session_id, ip_hash, click_delay_ms, risk_score, status, fraud_reason,
-            advertiser_cost_usd, publisher_share_usd, expires_at, created_at
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
-          ON CONFLICT (idempotency_key) DO NOTHING`,
-          [
-            cv.id, cv.validationId, cv.idempotencyKey, cv.clickScope, cv.publisherId, cv.websiteId, cv.adUnitId, cv.linkId,
-            cv.campaignId, cv.advertiserId, cv.sessionId, cv.ipHash, cv.clickDelayMs, cv.riskScore, cv.status, cv.fraudReason,
-            cv.advertiserCostUsd, cv.publisherShareUsd, cv.expiresAt, cv.createdAt,
-          ]
-        )
-        .catch(() => {});
-    }
+    pendingClickValidation = cv;
   }
 
   // Update Publisher & Campaign quality projections
@@ -1428,40 +1400,109 @@ export async function recordAntiFraudEvaluation(params: {
   }
 
   if (hasDatabaseUrl && pgDb) {
-    void pgDb
-      .query(
-        `INSERT INTO traffic_validations (
-          id, nonce, idempotency_key, event_scope, traffic_source, publisher_id, website_id, ad_unit_id,
-          campaign_id, advertiser_id, link_id, session_id, ip_hash, country, device, referrer_domain,
-          signature_valid, replay_blocked, risk_score, risk_category, validation_status, decision,
-          detection_reasons, metadata, expires_at, created_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23::jsonb,$24::jsonb,$25,$26)
-        ON CONFLICT (idempotency_key) DO NOTHING`,
-        [
-          valRec.id, valRec.nonce, valRec.idempotencyKey, valRec.eventScope, valRec.trafficSource,
-          valRec.publisherId, valRec.websiteId, valRec.adUnitId, valRec.campaignId, valRec.advertiserId,
-          valRec.linkId, valRec.sessionId, valRec.ipHash, valRec.country, valRec.device, valRec.referrerDomain,
-          valRec.signatureValid, valRec.replayBlocked, valRec.riskScore, valRec.riskCategory,
-          valRec.validationStatus, valRec.decision, JSON.stringify(valRec.detectionReasons),
-          JSON.stringify({ primaryReason: evalResult.primaryReason }), valRec.expiresAt, valRec.createdAt,
-        ]
-      )
-      .then(() =>
-        pgDb.query(
+    try {
+      let persistedParentId = String(params.prePersistedValidationId || '').trim();
+      if (!persistedParentId) {
+        const tvIns = await pgDb.query(
+          `INSERT INTO traffic_validations (
+            id, nonce, idempotency_key, event_scope, traffic_source, publisher_id, website_id, ad_unit_id,
+            campaign_id, advertiser_id, link_id, session_id, ip_hash, country, device, referrer_domain,
+            signature_valid, replay_blocked, risk_score, risk_category, validation_status, decision,
+            detection_reasons, metadata, expires_at, created_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23::jsonb,$24::jsonb,$25,$26)
+          ON CONFLICT DO NOTHING
+          RETURNING id`,
+          [
+            valRec.id, valRec.nonce, valRec.idempotencyKey, valRec.eventScope, valRec.trafficSource,
+            valRec.publisherId, valRec.websiteId, valRec.adUnitId, valRec.campaignId, valRec.advertiserId,
+            valRec.linkId, valRec.sessionId, valRec.ipHash, valRec.country, valRec.device, valRec.referrerDomain,
+            valRec.signatureValid, valRec.replayBlocked, valRec.riskScore, valRec.riskCategory,
+            valRec.validationStatus, valRec.decision, JSON.stringify(valRec.detectionReasons),
+            JSON.stringify({ primaryReason: evalResult.primaryReason }), valRec.expiresAt, valRec.createdAt,
+          ]
+        );
+        if (tvIns?.rows?.length > 0 && tvIns.rows[0]?.id) {
+          persistedParentId = String(tvIns.rows[0].id);
+        } else {
+          const tvExisting = await pgDb.query(
+            `SELECT id FROM traffic_validations WHERE id = $1 OR idempotency_key = $2 LIMIT 1`,
+            [valRec.id, valRec.idempotencyKey]
+          );
+          if (tvExisting?.rows?.length > 0 && tvExisting.rows[0]?.id) {
+            persistedParentId = String(tvExisting.rows[0].id);
+          }
+        }
+      }
+
+      if (persistedParentId) {
+        await pgDb.query(
           `INSERT INTO traffic_risk_assessments (
             id, validation_id, risk_score, risk_category, primary_reason, matched_signals, corroborated_signals,
             vpn_or_proxy_flag, datacenter_flag, headless_flag, bot_flag, throttled_unit, session_id, ip_hash, expires_at, created_at
           ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
           ON CONFLICT (id) DO NOTHING`,
           [
-            asmRec.id, asmRec.validationId, asmRec.riskScore, asmRec.riskCategory, asmRec.primaryReason,
+            asmRec.id, persistedParentId, asmRec.riskScore, asmRec.riskCategory, asmRec.primaryReason,
             JSON.stringify(asmRec.matchedSignals), asmRec.corroboratedSignals, asmRec.vpnOrProxyFlag,
             asmRec.datacenterFlag, asmRec.headlessFlag, asmRec.botFlag, asmRec.throttledUnit,
             asmRec.sessionId, asmRec.ipHash, asmRec.expiresAt, asmRec.createdAt,
           ]
-        )
-      )
-      .catch(() => {});
+        );
+
+        for (const fe of pendingFraudEvents) {
+          await pgDb.query(
+            `INSERT INTO fraud_events (
+              id, validation_id, signal_type, severity, risk_score, publisher_id, website_id, ad_unit_id,
+              campaign_id, advertiser_id, traffic_source, session_id, ip_hash, country, action_taken,
+              reason, evidence_json, review_status, expires_at, created_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18,$19,$20)
+            ON CONFLICT (id) DO NOTHING`,
+            [
+              fe.id, persistedParentId, fe.signalType, fe.severity, fe.riskScore, fe.publisherId, fe.websiteId,
+              fe.adUnitId, fe.campaignId, fe.advertiserId, fe.trafficSource, fe.sessionId, fe.ipHash,
+              fe.country, fe.actionTaken, fe.reason, JSON.stringify(fe.evidence), fe.reviewStatus,
+              fe.expiresAt, fe.createdAt,
+            ]
+          );
+        }
+
+        if (pendingImpValidation) {
+          const iv = pendingImpValidation;
+          await pgDb.query(
+            `INSERT INTO impression_validations (
+              id, validation_id, idempotency_key, publisher_id, website_id, ad_unit_id, campaign_id, advertiser_id,
+              ad_format, session_id, ip_hash, view_ms, viewport_visible, risk_score, status, fraud_reason,
+              advertiser_cost_usd, publisher_share_usd, is_fallback_ad, expires_at, created_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+            ON CONFLICT (idempotency_key) DO NOTHING`,
+            [
+              iv.id, persistedParentId, iv.idempotencyKey, iv.publisherId, iv.websiteId, iv.adUnitId, iv.campaignId, iv.advertiserId,
+              iv.adFormat, iv.sessionId, iv.ipHash, iv.viewMs, iv.viewportVisible, iv.riskScore, iv.status, iv.fraudReason,
+              iv.advertiserCostUsd, iv.publisherShareUsd, iv.isFallbackAd, iv.expiresAt, iv.createdAt,
+            ]
+          );
+        }
+
+        if (pendingClickValidation) {
+          const cv = pendingClickValidation;
+          await pgDb.query(
+            `INSERT INTO click_validations (
+              id, validation_id, idempotency_key, click_scope, publisher_id, website_id, ad_unit_id, link_id,
+              campaign_id, advertiser_id, session_id, ip_hash, click_delay_ms, risk_score, status, fraud_reason,
+              advertiser_cost_usd, publisher_share_usd, expires_at, created_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+            ON CONFLICT (idempotency_key) DO NOTHING`,
+            [
+              cv.id, persistedParentId, cv.idempotencyKey, cv.clickScope, cv.publisherId, cv.websiteId, cv.adUnitId, cv.linkId,
+              cv.campaignId, cv.advertiserId, cv.sessionId, cv.ipHash, cv.clickDelayMs, cv.riskScore, cv.status, cv.fraudReason,
+              cv.advertiserCostUsd, cv.publisherShareUsd, cv.expiresAt, cv.createdAt,
+            ]
+          );
+        }
+      }
+    } catch (afDbErr: any) {
+      console.error('[af-db] Failed to persist anti-fraud validation sequence:', afDbErr?.message || afDbErr);
+    }
   }
 
   // Trigger automated safeguard notifications

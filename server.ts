@@ -178,6 +178,7 @@ import {
   pgLogPostgresError,
   getDatabaseProviderInfo,
   type AdvertiserVideoAssetRecord,
+  type TrafficValidationParentInput,
 } from './server/db.ts';
 
 
@@ -261,6 +262,7 @@ import {
   attachAntiFraudExtension,
 } from './server/antiFraudExtension.ts';
 import {
+  buildTrafficValidationParentInput,
   dispatchAntiFraudNotification,
   ensureAntiFraudStoreState,
   evaluateTrafficRisk,
@@ -2182,9 +2184,20 @@ async function recordClickToFirestore(params: {
   riskScore?: number;
   validationId?: string;
   idempotencyKey?: string;
-}) {
+  parentValidation?: TrafficValidationParentInput;
+}): Promise<{
+  clickRecord: Record<string, any>;
+  updatedOwner?: Record<string, any>;
+  deduplicated: boolean;
+  persistedValidationId?: string;
+}> {
   const isEscrow = Boolean(params.escrowHold);
-  let txResult: { clickRecord: Record<string, any>; updatedOwner?: Record<string, any> };
+  let txResult: {
+    clickRecord: Record<string, any>;
+    updatedOwner?: Record<string, any>;
+    deduplicated?: boolean;
+    persistedValidationId?: string;
+  };
   if (hasDatabaseUrl()) {
     txResult = await txRecordClickAndCredit({
       linkId: params.linkId,
@@ -2197,11 +2210,36 @@ async function recordClickToFirestore(params: {
       riskScore: params.riskScore,
       validationId: params.validationId,
       idempotencyKey: params.idempotencyKey,
+      parentValidation: params.parentValidation,
     });
   } else {
     ensureAntiFraudStoreState(platformStore);
     const now = new Date().toISOString();
     const clickId = `clk_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    const dedupKey = String(params.idempotencyKey || params.parentValidation?.idempotencyKey || '').trim();
+    const revList = Array.isArray(platformStore.revenueValidations) ? platformStore.revenueValidations : [];
+    const tvList = Array.isArray(platformStore.trafficValidations) ? platformStore.trafficValidations : [];
+    if (
+      dedupKey &&
+      (revList.some((r: any) => r.idempotencyKey === dedupKey || r.idempotencyKey === `rev_${dedupKey}`) ||
+        tvList.some((v: any) => v.idempotencyKey === dedupKey))
+    ) {
+      return {
+        clickRecord: {
+          id: clickId,
+          linkId: params.linkId,
+          linkType: params.linkType,
+          ownerId: params.ownerId,
+          earnedAmount: 0,
+          credited: false,
+          createdAt: now,
+        },
+        deduplicated: true,
+        persistedValidationId: params.parentValidation?.id || params.validationId || '',
+      };
+    }
+
+    const memValidationId = String(params.parentValidation?.id || params.validationId || '').trim();
     const isRealOwner = Boolean(params.ownerId && params.ownerId !== 'guest');
     const earned = params.visitor.isValid && isRealOwner ? Number(Number(params.earnedAmount || 0).toFixed(6)) : 0;
     let updatedOwner: Record<string, any> | undefined;
@@ -2222,7 +2260,7 @@ async function recordClickToFirestore(params: {
         const revId = `rev_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
         revValidations.unshift({
           id: revId,
-          validationId: params.validationId || '',
+          validationId: memValidationId,
           idempotencyKey: params.idempotencyKey || `rev_clk_${clickId}`,
           publisherId: params.ownerId,
           advertiserId: '',
@@ -2265,7 +2303,7 @@ async function recordClickToFirestore(params: {
         const revId = `rev_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
         revValidations.unshift({
           id: revId,
-          validationId: params.validationId || '',
+          validationId: memValidationId,
           idempotencyKey: params.idempotencyKey || `rev_clk_${clickId}`,
           publisherId: params.ownerId,
           advertiserId: '',
@@ -2307,6 +2345,17 @@ async function recordClickToFirestore(params: {
         createdAt: now,
       },
       updatedOwner,
+      deduplicated: false,
+      persistedValidationId: memValidationId || undefined,
+    };
+  }
+
+  if (txResult.deduplicated) {
+    return {
+      clickRecord: txResult.clickRecord,
+      updatedOwner: txResult.updatedOwner,
+      deduplicated: true,
+      persistedValidationId: txResult.persistedValidationId || params.validationId,
     };
   }
 
@@ -2379,6 +2428,13 @@ async function recordClickToFirestore(params: {
       });
     }
   }
+
+  return {
+    clickRecord,
+    updatedOwner: txResult.updatedOwner,
+    deduplicated: false,
+    persistedValidationId: txResult.persistedValidationId || params.validationId,
+  };
 }
 
 function getEffectiveSettings(): Record<string, any> {
@@ -22281,7 +22337,7 @@ Tugas evaluasi:
       const revShare = Number(settings?.publisherRevenueSharePct || 70);
       const { cpmRate, earnedAmount } = await computeEarnedAmount(visitor.country, visitor.device, visitor.isValid, revShare);
 
-      await recordClickToFirestore({
+      const clickTx = await recordClickToFirestore({
         linkId,
         linkType: 'short',
         ownerId: pubLink.userId,
@@ -22292,31 +22348,36 @@ Tugas evaluasi:
         riskScore: afEval.riskScore,
         validationId: afEval.validationId,
         idempotencyKey: afEval.idempotencyKey,
+        parentValidation: buildTrafficValidationParentInput(afEval, afInput),
       });
 
-      void recordAntiFraudEvaluation({
-        evalResult: afEval,
-        input: afInput,
-        platformStore,
-        pgDb: hasDatabaseUrl() ? { query: pgQuery } : undefined,
-        hasDatabaseUrl: hasDatabaseUrl(),
-        publisherShareUsd: visitor.isValid ? earnedAmount : 0,
-        onNotify: (ev) => {
-          dispatchAntiFraudNotification({
-            ...ev,
-            platformStore,
-            pgUpsertNotification,
-            broadcastRealtime: realtimeBroadcaster || undefined,
-          });
-        },
-      });
+      if (!clickTx.deduplicated) {
+        await recordAntiFraudEvaluation({
+          evalResult: afEval,
+          input: afInput,
+          platformStore,
+          pgDb: hasDatabaseUrl() ? { query: pgQuery } : undefined,
+          hasDatabaseUrl: hasDatabaseUrl(),
+          publisherShareUsd: visitor.isValid ? earnedAmount : 0,
+          prePersistedValidationId: clickTx.persistedValidationId,
+          onNotify: (ev) => {
+            dispatchAntiFraudNotification({
+              ...ev,
+              platformStore,
+              pgUpsertNotification,
+              broadcastRealtime: realtimeBroadcaster || undefined,
+            });
+          },
+        });
+      }
 
       const destinationUrl = resolveSmartDestination(pubLink, visitor.country, visitor.device);
       res.json({
         destinationUrl,
-        isValid: visitor.isValid && !afEval.escrowHold,
-        escrowHold: visitor.isValid && afEval.escrowHold,
-        earnedAmount: visitor.isValid && !afEval.escrowHold ? earnedAmount : 0,
+        isValid: !clickTx.deduplicated && visitor.isValid && !afEval.escrowHold,
+        escrowHold: !clickTx.deduplicated && visitor.isValid && afEval.escrowHold,
+        earnedAmount: !clickTx.deduplicated && visitor.isValid && !afEval.escrowHold ? earnedAmount : 0,
+        deduplicated: clickTx.deduplicated,
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Gagal menyelesaikan redirect.' });
@@ -22474,7 +22535,7 @@ Tugas evaluasi:
       const revShare = Number(settings?.publisherRevenueSharePct || 70);
       const { cpmRate, earnedAmount } = await computeEarnedAmount(visitor.country, visitor.device, visitor.isValid, revShare);
 
-      await recordClickToFirestore({
+      const clickTx = await recordClickToFirestore({
         linkId: directId,
         linkType: 'direct',
         ownerId: pubDirect.userId,
@@ -22485,30 +22546,35 @@ Tugas evaluasi:
         riskScore: afEval.riskScore,
         validationId: afEval.validationId,
         idempotencyKey: afEval.idempotencyKey,
+        parentValidation: buildTrafficValidationParentInput(afEval, afInput),
       });
 
-      void recordAntiFraudEvaluation({
-        evalResult: afEval,
-        input: afInput,
-        platformStore,
-        pgDb: hasDatabaseUrl() ? { query: pgQuery } : undefined,
-        hasDatabaseUrl: hasDatabaseUrl(),
-        publisherShareUsd: visitor.isValid ? earnedAmount : 0,
-        onNotify: (ev) => {
-          dispatchAntiFraudNotification({
-            ...ev,
-            platformStore,
-            pgUpsertNotification,
-            broadcastRealtime: realtimeBroadcaster || undefined,
-          });
-        },
-      });
+      if (!clickTx.deduplicated) {
+        await recordAntiFraudEvaluation({
+          evalResult: afEval,
+          input: afInput,
+          platformStore,
+          pgDb: hasDatabaseUrl() ? { query: pgQuery } : undefined,
+          hasDatabaseUrl: hasDatabaseUrl(),
+          publisherShareUsd: visitor.isValid ? earnedAmount : 0,
+          prePersistedValidationId: clickTx.persistedValidationId,
+          onNotify: (ev) => {
+            dispatchAntiFraudNotification({
+              ...ev,
+              platformStore,
+              pgUpsertNotification,
+              broadcastRealtime: realtimeBroadcaster || undefined,
+            });
+          },
+        });
+      }
 
       res.json({
         destinationUrl: pubDirect.destinationUrl,
-        isValid: visitor.isValid && !afEval.escrowHold,
-        escrowHold: visitor.isValid && afEval.escrowHold,
-        earnedAmount: visitor.isValid && !afEval.escrowHold ? earnedAmount : 0,
+        isValid: !clickTx.deduplicated && visitor.isValid && !afEval.escrowHold,
+        escrowHold: !clickTx.deduplicated && visitor.isValid && afEval.escrowHold,
+        earnedAmount: !clickTx.deduplicated && visitor.isValid && !afEval.escrowHold ? earnedAmount : 0,
+        deduplicated: clickTx.deduplicated,
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -25046,7 +25112,7 @@ Tugas evaluasi:
       const revShare = Number(settings?.publisherRevenueSharePct || 70);
       const { cpmRate, earnedAmount } = await computeEarnedAmount(visitor.country, visitor.device, visitor.isValid, revShare);
 
-      await recordClickToFirestore({
+      const clickTx = await recordClickToFirestore({
         linkId: directId,
         linkType: 'direct',
         ownerId: pubDirect.userId,
@@ -25057,24 +25123,28 @@ Tugas evaluasi:
         riskScore: afEval.riskScore,
         validationId: afEval.validationId,
         idempotencyKey: afEval.idempotencyKey,
+        parentValidation: buildTrafficValidationParentInput(afEval, afInput),
       });
 
-      void recordAntiFraudEvaluation({
-        evalResult: afEval,
-        input: afInput,
-        platformStore,
-        pgDb: hasDatabaseUrl() ? { query: pgQuery } : undefined,
-        hasDatabaseUrl: hasDatabaseUrl(),
-        publisherShareUsd: visitor.isValid ? earnedAmount : 0,
-        onNotify: (ev) => {
-          dispatchAntiFraudNotification({
-            ...ev,
-            platformStore,
-            pgUpsertNotification,
-            broadcastRealtime: realtimeBroadcaster || undefined,
-          });
-        },
-      });
+      if (!clickTx.deduplicated) {
+        await recordAntiFraudEvaluation({
+          evalResult: afEval,
+          input: afInput,
+          platformStore,
+          pgDb: hasDatabaseUrl() ? { query: pgQuery } : undefined,
+          hasDatabaseUrl: hasDatabaseUrl(),
+          publisherShareUsd: visitor.isValid ? earnedAmount : 0,
+          prePersistedValidationId: clickTx.persistedValidationId,
+          onNotify: (ev) => {
+            dispatchAntiFraudNotification({
+              ...ev,
+              platformStore,
+              pgUpsertNotification,
+              broadcastRealtime: realtimeBroadcaster || undefined,
+            });
+          },
+        });
+      }
 
       return res.redirect(302, pubDirect.destinationUrl);
     } catch {
@@ -25180,7 +25250,7 @@ Tugas evaluasi:
       const revShare = Number(settings?.publisherRevenueSharePct || 70);
       const { cpmRate, earnedAmount } = await computeEarnedAmount(visitor.country, visitor.device, visitor.isValid, revShare);
 
-      await recordClickToFirestore({
+      const clickTx = await recordClickToFirestore({
         linkId,
         linkType: 'short',
         ownerId: pubLink.userId,
@@ -25191,24 +25261,28 @@ Tugas evaluasi:
         riskScore: afEval.riskScore,
         validationId: afEval.validationId,
         idempotencyKey: afEval.idempotencyKey,
+        parentValidation: buildTrafficValidationParentInput(afEval, afInput),
       });
 
-      void recordAntiFraudEvaluation({
-        evalResult: afEval,
-        input: afInput,
-        platformStore,
-        pgDb: hasDatabaseUrl() ? { query: pgQuery } : undefined,
-        hasDatabaseUrl: hasDatabaseUrl(),
-        publisherShareUsd: visitor.isValid ? earnedAmount : 0,
-        onNotify: (ev) => {
-          dispatchAntiFraudNotification({
-            ...ev,
-            platformStore,
-            pgUpsertNotification,
-            broadcastRealtime: realtimeBroadcaster || undefined,
-          });
-        },
-      });
+      if (!clickTx.deduplicated) {
+        await recordAntiFraudEvaluation({
+          evalResult: afEval,
+          input: afInput,
+          platformStore,
+          pgDb: hasDatabaseUrl() ? { query: pgQuery } : undefined,
+          hasDatabaseUrl: hasDatabaseUrl(),
+          publisherShareUsd: visitor.isValid ? earnedAmount : 0,
+          prePersistedValidationId: clickTx.persistedValidationId,
+          onNotify: (ev) => {
+            dispatchAntiFraudNotification({
+              ...ev,
+              platformStore,
+              pgUpsertNotification,
+              broadcastRealtime: realtimeBroadcaster || undefined,
+            });
+          },
+        });
+      }
 
       const target = resolveSmartDestination(pubLink, visitor.country, visitor.device);
       return res.redirect(302, target);

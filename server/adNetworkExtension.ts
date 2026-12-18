@@ -21,6 +21,7 @@ import {
   pgRecordVideoAdEvent,
   pgLogAdPipelineStage,
   pgLogPostgresError,
+  type TrafficValidationParentInput,
 } from './db.ts';
 import {
   isLoopbackHostname,
@@ -31,6 +32,7 @@ import {
 import {
   evaluateTrafficRisk,
   recordAntiFraudEvaluation,
+  buildTrafficValidationParentInput,
   isUnitTemporarilyThrottled,
   dispatchAntiFraudNotification,
   ensureAntiFraudStoreState,
@@ -124,6 +126,7 @@ export interface PgDbBridge {
     riskScore?: number;
     validationId?: string;
     reconciliationId?: string;
+    parentValidation?: TrafficValidationParentInput;
   }) => Promise<{
     campaign?: Record<string, any>;
     unit?: Record<string, any>;
@@ -135,6 +138,7 @@ export interface PgDbBridge {
     escrowHeld?: boolean;
     reconciliationId?: string;
     revenueValidationId?: string;
+    persistedValidationId?: string;
   }>;
   txProcessMonetizedGateSpend: (params: {
     campaignId: string;
@@ -4935,11 +4939,16 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       escrowHeld?: boolean;
       reconciliationId?: string;
       revenueValidationId?: string;
+      persistedValidationId?: string;
     } => {
-      if (hasIdempotencyKeySeen(idempotencyKey)) {
+      ensureAntiFraudStoreState(platformStore);
+      const revDedupKey = `rev_${idempotencyKey}`;
+      if (
+        hasIdempotencyKeySeen(idempotencyKey) ||
+        platformStore.revenueValidations.some((r: any) => r.idempotencyKey === revDedupKey)
+      ) {
         return { unit, campaign, ledgerEntries: [], deduplicated: true };
       }
-      ensureAntiFraudStoreState(platformStore);
       const nowIso = new Date().toISOString();
       const round6 = (v: number) => Number(Number(v || 0).toFixed(6));
       const nextUnit = { ...unit };
@@ -5130,10 +5139,20 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         if (platformStore.revenueValidations.length > 2000) platformStore.revenueValidations.length = 2000;
       }
 
-      return { unit: nextUnit, campaign: nextCmp, advUser: nextAdv, pubUser: nextPub, ledgerEntries: memLedger, reconciliationId: eventReconId, revenueValidationId: memRevId };
+      return {
+        unit: nextUnit,
+        campaign: nextCmp,
+        advUser: nextAdv,
+        pubUser: nextPub,
+        ledgerEntries: memLedger,
+        reconciliationId: eventReconId,
+        revenueValidationId: memRevId,
+        persistedValidationId: evalRes.validationId,
+      };
     };
 
     const prevCmpStatus = String(campaign.status || 'active');
+    const parentValidation = buildTrafficValidationParentInput(evalRes, evalInput);
     const settlement = hasDatabaseUrl()
       ? await pgDb.txProcessAdExchangeSettlement({
           unitId: unit.id,
@@ -5159,6 +5178,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           riskScore: evalRes.riskScore,
           validationId: evalRes.validationId,
           reconciliationId: eventReconId,
+          parentValidation,
         })
       : runInMemoryAdExchangeSettlement();
 
@@ -5188,7 +5208,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       },
     });
 
-    void recordAntiFraudEvaluation({
+    if (settlement.deduplicated) {
+      return { ok: true, valid: false, deduplicated: true, reason: 'duplicate_event_ignored' };
+    }
+
+    await recordAntiFraudEvaluation({
       evalResult: evalRes,
       input: evalInput,
       platformStore,
@@ -5196,6 +5220,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       hasDatabaseUrl: hasDatabaseUrl(),
       advertiserCostUsd: potentialAdvertiserCost,
       publisherShareUsd: Number((potentialAdvertiserCost * (revSharePct / 100)).toFixed(6)),
+      prePersistedValidationId: settlement.persistedValidationId,
       onNotify: (ev) => {
         dispatchAntiFraudNotification({
           ...ev,
@@ -5205,10 +5230,6 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         });
       },
     });
-
-    if (settlement.deduplicated) {
-      return { ok: true, valid: false, deduplicated: true, reason: 'duplicate_event_ignored' };
-    }
     if (settlement.blockedReason) {
       if (settlement.campaign) {
         Object.assign(campaign, settlement.campaign);

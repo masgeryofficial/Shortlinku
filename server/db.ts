@@ -2291,7 +2291,7 @@ export const MIGRATION_STATEMENTS: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_pg_error_logs_created ON postgres_error_logs (created_at DESC)`,
 ];
 
-export const POSTGRES_SCHEMA_VERSION = '2026_12_18_adsense_video_revenue_v2';
+export const POSTGRES_SCHEMA_VERSION = '2026_12_18_fk_parent_atomic_v3';
 
 export function assertAdditiveStatementsOnly(statements: string[]): void {
   const forbidden = /\b(DROP\s+TABLE|DROP\s+COLUMN|DROP\s+DATABASE|DROP\s+SCHEMA|TRUNCATE\s+TABLE|TRUNCATE\s+|DELETE\s+FROM)\b/i;
@@ -2456,6 +2456,13 @@ export async function runPostgresMigrations(targetPool?: Pool): Promise<void> {
       }
     } catch (idxErr: any) {
       console.warn('[pg] Non-fatal partial unique index check warning:', idxErr?.message || idxErr);
+    }
+
+    // Safely backfill any historical revenue_validations rows missing a parent traffic_validations link
+    try {
+      await pgBackfillMissingRevenueValidationParents(client);
+    } catch (bkfErr: any) {
+      console.warn('[pg] Non-fatal revenue_validations parent backfill warning:', bkfErr?.message || bkfErr);
     }
 
     try {
@@ -5716,6 +5723,174 @@ export async function pgGetKv<T = any>(key: string): Promise<T | null> {
   return res.rows.length > 0 ? res.rows[0].value : null;
 }
 
+export interface TrafficValidationParentInput {
+  id: string;
+  nonce: string;
+  idempotencyKey: string;
+  eventScope: string;
+  trafficSource: string;
+  publisherId?: string;
+  websiteId?: string;
+  adUnitId?: string;
+  campaignId?: string;
+  advertiserId?: string;
+  linkId?: string;
+  sessionId?: string;
+  ipHash?: string;
+  country?: string;
+  device?: string;
+  referrerDomain?: string;
+  signatureValid?: boolean;
+  replayBlocked?: boolean;
+  riskScore?: number;
+  riskCategory?: string;
+  validationStatus?: string;
+  decision?: string;
+  detectionReasons?: unknown[];
+  metadata?: Record<string, any>;
+  expiresAt?: string;
+  createdAt?: string;
+}
+
+export async function txInsertTrafficValidationParent(
+  runner: SqlRunner,
+  input: TrafficValidationParentInput
+): Promise<{ inserted: boolean; validationId: string | null }> {
+  const id = String(input.id || '').trim();
+  const nonce = String(input.nonce || '').trim();
+  const idempotencyKey = String(input.idempotencyKey || '').trim();
+  if (!id || !nonce || !idempotencyKey) {
+    throw new Error('Invalid parent traffic_validations payload: id, nonce, and idempotencyKey are required');
+  }
+  const nowIso = new Date().toISOString();
+  const createdAt = input.createdAt ? String(input.createdAt) : nowIso;
+  const expiresAt = input.expiresAt ? String(input.expiresAt) : new Date(Date.now() + 90 * 24 * 3600 * 1000).toISOString();
+
+  const res = await runner.query(
+    `INSERT INTO traffic_validations (
+      id, nonce, idempotency_key, event_scope, traffic_source, publisher_id, website_id, ad_unit_id,
+      campaign_id, advertiser_id, link_id, session_id, ip_hash, country, device, referrer_domain,
+      signature_valid, replay_blocked, risk_score, risk_category, validation_status, decision,
+      detection_reasons, metadata, expires_at, created_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23::jsonb,$24::jsonb,$25,$26)
+    ON CONFLICT DO NOTHING
+    RETURNING id`,
+    [
+      id,
+      nonce,
+      idempotencyKey,
+      String(input.eventScope || 'ad_serve'),
+      String(input.trafficSource || 'ad_unit'),
+      String(input.publisherId || ''),
+      String(input.websiteId || ''),
+      String(input.adUnitId || ''),
+      String(input.campaignId || ''),
+      String(input.advertiserId || ''),
+      String(input.linkId || ''),
+      String(input.sessionId || ''),
+      String(input.ipHash || ''),
+      String(input.country || 'ID'),
+      String(input.device || 'desktop'),
+      String(input.referrerDomain || ''),
+      input.signatureValid !== false,
+      Boolean(input.replayBlocked),
+      toInt(input.riskScore, 0),
+      String(input.riskCategory || 'valid'),
+      String(input.validationStatus || 'validated'),
+      String(input.decision || 'allow'),
+      JSON.stringify(Array.isArray(input.detectionReasons) ? input.detectionReasons : []),
+      JSON.stringify(input.metadata && typeof input.metadata === 'object' ? input.metadata : {}),
+      expiresAt,
+      createdAt,
+    ]
+  );
+
+  if (res.rows.length > 0 && res.rows[0]?.id) {
+    return { inserted: true, validationId: String(res.rows[0].id) };
+  }
+  return { inserted: false, validationId: null };
+}
+
+export async function pgBackfillMissingRevenueValidationParents(
+  runner?: SqlRunner
+): Promise<{ checked: number; backfilled: number }> {
+  if (!runner && !hasDatabaseUrl()) return { checked: 0, backfilled: 0 };
+  const exec = async (qRunner: SqlRunner) => {
+    const orphans = await qRunner.query(
+      `SELECT rv.id, rv.validation_id, rv.idempotency_key, rv.publisher_id, rv.advertiser_id, rv.campaign_id,
+              rv.ad_unit_id, rv.link_id, rv.source_type, rv.risk_score, rv.status, rv.reason, rv.created_at
+       FROM revenue_validations rv
+       LEFT JOIN traffic_validations tv ON tv.id = rv.validation_id
+       WHERE rv.validation_id IS NULL OR tv.id IS NULL
+       ORDER BY rv.created_at ASC
+       LIMIT 5000`
+    );
+    let backfilled = 0;
+    for (const rv of orphans.rows) {
+      const rvId = String(rv.id || '');
+      if (!rvId) continue;
+      const candidateId = rv.validation_id ? String(rv.validation_id) : `tv_bkf_${rvId}`;
+      const bkfNonce = `bkf_${candidateId}`;
+      const bkfIdem = `bkf_${String(rv.idempotency_key || rvId)}`;
+      const srcType = String(rv.source_type || 'ad_impression');
+      const scope = srcType === 'ad_click' ? 'ad_click' : srcType === 'link_click' ? 'short_link' : 'ad_impression';
+      const trafficSrc = srcType === 'link_click' ? 'short_link' : 'ad_unit';
+      const status = String(rv.status || 'validated');
+      const riskScore = toInt(rv.risk_score, 0);
+      const riskCat = status === 'rejected' || status === 'reversed' ? 'invalid' : status === 'pending_validation' ? 'suspicious' : 'valid';
+      const decision = status === 'rejected' || status === 'reversed' ? 'block' : status === 'pending_validation' ? 'escrow_hold' : 'allow';
+      const createdAt = rv.created_at ? new Date(rv.created_at).toISOString() : new Date().toISOString();
+
+      const ins = await qRunner.query(
+        `INSERT INTO traffic_validations (
+          id, nonce, idempotency_key, event_scope, traffic_source, publisher_id, website_id, ad_unit_id,
+          campaign_id, advertiser_id, link_id, session_id, ip_hash, country, device, referrer_domain,
+          signature_valid, replay_blocked, risk_score, risk_category, validation_status, decision,
+          detection_reasons, metadata, expires_at, created_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,'',$7,$8,$9,$10,'','','ID','desktop','',true,false,$11,$12,$13,$14,'[]'::jsonb,$15::jsonb,NOW() + INTERVAL '90 days',$16)
+        ON CONFLICT DO NOTHING
+        RETURNING id`,
+        [
+          candidateId,
+          bkfNonce,
+          bkfIdem,
+          scope,
+          trafficSrc,
+          String(rv.publisher_id || ''),
+          String(rv.ad_unit_id || ''),
+          String(rv.campaign_id || ''),
+          String(rv.advertiser_id || ''),
+          String(rv.link_id || ''),
+          riskScore,
+          riskCat,
+          status,
+          decision,
+          JSON.stringify({ backfilledForRevenueId: rvId, primaryReason: String(rv.reason || 'legacy_backfill') }),
+          createdAt,
+        ]
+      );
+      let resolvedId = ins.rows[0]?.id ? String(ins.rows[0].id) : '';
+      if (!resolvedId) {
+        const existing = await qRunner.query(
+          `SELECT id FROM traffic_validations WHERE id = $1 OR idempotency_key = $2 LIMIT 1`,
+          [candidateId, bkfIdem]
+        );
+        resolvedId = existing.rows[0]?.id ? String(existing.rows[0].id) : '';
+      }
+      if (resolvedId) {
+        await qRunner.query(
+          `UPDATE revenue_validations SET validation_id = $2 WHERE id = $1 AND (validation_id IS NULL OR validation_id <> $2)`,
+          [rvId, resolvedId]
+        );
+        backfilled += 1;
+      }
+    }
+    return { checked: orphans.rows.length, backfilled };
+  };
+  if (runner) return exec(runner);
+  return withTransaction((client) => exec(client));
+}
+
 // --- Atomic SQL Financial & Operational Transactions ---
 export async function txRecordClickAndCredit(params: {
   linkId: string;
@@ -5739,9 +5914,12 @@ export async function txRecordClickAndCredit(params: {
   riskScore?: number;
   validationId?: string;
   idempotencyKey?: string;
+  parentValidation?: TrafficValidationParentInput;
 }): Promise<{
   clickRecord: Record<string, any>;
   updatedOwner?: Record<string, any>;
+  deduplicated?: boolean;
+  persistedValidationId?: string;
 }> {
   return runWithSchemaAutoHeal('txRecordClickAndCredit', () =>
     withTransaction(async (client) => {
@@ -5752,8 +5930,88 @@ export async function txRecordClickAndCredit(params: {
     const isRealOwner = Boolean(params.ownerId && params.ownerId !== 'guest');
     const isEscrow = Boolean(params.escrowHold);
     const earned = params.visitor.isValid && isRealOwner ? roundMoney(toNum(params.earnedAmount, 0)) : 0;
+    const revIdemKey = params.idempotencyKey
+      ? params.idempotencyKey.startsWith('rev_')
+        ? params.idempotencyKey
+        : `rev_${params.idempotencyKey}`
+      : `rev_clk_${clickId}`;
     let credited = false;
     let updatedOwner: Record<string, any> | undefined;
+
+    // 1. Persist parent traffic_validations record FIRST inside this atomic transaction
+    let persistedValidationId: string | null = null;
+    if (params.parentValidation) {
+      const tvRes = await txInsertTrafficValidationParent(client, params.parentValidation);
+      if (!tvRes.inserted || !tvRes.validationId) {
+        return {
+          clickRecord: {
+            id: clickId,
+            linkId: params.linkId,
+            linkType: params.linkType,
+            ownerId: params.ownerId,
+            ipHash: params.visitor.ipHash,
+            country: params.visitor.country,
+            device: params.visitor.device,
+            browser: params.visitor.browser,
+            os: params.visitor.os,
+            referrer: params.visitor.referrer,
+            isValid: false,
+            isBot: params.visitor.isBot,
+            fraudReason: 'duplicate_event_ignored',
+            cpmRate: toNum(params.cpmRate, 0),
+            earnedAmount: 0,
+            credited: false,
+            createdAt: now,
+          },
+          deduplicated: true,
+        };
+      }
+      persistedValidationId = tvRes.validationId;
+    } else if (params.validationId) {
+      const tvCheck = await client.query<{ id: string }>('SELECT id FROM traffic_validations WHERE id = $1 LIMIT 1', [
+        params.validationId,
+      ]);
+      if (tvCheck.rows.length === 0) {
+        throw new Error(`Parent traffic_validations row missing for validation_id=${params.validationId}`);
+      }
+      persistedValidationId = String(tvCheck.rows[0].id);
+    }
+
+    // 2. Enforce duplicate payout guard on revenue_validations BEFORE mutating any balance or link counter
+    if (params.visitor.isValid && isRealOwner && earned > 0) {
+      if (!persistedValidationId) {
+        throw new Error('Cannot insert revenue_validations without a persisted parent traffic_validations record');
+      }
+      const existingRev = await client.query<{ id: string }>(
+        'SELECT id FROM revenue_validations WHERE idempotency_key = $1 LIMIT 1',
+        [revIdemKey]
+      );
+      if (existingRev.rows.length > 0) {
+        return {
+          clickRecord: {
+            id: clickId,
+            linkId: params.linkId,
+            linkType: params.linkType,
+            ownerId: params.ownerId,
+            ipHash: params.visitor.ipHash,
+            country: params.visitor.country,
+            device: params.visitor.device,
+            browser: params.visitor.browser,
+            os: params.visitor.os,
+            referrer: params.visitor.referrer,
+            isValid: false,
+            isBot: params.visitor.isBot,
+            fraudReason: 'duplicate_event_ignored',
+            cpmRate: toNum(params.cpmRate, 0),
+            earnedAmount: 0,
+            credited: false,
+            createdAt: now,
+          },
+          deduplicated: true,
+          persistedValidationId,
+        };
+      }
+    }
 
     if (params.linkType === 'short') {
       await client.query(
@@ -5777,10 +6035,34 @@ export async function txRecordClickAndCredit(params: {
       );
     }
 
-    if (params.visitor.isValid && isRealOwner && earned > 0) {
+    if (params.visitor.isValid && isRealOwner && earned > 0 && persistedValidationId) {
       const userRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [params.ownerId]);
       if (userRes.rows.length > 0) {
         if (isEscrow) {
+          const revRes = await client.query<{ id: string }>(
+            `INSERT INTO revenue_validations (
+              id, validation_id, idempotency_key, publisher_id, advertiser_id, campaign_id, ad_unit_id, link_id,
+              source_type, gross_advertiser_usd, publisher_amount_usd, platform_fee_usd, risk_score, status, reason, reconciliation_id, created_at, updated_at
+            ) VALUES ($1,$2,$3,$4,'','','',$5,'link_click',0,$6,0,$7,'pending_validation',$8,$9,$10,$10)
+            ON CONFLICT (idempotency_key) DO NOTHING
+            RETURNING id`,
+            [
+              revId,
+              persistedValidationId,
+              revIdemKey,
+              params.ownerId,
+              params.linkId,
+              earned,
+              toInt(params.riskScore, 40),
+              params.visitor.fraudReason || 'suspicious_traffic_escrow',
+              reconId,
+              now,
+            ]
+          );
+          if (revRes.rows.length === 0) {
+            throw new Error(`Duplicate revenue_validations idempotency_key blocked (${revIdemKey})`);
+          }
+
           const uRes = await client.query(
             `UPDATE users SET
                escrow_balance = ROUND((escrow_balance + $2)::numeric, 6),
@@ -5791,26 +6073,6 @@ export async function txRecordClickAndCredit(params: {
           );
           updatedOwner = mapUserRow(uRes.rows[0]);
           credited = false;
-
-          await client.query(
-            `INSERT INTO revenue_validations (
-              id, validation_id, idempotency_key, publisher_id, advertiser_id, campaign_id, ad_unit_id, link_id,
-              source_type, gross_advertiser_usd, publisher_amount_usd, platform_fee_usd, risk_score, status, reason, reconciliation_id, created_at, updated_at
-            ) VALUES ($1,$2,$3,$4,'','','',$5,'link_click',0,$6,0,$7,'pending_validation',$8,$9,$10,$10)
-            ON CONFLICT (idempotency_key) DO NOTHING`,
-            [
-              revId,
-              params.validationId || null,
-              params.idempotencyKey || `rev_clk_${clickId}`,
-              params.ownerId,
-              params.linkId,
-              earned,
-              toInt(params.riskScore, 40),
-              params.visitor.fraudReason || 'suspicious_traffic_escrow',
-              reconId,
-              now,
-            ]
-          );
 
           await pgInsertLedger(
             {
@@ -5831,6 +6093,29 @@ export async function txRecordClickAndCredit(params: {
             client
           );
         } else {
+          const revRes = await client.query<{ id: string }>(
+            `INSERT INTO revenue_validations (
+              id, validation_id, idempotency_key, publisher_id, advertiser_id, campaign_id, ad_unit_id, link_id,
+              source_type, gross_advertiser_usd, publisher_amount_usd, platform_fee_usd, risk_score, status, reason, reconciliation_id, released_at, created_at, updated_at
+            ) VALUES ($1,$2,$3,$4,'','','',$5,'link_click',0,$6,0,$7,'validated','valid_traffic',$8,$9,$9,$9)
+            ON CONFLICT (idempotency_key) DO NOTHING
+            RETURNING id`,
+            [
+              revId,
+              persistedValidationId,
+              revIdemKey,
+              params.ownerId,
+              params.linkId,
+              earned,
+              toInt(params.riskScore, 0),
+              reconId,
+              now,
+            ]
+          );
+          if (revRes.rows.length === 0) {
+            throw new Error(`Duplicate revenue_validations idempotency_key blocked (${revIdemKey})`);
+          }
+
           const uRes = await client.query(
             `UPDATE users SET
                available_balance = ROUND((available_balance + $2)::numeric, 6),
@@ -5842,25 +6127,6 @@ export async function txRecordClickAndCredit(params: {
           );
           updatedOwner = mapUserRow(uRes.rows[0]);
           credited = true;
-
-          await client.query(
-            `INSERT INTO revenue_validations (
-              id, validation_id, idempotency_key, publisher_id, advertiser_id, campaign_id, ad_unit_id, link_id,
-              source_type, gross_advertiser_usd, publisher_amount_usd, platform_fee_usd, risk_score, status, reason, reconciliation_id, released_at, created_at, updated_at
-            ) VALUES ($1,$2,$3,$4,'','','',$5,'link_click',0,$6,0,$7,'validated','valid_traffic',$8,$9,$9,$9)
-            ON CONFLICT (idempotency_key) DO NOTHING`,
-            [
-              revId,
-              params.validationId || null,
-              params.idempotencyKey || `rev_clk_${clickId}`,
-              params.ownerId,
-              params.linkId,
-              earned,
-              toInt(params.riskScore, 0),
-              reconId,
-              now,
-            ]
-          );
 
           await pgInsertLedger(
             {
@@ -5930,7 +6196,11 @@ export async function txRecordClickAndCredit(params: {
       ]
     );
 
-    return { clickRecord, updatedOwner };
+    return {
+      clickRecord,
+      updatedOwner,
+      ...(persistedValidationId ? { persistedValidationId } : {}),
+    };
   })
   );
 }
@@ -6454,6 +6724,7 @@ export async function txProcessAdExchangeSettlement(params: {
   riskScore?: number;
   validationId?: string;
   reconciliationId?: string;
+  parentValidation?: TrafficValidationParentInput;
 }): Promise<{
   campaign?: Record<string, any>;
   unit?: Record<string, any>;
@@ -6465,6 +6736,7 @@ export async function txProcessAdExchangeSettlement(params: {
   escrowHeld?: boolean;
   reconciliationId?: string;
   revenueValidationId?: string;
+  persistedValidationId?: string;
 }> {
   return runWithSchemaAutoHeal('txProcessAdExchangeSettlement', () =>
     withTransaction(async (client) => {
@@ -6481,6 +6753,7 @@ export async function txProcessAdExchangeSettlement(params: {
     const ledgerEntries: Record<string, any>[] = [];
     const targetTable = params.eventType === 'impression' ? 'ad_impressions' : 'ad_clicks';
     const idemKey = String(params.idempotencyKey || `${params.eventType}:${params.unitId}:${params.campaignId}:${genId('ev')}`);
+    const revIdemKey = `rev_${idemKey}`;
     const hourlyKey = params.isValid && !params.escrowHold && params.hourlyDedupKey ? String(params.hourlyDedupKey).trim().slice(0, 200) : null;
     const revId = genId('rev');
     const reconId = String(params.reconciliationId || genId('recon'));
@@ -6499,6 +6772,32 @@ export async function txProcessAdExchangeSettlement(params: {
         );
     if (existingEvt.rows.length > 0) {
       return { unit, campaign, ledgerEntries: [], deduplicated: true };
+    }
+
+    const existingRev = await client.query<{ id: string }>(
+      'SELECT id FROM revenue_validations WHERE idempotency_key = $1 LIMIT 1',
+      [revIdemKey]
+    );
+    if (existingRev.rows.length > 0) {
+      return { unit, campaign, ledgerEntries: [], deduplicated: true };
+    }
+
+    // Persist parent traffic_validations record FIRST inside this atomic transaction
+    let persistedValidationId: string | null = null;
+    if (params.parentValidation) {
+      const tvRes = await txInsertTrafficValidationParent(client, params.parentValidation);
+      if (!tvRes.inserted || !tvRes.validationId) {
+        return { unit, campaign, ledgerEntries: [], deduplicated: true };
+      }
+      persistedValidationId = tvRes.validationId;
+    } else if (params.validationId) {
+      const tvCheck = await client.query<{ id: string }>('SELECT id FROM traffic_validations WHERE id = $1 LIMIT 1', [
+        params.validationId,
+      ]);
+      if (tvCheck.rows.length === 0) {
+        throw new Error(`Parent traffic_validations row missing for validation_id=${params.validationId}`);
+      }
+      persistedValidationId = String(tvCheck.rows[0].id);
     }
 
     const recordAuditEvent = async (
@@ -6588,6 +6887,7 @@ export async function txProcessAdExchangeSettlement(params: {
         unit: mapAdUnitRow(updUnitRes.rows[0]),
         campaign: mapCampaignRow(updCmpRes.rows[0]),
         ledgerEntries,
+        ...(persistedValidationId ? { persistedValidationId } : {}),
       };
     }
 
@@ -6646,16 +6946,20 @@ export async function txProcessAdExchangeSettlement(params: {
         }
       }
 
-      await client.query(
+      if (!persistedValidationId) {
+        throw new Error('Cannot insert escrow revenue_validations without a persisted parent traffic_validations record');
+      }
+      const escRevRes = await client.query<{ id: string }>(
         `INSERT INTO revenue_validations (
           id, validation_id, idempotency_key, publisher_id, advertiser_id, campaign_id, ad_unit_id, link_id,
           source_type, gross_advertiser_usd, publisher_amount_usd, platform_fee_usd, risk_score, status, reason, reconciliation_id, created_at, updated_at
         ) VALUES ($1,$2,$3,$4,$5,$6,$7,'',$8,$9,$10,$11,$12,'pending_validation',$13,$14,$15,$15)
-        ON CONFLICT (idempotency_key) DO NOTHING`,
+        ON CONFLICT (idempotency_key) DO NOTHING
+        RETURNING id`,
         [
           revId,
-          params.validationId || null,
-          `rev_${idemKey}`,
+          persistedValidationId,
+          revIdemKey,
           pubUid,
           advUid,
           campaign.id,
@@ -6670,6 +6974,9 @@ export async function txProcessAdExchangeSettlement(params: {
           now,
         ]
       );
+      if (escRevRes.rows.length === 0) {
+        throw new Error(`Duplicate escrow revenue_validations idempotency_key blocked (${revIdemKey})`);
+      }
 
       return {
         unit,
@@ -6679,6 +6986,7 @@ export async function txProcessAdExchangeSettlement(params: {
         escrowHeld: true,
         reconciliationId: reconId,
         revenueValidationId: revId,
+        persistedValidationId,
       };
     }
 
@@ -6860,16 +7168,20 @@ export async function txProcessAdExchangeSettlement(params: {
     }
 
     if (pubShare > 0 || advCost > 0) {
-      await client.query(
+      if (!persistedValidationId) {
+        throw new Error('Cannot insert validated revenue_validations without a persisted parent traffic_validations record');
+      }
+      const valRevRes = await client.query<{ id: string }>(
         `INSERT INTO revenue_validations (
           id, validation_id, idempotency_key, publisher_id, advertiser_id, campaign_id, ad_unit_id, link_id,
           source_type, gross_advertiser_usd, publisher_amount_usd, platform_fee_usd, risk_score, status, reason, reconciliation_id, hourly_dedup_key, released_at, created_at, updated_at
         ) VALUES ($1,$2,$3,$4,$5,$6,$7,'',$8,$9,$10,$11,$12,'validated','valid_traffic',$13,$14,$15,$15,$15)
-        ON CONFLICT (idempotency_key) DO NOTHING`,
+        ON CONFLICT (idempotency_key) DO NOTHING
+        RETURNING id`,
         [
           revId,
-          params.validationId || null,
-          `rev_${idemKey}`,
+          persistedValidationId,
+          revIdemKey,
           pubUid,
           advUid,
           campaign.id,
@@ -6884,6 +7196,9 @@ export async function txProcessAdExchangeSettlement(params: {
           now,
         ]
       );
+      if (valRevRes.rows.length === 0) {
+        throw new Error(`Duplicate validated revenue_validations idempotency_key blocked (${revIdemKey})`);
+      }
     }
 
     return {
@@ -6894,6 +7209,7 @@ export async function txProcessAdExchangeSettlement(params: {
       ledgerEntries,
       reconciliationId: reconId,
       revenueValidationId: revId,
+      ...(persistedValidationId ? { persistedValidationId } : {}),
     };
   })
   );
