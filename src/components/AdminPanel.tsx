@@ -288,6 +288,19 @@ export function AdminPanel({
   >({});
   const [adminAdUnits, setAdminAdUnits] = useState<PublisherAdUnit[]>([]);
   const [previewAdminCampaign, setPreviewAdminCampaign] = useState<AdCampaign | null>(null);
+  const onNotifyRef = React.useRef(onNotify);
+  onNotifyRef.current = onNotify;
+  const adminLoadInFlightRef = React.useRef<Promise<void> | null>(null);
+  const adminWsTimerRef = React.useRef<number | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (adminWsTimerRef.current) {
+        window.clearTimeout(adminWsTimerRef.current);
+        adminWsTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const loadAdminProfile = useCallback(async () => {
     if (!isAdmin) return;
@@ -332,8 +345,12 @@ export function AdminPanel({
 
   const loadAdminData = useCallback(async () => {
     if (!isAdmin) return;
-    setLoading(true);
-    try {
+    if (adminLoadInFlightRef.current) {
+      return adminLoadInFlightRef.current;
+    }
+    const task = (async () => {
+      setLoading(true);
+      try {
       void loadAdminProfile();
       const fbToken = firebaseUser ? await firebaseUser.getIdToken().catch(() => '') : '';
       if (fbToken) setFirebaseIdToken(fbToken);
@@ -517,12 +534,21 @@ export function AdminPanel({
           })
           .catch(() => {});
       }
-    } catch (err: any) {
-      onNotify('error', err.message || 'Gagal memuat data Admin Panel.');
+      } catch (err: any) {
+        onNotifyRef.current('error', err.message || 'Gagal memuat data Admin Panel.');
+      } finally {
+        setLoading(false);
+      }
+    })();
+    adminLoadInFlightRef.current = task;
+    try {
+      await task;
     } finally {
-      setLoading(false);
+      if (adminLoadInFlightRef.current === task) {
+        adminLoadInFlightRef.current = null;
+      }
     }
-  }, [isAdmin, isFirebaseAdmin, adminPanelSession, firebaseUser, loadAdminProfile, onNotify]);
+  }, [isAdmin, isFirebaseAdmin, adminPanelSession, firebaseUser, loadAdminProfile]);
 
   useEffect(() => {
     void loadAdminData();
@@ -599,9 +625,20 @@ export function AdminPanel({
       } else if (evt.type === 'notification:new' && evt.data?.title) {
         onNotify('info', String(evt.data.title));
       }
-      void loadAdminData();
+      if (adminWsTimerRef.current) {
+        window.clearTimeout(adminWsTimerRef.current);
+      }
+      adminWsTimerRef.current = window.setTimeout(() => {
+        adminWsTimerRef.current = null;
+        void loadAdminData();
+      }, 1500);
     }
   });
+
+  const handleAdminControlRefresh = useCallback(async () => {
+    await refreshAccount();
+    await loadAdminData();
+  }, [refreshAccount, loadAdminData]);
 
   useEffect(() => {
     setSidebarAvatarError(false);
@@ -3284,10 +3321,7 @@ export function AdminPanel({
               tab={tab}
               adminToken={adminPanelSession?.token}
               users={users}
-              onRefresh={async () => {
-                await refreshAccount();
-                await loadAdminData();
-              }}
+              onRefresh={handleAdminControlRefresh}
               onNotify={onNotify}
             />
           )}

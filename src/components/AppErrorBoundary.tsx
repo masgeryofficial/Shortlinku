@@ -39,6 +39,13 @@ export class AppErrorBoundary extends React.Component<
     console.error('[Shortlinku] UI render boundary caught error:', error, errorInfo);
   }
 
+  private handleSoftRecover = (): void => {
+    this.setState({
+      hasError: false,
+      errorMessage: '',
+    });
+  };
+
   private handleReload = (): void => {
     if (typeof window !== 'undefined') {
       window.location.reload();
@@ -80,7 +87,7 @@ export class AppErrorBoundary extends React.Component<
                 Tampilan Mengalami Gangguan Sementara
               </h1>
               <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                Aplikasi gagal merender halaman pada sesi ini. Muat ulang halaman atau bersihkan cache tampilan lokal untuk memulihkan Shortlinku.
+                Aplikasi gagal merender halaman pada sesi ini. Coba pulihkan tampilan terlebih dahulu atau muat ulang halaman jika diperlukan.
               </p>
             </div>
           </div>
@@ -91,23 +98,33 @@ export class AppErrorBoundary extends React.Component<
             </div>
           )}
 
-          <div className="flex flex-col sm:flex-row gap-2.5">
+          <div className="flex flex-col gap-2.5">
             <button
               type="button"
-              onClick={this.handleReload}
-              className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              onClick={this.handleSoftRecover}
+              className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
             >
               <RefreshCw className="w-4 h-4" aria-hidden="true" />
-              <span>Muat Ulang Halaman</span>
+              <span>Coba Lagi</span>
             </button>
-            <button
-              type="button"
-              onClick={this.handleResetLocalAndReload}
-              className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
-            >
-              <RotateCcw className="w-4 h-4" aria-hidden="true" />
-              <span>Reset Cache Tampilan</span>
-            </button>
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <button
+                type="button"
+                onClick={this.handleReload}
+                className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              >
+                <RefreshCw className="w-4 h-4" aria-hidden="true" />
+                <span>Muat Ulang Halaman</span>
+              </button>
+              <button
+                type="button"
+                onClick={this.handleResetLocalAndReload}
+                className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              >
+                <RotateCcw className="w-4 h-4" aria-hidden="true" />
+                <span>Reset Cache Tampilan</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>

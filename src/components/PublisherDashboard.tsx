@@ -410,6 +410,14 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
   const readNotifMapRef = useRef<Record<string, boolean>>({});
   const optimisticReadIdsRef = useRef<Record<string, string>>({});
   const notificationsLoadedRef = useRef<boolean>(false);
+  const firebaseUserRef = useRef(firebaseUser);
+  firebaseUserRef.current = firebaseUser;
+  const profileRef = useRef(profile);
+  profileRef.current = profile;
+  const notificationsRef = useRef(notifications);
+  notificationsRef.current = notifications;
+  const loadAllInFlightRef = useRef<Promise<void> | null>(null);
+  const wsRefreshTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     notificationsLoadedRef.current = false;
@@ -417,6 +425,15 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
     optimisticReadIdsRef.current = {};
     emittedPubMilestonesRef.current = new Set();
   }, [firebaseUser?.uid]);
+
+  useEffect(() => {
+    return () => {
+      if (wsRefreshTimerRef.current) {
+        window.clearTimeout(wsRefreshTimerRef.current);
+        wsRefreshTimerRef.current = null;
+      }
+    };
+  }, []);
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [cpmRates, setCpmRates] = useState<CountryCpmRate[]>([]);
   const [publisherEvents, setPublisherEvents] = useState<PublisherEvent[]>([]);
@@ -475,105 +492,107 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
   const [asAdCode, setAsAdCode] = useState('');
   const [asAutoAds, setAsAutoAds] = useState(false);
 
-  const loadAll = useCallback(async (opts?: { silent?: boolean; force?: boolean }) => {
-    if (!firebaseUser) return;
-    if (!opts?.silent) setLoadingData(true);
-    const forceRefresh = Boolean(opts?.force);
-    try {
-      if (forceRefresh) {
-        invalidatePublisherOverviewCache(firebaseUser.uid);
+  const loadAll = useCallback(
+    async (opts?: { silent?: boolean; force?: boolean }) => {
+      const activeUser = firebaseUserRef.current;
+      const uid = activeUser?.uid;
+      if (!uid) return;
+      if (loadAllInFlightRef.current && !opts?.force) {
+        return loadAllInFlightRef.current;
       }
-      if (firebaseUser.emailVerified || profile?.smtpEmailVerified || profile?.emailVerified) {
-        await syncPublisherClicksAndEarnings(firebaseUser.uid);
+
+      const task = (async () => {
+        if (!opts?.silent) setLoadingData(true);
+        const forceRefresh = Boolean(opts?.force);
+        try {
+          if (forceRefresh) {
+            invalidatePublisherOverviewCache(uid);
+          }
+          const activeProf = profileRef.current;
+          if (activeUser.emailVerified || activeProf?.smtpEmailVerified || activeProf?.emailVerified) {
+            await syncPublisherClicksAndEarnings(uid);
+          }
+          const [sl, dl, ws, as, cl, wd, ak, nf, tk, rates, monetizationResp, eventsPayload] = await Promise.all([
+            fetchUserShortLinks(uid, forceRefresh),
+            fetchUserDirectLinks(uid, forceRefresh),
+            fetchUserWebsites(uid, forceRefresh),
+            fetchUserAdSense(uid, forceRefresh),
+            fetchUserClicks(uid, forceRefresh),
+            fetchUserWithdrawals(uid, forceRefresh),
+            fetchUserApiKeys(uid),
+            fetchUserNotifications(uid, 'publisher'),
+            fetchUserTickets(uid),
+            getCountryCpmRates(forceRefresh),
+            fetchPublisherMonetizationData(uid, forceRefresh).catch(() => ({
+              adUnits: [],
+              monetizationSummary: null,
+              revenueValidations: [],
+              adPageviewsCount: 0,
+            })),
+            fetchPublisherEventsAndReferral().catch(() => ({ events: [], referralSummary: null })),
+          ]);
+          setShortLinks(sl);
+          setDirectLinks(dl);
+          setWebsites(ws);
+          setAdsenseList(as);
+          setClicks(cl);
+          setWithdrawals(wd);
+          setApiKeys(ak);
+          const nextReadMap: Record<string, boolean> = {};
+          const syncedNotifs = nf.map((n) => {
+            const optReadAt = n?.id ? optimisticReadIdsRef.current[n.id] : undefined;
+            const isRead = Boolean(n?.isRead || optReadAt);
+            if (n?.id && isRead) nextReadMap[n.id] = true;
+            return {
+              ...n,
+              isRead,
+              ...(isRead ? { readAt: n.readAt || optReadAt } : {}),
+            };
+          });
+          readNotifMapRef.current = nextReadMap;
+          notificationsLoadedRef.current = true;
+          setNotifications(syncedNotifs);
+          setTickets(tk);
+          setCpmRates(rates);
+          setAdUnits(Array.isArray(monetizationResp?.adUnits) ? monetizationResp.adUnits : []);
+          setMonetizationSummary(monetizationResp?.monetizationSummary || null);
+          setRevenueValidations(
+            Array.isArray(monetizationResp?.revenueValidations)
+              ? monetizationResp.revenueValidations
+              : []
+          );
+          setPublisherEvents(Array.isArray(eventsPayload?.events) ? eventsPayload.events : []);
+          setReferralSummary(eventsPayload?.referralSummary || null);
+          if (ws.length > 0) {
+            setSelectedGuideSiteId((prev) => prev || ws[0].id);
+          }
+          const firstVerified = ws.find((w) => w.verificationStatus === 'verified');
+          if (firstVerified) {
+            setAsWebsiteId((prev) => prev || firstVerified.id);
+          }
+        } catch (err) {
+          console.error('Error loading publisher data:', err);
+        } finally {
+          if (!opts?.silent) setLoadingData(false);
+        }
+      })();
+
+      loadAllInFlightRef.current = task;
+      try {
+        await task;
+      } finally {
+        if (loadAllInFlightRef.current === task) {
+          loadAllInFlightRef.current = null;
+        }
       }
-      const [sl, dl, ws, as, cl, wd, ak, nf, tk, rates, monetizationResp, eventsPayload] = await Promise.all([
-        fetchUserShortLinks(firebaseUser.uid, forceRefresh),
-        fetchUserDirectLinks(firebaseUser.uid, forceRefresh),
-        fetchUserWebsites(firebaseUser.uid, forceRefresh),
-        fetchUserAdSense(firebaseUser.uid, forceRefresh),
-        fetchUserClicks(firebaseUser.uid, forceRefresh),
-        fetchUserWithdrawals(firebaseUser.uid, forceRefresh),
-        fetchUserApiKeys(firebaseUser.uid),
-        fetchUserNotifications(firebaseUser.uid, 'publisher'),
-        fetchUserTickets(firebaseUser.uid),
-        getCountryCpmRates(forceRefresh),
-        fetchPublisherMonetizationData(firebaseUser.uid, forceRefresh).catch(() => ({
-          adUnits: [],
-          monetizationSummary: null,
-          revenueValidations: [],
-          adPageviewsCount: 0,
-        })),
-        fetchPublisherEventsAndReferral().catch(() => ({ events: [], referralSummary: null })),
-      ]);
-      setShortLinks(sl);
-      setDirectLinks(dl);
-      setWebsites(ws);
-      setAdsenseList(as);
-      setClicks(cl);
-      setWithdrawals(wd);
-      setApiKeys(ak);
-      const nextReadMap: Record<string, boolean> = {};
-      const syncedNotifs = nf.map((n) => {
-        const optReadAt = n?.id ? optimisticReadIdsRef.current[n.id] : undefined;
-        const isRead = Boolean(n?.isRead || optReadAt);
-        if (n?.id && isRead) nextReadMap[n.id] = true;
-        return {
-          ...n,
-          isRead,
-          ...(isRead ? { readAt: n.readAt || optReadAt } : {}),
-        };
-      });
-      readNotifMapRef.current = nextReadMap;
-      notificationsLoadedRef.current = true;
-      setNotifications(syncedNotifs);
-      setTickets(tk);
-      setCpmRates(rates);
-      setAdUnits(Array.isArray(monetizationResp?.adUnits) ? monetizationResp.adUnits : []);
-      setMonetizationSummary(monetizationResp?.monetizationSummary || null);
-      setRevenueValidations(
-        Array.isArray(monetizationResp?.revenueValidations)
-          ? monetizationResp.revenueValidations
-          : []
-      );
-      setPublisherEvents(Array.isArray(eventsPayload?.events) ? eventsPayload.events : []);
-      setReferralSummary(eventsPayload?.referralSummary || null);
-      if (ws.length > 0 && !selectedGuideSiteId) setSelectedGuideSiteId(ws[0].id);
-      const firstVerified = ws.find((w) => w.verificationStatus === 'verified');
-      if (firstVerified && !asWebsiteId) setAsWebsiteId(firstVerified.id);
-    } catch (err) {
-      console.error('Error loading publisher data:', err);
-    } finally {
-      if (!opts?.silent) setLoadingData(false);
-    }
-  }, [firebaseUser, selectedGuideSiteId, asWebsiteId]);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [firebaseUser?.uid]
+  );
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
-
-  useEffect(() => {
-    if (!firebaseUser) return;
-    const syncFresh = () => {
-      if (document.visibilityState === 'visible') {
-        void refreshAccount({ keepInDashboard: true });
-        void loadAll({ silent: true, force: true });
-      }
-    };
-    const intervalId = window.setInterval(syncFresh, 12000);
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        syncFresh();
-      }
-    };
-    const onFocus = () => syncFresh();
-    document.addEventListener('visibilitychange', onVisibility);
-    window.addEventListener('focus', onFocus);
-    return () => {
-      window.clearInterval(intervalId);
-      document.removeEventListener('visibilitychange', onVisibility);
-      window.removeEventListener('focus', onFocus);
-    };
-  }, [firebaseUser, loadAll, refreshAccount]);
 
   useRealtimeSocket('user', (evt) => {
     if (evt.type === 'support:ticket_updated' && evt.data?.id) {
@@ -673,8 +692,14 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
       return;
     }
     if (evt.type === 'ad:impression' || evt.type === 'ad:click' || evt.type === 'wallet:updated' || evt.type === 'fraud:alert') {
-      void refreshAccount({ keepInDashboard: true });
-      void loadAll({ silent: true, force: true });
+      if (wsRefreshTimerRef.current) {
+        window.clearTimeout(wsRefreshTimerRef.current);
+      }
+      wsRefreshTimerRef.current = window.setTimeout(() => {
+        wsRefreshTimerRef.current = null;
+        void refreshAccount({ keepInDashboard: true });
+        void loadAll({ silent: true, force: true });
+      }, 1500);
     }
   });
 
@@ -699,7 +724,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
     const reachedEarn = earnTiers.find((t) => totalEarn >= t);
     if (reachedEarn) {
       const mId = `pub_earn_${reachedEarn}`;
-      if (!emittedPubMilestonesRef.current.has(mId) && !notifications.some((n) => n.id === mId)) {
+      if (!emittedPubMilestonesRef.current.has(mId) && !notificationsRef.current.some((n) => n.id === mId)) {
         emittedPubMilestonesRef.current.add(mId);
         void upsertClientNotification({
           id: mId,
@@ -726,7 +751,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
     const reachedClicks = clickTiers.find((t) => totalValid >= t);
     if (reachedClicks) {
       const cId = `pub_clicks_${reachedClicks}`;
-      if (!emittedPubMilestonesRef.current.has(cId) && !notifications.some((n) => n.id === cId)) {
+      if (!emittedPubMilestonesRef.current.has(cId) && !notificationsRef.current.some((n) => n.id === cId)) {
         emittedPubMilestonesRef.current.add(cId);
         void upsertClientNotification({
           id: cId,
@@ -745,7 +770,24 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
         });
       }
     }
-  }, [firebaseUser?.uid, profile, loadingData, clicks, adUnits, notifications]);
+  }, [firebaseUser?.uid, profile, loadingData, clicks, adUnits]);
+
+  const handleStableBalanceRefresh = useCallback(() => {
+    void refreshAccount({ keepInDashboard: true });
+  }, [refreshAccount]);
+
+  const handleOpenWithdrawalsTab = useCallback(() => {
+    setTab('withdrawals');
+  }, [setTab]);
+
+  const handleOpenAppealsTab = useCallback(() => {
+    setTab('fraud_appeals');
+  }, [setTab]);
+
+  const handlePremiumRefresh = useCallback(async () => {
+    await refreshAccount({ keepInDashboard: true });
+    await loadAll();
+  }, [refreshAccount, loadAll]);
 
   useEffect(() => {
     setAvatarLoadError(false);
@@ -3526,7 +3568,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
             <PublisherFraudAppealsTab
               websites={websites}
               onNotify={onNotify}
-              onBalanceRefresh={() => void refreshAccount({ keepInDashboard: true })}
+              onBalanceRefresh={handleStableBalanceRefresh}
             />
           )}
 
@@ -3534,9 +3576,9 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
           {tab === 'traffic_quality' && (
             <PublisherTrafficQualityTab
               onNotify={onNotify}
-              onOpenWithdrawals={() => setTab('withdrawals')}
-              onOpenAppeals={() => setTab('fraud_appeals')}
-              onBalanceRefresh={() => void refreshAccount({ keepInDashboard: true })}
+              onOpenWithdrawals={handleOpenWithdrawalsTab}
+              onOpenAppeals={handleOpenAppealsTab}
+              onBalanceRefresh={handleStableBalanceRefresh}
             />
           )}
 
@@ -3545,10 +3587,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
             <PublisherPremiumTab
               roleContext="publisher"
               profile={profile}
-              onRefresh={async () => {
-                await refreshAccount({ keepInDashboard: true });
-                await loadAll();
-              }}
+              onRefresh={handlePremiumRefresh}
               onNotify={onNotify}
             />
           )}

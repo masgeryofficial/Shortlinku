@@ -6,6 +6,7 @@ import {
   Clock,
   ExternalLink,
   MoreVertical,
+  RefreshCw,
   Send,
   ShieldAlert,
   ShieldCheck,
@@ -14,7 +15,12 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { auth } from '../../lib/firebase';
+import {
+  isAbortError,
+  resilientFetchJson,
+  ResilientHttpError,
+  resolveClientAuthToken,
+} from '../../lib/resilientFetch';
 import { useCurrency } from '../../context/CurrencyContext';
 import {
   AppealRefundRecord,
@@ -150,7 +156,16 @@ export function PublisherFraudAppealsTab({
   const [refunds, setRefunds] = useState<AppealRefundRecord[]>([]);
   const [scoreRecoveryHistory, setScoreRecoveryHistory] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
+
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+  const onBalanceRefreshRef = useRef(onBalanceRefresh);
+  onBalanceRefreshRef.current = onBalanceRefresh;
+  const mountedRef = useRef(true);
+  const activeAbortRef = useRef<AbortController | null>(null);
 
   // Dropdown action menu state
   const [openMenuAlertId, setOpenMenuAlertId] = useState<string | null>(null);
@@ -165,21 +180,29 @@ export function PublisherFraudAppealsTab({
   const [confirming, setConfirming] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
-  const loadData = useCallback(async () => {
-    if (!auth.currentUser) return;
-    setLoading(true);
+  const loadData = useCallback(async (opts?: { manual?: boolean }) => {
+    activeAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+
+    if (opts?.manual) {
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
     setLoadError(null);
+
     try {
-      const idToken = await auth.currentUser.getIdToken();
-      const resp = await fetch('/api/publisher/fraud-appeals', {
-        headers: { Authorization: `Bearer ${idToken}` },
-        cache: 'no-store',
+      const data = await resilientFetchJson<any>('/api/publisher/fraud-appeals', {
+        withUserAuth: true,
+        dedupe: true,
+        dedupeKey: 'GET:/api/publisher/fraud-appeals',
+        maxRetries: 2,
+        signal: controller.signal,
+        fallbackErrorMessage: 'Gagal memuat data kualitas trafik.',
       });
-      if (!resp.ok) {
-        const errJson = await resp.json().catch(() => null);
-        throw new Error(errJson?.error || 'Gagal memuat data kualitas trafik.');
-      }
-      const data = await resp.json();
+      if (!mountedRef.current || controller.signal.aborted) return;
+
       setQualityScore(Number(data?.combinedScore ?? data?.qualityScore ?? 100));
       setShortlinkScore(Number(data?.shortlinkScore ?? 100));
       setWebsiteScore(Number(data?.websiteScore ?? 100));
@@ -197,16 +220,33 @@ export function PublisherFraudAppealsTab({
       setScoreRecoveryHistory(
         Array.isArray(data?.scoreRecoveryHistory) ? data.scoreRecoveryHistory : []
       );
-      onBalanceRefresh?.();
+      setHasLoadedOnce(true);
     } catch (err: any) {
-      setLoadError(err?.message || 'Gagal memuat data kualitas trafik.');
+      if (isAbortError(err) || !mountedRef.current) return;
+      const errMsg =
+        err instanceof ResilientHttpError && err.isSessionExpired
+          ? err.message
+          : err?.message || 'Gagal memuat data kualitas trafik.';
+      setLoadError(errMsg);
     } finally {
-      setLoading(false);
+      if (activeAbortRef.current === controller) {
+        activeAbortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  }, [onBalanceRefresh]);
+  }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadData();
+    return () => {
+      mountedRef.current = false;
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+    };
   }, [loadData]);
 
   // Close 3-dot dropdown on outside click or Escape key
@@ -233,18 +273,6 @@ export function PublisherFraudAppealsTab({
     };
   }, [openMenuAlertId]);
 
-  // Close modal on Escape key when not submitting
-  useEffect(() => {
-    if (!selectedAlert) return;
-    const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submitting) {
-        closeModal();
-      }
-    };
-    document.addEventListener('keydown', handleEsc);
-    return () => document.removeEventListener('keydown', handleEsc);
-  });
-
   const openAppealModal = (alert: FraudAlert) => {
     setOpenMenuAlertId(null);
     setSelectedAlert(alert);
@@ -255,12 +283,24 @@ export function PublisherFraudAppealsTab({
     setConfirming(false);
   };
 
-  const closeModal = () => {
+  const closeModal = useCallback(() => {
     if (submitting) return;
     setSelectedAlert(null);
     setFormError(null);
     setConfirming(false);
-  };
+  }, [submitting]);
+
+  // Close modal on Escape key when not submitting
+  useEffect(() => {
+    if (!selectedAlert) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) {
+        closeModal();
+      }
+    };
+    document.addEventListener('keydown', handleEsc);
+    return () => document.removeEventListener('keydown', handleEsc);
+  }, [selectedAlert, submitting, closeModal]);
 
   const handlePrepareConfirm = (e: React.FormEvent) => {
     e.preventDefault();
@@ -282,11 +322,14 @@ export function PublisherFraudAppealsTab({
   };
 
   const handleConfirmSubmit = async () => {
-    if (!selectedAlert || !auth.currentUser) return;
+    if (!selectedAlert) return;
     setSubmitting(true);
     setFormError(null);
     try {
-      const idToken = await auth.currentUser.getIdToken();
+      const idToken = await resolveClientAuthToken(false);
+      if (!idToken) {
+        throw new Error('Sesi autentikasi berakhir. Silakan muat ulang atau masuk kembali.');
+      }
       const resp = await fetch('/api/publisher/appeals', {
         method: 'POST',
         headers: {
@@ -308,9 +351,9 @@ export function PublisherFraudAppealsTab({
 
       setSelectedAlert(null);
       setConfirming(false);
-      await loadData();
-      onBalanceRefresh?.();
-      onNotify(
+      await loadData({ manual: true });
+      onBalanceRefreshRef.current?.();
+      onNotifyRef.current(
         'success',
         'Pengajuan banding berhasil dikirim dan berstatus Menunggu Peninjauan Admin.'
       );
@@ -355,27 +398,47 @@ export function PublisherFraudAppealsTab({
     };
   }, [trafficStatus]);
 
+  const isInitialSkeleton = loading && !hasLoadedOnce;
+
   return (
     <div className="space-y-6">
       {/* 1. Page Title */}
-      <div>
-        <h1 className="text-xl font-bold text-slate-900 dark:text-white tracking-tight">
-          Kualitas Trafik &amp; Pengajuan Banding
-        </h1>
-        <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
-          Pantau skor kualitas trafik akun Anda, dana yang sedang ditahan, riwayat pengajuan banding, serta pengembalian dana yang disetujui Admin.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900 dark:text-white tracking-tight">
+            Kualitas Trafik &amp; Pengajuan Banding
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
+            Pantau skor kualitas trafik akun Anda, dana yang sedang ditahan, riwayat pengajuan banding, serta pengembalian dana yang disetujui Admin.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadData({ manual: true })}
+          disabled={loading || refreshing}
+          className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading || refreshing ? 'animate-spin' : ''}`} />
+          <span>Perbarui</span>
+        </button>
       </div>
 
       {loadError && (
-        <div className="bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-xl px-4 py-3 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-3">
-          <span>{loadError}</span>
+        <div
+          role="alert"
+          className="bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-xl px-4 py-3 text-xs text-red-700 dark:text-red-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{loadError}</span>
+          </div>
           <button
             type="button"
-            onClick={() => void loadData()}
-            className="font-semibold underline hover:no-underline cursor-pointer shrink-0"
+            onClick={() => void loadData({ manual: true })}
+            disabled={loading || refreshing}
+            className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
           >
-            Muat ulang
+            Coba Lagi
           </button>
         </div>
       )}
@@ -395,7 +458,7 @@ export function PublisherFraudAppealsTab({
               </span>
             )}
           </div>
-          {loading ? (
+          {isInitialSkeleton ? (
             <div className="h-8 w-28 bg-slate-100 dark:bg-slate-800 rounded animate-pulse mt-2" />
           ) : (
             <div className="mt-2">

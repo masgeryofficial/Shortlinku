@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, RefreshCw, ShieldAlert, ShieldCheck, Wallet } from 'lucide-react';
-import { auth } from '../../lib/firebase';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AlertTriangle, CheckCircle2, RefreshCw, ShieldAlert, ShieldCheck, Wallet } from 'lucide-react';
+import { isAbortError, resilientFetchJson } from '../../lib/resilientFetch';
 import { formatUsdClean } from '../../lib/defaults';
 
 interface AdvertiserTrafficQualityTabProps {
@@ -21,27 +21,51 @@ function formatTs(iso?: string | null): string {
 
 export function AdvertiserTrafficQualityTab({ onNotify }: AdvertiserTrafficQualityTabProps) {
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [data, setData] = useState<any>(null);
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+  const mountedRef = useRef(true);
+  const activeAbortRef = useRef<AbortController | null>(null);
 
   const loadReport = useCallback(async () => {
+    activeAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
     setLoading(true);
+    setLoadError(null);
     try {
-      const token = auth.currentUser ? await auth.currentUser.getIdToken() : '';
-      const resp = await fetch('/api/advertiser/traffic-quality', {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      const json = await resilientFetchJson<any>('/api/advertiser/traffic-quality', {
+        withUserAuth: true,
+        dedupe: true,
+        dedupeKey: 'GET:/api/advertiser/traffic-quality',
+        maxRetries: 2,
+        signal: controller.signal,
+        fallbackErrorMessage: 'Gagal memuat laporan proteksi trafik advertiser.',
       });
-      const json = await resp.json();
-      if (!resp.ok) throw new Error(json?.error || 'Gagal memuat laporan proteksi trafik advertiser.');
+      if (!mountedRef.current || controller.signal.aborted) return;
       setData(json);
     } catch (err: any) {
-      onNotify('error', err?.message || 'Gagal memuat laporan kualitas trafik.');
+      if (isAbortError(err) || !mountedRef.current) return;
+      const msg = err?.message || 'Gagal memuat laporan kualitas trafik.';
+      setLoadError(msg);
+      onNotifyRef.current('error', msg);
     } finally {
-      setLoading(false);
+      if (activeAbortRef.current === controller) {
+        activeAbortRef.current = null;
+      }
+      if (mountedRef.current) setLoading(false);
     }
-  }, [onNotify]);
+  }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadReport();
+    return () => {
+      mountedRef.current = false;
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+    };
   }, [loadReport]);
 
   const s = data?.summary || {};
@@ -62,12 +86,32 @@ export function AdvertiserTrafficQualityTab({ onNotify }: AdvertiserTrafficQuali
           type="button"
           onClick={() => void loadReport()}
           disabled={loading}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           <span>Perbarui Laporan</span>
         </button>
       </div>
+
+      {loadError && (
+        <div
+          role="alert"
+          className="bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-xl px-4 py-3 text-xs text-red-700 dark:text-red-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{loadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadReport()}
+            disabled={loading}
+            className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+          >
+            Coba Lagi
+          </button>
+        </div>
+      )}
 
       {/* KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

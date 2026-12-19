@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -29,7 +29,12 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { auth } from '../../lib/firebase';
+import {
+  isAbortError,
+  resilientFetchJson,
+  ResilientHttpError,
+  resolveClientAuthToken,
+} from '../../lib/resilientFetch';
 import { formatUsdClean } from '../../lib/defaults';
 
 export type AntiFraudSubPage =
@@ -117,7 +122,14 @@ export function AntiFraudCenterTab({
 }: AntiFraudCenterTabProps) {
   const [subPage, setSubPage] = useState<AntiFraudSubPage>('overview');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+  const onRefreshParentRef = useRef(onRefreshParent);
+  onRefreshParentRef.current = onRefreshParent;
+  const mountedRef = useRef(true);
+  const activeAbortRef = useRef<AbortController | null>(null);
 
   const [overview, setOverview] = useState<any>(null);
   const [trafficItems, setTrafficItems] = useState<any[]>([]);
@@ -166,7 +178,7 @@ export function AntiFraudCenterTab({
       const h: Record<string, string> = {};
       if (withJson) h['Content-Type'] = 'application/json';
       if (adminToken) h['x-admin-token'] = adminToken;
-      const freshToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '';
+      const freshToken = await resolveClientAuthToken(false);
       const bearer = freshToken || firebaseIdToken;
       if (bearer) h['Authorization'] = `Bearer ${bearer}`;
       return h;
@@ -175,9 +187,28 @@ export function AntiFraudCenterTab({
   );
 
   const loadSubPageData = useCallback(async () => {
+    activeAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
     setLoading(true);
+    setLoadError(null);
     try {
       const headers = await buildHeaders();
+      if (!headers['x-admin-token'] && !headers['Authorization']) {
+        setLoadError('Sesi admin belum terautentikasi atau telah kedaluwarsa. Silakan masuk ulang atau klik Coba Lagi.');
+        setLoading(false);
+        return;
+      }
+
+      const fetchGet = <T = any>(endpoint: string, fallbackErrorMessage: string) =>
+        resilientFetchJson<T>(endpoint, {
+          headers,
+          dedupe: true,
+          dedupeKey: `GET:${endpoint}:${adminToken ? 'adm' : 'fb'}`,
+          maxRetries: 2,
+          signal: controller.signal,
+          fallbackErrorMessage,
+        });
 
       const buildTrafficQuery = (typeParam: string) => {
         const qs = new URLSearchParams({ type: typeParam, limit: '150' });
@@ -192,9 +223,8 @@ export function AntiFraudCenterTab({
       };
 
       if (subPage === 'overview') {
-        const resp = await fetch('/api/admin/anti-fraud/overview', { headers });
-        const json = await resp.json();
-        if (!resp.ok) throw new Error(json?.error || 'Gagal memuat overview anti-fraud.');
+        const json = await fetchGet('/api/admin/anti-fraud/overview', 'Gagal memuat overview anti-fraud.');
+        if (!mountedRef.current || controller.signal.aborted) return;
         setOverview(json);
       } else if (
         subPage === 'traffic' ||
@@ -212,62 +242,67 @@ export function AntiFraudCenterTab({
           clicks: 'clicks',
           impressions: 'impressions',
         };
-        const resp = await fetch(buildTrafficQuery(typeMap[subPage] || 'all'), { headers });
-        const json = await resp.json();
-        if (!resp.ok) throw new Error(json?.error || 'Gagal memuat data trafik anti-fraud.');
+        const json = await fetchGet(
+          buildTrafficQuery(typeMap[subPage] || 'all'),
+          'Gagal memuat data trafik anti-fraud.'
+        );
+        if (!mountedRef.current || controller.signal.aborted) return;
         setTrafficItems(Array.isArray(json?.items) ? json.items : []);
         setTrafficTotal(Number(json?.totalMatched || 0));
       } else if (subPage === 'publishers') {
-        const resp = await fetch('/api/admin/anti-fraud/publishers-risk', { headers });
-        const json = await resp.json();
-        if (!resp.ok) throw new Error(json?.error || 'Gagal memuat risiko publisher.');
+        const json = await fetchGet('/api/admin/anti-fraud/publishers-risk', 'Gagal memuat risiko publisher.');
+        if (!mountedRef.current || controller.signal.aborted) return;
         setPublishersRisk(Array.isArray(json?.items) ? json.items : []);
       } else if (subPage === 'reports') {
         const qs = new URLSearchParams({ format: 'json' });
         if (dateFrom) qs.set('dateFrom', dateFrom);
         if (dateTo) qs.set('dateTo', dateTo);
-        const resp = await fetch(`/api/admin/anti-fraud/reports?${qs.toString()}`, { headers });
-        const json = await resp.json();
-        if (!resp.ok) throw new Error(json?.error || 'Gagal memuat laporan fraud.');
+        const json = await fetchGet(`/api/admin/anti-fraud/reports?${qs.toString()}`, 'Gagal memuat laporan fraud.');
+        if (!mountedRef.current || controller.signal.aborted) return;
         setReportsData(json);
       } else if (subPage === 'manual_review') {
-        const [revResp, invResp, ovResp] = await Promise.all([
-          fetch('/api/admin/anti-fraud/traffic?type=revenue&limit=150', { headers }),
-          fetch('/api/admin/anti-fraud/investigations', { headers }),
-          fetch('/api/admin/anti-fraud/overview', { headers }),
+        const [revJson, invJson, ovJson] = await Promise.all([
+          fetchGet('/api/admin/anti-fraud/traffic?type=revenue&limit=150', 'Gagal memuat antrean review.'),
+          fetchGet('/api/admin/anti-fraud/investigations', 'Gagal memuat investigasi.'),
+          fetchGet('/api/admin/anti-fraud/overview', 'Gagal memuat overview.'),
         ]);
-        const [revJson, invJson, ovJson] = await Promise.all([revResp.json(), invResp.json(), ovResp.json()]);
-        if (!revResp.ok) throw new Error(revJson?.error || 'Gagal memuat antrean review.');
+        if (!mountedRef.current || controller.signal.aborted) return;
         setManualReviewQueue(Array.isArray(revJson?.items) ? revJson.items : []);
         setInvestigations(Array.isArray(invJson?.items) ? invJson.items : []);
         setOverview(ovJson);
       } else if (subPage === 'blacklist') {
-        const resp = await fetch('/api/admin/anti-fraud/blacklist', { headers });
-        const json = await resp.json();
-        if (!resp.ok) throw new Error(json?.error || 'Gagal memuat daftar blacklist.');
+        const json = await fetchGet('/api/admin/anti-fraud/blacklist', 'Gagal memuat daftar blacklist.');
+        if (!mountedRef.current || controller.signal.aborted) return;
         setBlacklist(Array.isArray(json?.items) ? json.items : []);
       } else if (subPage === 'rules') {
-        const resp = await fetch('/api/admin/anti-fraud/rules', { headers });
-        const json = await resp.json();
-        if (!resp.ok) throw new Error(json?.error || 'Gagal memuat aturan fraud.');
+        const json = await fetchGet('/api/admin/anti-fraud/rules', 'Gagal memuat aturan fraud.');
+        if (!mountedRef.current || controller.signal.aborted) return;
         setRules(Array.isArray(json?.items) ? json.items : []);
       } else if (subPage === 'audit_logs') {
-        const resp = await fetch('/api/admin/anti-fraud/audit-logs?limit=200', { headers });
-        const json = await resp.json();
-        if (!resp.ok) throw new Error(json?.error || 'Gagal memuat audit log anti-fraud.');
+        const json = await fetchGet('/api/admin/anti-fraud/audit-logs?limit=200', 'Gagal memuat audit log anti-fraud.');
+        if (!mountedRef.current || controller.signal.aborted) return;
         setAuditLogs(Array.isArray(json?.items) ? json.items : []);
       }
     } catch (err: any) {
-      onNotify('error', err?.message || 'Gagal memuat data Anti-Fraud Center.');
+      if (isAbortError(err) || !mountedRef.current) return;
+      const errMsg =
+        err instanceof ResilientHttpError && err.isSessionExpired
+          ? err.message
+          : err?.message || 'Gagal memuat data Anti-Fraud Center.';
+      setLoadError(errMsg);
+      onNotifyRef.current('error', errMsg);
     } finally {
-      setLoading(false);
+      if (activeAbortRef.current === controller) {
+        activeAbortRef.current = null;
+      }
+      if (mountedRef.current) setLoading(false);
     }
   }, [
+    adminToken,
     buildHeaders,
     campaignFilter,
     dateFrom,
     dateTo,
-    onNotify,
     publisherFilter,
     riskFilter,
     searchFilter,
@@ -276,7 +311,13 @@ export function AntiFraudCenterTab({
   ]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadSubPageData();
+    return () => {
+      mountedRef.current = false;
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+    };
   }, [loadSubPageData]);
 
   const handleManualReviewSubmit = async (e: React.FormEvent) => {
@@ -301,12 +342,12 @@ export function AntiFraudCenterTab({
       });
       const json = await resp.json();
       if (!resp.ok) throw new Error(json?.error || 'Gagal memproses keputusan review manual.');
-      onNotify('success', `Keputusan review (${reviewAction}) berhasil diterapkan dan dicatat di Audit Log.`);
+      onNotifyRef.current('success', `Keputusan review (${reviewAction}) berhasil diterapkan dan dicatat di Audit Log.`);
       setReviewTarget(null);
       setReviewReason('');
-      await Promise.all([loadSubPageData(), onRefreshParent?.()]);
+      await Promise.all([loadSubPageData(), onRefreshParentRef.current?.()]);
     } catch (err: any) {
-      onNotify('error', err?.message || 'Gagal memproses keputusan review manual.');
+      onNotifyRef.current('error', err?.message || 'Gagal memproses keputusan review manual.');
     } finally {
       setBusyKey(null);
     }
@@ -517,12 +558,32 @@ export function AntiFraudCenterTab({
           type="button"
           onClick={() => void loadSubPageData()}
           disabled={loading}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           <span>Muat Ulang</span>
         </button>
       </div>
+
+      {loadError && (
+        <div
+          role="alert"
+          className="bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-xl px-4 py-3 text-xs text-red-700 dark:text-red-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{loadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadSubPageData()}
+            disabled={loading}
+            className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+          >
+            Coba Lagi
+          </button>
+        </div>
+      )}
 
       {/* Sub-navigation bar (13 Anti-Fraud modules A–M) */}
       <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 rounded-xl overflow-x-auto">

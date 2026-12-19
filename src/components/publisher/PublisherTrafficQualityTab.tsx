@@ -1,6 +1,10 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, RefreshCw, ShieldAlert, ShieldCheck, Wallet } from 'lucide-react';
-import { auth } from '../../lib/firebase';
+import {
+  isAbortError,
+  resilientFetchJson,
+  ResilientHttpError,
+} from '../../lib/resilientFetch';
 import { formatUsdClean } from '../../lib/defaults';
 
 interface PublisherTrafficQualityTabProps {
@@ -46,34 +50,76 @@ export function PublisherTrafficQualityTab({
   onBalanceRefresh,
 }: PublisherTrafficQualityTabProps) {
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [data, setData] = useState<any>(null);
 
-  const loadQuality = useCallback(async () => {
-    setLoading(true);
-    try {
-      const token = auth.currentUser ? await auth.currentUser.getIdToken() : '';
-      const resp = await fetch('/api/publisher/traffic-quality', {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-        cache: 'no-store',
-      });
-      const json = await resp.json();
-      if (!resp.ok) throw new Error(json?.error || 'Gagal memuat laporan kualitas trafik publisher.');
-      setData(json);
-      onBalanceRefresh?.();
-    } catch (err: any) {
-      onNotify('error', err?.message || 'Gagal memuat kualitas trafik.');
-    } finally {
-      setLoading(false);
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+  const onBalanceRefreshRef = useRef(onBalanceRefresh);
+  onBalanceRefreshRef.current = onBalanceRefresh;
+  const mountedRef = useRef(true);
+  const activeAbortRef = useRef<AbortController | null>(null);
+
+  const loadQuality = useCallback(async (opts?: { manual?: boolean }) => {
+    activeAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+
+    if (opts?.manual) {
+      setRefreshing(true);
+    } else {
+      setLoading(true);
     }
-  }, [onNotify, onBalanceRefresh]);
+    setLoadError(null);
+
+    try {
+      const json = await resilientFetchJson<any>('/api/publisher/traffic-quality', {
+        withUserAuth: true,
+        dedupe: true,
+        dedupeKey: 'GET:/api/publisher/traffic-quality',
+        maxRetries: 2,
+        signal: controller.signal,
+        fallbackErrorMessage: 'Gagal memuat laporan kualitas trafik publisher.',
+      });
+      if (!mountedRef.current || controller.signal.aborted) return;
+      setData(json);
+      if (opts?.manual) {
+        onBalanceRefreshRef.current?.();
+      }
+    } catch (err: any) {
+      if (isAbortError(err) || !mountedRef.current) return;
+      const errMsg =
+        err instanceof ResilientHttpError && err.isSessionExpired
+          ? err.message
+          : err?.message || 'Gagal memuat kualitas trafik.';
+      setLoadError(errMsg);
+      onNotifyRef.current('error', errMsg);
+    } finally {
+      if (activeAbortRef.current === controller) {
+        activeAbortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    }
+  }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadQuality();
+    return () => {
+      mountedRef.current = false;
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+    };
   }, [loadQuality]);
 
   const s = data?.summary || {};
   const earn = data?.earnings || {};
   const throttledUnits = Array.isArray(s.throttledUnits) ? s.throttledUnits : [];
+  const showSkeleton = loading && !data;
 
   return (
     <div className="space-y-6">
@@ -91,22 +137,42 @@ export function PublisherTrafficQualityTab({
             <button
               type="button"
               onClick={onOpenAppeals}
-              className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+              className="min-h-[40px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
             >
               Ajukan Banding
             </button>
           )}
           <button
             type="button"
-            onClick={() => void loadQuality()}
-            disabled={loading}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+            onClick={() => void loadQuality({ manual: true })}
+            disabled={loading || refreshing}
+            className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer whitespace-nowrap disabled:opacity-60"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${loading || refreshing ? 'animate-spin' : ''}`} />
             <span>Perbarui</span>
           </button>
         </div>
       </div>
+
+      {loadError && (
+        <div
+          role="alert"
+          className="bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-xl px-4 py-3 text-xs text-red-700 dark:text-red-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{loadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadQuality({ manual: true })}
+            disabled={loading || refreshing}
+            className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+          >
+            Coba Lagi
+          </button>
+        </div>
+      )}
 
       {throttledUnits.length > 0 && (
         <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 rounded-xl p-4 flex items-start gap-3 text-xs text-amber-950 dark:text-amber-100">
@@ -130,15 +196,21 @@ export function PublisherTrafficQualityTab({
             <p className="text-xs text-slate-500 dark:text-slate-400">Traffic Quality Score</p>
             <ShieldCheck className="w-4 h-4 text-emerald-600" />
           </div>
-          <p className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-            {Number(s.qualityScorePct ?? s.combinedScore ?? 100).toFixed(1)}%
-          </p>
-          <p className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
-            Shortlink: {Number(s.shortlinkScore ?? 100)}/100 · Website: {Number(s.websiteScore ?? 100)}/100
-          </p>
-          <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-            {Number(s.validTraffic || 0)} valid · {Number(s.suspiciousTraffic || 0)} susp · {Number(s.invalidTraffic || 0)} invalid
-          </p>
+          {showSkeleton ? (
+            <div className="h-8 w-24 bg-slate-100 dark:bg-slate-800 rounded animate-pulse mt-1" />
+          ) : (
+            <>
+              <p className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+                {Number(s.qualityScorePct ?? s.combinedScore ?? 100).toFixed(1)}%
+              </p>
+              <p className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                Shortlink: {Number(s.shortlinkScore ?? 100)}/100 · Website: {Number(s.websiteScore ?? 100)}/100
+              </p>
+              <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                {Number(s.validTraffic || 0)} valid · {Number(s.suspiciousTraffic || 0)} susp · {Number(s.invalidTraffic || 0)} invalid
+              </p>
+            </>
+          )}
         </div>
 
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">

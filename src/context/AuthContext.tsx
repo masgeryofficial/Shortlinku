@@ -278,6 +278,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const forceNewSessionRef = useRef<boolean>(false);
   const suppressAuthObserverRef = useRef<boolean>(false);
   const activeLoadRef = useRef<Map<string, Promise<AuthResultInfo>>>(new Map());
+  const refreshAccountInFlightRef = useRef<Promise<RefreshAccountResult | void> | null>(null);
+  const platformSettingsRef = useRef<PlatformSettings>(DEFAULT_PLATFORM_SETTINGS);
+  platformSettingsRef.current = platformSettings;
 
   useEffect(() => {
     let active = true;
@@ -690,14 +693,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       };
       } catch (err: any) {
         const meta = extractAuthErrorMeta(err);
-        setProfile(null);
-        setPrivateInfo(null);
-        setProfileSyncError({
-          message: formatAuthErrorMessage(err, effectiveOpts?.authMode === 'register' ? 'register' : 'login'),
-          code: meta.code ? meta.code.toUpperCase() : undefined,
-          correlationId: meta.correlationId,
-          retryable: meta.retryable,
-        });
+        if (!effectiveOpts?.keepInDashboard) {
+          setProfile(null);
+          setPrivateInfo(null);
+          setProfileSyncError({
+            message: formatAuthErrorMessage(err, effectiveOpts?.authMode === 'register' ? 'register' : 'login'),
+            code: meta.code ? meta.code.toUpperCase() : undefined,
+            correlationId: meta.correlationId,
+            retryable: meta.retryable,
+          });
+        }
         throw err;
       }
     })();
@@ -718,11 +723,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     getPlatformSettings().then(setPlatformSettings).catch(() => {});
-
-    const onWindowFocus = () => {
-      void getPlatformSettings({ force: true }).then(setPlatformSettings).catch(() => {});
-    };
-    window.addEventListener('focus', onWindowFocus);
 
     try {
       const raw = sessionStorage.getItem(ADMIN_SESSION_STORAGE_KEY);
@@ -812,7 +812,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     });
     return () => {
       unsub();
-      window.removeEventListener('focus', onWindowFocus);
     };
   }, [loadAccountData]);
 
@@ -1440,58 +1439,90 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setPrivateInfo(null);
   };
 
-  const refreshAccount = async (opts?: { keepInDashboard?: boolean }): Promise<RefreshAccountResult | void> => {
-    let emailVerified = false;
-    let smtpEmailVerified = false;
-    let role: UserProfile['role'] | undefined;
-    let activeWorkspace: UserProfile['activeWorkspace'] | undefined;
-    let restrictedStatus: AccountRestrictionInfo['status'] | null = null;
-    let syncError: string | undefined;
+  const refreshAccount = useCallback(
+    async (opts?: { keepInDashboard?: boolean }): Promise<RefreshAccountResult | void> => {
+      if (refreshAccountInFlightRef.current) {
+        return refreshAccountInFlightRef.current;
+      }
 
-    const activeUser = getActiveUser();
-    if (activeUser) {
-      try {
-        await activeUser.reload().catch(() => {});
-        const freshToken = await activeUser.getIdToken(true);
-        emailVerified = Boolean(activeUser.emailVerified);
+      const task = (async (): Promise<RefreshAccountResult | void> => {
+        let emailVerified = false;
+        let smtpEmailVerified = false;
+        let role: UserProfile['role'] | undefined;
+        let activeWorkspace: UserProfile['activeWorkspace'] | undefined;
+        let restrictedStatus: AccountRestrictionInfo['status'] | null = null;
+        let syncError: string | undefined;
 
-        const stRes = await fetch('/api/registration/activation-status', {
-          headers: { Authorization: `Bearer ${freshToken}` },
-          cache: 'no-store',
-        }).catch(() => null);
-        if (stRes && stRes.ok) {
-          const stJson = await stRes.json().catch(() => null);
-          smtpEmailVerified = Boolean(
-            emailVerified || stJson?.smtpEmailVerified || stJson?.emailVerified || stJson?.firebaseEmailVerified
-          );
-          if (stJson?.role) role = stJson.role as UserProfile['role'];
-          if (stJson?.activeWorkspace) activeWorkspace = stJson.activeWorkspace as UserProfile['activeWorkspace'];
-        }
+        const activeUser = getActiveUser();
+        if (activeUser) {
+          try {
+            await activeUser.reload().catch(() => {});
+            const freshToken = await activeUser.getIdToken(true);
+            emailVerified = Boolean(activeUser.emailVerified);
 
-        const loadRes = await loadAccountData(activeUser, opts);
-        if (loadRes?.role) role = loadRes.role;
-        restrictedStatus = loadRes?.restricted?.status ?? null;
-        if (!loadRes?.restricted) {
-          smtpEmailVerified = true;
-        }
-        const latestProf = await getUserProfileDoc(activeUser.uid).catch(() => null);
-        if (latestProf) {
-          if (latestProf.role) role = latestProf.role;
-          if (latestProf.activeWorkspace) activeWorkspace = latestProf.activeWorkspace;
-          if (latestProf.smtpEmailVerified || latestProf.emailVerified) {
-            smtpEmailVerified = true;
+            const stRes = await fetch('/api/registration/activation-status', {
+              headers: { Authorization: `Bearer ${freshToken}` },
+              cache: 'no-store',
+            }).catch(() => null);
+            if (stRes && stRes.ok) {
+              const stJson = await stRes.json().catch(() => null);
+              smtpEmailVerified = Boolean(
+                emailVerified ||
+                  stJson?.smtpEmailVerified ||
+                  stJson?.emailVerified ||
+                  stJson?.firebaseEmailVerified
+              );
+              if (stJson?.role) role = stJson.role as UserProfile['role'];
+              if (stJson?.activeWorkspace) {
+                activeWorkspace = stJson.activeWorkspace as UserProfile['activeWorkspace'];
+              }
+            }
+
+            const loadRes = await loadAccountData(activeUser, {
+              ...(opts || {}),
+              keepInDashboard: opts?.keepInDashboard,
+            });
+            if (loadRes?.role) role = loadRes.role;
+            restrictedStatus = loadRes?.restricted?.status ?? null;
+            if (!loadRes?.restricted) {
+              smtpEmailVerified = true;
+            }
+            const latestProf = await getUserProfileDoc(activeUser.uid).catch(() => null);
+            if (latestProf) {
+              if (latestProf.role) role = latestProf.role;
+              if (latestProf.activeWorkspace) activeWorkspace = latestProf.activeWorkspace;
+              if (latestProf.smtpEmailVerified || latestProf.emailVerified) {
+                smtpEmailVerified = true;
+              }
+            }
+          } catch (err: any) {
+            const msg = err?.message || 'Gagal menyinkronkan ulang status verifikasi akun.';
+            syncError = msg;
+            setVerificationSyncError(msg);
           }
         }
-      } catch (err: any) {
-        const msg = err?.message || 'Gagal menyinkronkan ulang status verifikasi akun.';
-        syncError = msg;
-        setVerificationSyncError(msg);
+        const settings = await getPlatformSettings({ force: true }).catch(
+          () => platformSettingsRef.current
+        );
+        try {
+          if (JSON.stringify(settings) !== JSON.stringify(platformSettingsRef.current)) {
+            setPlatformSettings(settings);
+          }
+        } catch {
+          setPlatformSettings(settings);
+        }
+        return { emailVerified, smtpEmailVerified, role, activeWorkspace, restrictedStatus, syncError };
+      })();
+
+      refreshAccountInFlightRef.current = task;
+      try {
+        return await task;
+      } finally {
+        refreshAccountInFlightRef.current = null;
       }
-    }
-    const settings = await getPlatformSettings({ force: true }).catch(() => platformSettings);
-    setPlatformSettings(settings);
-    return { emailVerified, smtpEmailVerified, role, activeWorkspace, restrictedStatus, syncError };
-  };
+    },
+    [getActiveUser, loadAccountData]
+  );
 
   const cancelPendingAccountDeletion = async () => {
     const activeUser = getActiveUser();

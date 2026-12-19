@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUpRight,
   CheckCircle2,
   Clock,
@@ -16,7 +17,12 @@ import {
   Webhook,
   XCircle,
 } from 'lucide-react';
-import { auth } from '../../lib/firebase';
+import {
+  isAbortError,
+  resilientFetchJson,
+  ResilientHttpError,
+  resolveClientAuthToken,
+} from '../../lib/resilientFetch';
 import { useCurrency } from '../../context/CurrencyContext';
 import {
   downloadCsvFile,
@@ -89,7 +95,14 @@ export function AdminNetworkControlTabs({
 }: AdminNetworkControlTabsProps) {
   const { formatMoney } = useCurrency();
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [data, setData] = useState<NetworkOverviewResponse | null>(null);
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
+  const mountedRef = useRef(true);
+  const activeAbortRef = useRef<AbortController | null>(null);
 
   // Finance & Promo state
   const [ledgerTypeFilter, setLedgerTypeFilter] = useState<string>('all');
@@ -133,27 +146,40 @@ export function AdminNetworkControlTabs({
   const buildAdminHeaders = useCallback(async (): Promise<Record<string, string>> => {
     const headers: Record<string, string> = {};
     if (adminToken) headers['x-admin-token'] = adminToken;
-    if (auth.currentUser) {
-      const idToken = await auth.currentUser.getIdToken().catch(() => '');
-      if (idToken) headers.Authorization = `Bearer ${idToken}`;
-    }
+    const idToken = await resolveClientAuthToken(false);
+    if (idToken) headers.Authorization = `Bearer ${idToken}`;
     return headers;
   }, [adminToken]);
 
   const loadOverview = useCallback(async () => {
     const headers = await buildAdminHeaders();
-    if (!headers['x-admin-token'] && !headers.Authorization) return;
+    if (!headers['x-admin-token'] && !headers.Authorization) {
+      setLoadError('Sesi admin belum terautentikasi atau telah kedaluwarsa. Silakan masuk ulang atau klik Coba Lagi.');
+      setLoading(false);
+      return;
+    }
+    activeAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+
     setLoading(true);
+    setLoadError(null);
     try {
-      const [resp, recon, errs, pLogs] = await Promise.all([
-        fetch('/api/admin/network-overview', { headers }),
+      const [json, recon, errs, pLogs] = await Promise.all([
+        resilientFetchJson<NetworkOverviewResponse>('/api/admin/network-overview', {
+          headers,
+          dedupe: true,
+          dedupeKey: `GET:/api/admin/network-overview:${tab}:${adminToken ? 'adm' : 'fb'}`,
+          maxRetries: 2,
+          signal: controller.signal,
+          fallbackErrorMessage: 'Gagal memuat data jaringan admin.',
+        }),
         tab === 'finance_ledger' ? fetchAdminRevenueReconciliation(20).catch(() => null) : Promise.resolve(null),
         tab === 'finance_ledger' ? fetchAdminPostgresErrors(25).catch(() => []) : Promise.resolve([]),
         tab === 'finance_ledger' ? fetchAdminAdPipelineLogs(40).catch(() => []) : Promise.resolve([]),
       ]);
-      const json = await resp.json().catch(() => null);
-      if (!resp.ok) throw new Error(json?.error || 'Gagal memuat data jaringan admin.');
-      setData(json as NetworkOverviewResponse);
+      if (!mountedRef.current || controller.signal.aborted) return;
+      setData(json);
       if (tab === 'finance_ledger') {
         setReconciliation(recon);
         setPgErrors(Array.isArray(errs) ? errs : []);
@@ -175,15 +201,32 @@ export function AdminNetworkControlTabs({
         setRoleDrafts(nextDrafts);
       }
     } catch (err: any) {
-      onNotify('error', err?.message || 'Gagal memuat ringkasan kontrol jaringan.');
+      if (isAbortError(err) || !mountedRef.current) return;
+      const errMsg =
+        err instanceof ResilientHttpError && err.isSessionExpired
+          ? err.message
+          : err?.message || 'Gagal memuat ringkasan kontrol jaringan.';
+      setLoadError(errMsg);
+      onNotifyRef.current('error', errMsg);
     } finally {
-      setLoading(false);
+      if (activeAbortRef.current === controller) {
+        activeAbortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setLoading(false);
+      }
     }
-  }, [buildAdminHeaders, onNotify, tab]);
+  }, [adminToken, buildAdminHeaders, tab]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadOverview();
-  }, [loadOverview, tab]);
+    return () => {
+      mountedRef.current = false;
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+    };
+  }, [loadOverview]);
 
   const userById = useMemo(() => {
     const m = new Map<string, UserProfile>();
@@ -395,9 +438,9 @@ export function AdminNetworkControlTabs({
             : `Banding ${srcLabel} disetujui & skor kualitas trafik Publisher telah diperbarui${scoreGain > 0 ? ` (+${scoreGain})` : ''}.`
           : 'Banding trafik ditolak, dana tetap ditahan, dan alasan penolakan telah dikirim ke Publisher.'
       );
-      await Promise.all([loadOverview(), onRefresh()]);
+      await Promise.all([loadOverview(), onRefreshRef.current()]);
     } catch (err: any) {
-      onNotify('error', err?.message || 'Gagal memproses banding trafik.');
+      onNotifyRef.current('error', err?.message || 'Gagal memproses banding trafik.');
     } finally {
       setAppealBusyId(null);
     }
@@ -524,12 +567,32 @@ export function AdminNetworkControlTabs({
             type="button"
             onClick={() => void loadOverview()}
             disabled={loading}
-            className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-60"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             <span>Muat Ulang</span>
           </button>
         </div>
+
+        {loadError && (
+          <div
+            role="alert"
+            className="bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-xl px-4 py-3 text-xs text-red-700 dark:text-red-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{loadError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadOverview()}
+              disabled={loading}
+              className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+            >
+              Coba Lagi
+            </button>
+          </div>
+        )}
 
         {/* 4 Financial KPI Cards */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1062,12 +1125,32 @@ export function AdminNetworkControlTabs({
             type="button"
             onClick={() => void loadOverview()}
             disabled={loading}
-            className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-60"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             <span>Refresh Data</span>
           </button>
         </div>
+
+        {loadError && (
+          <div
+            role="alert"
+            className="bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-xl px-4 py-3 text-xs text-red-700 dark:text-red-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{loadError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadOverview()}
+              disabled={loading}
+              className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+            >
+              Coba Lagi
+            </button>
+          </div>
+        )}
 
         {/* Traffic Appeals Queue */}
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
@@ -1495,12 +1578,32 @@ export function AdminNetworkControlTabs({
           type="button"
           onClick={() => void loadOverview()}
           disabled={loading}
-          className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+          className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-60"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           <span>Muat Ulang</span>
         </button>
       </div>
+
+      {loadError && (
+        <div
+          role="alert"
+          className="bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-xl px-4 py-3 text-xs text-red-700 dark:text-red-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{loadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadOverview()}
+            disabled={loading}
+            className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+          >
+            Coba Lagi
+          </button>
+        </div>
+      )}
 
       {/* 8-Role RBAC Matrix */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
