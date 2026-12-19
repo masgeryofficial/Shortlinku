@@ -62,6 +62,10 @@ function createAcidTestPgDb(dbState: InMemoryTables) {
     }
 
     // 1. traffic_appeals queries
+    if (qLow.includes('from traffic_appeals') && qLow.includes("where status = 'approved'")) {
+      const rows = Array.from(target.traffic_appeals.values()).filter((a) => a.status === 'approved');
+      return { rows, rowCount: rows.length };
+    }
     if (qLow.startsWith('select id, user_id, status, fraud_alert_id, monetization_source')) {
       const row = target.traffic_appeals.get(String(params[0]));
       return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
@@ -78,6 +82,14 @@ function createAcidTestPgDb(dbState: InMemoryTables) {
         const u = target.users.get(a.user_id);
         return { ...a, db_username: u?.username, db_full_name: u?.full_name };
       });
+      return { rows, rowCount: rows.length };
+    }
+    if (qLow.includes("from traffic_appeals where user_id = $1 and status = 'approved' and id <> $2")) {
+      const uid = String(params[0]);
+      const excludeId = String(params[1]);
+      const rows = Array.from(target.traffic_appeals.values()).filter(
+        (a) => a.user_id === uid && a.status === 'approved' && a.id !== excludeId
+      );
       return { rows, rowCount: rows.length };
     }
     if (qLow.includes('from traffic_appeals where user_id = $1')) {
@@ -138,6 +150,14 @@ function createAcidTestPgDb(dbState: InMemoryTables) {
     if (qLow.includes('from fraud_alerts where id = $1')) {
       const row = target.fraud_alerts.get(String(params[0]));
       return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+    }
+    if (qLow.includes('from fraud_alerts where revenue_validation_id = $1 and target_user_id = $2')) {
+      const revId = String(params[0]);
+      const uid = String(params[1]);
+      const rows = Array.from(target.fraud_alerts.values()).filter(
+        (f) => String(f.revenue_validation_id || f.data?.revenueValidationId || '') === revId && f.target_user_id === uid
+      );
+      return { rows: rows.slice(0, 1), rowCount: Math.min(1, rows.length) };
     }
     if (qLow.includes('from fraud_alerts where target_user_id = $1')) {
       const uid = String(params[0]);
@@ -200,6 +220,13 @@ function createAcidTestPgDb(dbState: InMemoryTables) {
       u.updated_at = params[3];
       return { rows: [u], rowCount: 1 };
     }
+    if (qLow.startsWith('update users set escrow_balance =')) {
+      const u = target.users.get(String(params[0]));
+      if (!u) return { rows: [], rowCount: 0 };
+      u.escrow_balance = Number(Number(params[1]).toFixed(6));
+      u.updated_at = params[2];
+      return { rows: [u], rowCount: 1 };
+    }
 
     // 4. revenue_validations queries
     if (qLow.includes('from revenue_validations where id = $1 and publisher_id = $2')) {
@@ -220,7 +247,7 @@ function createAcidTestPgDb(dbState: InMemoryTables) {
         (r) =>
           r.publisher_id === uid &&
           (r.status === 'pending_validation' || r.status === 'under_review') &&
-          srcTypes.includes(r.source_type)
+          (srcTypes.length === 0 || srcTypes.includes(r.source_type))
       );
       return { rows, rowCount: rows.length };
     }
@@ -839,6 +866,7 @@ async function runTests() {
   const verifyFirebaseTokenDetails = async (token: string) => {
     if (token === 'token_pub_1') return { uid: 'pub_1', email: 'pub@test.local', emailVerified: true };
     if (token === 'token_pub_2') return { uid: 'pub_2', email: 'pub2@test.local', emailVerified: true };
+    if (token === 'token_pub_legacy') return { uid: 'pub_legacy', email: 'legacy@test.local', emailVerified: true };
     return null;
   };
   const resolveAdminActor = async (req: Request) => {
@@ -1418,6 +1446,274 @@ async function runTests() {
       });
       const histCountAfter = (dbState.publisher_traffic_quality.get('pub_1')?.recovery_history_json || []).length;
       assert.equal(histCountAfter, histCountBefore);
+    });
+
+    await runCase('Test I: Legacy Approved Appeal Read Parity, Dry-Run/Execute Reconciliation, Sub-Cent Refund & Unlinked Alert Match', async () => {
+      const legNow = new Date().toISOString();
+      const legUid = 'pub_legacy';
+      dbState.users.set(legUid, {
+        uid: legUid,
+        username: 'legacypub',
+        full_name: 'Legacy Publisher',
+        email: 'legacy@test.local',
+        role: 'publisher',
+        status: 'active',
+        available_balance: 1.0,
+        escrow_balance: 0.0045,
+        total_earnings: 1.0,
+        advertiser_balance: 0,
+        promo_credit_balance: 0,
+        created_at: legNow,
+        updated_at: legNow,
+      });
+      // Legacy stuck revenue_validation using alternative source_type 'short_link'
+      dbState.revenue_validations.set('rv_leg_1', {
+        id: 'rv_leg_1',
+        publisher_id: legUid,
+        advertiser_id: '',
+        campaign_id: '',
+        source_type: 'short_link',
+        ad_unit_id: '',
+        link_id: 'lnk_leg_1',
+        gross_advertiser_usd: 0.0045,
+        publisher_amount_usd: 0.0045,
+        platform_fee_usd: 0,
+        risk_score: 50,
+        status: 'pending_validation',
+        reason: 'legacy_hold',
+        created_at: legNow,
+        updated_at: legNow,
+      });
+      // Legacy fraud_alert NEVER transitioned out of 'appealed'
+      dbState.fraud_alerts.set('frd_leg_1', {
+        id: 'frd_leg_1',
+        target_user_id: legUid,
+        ad_unit_id: '',
+        campaign_id: '',
+        severity: 'high',
+        status: 'appealed',
+        monetization_source: 'shortlink',
+        revenue_validation_id: 'rv_leg_1',
+        held_amount_usd: 0.0045,
+        data: {
+          id: 'frd_leg_1',
+          targetUserId: legUid,
+          monetizationSource: 'shortlink',
+          revenueValidationId: 'rv_leg_1',
+          severity: 'high',
+          status: 'appealed',
+          penaltyWeight: 15,
+          remainingPenaltyWeight: 15,
+          scoreRestored: false,
+          heldAmountUsd: 0.0045,
+          remainingHeldUsd: 0.0045,
+          refundedAmountUsd: 0,
+        },
+        created_at: legNow,
+        updated_at: legNow,
+      });
+      // Legacy approved appeal WITHOUT fraudAlertId (linked only by revenueValidationId)
+      dbState.traffic_appeals.set('apl_leg_1', {
+        id: 'apl_leg_1',
+        user_id: legUid,
+        status: 'approved',
+        fraud_alert_id: '',
+        monetization_source: 'shortlink',
+        revenue_validation_id: 'rv_leg_1',
+        refunded_usd: 0.0045,
+        score_before: 85,
+        score_after: 100,
+        score_delta: 15,
+        data: {
+          id: 'apl_leg_1',
+          userId: legUid,
+          status: 'approved',
+          monetizationSource: 'shortlink',
+          revenueValidationId: 'rv_leg_1',
+          refundedUsd: 0.0045,
+          remainingHeldUsd: 0,
+          scoreBefore: 85,
+          scoreAfter: 100,
+          scoreDelta: 15,
+        },
+        created_at: legNow,
+        updated_at: legNow,
+      });
+      dbState.wallet_ledger.set('tx_leg_refund', {
+        id: 'tx_leg_refund',
+        user_id: legUid,
+        role_context: 'publisher',
+        type: 'publisher_earning',
+        amount_usd: 0.0045,
+        reference_id: 'apl_leg_1',
+        idempotency_key: 'appeal_refund:apl_leg_1',
+        extra_data: { isAppealRefund: true },
+        status: 'completed',
+        created_at: legNow,
+      });
+      dbState.publisher_traffic_quality.set(legUid, {
+        publisher_id: legUid,
+        quality_score: 85,
+        shortlink_score: 85,
+        website_score: 100,
+        combined_score: 85,
+        pending_revenue_usd: 0.0045,
+        validated_revenue_usd: 0,
+        restored_points: 0,
+        recovery_history_json: [],
+        updated_at: legNow,
+      });
+
+      // 1) Read-time cross-check: BOTH Publisher endpoints immediately reflect 100/100 score!
+      const faLegacy = await fetch(`${baseUrl}/api/publisher/fraud-appeals`, {
+        headers: { Authorization: 'Bearer token_pub_legacy' },
+      });
+      const faJson: any = await faLegacy.json();
+      const tqLegacy = await fetch(`${baseUrl}/api/publisher/traffic-quality`, {
+        headers: { Authorization: 'Bearer token_pub_legacy' },
+      });
+      const tqJson: any = await tqLegacy.json();
+      assert.equal(faJson.combinedScore, 100);
+      assert.equal(tqJson.summary.combinedScore, 100);
+      assert.equal(tqJson.summary.qualityScorePct, 100);
+      assert.equal(faJson.shortlinkScore, tqJson.summary.shortlinkScore);
+      assert.equal(faJson.websiteScore, tqJson.summary.websiteScore);
+      assert.equal(faJson.totalHeldUsd, tqJson.earnings.escrowPendingUsd);
+
+      // 2) Dry-run reconciliation reports stale rows WITHOUT mutating anything
+      const dryRes = await fetch(`${baseUrl}/api/admin/appeals/reconcile-legacy`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-test-admin': '1' },
+        body: JSON.stringify({ dryRun: true }),
+      });
+      const dryJson: any = await dryRes.json();
+      assert.equal(dryRes.status, 200);
+      assert.equal(dryJson.dryRun, true);
+      assert.equal(dryJson.staleAlertsCount, 1);
+      assert.equal(dryJson.staleRevenueValidationsCount, 1);
+      assert.equal(dryJson.stalePublisherScoresCount, 1);
+      assert.equal(dbState.fraud_alerts.get('frd_leg_1')?.status, 'appealed');
+      assert.equal(dbState.revenue_validations.get('rv_leg_1')?.status, 'pending_validation');
+
+      // 3) Execute reconciliation repairs DB cleanly WITHOUT double-refunding available_balance
+      const execRes = await fetch(`${baseUrl}/api/admin/appeals/reconcile-legacy`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-test-admin': '1' },
+        body: JSON.stringify({ dryRun: false }),
+      });
+      const execJson: any = await execRes.json();
+      assert.equal(execRes.status, 200);
+      assert.equal(execJson.staleAlertsCount, 1);
+      assert.equal(dbState.fraud_alerts.get('frd_leg_1')?.status, 'approved');
+      assert.equal(dbState.fraud_alerts.get('frd_leg_1')?.held_amount_usd, 0);
+      assert.equal(dbState.revenue_validations.get('rv_leg_1')?.status, 'validated');
+      assert.equal(dbState.users.get(legUid)?.escrow_balance, 0);
+      assert.equal(dbState.users.get(legUid)?.available_balance, 1.0); // Zero double-refund!
+      assert.equal(dbState.publisher_traffic_quality.get(legUid)?.combined_score, 100);
+
+      // 4) Second dry-run confirms 100% idempotent (0 stale items remaining)
+      const secondDryRes = await fetch(`${baseUrl}/api/admin/appeals/reconcile-legacy`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-test-admin': '1' },
+        body: JSON.stringify({ dryRun: true }),
+      });
+      const secondDryJson: any = await secondDryRes.json();
+      assert.equal(secondDryJson.staleAlertsCount, 0);
+      assert.equal(secondDryJson.staleRevenueValidationsCount, 0);
+      assert.equal(secondDryJson.stalePublisherScoresCount, 0);
+
+      // 5) Sub-cent ($0.0045) NEW approval with source_type='short_link' & unlinked fraudAlertId
+      dbState.users.get(legUid)!.escrow_balance = 0.0045;
+      dbState.revenue_validations.set('rv_leg_new', {
+        id: 'rv_leg_new',
+        publisher_id: legUid,
+        advertiser_id: '',
+        campaign_id: '',
+        source_type: 'short_link',
+        ad_unit_id: '',
+        link_id: 'lnk_leg_2',
+        gross_advertiser_usd: 0.0045,
+        publisher_amount_usd: 0.0045,
+        platform_fee_usd: 0,
+        risk_score: 40,
+        status: 'pending_validation',
+        reason: 'suspicious',
+        created_at: legNow,
+        updated_at: legNow,
+      });
+      dbState.fraud_alerts.set('frd_leg_new', {
+        id: 'frd_leg_new',
+        target_user_id: legUid,
+        ad_unit_id: '',
+        campaign_id: '',
+        severity: 'medium',
+        status: 'appealed',
+        monetization_source: 'shortlink',
+        revenue_validation_id: 'rv_leg_new',
+        held_amount_usd: 0.0045,
+        data: {
+          id: 'frd_leg_new',
+          targetUserId: legUid,
+          monetizationSource: 'shortlink',
+          revenueValidationId: 'rv_leg_new',
+          severity: 'medium',
+          status: 'appealed',
+          penaltyWeight: 10,
+          remainingPenaltyWeight: 10,
+          scoreRestored: false,
+          heldAmountUsd: 0.0045,
+          remainingHeldUsd: 0.0045,
+          refundedAmountUsd: 0,
+        },
+        created_at: legNow,
+        updated_at: legNow,
+      });
+      dbState.traffic_appeals.set('apl_leg_new', {
+        id: 'apl_leg_new',
+        user_id: legUid,
+        status: 'pending',
+        fraud_alert_id: '',
+        monetization_source: 'shortlink',
+        revenue_validation_id: 'rv_leg_new',
+        refunded_usd: 0,
+        score_before: null,
+        score_after: null,
+        score_delta: 0,
+        data: {
+          id: 'apl_leg_new',
+          userId: legUid,
+          status: 'pending',
+          monetizationSource: 'shortlink',
+          revenueValidationId: 'rv_leg_new',
+          heldAmountUsd: 0.0045,
+          remainingHeldUsd: 0.0045,
+        },
+        created_at: legNow,
+        updated_at: legNow,
+      });
+
+      const subCentRes = await fetch(`${baseUrl}/api/admin/appeals/apl_leg_new/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-test-admin': '1' },
+        body: JSON.stringify({ decision: 'approved', adminNote: 'Sub-cent shortlink approved', releaseUsd: 0.0045 }),
+      });
+      const subCentJson: any = await subCentRes.json();
+      assert.equal(subCentRes.status, 200);
+      assert.equal(subCentJson.refundedUsd, 0.0045);
+      assert.equal(subCentJson.remainingHeldUsd, 0);
+      assert.equal(subCentJson.scoreDelta, 10);
+      assert.equal(subCentJson.combinedScore, 100);
+      assert.equal(dbState.users.get(legUid)?.escrow_balance, 0);
+      assert.equal(dbState.users.get(legUid)?.available_balance, 1.0045);
+      assert.equal(dbState.revenue_validations.get('rv_leg_new')?.status, 'validated');
+
+      // Cross-endpoint parity after sub-cent approval
+      const faAfter = await (await fetch(`${baseUrl}/api/publisher/fraud-appeals`, { headers: { Authorization: 'Bearer token_pub_legacy' } })).json() as any;
+      const tqAfter = await (await fetch(`${baseUrl}/api/publisher/traffic-quality`, { headers: { Authorization: 'Bearer token_pub_legacy' } })).json() as any;
+      assert.equal(faAfter.combinedScore, 100);
+      assert.equal(tqAfter.summary.combinedScore, 100);
+      assert.equal(faAfter.totalHeldUsd, 0);
+      assert.equal(tqAfter.earnings.escrowPendingUsd, 0);
     });
 
     // Optional live Vercel Preview read-only verification if PREVIEW_BASE_URL is provided

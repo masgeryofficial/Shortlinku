@@ -17,6 +17,14 @@ import {
   pgPruneExpiredAntiFraudLogs,
   txResolveRevenueValidation,
 } from './db.ts';
+import {
+  buildScoreRecoveryHistoryFallback,
+  computeUnifiedHeldFunds,
+  computeUnifiedTrafficScores,
+  reconcileAlertReadView,
+  resolveMonetizationSource,
+  roundUsd6,
+} from './appealScoreEngine.ts';
 
 export interface AntiFraudExtensionDeps {
   app: Express;
@@ -1133,21 +1141,7 @@ export function attachAntiFraudExtension(deps: AntiFraudExtensionDeps) {
     const uid = authUser.uid;
     ensureAntiFraudStoreState(platformStore);
 
-    const resolveSource = (item: any): 'shortlink' | 'website' => {
-      const raw = String(item?.monetizationSource || item?.sourceType || '').trim().toLowerCase();
-      if (raw === 'shortlink' || raw === 'short_link' || raw === 'direct_link' || raw === 'link_click') return 'shortlink';
-      if (item?.linkId || item?.linkType) return 'shortlink';
-      return 'website';
-    };
-    const penaltyOf = (al: any): number => {
-      const stored = Number(al?.penaltyWeight);
-      if (Number.isFinite(stored) && stored > 0) return Math.max(1, Math.min(40, Math.round(stored)));
-      const sev = String(al?.severity || 'medium').toLowerCase();
-      if (sev === 'critical') return 20;
-      if (sev === 'high') return 15;
-      if (sev === 'low') return 5;
-      return 10;
-    };
+    const resolveSource = resolveMonetizationSource;
 
     const userDoc = platformStore.users?.[uid] || {};
     const pq = platformStore.publisherTrafficQuality?.[uid] || null;
@@ -1257,35 +1251,21 @@ export function attachAntiFraudExtension(deps: AntiFraudExtensionDeps) {
     const validClicks = Math.max(Number(dbPtqRow?.valid_clicks ?? pq?.validClicks ?? 0), pubClks.filter((c: any) => c.status === 'validated').length);
     const invalidClicks = Math.max(Number(dbPtqRow?.invalid_clicks ?? pq?.invalidClicks ?? 0), pubClks.filter((c: any) => c.status === 'rejected').length);
 
-    let shortlinkPenalty = 0;
-    let websitePenalty = 0;
-    let restoredPoints = 0;
-    for (const al of pubAlerts) {
-      const st = String(al.status || 'open').toLowerCase();
-      const baseW = penaltyOf(al);
-      const isFullyCleared = Boolean(al.scoreRestored) || st === 'approved' || st === 'resolved';
-      const remRaw = Number(al.remainingPenaltyWeight);
-      const remW = isFullyCleared
-        ? 0
-        : Number.isFinite(remRaw) && remRaw >= 0
-          ? Math.max(0, Math.min(baseW, Math.round(remRaw)))
-          : baseW;
-      restoredPoints += Math.max(0, baseW - remW);
-      if (remW > 0) {
-        if (resolveSource(al) === 'shortlink') shortlinkPenalty += remW;
-        else websitePenalty += remW;
-      }
-    }
-    const shortlinkScore = Math.max(0, Math.min(100, 100 - shortlinkPenalty));
-    const websiteScore = Math.max(0, Math.min(100, 100 - websitePenalty));
-    const combinedScore = Math.max(0, Math.min(100, 100 - (shortlinkPenalty + websitePenalty)));
+    const reconciledAlerts = pubAlerts.map((a: any) => reconcileAlertReadView(a, pubAppeals));
+    const scoreInfo = computeUnifiedTrafficScores(reconciledAlerts, pubAppeals);
+    const { shortlinkScore, websiteScore, combinedScore, restoredPointsTotal: restoredPoints } = scoreInfo;
 
     const pendingFromRev = pubRevs
       .filter((r: any) => r.status === 'pending_validation' || r.status === 'under_review')
       .reduce((s: number, r: any) => s + Number(r.publisherAmountUsd || 0), 0);
     const dbEscrow = Number(dbUserRow?.escrow_balance ?? userDoc.escrowBalance ?? 0);
-    const availableBalanceUsd = Number(Number(dbUserRow?.available_balance ?? userDoc.availableBalance ?? 0).toFixed(6));
-    const escrowPendingUsd = Number(Math.max(dbEscrow, pendingFromRev).toFixed(6));
+    const availableBalanceUsd = roundUsd6(dbUserRow?.available_balance ?? userDoc.availableBalance ?? 0);
+    const heldInfo = computeUnifiedHeldFunds({
+      dbEscrowBalance: dbEscrow,
+      pendingRevSum: pendingFromRev,
+      reconciledAlerts,
+    });
+    const escrowPendingUsd = heldInfo.totalHeldUsd;
     const validatedRevenueUsd = Number(
       Math.max(
         Number(dbPtqRow?.validated_revenue_usd ?? pq?.validatedRevenueUsd ?? 0),
@@ -1324,20 +1304,7 @@ export function attachAntiFraudExtension(deps: AntiFraudExtensionDeps) {
     const recoveryHistory =
       dbRecoveryHistory.length > 0
         ? dbRecoveryHistory
-        : pubAppeals
-            .filter((ap: any) => ap.status === 'approved' && (Number(ap.scoreDelta || 0) > 0 || Number(ap.refundedUsd || 0) > 0))
-            .map((ap: any) => ({
-              appealId: ap.id,
-              fraudAlertId: ap.fraudAlertId || '',
-              monetizationSource: resolveSource(ap),
-              scoreBefore: ap.scoreBefore ?? combinedScore,
-              scoreAfter: ap.scoreAfter ?? combinedScore,
-              scoreDelta: Number(ap.scoreDelta || 0),
-              refundedUsd: Number(ap.refundedUsd || 0),
-              reason: ap.adminNote || 'Banding disetujui Admin.',
-              reviewedBy: ap.reviewedBy || 'Admin',
-              at: ap.reviewedAt || ap.updatedAt,
-            }));
+        : buildScoreRecoveryHistoryFallback(pubAppeals, combinedScore);
 
     const sanitizedHistory = pubValidations.slice(0, 50).map((v: any) => ({
       id: v.id,
@@ -1355,7 +1322,6 @@ export function attachAntiFraudExtension(deps: AntiFraudExtensionDeps) {
     }));
 
     const ratioScorePct = totalVisitors > 0 ? Number(((validTraffic / totalVisitors) * 100).toFixed(2)) : 100;
-    const effectiveCombinedScore = pubAlerts.length > 0 ? combinedScore : ratioScorePct;
 
     res.setHeader('Cache-Control', 'no-store');
     return res.json({
@@ -1364,10 +1330,15 @@ export function attachAntiFraudExtension(deps: AntiFraudExtensionDeps) {
         validTraffic,
         suspiciousTraffic,
         invalidTraffic,
-        qualityScorePct: effectiveCombinedScore,
+        qualityScorePct: combinedScore,
+        rawValidTrafficRatioPct: ratioScorePct,
         combinedScore,
         shortlinkScore,
         websiteScore,
+        scoreStatus: scoreInfo.scoreStatus,
+        trafficStatus: scoreInfo.trafficStatus,
+        lastApprovedDelta: scoreInfo.lastApprovedDelta,
+        scoreSaturated: scoreInfo.scoreSaturated,
         restoredPoints: Math.max(Number(dbPtqRow?.restored_points || 0), restoredPoints),
         validImpressions,
         invalidImpressions,
@@ -1379,6 +1350,9 @@ export function attachAntiFraudExtension(deps: AntiFraudExtensionDeps) {
       earnings: {
         availableBalanceUsd,
         escrowPendingUsd,
+        escrowBalanceUsd: heldInfo.escrowBalanceUsd,
+        pendingValidationUsd: heldInfo.pendingValidationUsd,
+        alertsHeldUsd: heldInfo.alertsHeldUsd,
         validatedRevenueUsd,
         rejectedRevenueUsd,
       },

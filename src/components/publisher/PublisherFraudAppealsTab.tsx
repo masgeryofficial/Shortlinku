@@ -33,6 +33,7 @@ interface PublisherFraudAppealsTabProps {
   websites: Website[];
   onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
   onBalanceRefresh?: () => void;
+  syncNonce?: number;
 }
 
 function getSafeHttpUrl(raw?: string): string | null {
@@ -140,6 +141,7 @@ export function PublisherFraudAppealsTab({
   websites: _websites,
   onNotify,
   onBalanceRefresh,
+  syncNonce = 0,
 }: PublisherFraudAppealsTabProps) {
   const { formatMoney } = useCurrency();
   const [qualityScore, setQualityScore] = useState<number>(100);
@@ -149,6 +151,8 @@ export function PublisherFraudAppealsTab({
   const [lastApprovedDelta, setLastApprovedDelta] = useState<number>(0);
   const [scoreStatus, setScoreStatus] = useState<string>('Stabil');
   const [trafficStatus, setTrafficStatus] = useState<string>('Aman');
+  const [restoredPointsTotal, setRestoredPointsTotal] = useState<number>(0);
+  const [scoreSaturated, setScoreSaturated] = useState<boolean>(false);
   const [totalHeldUsd, setTotalHeldUsd] = useState<number>(0);
   const [totalRefundedUsd, setTotalRefundedUsd] = useState<number>(0);
   const [alerts, setAlerts] = useState<FraudAlert[]>([]);
@@ -212,6 +216,8 @@ export function PublisherFraudAppealsTab({
       setLastApprovedDelta(Number(data?.lastApprovedDelta ?? 0));
       setScoreStatus(String(data?.scoreStatus || 'Stabil'));
       setTrafficStatus(String(data?.trafficStatus || 'Aman'));
+      setRestoredPointsTotal(Number(data?.restoredPointsTotal ?? 0));
+      setScoreSaturated(Boolean(data?.scoreSaturated));
       setTotalHeldUsd(Number(data?.totalHeldUsd ?? 0));
       setTotalRefundedUsd(Number(data?.totalRefundedUsd ?? 0));
       setAlerts(Array.isArray(data?.alerts) ? data.alerts : []);
@@ -248,6 +254,17 @@ export function PublisherFraudAppealsTab({
       activeAbortRef.current = null;
     };
   }, [loadData]);
+
+  // Single debounced refresh only when server pushes a fraud/wallet approval update
+  const prevSyncNonceRef = useRef(syncNonce);
+  useEffect(() => {
+    if (syncNonce !== prevSyncNonceRef.current) {
+      prevSyncNonceRef.current = syncNonce;
+      if (hasLoadedOnce) {
+        void loadData({ manual: true });
+      }
+    }
+  }, [syncNonce, hasLoadedOnce, loadData]);
 
   // Close 3-dot dropdown on outside click or Escape key
   useEffect(() => {
@@ -470,13 +487,19 @@ export function PublisherFraudAppealsTab({
               </p>
               <p
                 className={`text-xs font-medium mt-0.5 ${
-                  lastApprovedDelta > 0 || scoreStatus === 'Meningkat'
+                  lastApprovedDelta > 0 || restoredPointsTotal > 0 || scoreStatus === 'Meningkat'
                     ? 'text-emerald-700 dark:text-emerald-400'
                     : 'text-slate-500 dark:text-slate-400'
                 }`}
               >
                 Status: {scoreStatus}
+                {restoredPointsTotal > 0 ? ` · +${restoredPointsTotal} poin dipulihkan` : ''}
               </p>
+              {scoreSaturated && (
+                <p className="text-[11px] text-amber-700 dark:text-amber-400 mt-0.5">
+                  Skor tertahan di batas 0 karena akumulasi penalti &gt; 100. Pulihkan alert lain untuk menaikkan skor.
+                </p>
+              )}
             </div>
           )}
         </div>
@@ -489,7 +512,7 @@ export function PublisherFraudAppealsTab({
             </p>
             <Wallet className="w-4 h-4 text-slate-400 dark:text-slate-500" />
           </div>
-          {loading ? (
+          {isInitialSkeleton ? (
             <div className="h-8 w-32 bg-slate-100 dark:bg-slate-800 rounded animate-pulse mt-2" />
           ) : (
             <div className="mt-2">
@@ -500,7 +523,9 @@ export function PublisherFraudAppealsTab({
                     : 'text-slate-900 dark:text-white'
                 }`}
               >
-                {formatMoney(totalHeldUsd)}
+                {totalHeldUsd > 0 && totalHeldUsd < 0.01
+                  ? `$${totalHeldUsd.toFixed(6).replace(/0+$/, '')}`
+                  : formatMoney(totalHeldUsd)}
               </p>
               {availableBalanceUsd !== null && (
                 <p className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300 mt-1">
@@ -510,7 +535,10 @@ export function PublisherFraudAppealsTab({
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                 {totalRefundedUsd > 0 ? (
                   <span className="text-emerald-700 dark:text-emerald-400 font-medium">
-                    Dana Dikembalikan: {formatMoney(totalRefundedUsd)}
+                    Dana Dikembalikan:{' '}
+                    {totalRefundedUsd < 0.01
+                      ? `$${totalRefundedUsd.toFixed(6).replace(/0+$/, '')}`
+                      : formatMoney(totalRefundedUsd)}
                   </span>
                 ) : totalHeldUsd > 0 ? (
                   'Menunggu validasi atau hasil banding'
@@ -527,7 +555,7 @@ export function PublisherFraudAppealsTab({
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
             Status Trafik
           </p>
-          {loading ? (
+          {isInitialSkeleton ? (
             <div className="h-8 w-36 bg-slate-100 dark:bg-slate-800 rounded animate-pulse mt-2" />
           ) : (
             <div className="mt-2">

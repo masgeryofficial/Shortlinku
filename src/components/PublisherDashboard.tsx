@@ -418,6 +418,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
   notificationsRef.current = notifications;
   const loadAllInFlightRef = useRef<Promise<void> | null>(null);
   const wsRefreshTimerRef = useRef<number | null>(null);
+  const [appealSyncNonce, setAppealSyncNonce] = useState(0);
 
   useEffect(() => {
     notificationsLoadedRef.current = false;
@@ -699,6 +700,9 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
         wsRefreshTimerRef.current = null;
         void refreshAccount({ keepInDashboard: true });
         void loadAll({ silent: true, force: true });
+        if (evt.type === 'fraud:alert' || evt.type === 'wallet:updated') {
+          setAppealSyncNonce((n) => n + 1);
+        }
       }, 1500);
     }
   });
@@ -3569,6 +3573,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
               websites={websites}
               onNotify={onNotify}
               onBalanceRefresh={handleStableBalanceRefresh}
+              syncNonce={appealSyncNonce}
             />
           )}
 
@@ -3579,6 +3584,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
               onOpenWithdrawals={handleOpenWithdrawalsTab}
               onOpenAppeals={handleOpenAppealsTab}
               onBalanceRefresh={handleStableBalanceRefresh}
+              syncNonce={appealSyncNonce}
             />
           )}
 

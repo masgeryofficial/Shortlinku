@@ -122,6 +122,15 @@ export function AdminNetworkControlTabs({
     Record<string, { adminNote: string; releaseUsd?: string }>
   >({});
   const [appealBusyId, setAppealBusyId] = useState<string | null>(null);
+  const [reconcileBusy, setReconcileBusy] = useState(false);
+  const [reconcilePreview, setReconcilePreview] = useState<{
+    dryRun: boolean;
+    scannedApprovedAppeals: number;
+    affectedPublishers: number;
+    staleAlertsCount: number;
+    staleRevenueValidationsCount: number;
+    stalePublisherScoresCount: number;
+  } | null>(null);
 
   // RBAC Role editor state
   const [roleDrafts, setRoleDrafts] = useState<
@@ -443,6 +452,44 @@ export function AdminNetworkControlTabs({
       onNotifyRef.current('error', err?.message || 'Gagal memproses banding trafik.');
     } finally {
       setAppealBusyId(null);
+    }
+  };
+
+  const handleLegacyReconcile = async (dryRun: boolean) => {
+    setReconcileBusy(true);
+    try {
+      const headers = await buildAdminHeaders();
+      const resp = await fetch('/api/admin/appeals/reconcile-legacy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({ dryRun }),
+      });
+      const json = await resp.json().catch(() => null);
+      if (!resp.ok) throw new Error(json?.error || 'Gagal menjalankan rekonsiliasi banding lama.');
+      setReconcilePreview({
+        dryRun: Boolean(json?.dryRun),
+        scannedApprovedAppeals: Number(json?.scannedApprovedAppeals || 0),
+        affectedPublishers: Number(json?.affectedPublishers || 0),
+        staleAlertsCount: Number(json?.staleAlertsCount || 0),
+        staleRevenueValidationsCount: Number(json?.staleRevenueValidationsCount || 0),
+        stalePublisherScoresCount: Number(json?.stalePublisherScoresCount || 0),
+      });
+      if (dryRun) {
+        onNotifyRef.current(
+          'info',
+          `Preview selesai: ${json?.staleAlertsCount || 0} alert, ${json?.staleRevenueValidationsCount || 0} escrow, ${json?.stalePublisherScoresCount || 0} skor perlu disinkronkan.`
+        );
+      } else {
+        onNotifyRef.current(
+          'success',
+          `Rekonsiliasi aman selesai: ${json?.staleAlertsCount || 0} alert, ${json?.staleRevenueValidationsCount || 0} escrow, dan ${json?.stalePublisherScoresCount || 0} skor diperbarui (tanpa refund ganda).`
+        );
+        await Promise.all([loadOverview(), onRefreshRef.current()]);
+      }
+    } catch (err: any) {
+      onNotifyRef.current('error', err?.message || 'Gagal menjalankan rekonsiliasi banding lama.');
+    } finally {
+      setReconcileBusy(false);
     }
   };
 
@@ -1121,16 +1168,53 @@ export function AdminNetworkControlTabs({
               Tinjau anomali invalid traffic, proses pengajuan banding publisher, dan pantau performa unit iklan jaringan.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => void loadOverview()}
-            disabled={loading}
-            className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-60"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span>Refresh Data</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleLegacyReconcile(true)}
+              disabled={reconcileBusy || loading}
+              className="inline-flex items-center gap-1.5 px-3 py-2 border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 text-xs font-semibold rounded-lg hover:bg-amber-100 dark:hover:bg-amber-950/50 cursor-pointer disabled:opacity-60"
+            >
+              <ShieldAlert className="w-3.5 h-3.5" />
+              <span>{reconcileBusy ? 'Memeriksa...' : 'Preview Rekonsiliasi Lama'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void loadOverview()}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>Refresh Data</span>
+            </button>
+          </div>
         </div>
+
+        {reconcilePreview && (
+          <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 rounded-xl px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <p className="font-bold">
+                {reconcilePreview.dryRun ? 'Hasil Preview Rekonsiliasi Aman (Dry-Run)' : 'Rekonsiliasi Aman Selesai'}
+              </p>
+              <p className="font-mono tabular-nums text-[11px]">
+                Dipindai: {reconcilePreview.scannedApprovedAppeals} banding disetujui · {reconcilePreview.staleAlertsCount} alert tertahan · {reconcilePreview.staleRevenueValidationsCount} validasi escrow tertunda · {reconcilePreview.stalePublisherScoresCount} skor perlu sinkronisasi
+              </p>
+            </div>
+            {reconcilePreview.dryRun &&
+              (reconcilePreview.staleAlertsCount > 0 ||
+                reconcilePreview.staleRevenueValidationsCount > 0 ||
+                reconcilePreview.stalePublisherScoresCount > 0) && (
+                <button
+                  type="button"
+                  disabled={reconcileBusy}
+                  onClick={() => void handleLegacyReconcile(false)}
+                  className="px-3.5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+                >
+                  {reconcileBusy ? 'Menyinkronkan...' : 'Jalankan Rekonsiliasi Aman'}
+                </button>
+              )}
+          </div>
+        )}
 
         {loadError && (
           <div
@@ -1345,7 +1429,7 @@ export function AdminNetworkControlTabs({
                               type="number"
                               min="0"
                               max={heldCap > 0 ? heldCap : undefined}
-                              step="0.01"
+                              step="0.000001"
                               value={draft.releaseUsd ?? (heldCap > 0 ? String(heldCap) : '0')}
                               onChange={(e) =>
                                 setAppealDrafts({
@@ -1353,12 +1437,18 @@ export function AdminNetworkControlTabs({
                                   [a.id]: { ...draft, releaseUsd: e.target.value },
                                 })
                               }
-                              placeholder={heldCap.toFixed(2)}
+                              placeholder={heldCap > 0 && heldCap < 0.01 ? heldCap.toFixed(6) : heldCap.toFixed(2)}
                               className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg font-mono text-xs tabular-nums"
                             />
+                            <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-1 font-mono tabular-nums">
+                              Cap ditahan: ${heldCap > 0 && heldCap < 0.01 ? heldCap.toFixed(6) : heldCap.toFixed(4)}
+                              {Number((a as any).remainingPenaltyWeight || 0) > 0
+                                ? ` · Penalti pulih: +${Number((a as any).remainingPenaltyWeight)}`
+                                : ''}
+                            </p>
                             {heldCap > 0 && remainingPreview > 0 && (
-                              <p className="text-[10px] text-amber-700 dark:text-amber-400 mt-1 font-mono tabular-nums">
-                                Sisa tetap ditahan: ${remainingPreview.toFixed(2)} USD
+                              <p className="text-[10px] text-amber-700 dark:text-amber-400 mt-0.5 font-mono tabular-nums">
+                                Sisa tetap ditahan: ${remainingPreview < 0.01 ? remainingPreview.toFixed(6) : remainingPreview.toFixed(4)} USD
                               </p>
                             )}
                           </div>

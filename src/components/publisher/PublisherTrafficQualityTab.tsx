@@ -12,6 +12,7 @@ interface PublisherTrafficQualityTabProps {
   onOpenWithdrawals?: () => void;
   onOpenAppeals?: () => void;
   onBalanceRefresh?: () => void;
+  syncNonce?: number;
 }
 
 function formatTs(iso?: string | null): string {
@@ -48,6 +49,7 @@ export function PublisherTrafficQualityTab({
   onOpenWithdrawals,
   onOpenAppeals,
   onBalanceRefresh,
+  syncNonce = 0,
 }: PublisherTrafficQualityTabProps) {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -115,6 +117,17 @@ export function PublisherTrafficQualityTab({
       activeAbortRef.current = null;
     };
   }, [loadQuality]);
+
+  // Single debounced refresh only when server pushes a fraud/wallet approval update
+  const prevSyncNonceRef = useRef(syncNonce);
+  useEffect(() => {
+    if (syncNonce !== prevSyncNonceRef.current) {
+      prevSyncNonceRef.current = syncNonce;
+      if (data) {
+        void loadQuality({ manual: true });
+      }
+    }
+  }, [syncNonce, data, loadQuality]);
 
   const s = data?.summary || {};
   const earn = data?.earnings || {};
@@ -201,11 +214,17 @@ export function PublisherTrafficQualityTab({
           ) : (
             <>
               <p className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-                {Number(s.qualityScorePct ?? s.combinedScore ?? 100).toFixed(1)}%
+                {Number(s.combinedScore ?? s.qualityScorePct ?? 100)}/100
               </p>
               <p className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
                 Shortlink: {Number(s.shortlinkScore ?? 100)}/100 · Website: {Number(s.websiteScore ?? 100)}/100
               </p>
+              {(Number(s.lastApprovedDelta || 0) > 0 || Number(s.restoredPoints || 0) > 0) && (
+                <p className="text-[11px] font-semibold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                  {Number(s.lastApprovedDelta || 0) > 0 ? `+${Number(s.lastApprovedDelta)} banding disetujui · ` : ''}
+                  {Number(s.restoredPoints || 0) > 0 ? `+${Number(s.restoredPoints)} poin dipulihkan` : ''}
+                </p>
+              )}
               <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
                 {Number(s.validTraffic || 0)} valid · {Number(s.suspiciousTraffic || 0)} susp · {Number(s.invalidTraffic || 0)} invalid
               </p>
@@ -231,12 +250,22 @@ export function PublisherTrafficQualityTab({
             <p className="text-xs text-slate-500 dark:text-slate-400">Pendapatan Escrow Tertahan</p>
             <ShieldAlert className="w-4 h-4 text-amber-600" />
           </div>
-          <p className="text-2xl font-bold font-mono tabular-nums text-amber-700 dark:text-amber-400">
-            {formatUsdClean(Number(earn.escrowPendingUsd || 0))}
-          </p>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">
-            Menunggu validasi sebelum masuk Available Balance
-          </p>
+          {showSkeleton ? (
+            <div className="h-8 w-28 bg-slate-100 dark:bg-slate-800 rounded animate-pulse mt-1" />
+          ) : (
+            <>
+              <p className="text-2xl font-bold font-mono tabular-nums text-amber-700 dark:text-amber-400">
+                {Number(earn.escrowPendingUsd || 0) > 0 && Number(earn.escrowPendingUsd || 0) < 0.01
+                  ? `$${Number(earn.escrowPendingUsd).toFixed(6).replace(/0+$/, '')}`
+                  : formatUsdClean(Number(earn.escrowPendingUsd || 0))}
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {Number(earn.escrowPendingUsd || 0) > 0
+                  ? 'Menunggu validasi atau hasil banding'
+                  : 'Tidak ada saldo yang ditahan'}
+              </p>
+            </>
+          )}
         </div>
 
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">
