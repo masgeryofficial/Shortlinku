@@ -1262,13 +1262,18 @@ export function attachAntiFraudExtension(deps: AntiFraudExtensionDeps) {
     let restoredPoints = 0;
     for (const al of pubAlerts) {
       const st = String(al.status || 'open').toLowerCase();
-      const restored = Boolean(al.scoreRestored) || st === 'approved';
-      const w = penaltyOf(al);
-      if (!restored) {
-        if (resolveSource(al) === 'shortlink') shortlinkPenalty += w;
-        else websitePenalty += w;
-      } else {
-        restoredPoints += w;
+      const baseW = penaltyOf(al);
+      const isFullyCleared = Boolean(al.scoreRestored) || st === 'approved' || st === 'resolved';
+      const remRaw = Number(al.remainingPenaltyWeight);
+      const remW = isFullyCleared
+        ? 0
+        : Number.isFinite(remRaw) && remRaw >= 0
+          ? Math.max(0, Math.min(baseW, Math.round(remRaw)))
+          : baseW;
+      restoredPoints += Math.max(0, baseW - remW);
+      if (remW > 0) {
+        if (resolveSource(al) === 'shortlink') shortlinkPenalty += remW;
+        else websitePenalty += remW;
       }
     }
     const shortlinkScore = Math.max(0, Math.min(100, 100 - shortlinkPenalty));

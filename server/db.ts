@@ -12104,9 +12104,14 @@ export async function pgSyncPublisherTrafficQualityTx(
   );
   const existing = curRes.rows[0] || null;
   const prevHistory = Array.isArray(existing?.recovery_history_json) ? existing.recovery_history_json : [];
-  const nextHistory = params.recoveryEntry
-    ? [params.recoveryEntry, ...prevHistory].slice(0, 50)
-    : prevHistory;
+  const entryAppealId = params.recoveryEntry?.appealId ? String(params.recoveryEntry.appealId) : '';
+  const alreadyRecorded = entryAppealId
+    ? prevHistory.some((item: any) => String(item?.appealId || '') === entryAppealId)
+    : false;
+  const nextHistory =
+    params.recoveryEntry && !alreadyRecorded
+      ? [params.recoveryEntry, ...prevHistory].slice(0, 50)
+      : prevHistory;
 
   const nextPending =
     params.pendingRevenueUsd !== undefined

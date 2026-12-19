@@ -768,13 +768,15 @@ export interface FraudAlert {
   reason: string;
   qualityScore: number;
   penaltyWeight?: number;
+  remainingPenaltyWeight?: number;
   scoreRestored?: boolean;
   heldAmountUsd: number;
+  originalHeldAmountUsd?: number;
   refundedAmountUsd?: number;
   remainingHeldUsd?: number;
   ipMasked?: string;
   country?: string;
-  status: 'open' | 'investigating' | 'resolved' | 'appealed' | 'approved' | 'rejected';
+  status: 'open' | 'investigating' | 'resolved' | 'appealed' | 'partially_approved' | 'approved' | 'rejected';
   activeAppealId?: string;
   activeAppealStatus?: 'pending' | 'approved' | 'rejected';
   createdAt: string;

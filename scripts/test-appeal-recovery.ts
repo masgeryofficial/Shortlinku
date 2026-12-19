@@ -151,13 +151,22 @@ function createAcidTestPgDb(dbState: InMemoryTables) {
     if (qLow.startsWith('update fraud_alerts set status =')) {
       const row = target.fraud_alerts.get(String(params[0]));
       if (!row) return { rows: [], rowCount: 0 };
-      const statusMatch = qLow.match(/set status = '([a-z]+)'/);
-      row.status = statusMatch ? statusMatch[1] : row.status;
-      row.monetization_source = String(params[1]);
-      row.revenue_validation_id = String(params[2] || '');
-      row.held_amount_usd = Number(params[3]);
-      row.data = JSON.parse(String(params[4]));
-      row.updated_at = params[5];
+      if (qLow.includes('set status = $2')) {
+        row.status = String(params[1]);
+        row.monetization_source = String(params[2]);
+        row.revenue_validation_id = String(params[3] || '');
+        row.held_amount_usd = Number(params[4]);
+        row.data = JSON.parse(String(params[5]));
+        row.updated_at = params[6];
+      } else {
+        const statusMatch = qLow.match(/set status = '([a-z_]+)'/);
+        row.status = statusMatch ? statusMatch[1] : row.status;
+        row.monetization_source = String(params[1]);
+        row.revenue_validation_id = String(params[2] || '');
+        row.held_amount_usd = Number(params[3]);
+        row.data = JSON.parse(String(params[4]));
+        row.updated_at = params[5];
+      }
       return { rows: [row], rowCount: 1 };
     }
 
@@ -459,7 +468,14 @@ function createAcidTestPgDb(dbState: InMemoryTables) {
       const cur = await client.query(`SELECT pending_revenue_usd, validated_revenue_usd, restored_points, recovery_history_json FROM publisher_traffic_quality WHERE publisher_id = $1 FOR UPDATE`, [p.publisherId]);
       const ex = cur.rows[0] || null;
       const prevHist = Array.isArray(ex?.recovery_history_json) ? ex.recovery_history_json : [];
-      const nextHist = p.recoveryEntry ? [p.recoveryEntry, ...prevHist].slice(0, 50) : prevHist;
+      const entryAppealId = p.recoveryEntry?.appealId ? String(p.recoveryEntry.appealId) : '';
+      const alreadyRecorded = entryAppealId
+        ? prevHist.some((item: any) => String(item?.appealId || '') === entryAppealId)
+        : false;
+      const nextHist =
+        p.recoveryEntry && !alreadyRecorded
+          ? [p.recoveryEntry, ...prevHist].slice(0, 50)
+          : prevHist;
       const nextPending = p.pendingRevenueUsd !== undefined ? Number(p.pendingRevenueUsd) : Math.max(0, Number(ex?.pending_revenue_usd || 0) - Number(p.validatedRevenueDeltaUsd || 0));
       const nextVal = Number(ex?.validated_revenue_usd || 0) + Number(p.validatedRevenueDeltaUsd || 0);
       const nextRestored = Number(ex?.restored_points || 0) + Number(p.restoredPointsDelta || 0);
@@ -925,7 +941,7 @@ async function runTests() {
       assert.equal(revJson.shortlinkScore, 100);
       assert.equal(revJson.websiteScore, 90);
 
-      // Verify Neon DB rows
+      assert.equal(dbState.users.get('pub_1')?.total_earnings, 10.4);
       assert.equal(dbState.revenue_validations.get('rev_short_1')?.status, 'validated');
       assert.equal(dbState.fraud_events.get('fev_short_1')?.review_status, 'cleared_by_appeal');
       assert.equal(dbState.publisher_traffic_quality.get('pub_1')?.shortlink_score, 100);
@@ -966,12 +982,13 @@ async function runTests() {
       assert.equal(revJson.websiteScore, 100);
       assert.equal(revJson.combinedScore, 100);
       assert.equal(revJson.scoreDelta, 10);
+      assert.equal(dbState.users.get('pub_1')?.total_earnings, 10.9);
       assert.equal(dbState.revenue_validations.get('rev_web_1')?.status, 'validated');
       assert.equal(dbState.users.get('adv_zero')?.advertiser_balance, 0);
     });
 
-    // TEST C: Partial Approval
-    await runCase('Test C: Partial Approval -> Only Approved Portion Refunded, Remainder Remains Held', async () => {
+    // TEST C: Partial Approval (Proportional Penalty + Follow-Up Appeal on Remaining Held Funds)
+    await runCase('Test C: Partial Approval -> Proportional Penalty Only, Remainder Held & Follow-Up Appeal Allowed', async () => {
       const subResp = await fetch(`${baseUrl}/api/publisher/appeals`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: 'Bearer token_pub_2' },
@@ -984,6 +1001,7 @@ async function runTests() {
       assert.equal(subResp.status, 201);
       pub2PartialAppealId = subJson.appeal.id;
 
+      // Partial #1: release $0.40 of $1.00 held (40% -> restores floor(15 * 0.4) = 6 points; 9 remain active!)
       const revResp = await fetch(`${baseUrl}/api/admin/appeals/${pub2PartialAppealId}/review`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-test-admin': '1' },
@@ -999,12 +1017,65 @@ async function runTests() {
       assert.equal(revJson.remainingHeldUsd, 0.6);
       assert.equal(revJson.availableBalance, 5.4);
       assert.equal(revJson.escrowBalance, 1.1); // 1.50 - 0.40 = 1.10 (0.60 partial remainder + 0.50 other shortlink hold)
+      assert.equal(dbState.users.get('pub_2')?.total_earnings, 5.4);
       assert.equal(dbState.revenue_validations.get('rev_pub2_1')?.status, 'pending_validation');
       assert.equal(dbState.revenue_validations.get('rev_pub2_1')?.publisher_amount_usd, 0.6);
-      // Penalty for frd_pub2_partial (+15) restored cleanly while frd_pub2_reject (-10) stays active!
-      assert.equal(revJson.websiteScore, 100);
+      // Proportional recovery: website 85 -> 91 (+6), shortlink stays 90, combined 75 -> 81 (+6)
+      assert.equal(revJson.websiteScore, 91);
       assert.equal(revJson.shortlinkScore, 90);
-      assert.equal(revJson.combinedScore, 90);
+      assert.equal(revJson.combinedScore, 81);
+      assert.equal(revJson.scoreDelta, 6);
+      assert.equal(dbState.fraud_alerts.get('frd_pub2_partial')?.status, 'partially_approved');
+      assert.equal(dbState.fraud_alerts.get('frd_pub2_partial')?.held_amount_usd, 0.6);
+      assert.equal(dbState.fraud_alerts.get('frd_pub2_partial')?.data?.remainingPenaltyWeight, 9);
+
+      // Follow-up Appeal #2 for remaining $0.60 MUST succeed
+      const followUpSub = await fetch(`${baseUrl}/api/publisher/appeals`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer token_pub_2' },
+        body: JSON.stringify({
+          fraudAlertId: 'frd_pub2_partial',
+          message: 'Melanjutkan bukti analitik untuk pelepasan sisa dana $0.60 yang masih ditahan.',
+        }),
+      });
+      const followUpJson: any = await followUpSub.json();
+      assert.equal(followUpSub.status, 201);
+      assert.equal(followUpJson.appeal.heldAmountUsd, 0.6);
+      assert.equal(followUpJson.appeal.penaltyWeight, 9);
+
+      // Approve remaining $0.60 -> releases final held funds & remaining 9 penalty points
+      const followUpRev = await fetch(`${baseUrl}/api/admin/appeals/${followUpJson.appeal.id}/review`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-test-admin': '1' },
+        body: JSON.stringify({
+          decision: 'approved',
+          adminNote: 'Bukti lanjutan valid, lepaskan sisa $0.60 dan pulihkan sisa penalti.',
+        }),
+      });
+      const followUpRevJson: any = await followUpRev.json();
+      assert.equal(followUpRev.status, 200);
+      assert.equal(followUpRevJson.refundedUsd, 0.6);
+      assert.equal(followUpRevJson.remainingHeldUsd, 0);
+      assert.equal(followUpRevJson.availableBalance, 6.0);
+      assert.equal(followUpRevJson.escrowBalance, 0.5);
+      assert.equal(dbState.users.get('pub_2')?.total_earnings, 6.0);
+      assert.equal(followUpRevJson.websiteScore, 100);
+      assert.equal(followUpRevJson.shortlinkScore, 90);
+      assert.equal(followUpRevJson.combinedScore, 90);
+      assert.equal(followUpRevJson.scoreDelta, 9);
+      assert.equal(dbState.fraud_alerts.get('frd_pub2_partial')?.status, 'approved');
+      assert.equal(dbState.revenue_validations.get('rev_pub2_1')?.status, 'validated');
+
+      // Third appeal attempt after 100% full settlement MUST fail with 409
+      const thirdAttempt = await fetch(`${baseUrl}/api/publisher/appeals`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer token_pub_2' },
+        body: JSON.stringify({
+          fraudAlertId: 'frd_pub2_partial',
+          message: 'Mencoba banding ulang setelah disetujui 100%.',
+        }),
+      });
+      assert.equal(thirdAttempt.status, 409);
     });
 
     // TEST D: Rejected Appeal
@@ -1035,8 +1106,9 @@ async function runTests() {
       assert.equal(revJson.refundedUsd, 0);
       assert.equal(revJson.remainingHeldUsd, 0.5);
       assert.equal(revJson.scoreDelta, 0);
-      assert.equal(dbState.users.get('pub_2')?.available_balance, 5.4);
-      assert.equal(dbState.users.get('pub_2')?.escrow_balance, 1.1);
+      assert.equal(dbState.users.get('pub_2')?.available_balance, 6.0);
+      assert.equal(dbState.users.get('pub_2')?.total_earnings, 6.0);
+      assert.equal(dbState.users.get('pub_2')?.escrow_balance, 0.5);
       assert.equal(dbState.revenue_validations.get('rev_pub2_2')?.status, 'pending_validation');
       assert.ok(dbState.fraud_audit_logs.some((l) => l.action === 'APPEAL_REJECTED' && l.target_id === pub2RejectAppealId));
     });
@@ -1120,7 +1192,8 @@ async function runTests() {
         (l) => l.idempotency_key === `appeal_refund:${concAppealId}`
       );
       assert.equal(matchingLedgers.length, 1);
-      assert.equal(dbState.users.get('pub_2')?.available_balance, 5.65);
+      assert.equal(dbState.users.get('pub_2')?.available_balance, 6.25);
+      assert.equal(dbState.users.get('pub_2')?.total_earnings, 6.25);
     });
 
     // TEST F: Simulated DB Error Mid-Transaction -> Full Atomic Rollback
@@ -1249,6 +1322,102 @@ async function runTests() {
       assert.equal(shortAppealRow?.refundedUsd, 0.4);
       assert.equal(webAppealRow?.monetizationSource, 'website');
       assert.equal(webAppealRow?.refundedUsd, 0.5);
+    });
+
+    // TEST H: Blocked-Bot Zero-Escrow Refund Safeguard & Recovery History Deduplication
+    await runCase('Test H: Zero-Escrow Blocked Alert Safeguard & Recovery History Deduplication', async () => {
+      // Create an unbacked blocked-bot alert (heldAmountUsd: 0)
+      dbState.fraud_alerts.set('frd_bot_zero', {
+        id: 'frd_bot_zero',
+        target_user_id: 'pub_2',
+        severity: 'medium',
+        status: 'open',
+        monetization_source: 'website',
+        revenue_validation_id: '',
+        held_amount_usd: 0,
+        data: {
+          id: 'frd_bot_zero',
+          targetUserId: 'pub_2',
+          monetizationSource: 'website',
+          revenueValidationId: '',
+          severity: 'medium',
+          reason: 'bot_blocked_no_escrow',
+          penaltyWeight: 10,
+          remainingPenaltyWeight: 10,
+          scoreRestored: false,
+          heldAmountUsd: 0,
+          unbilledPotentialUsd: 0.3,
+          remainingHeldUsd: 0,
+          status: 'open',
+          createdAt: now,
+          updatedAt: now,
+        },
+        created_at: now,
+        updated_at: now,
+      });
+
+      const botAppealRes = await fetch(`${baseUrl}/api/publisher/appeals`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer token_pub_2' },
+        body: JSON.stringify({
+          fraudAlertId: 'frd_bot_zero',
+          message: 'Pengajuan peninjauan skor untuk deteksi bot yang tidak menghasilkan tagihan.',
+        }),
+      });
+      const botAppealJson: any = await botAppealRes.json();
+      assert.equal(botAppealRes.status, 201);
+      assert.equal(botAppealJson.appeal.heldAmountUsd, 0);
+
+      // Attempt phantom monetary release of $0.30 on a $0 held alert -> MUST reject 400
+      const phantomRes = await fetch(`${baseUrl}/api/admin/appeals/${botAppealJson.appeal.id}/review`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-test-admin': '1' },
+        body: JSON.stringify({
+          decision: 'approved',
+          releaseUsd: 0.3,
+          adminNote: 'Coba rilis dana fiktif',
+        }),
+      });
+      assert.equal(phantomRes.status, 400);
+
+      // Approve score-only ($0 release) -> restores 10 points cleanly, $0 balance change
+      const availBefore = dbState.users.get('pub_2')!.available_balance;
+      const totalBefore = dbState.users.get('pub_2')!.total_earnings;
+      const scoreOnlyRes = await fetch(`${baseUrl}/api/admin/appeals/${botAppealJson.appeal.id}/review`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-test-admin': '1' },
+        body: JSON.stringify({
+          decision: 'approved',
+          adminNote: 'Setujui pemulihan skor tanpa pengembalian dana.',
+        }),
+      });
+      const scoreOnlyJson: any = await scoreOnlyRes.json();
+      assert.equal(scoreOnlyRes.status, 200);
+      assert.equal(scoreOnlyJson.refundedUsd, 0);
+      assert.equal(dbState.users.get('pub_2')?.available_balance, availBefore);
+      assert.equal(dbState.users.get('pub_2')?.total_earnings, totalBefore);
+
+      // Recovery History Deduplication: calling pgSyncPublisherTrafficQualityTx twice for same appealId must NOT duplicate
+      const histCountBefore = (dbState.publisher_traffic_quality.get('pub_1')?.recovery_history_json || []).length;
+      await pgDb.withTransaction(async (client: any) => {
+        await pgDb.pgSyncPublisherTrafficQualityTx(client, {
+          publisherId: 'pub_1',
+          shortlinkScore: 100,
+          websiteScore: 100,
+          combinedScore: 100,
+          recoveryEntry: {
+            appealId: shortAppealId,
+            fraudAlertId: 'frd_short_1',
+            monetizationSource: 'shortlink',
+            scoreDelta: 12,
+            refundedUsd: 0.4,
+            at: now,
+          },
+          nowIso: now,
+        });
+      });
+      const histCountAfter = (dbState.publisher_traffic_quality.get('pub_1')?.recovery_history_json || []).length;
+      assert.equal(histCountAfter, histCountBefore);
     });
 
     // Optional live Vercel Preview read-only verification if PREVIEW_BASE_URL is provided

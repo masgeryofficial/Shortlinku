@@ -69,6 +69,13 @@ function getAlertStatusMeta(alert: FraudAlert): {
       icon: <Clock className="w-3.5 h-3.5 shrink-0" />,
     };
   }
+  if (alert.status === 'partially_approved' && Number(alert.remainingHeldUsd ?? alert.heldAmountUsd ?? 0) > 0) {
+    return {
+      label: 'Disetujui Sebagian',
+      colorClass: 'text-blue-700 dark:text-blue-400',
+      icon: <Clock className="w-3.5 h-3.5 shrink-0" />,
+    };
+  }
   if (alert.activeAppealStatus === 'approved' || alert.status === 'approved' || alert.status === 'resolved') {
     return {
       label: 'Banding Disetujui',
@@ -515,17 +522,16 @@ export function PublisherFraudAppealsTab({
                 {alerts.map((alert) => {
                   const statusMeta = getAlertStatusMeta(alert);
                   const heldValue = Number(alert.remainingHeldUsd ?? alert.heldAmountUsd ?? 0);
-                  const canAppeal =
-                    alert.activeAppealStatus !== 'pending' &&
-                    alert.activeAppealStatus !== 'approved' &&
-                    alert.status !== 'appealed' &&
-                    alert.status !== 'approved';
-                  const disabledReason =
-                    alert.activeAppealStatus === 'pending' || alert.status === 'appealed'
-                      ? 'Menunggu Peninjauan Admin'
-                      : alert.activeAppealStatus === 'approved' || alert.status === 'approved'
-                      ? 'Sudah Disetujui'
-                      : null;
+                  const isPendingReview = alert.activeAppealStatus === 'pending' || alert.status === 'appealed';
+                  const isFullyResolved =
+                    (alert.activeAppealStatus === 'approved' || alert.status === 'approved' || alert.status === 'resolved') &&
+                    heldValue <= 1e-6;
+                  const canAppeal = !isPendingReview && !isFullyResolved;
+                  const disabledReason = isPendingReview
+                    ? 'Menunggu Peninjauan Admin'
+                    : isFullyResolved
+                    ? 'Sudah Disetujui Penuh'
+                    : null;
                   const isMenuOpen = openMenuAlertId === alert.id;
 
                   return (
@@ -613,7 +619,11 @@ export function PublisherFraudAppealsTab({
                                     : 'text-slate-400 dark:text-slate-500 cursor-not-allowed'
                                 }`}
                               >
-                                <span className="font-semibold">Banding Alert</span>
+                                <span className="font-semibold">
+                                  {alert.status === 'partially_approved' && heldValue > 0
+                                    ? 'Ajukan Banding Sisa Dana'
+                                    : 'Banding Alert'}
+                                </span>
                                 {disabledReason && (
                                   <span className="text-[11px] font-normal">
                                     {disabledReason}

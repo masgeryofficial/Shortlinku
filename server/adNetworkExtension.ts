@@ -5417,15 +5417,17 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         adUnitId: unit.id,
         campaignId: campaign.id,
         validationId: settlement.persistedValidationId || evalRes.validationId || '',
-        revenueValidationId: String(settlement.revenueValidationId || ''),
+        revenueValidationId: '',
         severity: alertSeverity,
         reason: fraudReason,
         qualityScore,
         penaltyWeight,
+        remainingPenaltyWeight: penaltyWeight,
         scoreRestored: false,
-        heldAmountUsd: heldPotential,
+        heldAmountUsd: 0,
+        unbilledPotentialUsd: heldPotential,
         refundedAmountUsd: 0,
-        remainingHeldUsd: heldPotential,
+        remainingHeldUsd: 0,
         ipMasked: evalRes.ipHash.slice(0, 12) + '***',
         country: visitor.country,
         status: 'open',
@@ -6861,6 +6863,17 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     return 10;
   };
 
+  const getAlertRemainingPenaltyWeight = (alert: any): number => {
+    const st = String(alert?.status || 'open').toLowerCase();
+    if (Boolean(alert?.scoreRestored) || st === 'approved' || st === 'resolved') return 0;
+    const baseWeight = getAlertPenaltyWeight(alert);
+    const rem = Number(alert?.remainingPenaltyWeight);
+    if (Number.isFinite(rem) && rem >= 0) {
+      return Math.max(0, Math.min(baseWeight, Math.round(rem)));
+    }
+    return baseWeight;
+  };
+
   const isSafeEvidenceUrl = (rawUrl: string): boolean => {
     if (!rawUrl) return true;
     try {
@@ -6896,21 +6909,21 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     for (const al of alerts) {
       const st = String(al.status || 'open').toLowerCase();
-      const restored = Boolean(al.scoreRestored) || st === 'approved';
-      const weight = getAlertPenaltyWeight(al);
+      const baseWeight = getAlertPenaltyWeight(al);
+      const remainingWeight = getAlertRemainingPenaltyWeight(al);
+      const restoredWeight = Math.max(0, baseWeight - remainingWeight);
       const source = resolveAlertMonetizationSource(al);
       if (source === 'shortlink') shortlinkViolationsCount += 1;
       else websiteViolationsCount += 1;
 
-      if (!restored) {
-        if (source === 'shortlink') unresolvedShortlinkPenalty += weight;
-        else unresolvedWebsitePenalty += weight;
+      restoredPointsTotal += restoredWeight;
+      if (remainingWeight > 0) {
+        if (source === 'shortlink') unresolvedShortlinkPenalty += remainingWeight;
+        else unresolvedWebsitePenalty += remainingWeight;
         if (st === 'appealed') hasPendingAlert = true;
-        if ((st === 'open' || st === 'investigating') && (al.severity === 'high' || al.severity === 'critical')) {
+        if ((st === 'open' || st === 'investigating' || st === 'partially_approved') && (al.severity === 'high' || al.severity === 'critical')) {
           hasHighRiskOpen = true;
         }
-      } else {
-        restoredPointsTotal += weight;
       }
     }
 
@@ -6954,23 +6967,32 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const matching = appeals
       .filter((ap) => ap.fraudAlertId === rawAlert.id)
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-    const active = matching.find((ap) => ap.status === 'pending' || ap.status === 'approved') || matching[0];
-    const held = roundMoney6(rawAlert.heldAmountUsd);
-    const refunded = roundMoney6(
-      rawAlert.refundedAmountUsd ?? (active?.status === 'approved' ? active?.refundedUsd || 0 : 0)
+    const active = matching.find((ap) => ap.status === 'pending') || matching[0];
+    const totalApprovedRefund = roundMoney6(
+      matching.filter((ap) => ap.status === 'approved').reduce((s, ap) => s + Number(ap.refundedUsd || 0), 0)
     );
     const remaining = roundMoney6(
-      rawAlert.remainingHeldUsd ?? Math.max(0, held - refunded)
+      rawAlert.remainingHeldUsd ?? rawAlert.heldAmountUsd ?? 0
     );
+    const originalHeld = roundMoney6(
+      rawAlert.originalHeldAmountUsd ?? Math.max(Number(rawAlert.heldAmountUsd || 0), remaining + totalApprovedRefund)
+    );
+    const refunded = roundMoney6(
+      rawAlert.refundedAmountUsd ?? totalApprovedRefund
+    );
+    const basePenalty = getAlertPenaltyWeight(rawAlert);
+    const remainingPenalty = getAlertRemainingPenaltyWeight(rawAlert);
     return {
       ...rawAlert,
       monetizationSource: resolveAlertMonetizationSource(rawAlert),
       revenueValidationId: String(rawAlert.revenueValidationId || '') || undefined,
-      heldAmountUsd: held,
+      heldAmountUsd: remaining,
+      originalHeldAmountUsd: originalHeld,
       refundedAmountUsd: refunded,
       remainingHeldUsd: remaining,
-      penaltyWeight: getAlertPenaltyWeight(rawAlert),
-      scoreRestored: Boolean(rawAlert.scoreRestored) || rawAlert.status === 'approved',
+      penaltyWeight: basePenalty,
+      remainingPenaltyWeight: remainingPenalty,
+      scoreRestored: Boolean(rawAlert.scoreRestored) || rawAlert.status === 'approved' || remainingPenalty === 0,
       ...(active
         ? {
             activeAppealId: active.id,
@@ -7052,7 +7074,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
             monetizationSource: r.monetization_source || r.data?.monetizationSource,
           }),
           revenueValidationId: String(r.revenue_validation_id || r.data?.revenueValidationId || '') || undefined,
-          heldAmountUsd: r.held_amount_usd !== undefined && Number(r.held_amount_usd) > 0
+          heldAmountUsd: r.held_amount_usd !== null && r.held_amount_usd !== undefined
             ? roundMoney6(r.held_amount_usd)
             : roundMoney6(r.data?.heldAmountUsd ?? 0),
           severity: String(r.severity || r.data?.severity || 'medium'),
@@ -7216,19 +7238,28 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
               forbidden.statusCode = 403;
               throw forbidden;
             }
+            const curAlertStatus = String(row.status || row.data?.status || 'open').toLowerCase();
+            const curRemainingHeld = roundMoney6(
+              row.held_amount_usd !== null && row.held_amount_usd !== undefined
+                ? row.held_amount_usd
+                : row.data?.remainingHeldUsd ?? row.data?.heldAmountUsd ?? 0
+            );
             const dupRes = await client.query(
               `SELECT id, status FROM traffic_appeals
                WHERE (fraud_alert_id = $1 OR data->>'fraudAlertId' = $1)
                  AND status IN ('pending', 'approved')
-               LIMIT 1`,
+               LIMIT 20`,
               [cleanAlertId]
             );
-            if (dupRes.rows.length > 0) {
-              const dupErr: any = new Error(
-                dupRes.rows[0].status === 'approved'
-                  ? 'Kasus ini sudah disetujui dan tidak dapat diajukan banding ulang.'
-                  : 'Pengajuan banding untuk kasus ini sedang menunggu peninjauan Admin.'
-              );
+            const hasPending = dupRes.rows.some((ap: any) => ap.status === 'pending');
+            const hasFinalApproved = dupRes.rows.some((ap: any) => ap.status === 'approved');
+            if (hasPending) {
+              const dupErr: any = new Error('Pengajuan banding untuk kasus ini sedang menunggu peninjauan Admin.');
+              dupErr.statusCode = 409;
+              throw dupErr;
+            }
+            if ((hasFinalApproved || curAlertStatus === 'approved') && curRemainingHeld <= 1e-6) {
+              const dupErr: any = new Error('Kasus ini sudah disetujui sepenuhnya dan tidak dapat diajukan banding ulang.');
               dupErr.statusCode = 409;
               throw dupErr;
             }
@@ -7240,16 +7271,15 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
                 monetizationSource: row.monetization_source || row.data?.monetizationSource,
               }),
               revenueValidationId: String(row.revenue_validation_id || row.data?.revenueValidationId || '') || undefined,
-              heldAmountUsd: row.held_amount_usd !== undefined && Number(row.held_amount_usd) > 0
-                ? roundMoney6(row.held_amount_usd)
-                : roundMoney6(row.data?.heldAmountUsd ?? 0),
+              heldAmountUsd: curRemainingHeld,
+              remainingHeldUsd: curRemainingHeld,
               severity: String(row.severity || row.data?.severity || 'medium'),
-              status: String(row.status || row.data?.status || 'open'),
+              status: curAlertStatus,
               createdAt: row.created_at ? new Date(row.created_at).toISOString() : row.data?.createdAt || now,
             };
           }
 
-          let heldUsd = targetAlert ? roundMoney6(targetAlert.heldAmountUsd) : 0;
+          let heldUsd = targetAlert ? roundMoney6(targetAlert.remainingHeldUsd ?? targetAlert.heldAmountUsd) : 0;
           const revenueValidationId = String(targetAlert?.revenueValidationId || req.body?.revenueValidationId || '').trim();
           if (revenueValidationId) {
             const rvRes = await client.query(
@@ -7257,7 +7287,10 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
               [revenueValidationId, u.uid]
             );
             if (rvRes.rows[0] && (rvRes.rows[0].status === 'pending_validation' || rvRes.rows[0].status === 'under_review')) {
-              heldUsd = Math.max(heldUsd, roundMoney6(rvRes.rows[0].publisher_amount_usd));
+              const revPending = roundMoney6(rvRes.rows[0].publisher_amount_usd);
+              heldUsd = heldUsd > 0 ? Math.min(heldUsd, revPending) : revPending;
+            } else if (rvRes.rows[0]?.status === 'validated') {
+              heldUsd = 0;
             }
           }
           const monetizationSource: 'shortlink' | 'website' = targetAlert
@@ -7265,7 +7298,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
             : String(bodySource || '').toLowerCase() === 'shortlink'
             ? 'shortlink'
             : 'website';
-          const penaltyWeight = targetAlert ? getAlertPenaltyWeight(targetAlert) : 0;
+          const penaltyWeight = targetAlert ? getAlertRemainingPenaltyWeight(targetAlert) : 0;
           const uDb = await client.query('SELECT username, full_name FROM users WHERE uid = $1 LIMIT 1', [u.uid]);
           const dbUsername = String(uDb.rows[0]?.username || usernameLabel);
           const dbFullName = String(uDb.rows[0]?.full_name || fullNameLabel);
@@ -7305,7 +7338,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
             updatedAt: now,
           };
 
-          const idemKey = cleanAlertId ? `appeal_alert:${cleanAlertId}:${now}` : `appeal_gen:${appealId}`;
+          const idemKey = cleanAlertId ? `appeal_alert:${cleanAlertId}:${appealId}` : `appeal_gen:${appealId}`;
           await client.query(
             `INSERT INTO traffic_appeals (
                id, user_id, status, fraud_alert_id, idempotency_key,
@@ -7331,7 +7364,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
               monetizationSource,
               revenueValidationId: revenueValidationId || targetAlert.revenueValidationId || undefined,
               heldAmountUsd: heldUsd,
-              penaltyWeight,
+              remainingHeldUsd: heldUsd,
+              penaltyWeight: getAlertPenaltyWeight(targetAlert),
+              remainingPenaltyWeight: penaltyWeight,
               status: 'appealed',
               activeAppealId: appeal.id,
               activeAppealStatus: 'pending',
@@ -7368,16 +7403,18 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         if (targetAlert && targetAlert.targetUserId !== u.uid) {
           return res.status(403).json({ error: 'Anda hanya dapat mengajukan banding untuk kasus milik Anda sendiri.' });
         }
-        if (
-          cleanAlertId &&
-          (platformStore.trafficAppeals || []).some(
-            (ap: any) => ap.fraudAlertId === cleanAlertId && (ap.status === 'pending' || ap.status === 'approved')
-          )
-        ) {
+        const memRemainingHeld = targetAlert ? roundMoney6(targetAlert.remainingHeldUsd ?? targetAlert.heldAmountUsd) : 0;
+        const memHasPending = cleanAlertId && (platformStore.trafficAppeals || []).some(
+          (ap: any) => ap.fraudAlertId === cleanAlertId && ap.status === 'pending'
+        );
+        const memAlreadyFull = cleanAlertId && (platformStore.trafficAppeals || []).some(
+          (ap: any) => ap.fraudAlertId === cleanAlertId && ap.status === 'approved'
+        ) && memRemainingHeld <= 1e-6;
+        if (memHasPending || memAlreadyFull) {
           return res.status(409).json({ error: 'Pengajuan banding untuk kasus ini sedang diproses atau sudah disetujui.' });
         }
-        const heldUsd = targetAlert ? roundMoney6(targetAlert.heldAmountUsd) : 0;
-        const penaltyWeight = targetAlert ? getAlertPenaltyWeight(targetAlert) : 0;
+        const heldUsd = memRemainingHeld;
+        const penaltyWeight = targetAlert ? getAlertRemainingPenaltyWeight(targetAlert) : 0;
         const monetizationSource: 'shortlink' | 'website' = targetAlert
           ? resolveAlertMonetizationSource(targetAlert)
           : String(bodySource || '').toLowerCase() === 'shortlink'
@@ -9289,7 +9326,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
             monetizationSource: r.monetization_source || r.data?.monetizationSource,
           }),
           revenueValidationId: String(r.revenue_validation_id || r.data?.revenueValidationId || '') || undefined,
-          heldAmountUsd: r.held_amount_usd !== undefined && Number(r.held_amount_usd) > 0
+          heldAmountUsd: r.held_amount_usd !== null && r.held_amount_usd !== undefined
             ? roundMoney6(r.held_amount_usd)
             : roundMoney6(r.data?.heldAmountUsd ?? 0),
           severity: String(r.severity || r.data?.severity || 'medium'),
@@ -9530,7 +9567,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
                 monetizationSource: fRow.monetization_source || fRow.data?.monetizationSource,
               }),
               revenueValidationId: String(fRow.revenue_validation_id || fRow.data?.revenueValidationId || '') || undefined,
-              heldAmountUsd: fRow.held_amount_usd !== undefined && Number(fRow.held_amount_usd) > 0
+              heldAmountUsd: fRow.held_amount_usd !== null && fRow.held_amount_usd !== undefined
                 ? roundMoney6(fRow.held_amount_usd)
                 : roundMoney6(fRow.data?.heldAmountUsd ?? 0),
               severity: String(fRow.severity || fRow.data?.severity || 'medium'),
@@ -9587,9 +9624,13 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         const scoreBefore = scoresBefore.combinedScore;
         const shortlinkScoreBefore = scoresBefore.shortlinkScore;
         const websiteScoreBefore = scoresBefore.websiteScore;
-        const heldCap = roundMoney6(
-          Math.max(0, Number(targetAlert?.heldAmountUsd ?? appeal.heldAmountUsd ?? 0), linkedPendingUsd)
+        const alertOrAppealHeld = roundMoney6(
+          Math.max(0, Number(targetAlert?.remainingHeldUsd ?? targetAlert?.heldAmountUsd ?? appeal.heldAmountUsd ?? 0), linkedPendingUsd)
         );
+        const realEscrowCapacity = roundMoney6(
+          Math.max(0, Number(updatedPubUser.escrowBalance || 0), linkedPendingUsd)
+        );
+        const heldCap = roundMoney6(Math.min(alertOrAppealHeld, realEscrowCapacity));
         const existingHistory = Array.isArray(appeal.statusHistory) ? appeal.statusHistory : [];
 
         let refundedUsd = 0;
@@ -9602,6 +9643,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         let websiteScoreAfter = websiteScoreBefore;
         let scoreDelta = 0;
         let restoredPointsDelta = 0;
+        let nextRemainingPenalty = targetAlert ? getAlertRemainingPenaltyWeight(targetAlert) : 0;
+        let alertFullyResolved = false;
         let ledgerEntry: Record<string, any> | undefined;
         let settledRevIds: string[] = [];
 
@@ -9622,13 +9665,34 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           }
           refundedUsd = roundMoney6(Math.min(heldCap, requestedRefund));
           remainingHeldUsd = roundMoney6(Math.max(0, heldCap - refundedUsd));
+          const isPartialRefund = remainingHeldUsd > 1e-6;
 
-          // Restore exact penalty weight of this specific alert once (never arbitrary inflation)
+          // Restore proportional penalty weight on partial refund, or 100% of remaining weight when fully cleared
           if (targetAlert && !targetAlert.scoreRestored && targetAlert.status !== 'approved') {
-            const restoredWeight = getAlertPenaltyWeight(targetAlert);
+            const remainingPenaltyBefore = getAlertRemainingPenaltyWeight(targetAlert);
+            if (remainingPenaltyBefore > 0) {
+              if (!isPartialRefund) {
+                restoredPointsDelta = remainingPenaltyBefore;
+              } else if (heldCap > 0 && refundedUsd > 0) {
+                restoredPointsDelta = Math.min(
+                  remainingPenaltyBefore,
+                  Math.max(0, Math.floor((remainingPenaltyBefore * refundedUsd) / heldCap))
+                );
+              }
+              nextRemainingPenalty = Math.max(0, remainingPenaltyBefore - restoredPointsDelta);
+            } else {
+              nextRemainingPenalty = 0;
+            }
+            alertFullyResolved = !isPartialRefund && nextRemainingPenalty === 0;
             const updatedAlertsList = allUserAlerts.map((al: any) =>
               al.id === targetAlert.id
-                ? { ...al, status: 'approved', scoreRestored: true, penaltyWeight: restoredWeight }
+                ? {
+                    ...al,
+                    status: alertFullyResolved ? 'approved' : 'partially_approved',
+                    scoreRestored: alertFullyResolved,
+                    penaltyWeight: getAlertPenaltyWeight(targetAlert),
+                    remainingPenaltyWeight: nextRemainingPenalty,
+                  }
                 : al
             );
             const scoresAfter = computePublisherTrafficScore(updatedAlertsList, []);
@@ -9636,10 +9700,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
             shortlinkScoreAfter = scoresAfter.shortlinkScore;
             websiteScoreAfter = scoresAfter.websiteScore;
             scoreDelta = Math.max(0, scoreAfter - scoreBefore);
-            restoredPointsDelta = restoredWeight;
           }
 
-          if (targetAlert?.validationId) {
+          if (targetAlert?.validationId && alertFullyResolved) {
             await client.query(
               `UPDATE fraud_events SET review_status = 'cleared_by_appeal' WHERE validation_id = $1`,
               [String(targetAlert.validationId)]
@@ -9867,14 +9930,23 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           }
 
           if (targetAlert) {
+            const nextAlertStatus = alertFullyResolved ? 'approved' : 'partially_approved';
+            const prevAlertRefunded = roundMoney6(targetAlert.refundedAmountUsd || 0);
+            const totalAlertRefunded = roundMoney6(prevAlertRefunded + refundedUsd);
+            const origHeld = roundMoney6(
+              targetAlert.originalHeldAmountUsd ?? Math.max(Number(targetAlert.heldAmountUsd || 0), totalAlertRefunded + remainingHeldUsd)
+            );
             const nextAlertData = {
               ...targetAlert,
               monetizationSource,
               revenueValidationId: revenueValidationId || targetAlert.revenueValidationId || undefined,
-              status: 'approved',
+              status: nextAlertStatus,
               penaltyWeight: getAlertPenaltyWeight(targetAlert),
-              scoreRestored: true,
-              refundedAmountUsd: refundedUsd,
+              remainingPenaltyWeight: nextRemainingPenalty,
+              scoreRestored: alertFullyResolved,
+              originalHeldAmountUsd: origHeld,
+              heldAmountUsd: remainingHeldUsd,
+              refundedAmountUsd: totalAlertRefunded,
               remainingHeldUsd,
               activeAppealId: appeal.id,
               activeAppealStatus: 'approved',
@@ -9882,14 +9954,14 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
             };
             await client.query(
               `UPDATE fraud_alerts
-               SET status = 'approved',
-                   monetization_source = $2,
-                   revenue_validation_id = $3,
-                   held_amount_usd = $4,
-                   data = $5::jsonb,
-                   updated_at = $6
+               SET status = $2,
+                   monetization_source = $3,
+                   revenue_validation_id = $4,
+                   held_amount_usd = $5,
+                   data = $6::jsonb,
+                   updated_at = $7
                WHERE id = $1`,
-              [targetAlert.id, monetizationSource, revenueValidationId, remainingHeldUsd, JSON.stringify(nextAlertData), now]
+              [targetAlert.id, nextAlertStatus, monetizationSource, revenueValidationId, remainingHeldUsd, JSON.stringify(nextAlertData), now]
             );
           }
 
@@ -9995,7 +10067,10 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
               revenueValidationId: revenueValidationId || targetAlert.revenueValidationId || undefined,
               status: 'rejected',
               scoreRestored: false,
-              refundedAmountUsd: 0,
+              penaltyWeight: getAlertPenaltyWeight(targetAlert),
+              remainingPenaltyWeight: nextRemainingPenalty,
+              refundedAmountUsd: roundMoney6(targetAlert.refundedAmountUsd || 0),
+              heldAmountUsd: heldCap,
               remainingHeldUsd: heldCap,
               activeAppealId: appeal.id,
               activeAppealStatus: 'rejected',
@@ -10105,6 +10180,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           updatedPubUser,
           ledgerEntry,
           targetAlertId: targetAlert?.id || null,
+          alertStatus: targetAlert ? (decision === 'approved' ? (alertFullyResolved ? 'approved' : 'partially_approved') : 'rejected') : null,
+          alertScoreRestored: alertFullyResolved,
+          nextRemainingPenalty,
           settledRevIds,
           monetizationSource,
           refundedUsd,
@@ -10127,10 +10205,12 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       if (txOut.targetAlertId) {
         const memAlert = (platformStore.fraudAlerts || []).find((a: any) => a.id === txOut.targetAlertId);
         if (memAlert) {
-          memAlert.status = txOut.appeal.status;
+          memAlert.status = txOut.alertStatus || txOut.appeal.status;
           memAlert.activeAppealStatus = txOut.appeal.status;
-          memAlert.scoreRestored = txOut.appeal.status === 'approved';
-          memAlert.refundedAmountUsd = txOut.appeal.refundedUsd || 0;
+          memAlert.scoreRestored = Boolean(txOut.alertScoreRestored);
+          memAlert.remainingPenaltyWeight = txOut.nextRemainingPenalty;
+          memAlert.refundedAmountUsd = roundMoney6(Number(memAlert.refundedAmountUsd || 0) + Number(txOut.appeal.refundedUsd || 0));
+          memAlert.heldAmountUsd = txOut.appeal.remainingHeldUsd ?? memAlert.heldAmountUsd;
           memAlert.remainingHeldUsd = txOut.appeal.remainingHeldUsd ?? memAlert.heldAmountUsd;
           memAlert.updatedAt = txOut.appeal.updatedAt;
         }
