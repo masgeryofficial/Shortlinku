@@ -140,6 +140,7 @@ import {
   txProcessMonetizedGateSpend,
   txReconcileUncreditedClicks,
   txRecordClickAndCredit,
+  pgSyncPublisherTrafficQualityTx,
   txUpdateTopupStatus,
   txUpdateWithdrawalStatus,
   withTransaction,
@@ -709,6 +710,7 @@ interface PlatformMirrorStore {
   fraudInvestigations?: any[];
   fraudBlacklistEntries?: any[];
   fraudRules?: Record<string, any>;
+  fraudAlerts?: any[];
 }
 
 interface AdConversionPixelConfig {
@@ -2197,6 +2199,7 @@ async function recordClickToFirestore(params: {
   updatedOwner?: Record<string, any>;
   deduplicated: boolean;
   persistedValidationId?: string;
+  revenueValidationId?: string;
 }> {
   const isEscrow = Boolean(params.escrowHold);
   let txResult: {
@@ -2204,6 +2207,7 @@ async function recordClickToFirestore(params: {
     updatedOwner?: Record<string, any>;
     deduplicated?: boolean;
     persistedValidationId?: string;
+    revenueValidationId?: string;
   };
   if (hasDatabaseUrl()) {
     txResult = await txRecordClickAndCredit({
@@ -2251,6 +2255,7 @@ async function recordClickToFirestore(params: {
     const earned = params.visitor.isValid && isRealOwner ? Number(Number(params.earnedAmount || 0).toFixed(6)) : 0;
     let updatedOwner: Record<string, any> | undefined;
     let credited = false;
+    let memRevId: string | undefined;
 
     if (params.visitor.isValid && isRealOwner && earned > 0 && platformStore.users[params.ownerId]) {
       const u = platformStore.users[params.ownerId];
@@ -2265,6 +2270,7 @@ async function recordClickToFirestore(params: {
         };
         credited = false;
         const revId = `rev_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+        memRevId = revId;
         revValidations.unshift({
           id: revId,
           validationId: memValidationId,
@@ -2295,6 +2301,7 @@ async function recordClickToFirestore(params: {
           platformFeeUsd: 0,
           balanceAfterUsd: Number(updatedOwner.availableBalance || 0),
           referenceId: params.linkId,
+          revenueValidationId: revId,
           description: `Pendapatan ditahan (Escrow Validasi) ${params.linkType === 'direct' ? 'Direct Link' : 'Shortlink'} (${params.visitor.country}/${params.visitor.device})`,
           status: 'pending',
           createdAt: now,
@@ -2308,6 +2315,7 @@ async function recordClickToFirestore(params: {
         };
         credited = true;
         const revId = `rev_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+        memRevId = revId;
         revValidations.unshift({
           id: revId,
           validationId: memValidationId,
@@ -2354,6 +2362,7 @@ async function recordClickToFirestore(params: {
       updatedOwner,
       deduplicated: false,
       persistedValidationId: memValidationId || undefined,
+      revenueValidationId: memRevId,
     };
   }
 
@@ -2441,7 +2450,92 @@ async function recordClickToFirestore(params: {
     updatedOwner: txResult.updatedOwner,
     deduplicated: false,
     persistedValidationId: txResult.persistedValidationId || params.validationId,
+    revenueValidationId: txResult.revenueValidationId,
   };
+}
+
+async function emitShortlinkFraudAlert(params: {
+  ownerId: string;
+  linkId: string;
+  linkType: 'short' | 'direct';
+  linkCode?: string;
+  websiteId?: string;
+  websiteDomain?: string;
+  evalResult: ReturnType<typeof evaluateTrafficRisk>;
+  visitor: ReturnType<typeof analyzeVisitor>;
+  escrowHold: boolean;
+  heldAmountUsd: number;
+  revenueValidationId?: string;
+  persistedValidationId?: string;
+}): Promise<void> {
+  const ownerId = String(params.ownerId || '').trim();
+  if (!ownerId || ownerId === 'guest') return;
+  if (!params.escrowHold && params.visitor.isValid) return;
+
+  const owner = platformStore.users?.[ownerId] || {};
+  const now = new Date().toISOString();
+  const heldUsd = params.escrowHold ? Number(Number(params.heldAmountUsd || 0).toFixed(6)) : 0;
+  const severity: 'low' | 'medium' | 'high' | 'critical' = params.visitor.isBot || params.evalResult.isHighRisk
+    ? 'high'
+    : 'medium';
+  const penaltyWeight = params.evalResult.isHighRisk ? 15 : params.escrowHold ? (params.evalResult.riskScore >= 55 ? 12 : 8) : 10;
+  const qualityScore = Math.max(0, Math.min(100, 100 - params.evalResult.riskScore));
+  const alertItem = {
+    id: `frd_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+    targetUserId: ownerId,
+    targetUsername: String(owner.username || ownerId),
+    monetizationSource: 'shortlink' as const,
+    linkId: params.linkId,
+    linkType: params.linkType,
+    linkCode: params.linkCode || '',
+    websiteId: params.websiteId || '',
+    websiteDomain: params.websiteDomain || (params.linkType === 'direct' ? 'Direct Link' : 'Shortlink'),
+    adUnitId: '',
+    campaignId: '',
+    validationId: params.persistedValidationId || params.evalResult.validationId || '',
+    revenueValidationId: params.revenueValidationId || '',
+    severity,
+    reason: params.visitor.fraudReason || params.evalResult.primaryReason || 'suspicious_shortlink_traffic',
+    qualityScore,
+    penaltyWeight,
+    scoreRestored: false,
+    heldAmountUsd: heldUsd,
+    refundedAmountUsd: 0,
+    remainingHeldUsd: heldUsd,
+    ipMasked: String(params.evalResult.ipHash || params.visitor.ipHash || '').slice(0, 12) + '***',
+    country: params.visitor.country || 'ID',
+    status: 'open' as const,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  platformStore.fraudAlerts = Array.isArray(platformStore.fraudAlerts) ? platformStore.fraudAlerts : [];
+  platformStore.fraudAlerts.unshift(alertItem);
+  if (platformStore.fraudAlerts.length > 500) platformStore.fraudAlerts.length = 500;
+
+  if (hasDatabaseUrl()) {
+    await pgQuery(
+      `INSERT INTO fraud_alerts (
+         id, target_user_id, ad_unit_id, campaign_id, severity, status,
+         monetization_source, revenue_validation_id, held_amount_usd, data, created_at, updated_at
+       ) VALUES ($1,$2,'','',$3,$4,'shortlink',$5,$6,$7::jsonb,$8,$9)
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        alertItem.id,
+        alertItem.targetUserId,
+        alertItem.severity,
+        alertItem.status,
+        alertItem.revenueValidationId,
+        alertItem.heldAmountUsd,
+        JSON.stringify(alertItem),
+        alertItem.createdAt,
+        alertItem.updatedAt,
+      ]
+    ).catch(() => {});
+  }
+
+  realtimeBroadcaster?.('admin', 'fraud:alert', alertItem);
+  realtimeBroadcaster?.(`user:${ownerId}`, 'fraud:alert', alertItem);
 }
 
 function getEffectiveSettings(): Record<string, any> {
@@ -22890,6 +22984,18 @@ Tugas evaluasi:
             });
           },
         });
+        await emitShortlinkFraudAlert({
+          ownerId: String(pubLink.userId || ''),
+          linkId,
+          linkType: 'short',
+          linkCode: String(pubLink.slug || ''),
+          evalResult: afEval,
+          visitor,
+          escrowHold: Boolean(visitor.isValid && afEval.escrowHold),
+          heldAmountUsd: visitor.isValid && afEval.escrowHold ? earnedAmount : 0,
+          revenueValidationId: clickTx.revenueValidationId,
+          persistedValidationId: clickTx.persistedValidationId,
+        });
       }
 
       const destinationUrl = resolveSmartDestination(pubLink, visitor.country, visitor.device);
@@ -23087,6 +23193,20 @@ Tugas evaluasi:
               broadcastRealtime: realtimeBroadcaster || undefined,
             });
           },
+        });
+        await emitShortlinkFraudAlert({
+          ownerId: String(pubDirect.userId || ''),
+          linkId: directId,
+          linkType: 'direct',
+          linkCode: String(pubDirect.code || code),
+          websiteId: String(pubDirect.websiteId || ''),
+          websiteDomain: String(pubDirect.websiteName || 'Direct Link'),
+          evalResult: afEval,
+          visitor,
+          escrowHold: Boolean(visitor.isValid && afEval.escrowHold),
+          heldAmountUsd: visitor.isValid && afEval.escrowHold ? earnedAmount : 0,
+          revenueValidationId: clickTx.revenueValidationId,
+          persistedValidationId: clickTx.persistedValidationId,
         });
       }
 
@@ -24653,6 +24773,7 @@ Tugas evaluasi:
       pgGetAdminAdServerOverview,
       txProcessAdExchangeSettlement,
       txProcessMonetizedGateSpend,
+      pgSyncPublisherTrafficQualityTx,
     },
     verifyFirebaseTokenDetails,
     verifyAdminToken,

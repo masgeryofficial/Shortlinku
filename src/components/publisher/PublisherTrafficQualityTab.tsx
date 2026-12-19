@@ -7,6 +7,7 @@ interface PublisherTrafficQualityTabProps {
   onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
   onOpenWithdrawals?: () => void;
   onOpenAppeals?: () => void;
+  onBalanceRefresh?: () => void;
 }
 
 function formatTs(iso?: string | null): string {
@@ -42,6 +43,7 @@ export function PublisherTrafficQualityTab({
   onNotify,
   onOpenWithdrawals,
   onOpenAppeals,
+  onBalanceRefresh,
 }: PublisherTrafficQualityTabProps) {
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<any>(null);
@@ -52,16 +54,18 @@ export function PublisherTrafficQualityTab({
       const token = auth.currentUser ? await auth.currentUser.getIdToken() : '';
       const resp = await fetch('/api/publisher/traffic-quality', {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
+        cache: 'no-store',
       });
       const json = await resp.json();
       if (!resp.ok) throw new Error(json?.error || 'Gagal memuat laporan kualitas trafik publisher.');
       setData(json);
+      onBalanceRefresh?.();
     } catch (err: any) {
       onNotify('error', err?.message || 'Gagal memuat kualitas trafik.');
     } finally {
       setLoading(false);
     }
-  }, [onNotify]);
+  }, [onNotify, onBalanceRefresh]);
 
   useEffect(() => {
     void loadQuality();
@@ -127,7 +131,10 @@ export function PublisherTrafficQualityTab({
             <ShieldCheck className="w-4 h-4 text-emerald-600" />
           </div>
           <p className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-            {Number(s.qualityScorePct ?? 100).toFixed(1)}%
+            {Number(s.qualityScorePct ?? s.combinedScore ?? 100).toFixed(1)}%
+          </p>
+          <p className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
+            Shortlink: {Number(s.shortlinkScore ?? 100)}/100 · Website: {Number(s.websiteScore ?? 100)}/100
           </p>
           <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
             {Number(s.validTraffic || 0)} valid · {Number(s.suspiciousTraffic || 0)} susp · {Number(s.invalidTraffic || 0)} invalid
@@ -268,7 +275,7 @@ export function PublisherTrafficQualityTab({
                         {formatTs(rh.createdAt)}
                       </td>
                       <td className="px-4 py-2.5 text-slate-900 dark:text-white">
-                        {rh.sourceType} · {rh.adUnitId || rh.linkId || '-'}
+                        {rh.monetizationSource === 'shortlink' ? 'Shortlink' : 'Website'} · {rh.sourceType} · {rh.adUnitId || rh.linkId || '-'}
                       </td>
                       <td className="px-4 py-2.5 text-right font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
                         {formatUsdClean(Number(rh.amountUsd || 0))}
@@ -286,6 +293,40 @@ export function PublisherTrafficQualityTab({
           </div>
         )}
       </div>
+
+      {/* Appeal Score & Funds Recovery History */}
+      {Array.isArray(data?.recoveryHistory) && data.recoveryHistory.length > 0 && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800">
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white">Riwayat Pemulihan Skor &amp; Banding Disetujui</h2>
+          </div>
+          <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+            {data.recoveryHistory.map((rec: any, idx: number) => (
+              <div key={`${rec.appealId || idx}`} className="px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="space-y-0.5">
+                  <p className="font-semibold text-slate-900 dark:text-white">
+                    {rec.monetizationSource === 'shortlink' ? 'Shortlink Monetization' : 'Website Monetization'} · Banding {rec.appealId}
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {rec.reason || 'Pemulihan dari banding disetujui Admin'} ({rec.reviewedBy || 'Admin'} · {formatTs(rec.at)})
+                  </p>
+                </div>
+                <div className="flex items-center gap-4 font-mono tabular-nums shrink-0">
+                  <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                    Skor: {rec.scoreBefore ?? '-'} → {rec.scoreAfter ?? '-'}
+                    {Number(rec.scoreDelta || 0) > 0 ? ` (+${rec.scoreDelta})` : ''}
+                  </span>
+                  {Number(rec.refundedUsd || 0) > 0 && (
+                    <span className="text-emerald-700 dark:text-emerald-400 font-bold">
+                      +{formatUsdClean(Number(rec.refundedUsd || 0))}
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

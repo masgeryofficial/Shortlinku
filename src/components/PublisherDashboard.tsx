@@ -3536,6 +3536,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
               onNotify={onNotify}
               onOpenWithdrawals={() => setTab('withdrawals')}
               onOpenAppeals={() => setTab('fraud_appeals')}
+              onBalanceRefresh={() => void refreshAccount({ keepInDashboard: true })}
             />
           )}
 

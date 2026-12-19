@@ -159,6 +159,25 @@ export interface PgDbBridge {
     deduplicated?: boolean;
     blockedReason?: string;
   }>;
+  isTransactionalTestHarness?: boolean;
+  pgSyncPublisherTrafficQualityTx?: (
+    client: any,
+    params: {
+      publisherId: string;
+      shortlinkScore: number;
+      websiteScore: number;
+      combinedScore: number;
+      pendingRevenueUsd?: number;
+      validatedRevenueDeltaUsd?: number;
+      restoredPointsDelta?: number;
+      scoreBefore?: number;
+      scoreAfter?: number;
+      recoveryReason?: string;
+      recoveryAdmin?: string;
+      recoveryEntry?: Record<string, any>;
+      nowIso?: string;
+    }
+  ) => Promise<void>;
 }
 
 export interface ExtensionDeps {
@@ -5311,7 +5330,60 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     }
 
     if (escrowHold) {
+      const escrowSeverity: 'low' | 'medium' | 'high' | 'critical' = evalRes.riskScore >= 55 ? 'high' : 'medium';
+      const escrowPenalty = escrowSeverity === 'high' ? 12 : 8;
+      const escrowHeldUsd = Number(Number(pubShare || 0).toFixed(6));
+      const escrowAlert = {
+        id: idGen('frd'),
+        targetUserId: unit.userId,
+        targetUsername: pubUser.username || unit.userId,
+        monetizationSource: 'website' as const,
+        websiteId: unit.websiteId,
+        websiteDomain: sourceDomain || unit.websiteDomain || '',
+        adUnitId: unit.id,
+        campaignId: campaign.id,
+        validationId: settlement.persistedValidationId || evalRes.validationId || '',
+        revenueValidationId: String(settlement.revenueValidationId || ''),
+        severity: escrowSeverity,
+        reason: fraudReason || 'suspicious_traffic_escrow',
+        qualityScore,
+        penaltyWeight: escrowPenalty,
+        scoreRestored: false,
+        heldAmountUsd: escrowHeldUsd,
+        refundedAmountUsd: 0,
+        remainingHeldUsd: escrowHeldUsd,
+        ipMasked: evalRes.ipHash.slice(0, 12) + '***',
+        country: visitor.country,
+        status: 'open' as const,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      platformStore.fraudAlerts = Array.isArray(platformStore.fraudAlerts) ? platformStore.fraudAlerts : [];
+      platformStore.fraudAlerts.unshift(escrowAlert);
+      if (platformStore.fraudAlerts.length > 500) platformStore.fraudAlerts.length = 500;
+      void pgDb.query(
+        `INSERT INTO fraud_alerts (
+           id, target_user_id, ad_unit_id, campaign_id, severity, status,
+           monetization_source, revenue_validation_id, held_amount_usd, data, created_at, updated_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,'website',$7,$8,$9::jsonb,$10,$11) ON CONFLICT (id) DO NOTHING`,
+        [
+          escrowAlert.id,
+          escrowAlert.targetUserId,
+          escrowAlert.adUnitId,
+          escrowAlert.campaignId,
+          escrowAlert.severity,
+          escrowAlert.status,
+          escrowAlert.revenueValidationId,
+          escrowAlert.heldAmountUsd,
+          JSON.stringify(escrowAlert),
+          escrowAlert.createdAt,
+          escrowAlert.updatedAt,
+        ]
+      ).catch(() => {});
+
       scheduleSaveStore();
+      broadcastRealtime('admin', 'fraud:alert', escrowAlert);
+      broadcastRealtime(`user:${unit.userId}`, 'fraud:alert', escrowAlert);
       broadcastRealtime(`user:${unit.userId}`, 'wallet:updated', {
         availableBalance: pubUser.availableBalance,
         escrowBalance: pubUser.escrowBalance,
@@ -5324,7 +5396,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         riskScore: evalRes.riskScore,
         qualityScore,
         fraudReason,
-        heldAmountUsd: pubShare,
+        heldAmountUsd: escrowHeldUsd,
+        alertId: escrowAlert.id,
+        revenueValidationId: escrowAlert.revenueValidationId,
         reconciliationId: settlement.reconciliationId || eventReconId,
       };
     }
@@ -5337,10 +5411,13 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         id: idGen('frd'),
         targetUserId: unit.userId,
         targetUsername: pubUser.username || unit.userId,
+        monetizationSource: 'website' as const,
         websiteId: unit.websiteId,
         websiteDomain: sourceDomain || unit.websiteDomain || '',
         adUnitId: unit.id,
         campaignId: campaign.id,
+        validationId: settlement.persistedValidationId || evalRes.validationId || '',
+        revenueValidationId: String(settlement.revenueValidationId || ''),
         severity: alertSeverity,
         reason: fraudReason,
         qualityScore,
@@ -5358,9 +5435,23 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       platformStore.fraudAlerts.unshift(alertItem);
       if (platformStore.fraudAlerts.length > 500) platformStore.fraudAlerts.length = 500;
       void pgDb.query(
-        `INSERT INTO fraud_alerts (id, target_user_id, ad_unit_id, campaign_id, severity, status, data, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9) ON CONFLICT (id) DO NOTHING`,
-        [alertItem.id, alertItem.targetUserId, alertItem.adUnitId, alertItem.campaignId, alertItem.severity, alertItem.status, JSON.stringify(alertItem), alertItem.createdAt, alertItem.updatedAt]
+        `INSERT INTO fraud_alerts (
+           id, target_user_id, ad_unit_id, campaign_id, severity, status,
+           monetization_source, revenue_validation_id, held_amount_usd, data, created_at, updated_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,'website',$7,$8,$9::jsonb,$10,$11) ON CONFLICT (id) DO NOTHING`,
+        [
+          alertItem.id,
+          alertItem.targetUserId,
+          alertItem.adUnitId,
+          alertItem.campaignId,
+          alertItem.severity,
+          alertItem.status,
+          alertItem.revenueValidationId,
+          alertItem.heldAmountUsd,
+          JSON.stringify(alertItem),
+          alertItem.createdAt,
+          alertItem.updatedAt,
+        ]
       ).catch(() => {});
       recordSdkRequestHealth({
         status: 'failed',
@@ -6780,27 +6871,55 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     }
   };
 
+  const resolveAlertMonetizationSource = (item: any): 'shortlink' | 'website' => {
+    const rawSource = String(item?.monetizationSource || item?.source || '').trim().toLowerCase();
+    if (rawSource === 'shortlink' || rawSource === 'short_link' || rawSource === 'direct_link') return 'shortlink';
+    if (rawSource === 'website') return 'website';
+    const srcType = String(item?.sourceType || '').trim().toLowerCase();
+    if (srcType === 'link_click') return 'shortlink';
+    if (item?.linkId || item?.linkType) return 'shortlink';
+    return 'website';
+  };
+
   const computePublisherTrafficScore = (alerts: any[], appeals: any[]) => {
     const sortedApproved = appeals
       .filter((ap) => ap.status === 'approved' && Number(ap.scoreDelta || 0) > 0)
       .sort((a, b) => new Date(b.reviewedAt || b.updatedAt || b.createdAt).getTime() - new Date(a.reviewedAt || a.updatedAt || a.createdAt).getTime());
 
-    let unresolvedPenalty = 0;
+    let unresolvedShortlinkPenalty = 0;
+    let unresolvedWebsitePenalty = 0;
+    let restoredPointsTotal = 0;
+    let shortlinkViolationsCount = 0;
+    let websiteViolationsCount = 0;
     let hasPendingAlert = false;
     let hasHighRiskOpen = false;
+
     for (const al of alerts) {
       const st = String(al.status || 'open').toLowerCase();
       const restored = Boolean(al.scoreRestored) || st === 'approved';
+      const weight = getAlertPenaltyWeight(al);
+      const source = resolveAlertMonetizationSource(al);
+      if (source === 'shortlink') shortlinkViolationsCount += 1;
+      else websiteViolationsCount += 1;
+
       if (!restored) {
-        unresolvedPenalty += getAlertPenaltyWeight(al);
+        if (source === 'shortlink') unresolvedShortlinkPenalty += weight;
+        else unresolvedWebsitePenalty += weight;
         if (st === 'appealed') hasPendingAlert = true;
         if ((st === 'open' || st === 'investigating') && (al.severity === 'high' || al.severity === 'critical')) {
           hasHighRiskOpen = true;
         }
+      } else {
+        restoredPointsTotal += weight;
       }
     }
+
+    const unresolvedPenalty = unresolvedShortlinkPenalty + unresolvedWebsitePenalty;
+    const shortlinkScore = Math.max(0, Math.min(100, 100 - unresolvedShortlinkPenalty));
+    const websiteScore = Math.max(0, Math.min(100, 100 - unresolvedWebsitePenalty));
+    const combinedScore = Math.max(0, Math.min(100, 100 - unresolvedPenalty));
     const hasPendingAppeal = hasPendingAlert || appeals.some((ap) => ap.status === 'pending');
-    const qualityScore = Math.max(0, Math.min(100, 100 - unresolvedPenalty));
+    const qualityScore = combinedScore;
     const lastApprovedDelta = sortedApproved.length > 0 ? Number(sortedApproved[0].scoreDelta || 0) : 0;
     const scoreStatus: 'Meningkat' | 'Stabil' | 'Perlu Perhatian' =
       lastApprovedDelta > 0 ? 'Meningkat' : qualityScore >= 85 ? 'Stabil' : 'Perlu Perhatian';
@@ -6815,7 +6934,15 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     return {
       qualityScore,
+      combinedScore,
+      shortlinkScore,
+      websiteScore,
       unresolvedPenalty,
+      unresolvedShortlinkPenalty,
+      unresolvedWebsitePenalty,
+      restoredPointsTotal,
+      shortlinkViolationsCount,
+      websiteViolationsCount,
       lastApprovedDelta,
       scoreStatus,
       trafficStatus,
@@ -6837,6 +6964,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     );
     return {
       ...rawAlert,
+      monetizationSource: resolveAlertMonetizationSource(rawAlert),
+      revenueValidationId: String(rawAlert.revenueValidationId || '') || undefined,
       heldAmountUsd: held,
       refundedAmountUsd: refunded,
       remainingHeldUsd: remaining,
@@ -6859,11 +6988,15 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       let rawAlerts: any[] = [];
       let rawAppeals: any[] = [];
       let refundRows: any[] = [];
+      let dbAvailableBalance = roundMoney6(platformStore.users?.[u.uid]?.availableBalance || 0);
+      let dbEscrowBalance = roundMoney6(platformStore.users?.[u.uid]?.escrowBalance || 0);
+      let pendingRevSum = 0;
+      let storedRecoveryHistory: any[] = [];
 
-      if (hasDatabaseUrl()) {
-        const [aRes, apRes, txRes] = await Promise.all([
+      if (hasDatabaseUrl() || pgDb?.isTransactionalTestHarness) {
+        const [aRes, apRes, txRes, uRes, revRes, ptqRes] = await Promise.all([
           pgDb.query(
-            `SELECT id, status, severity, data, created_at, updated_at
+            `SELECT id, status, severity, monetization_source, revenue_validation_id, held_amount_usd, data, created_at, updated_at
              FROM fraud_alerts
              WHERE target_user_id = $1
              ORDER BY created_at DESC
@@ -6871,7 +7004,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
             [u.uid]
           ),
           pgDb.query(
-            `SELECT id, status, fraud_alert_id, data, created_at, updated_at
+            `SELECT id, status, fraud_alert_id, monetization_source, revenue_validation_id, refunded_usd, score_before, score_after, score_delta, data, created_at, updated_at
              FROM traffic_appeals
              WHERE user_id = $1
              ORDER BY created_at DESC
@@ -6887,11 +7020,41 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
              LIMIT 200`,
             [u.uid]
           ),
+          pgDb.query(`SELECT available_balance, escrow_balance FROM users WHERE uid = $1 LIMIT 1`, [u.uid]),
+          pgDb.query(
+            `SELECT COALESCE(SUM(publisher_amount_usd), 0) AS pending_sum
+             FROM revenue_validations
+             WHERE publisher_id = $1 AND status IN ('pending_validation', 'under_review')`,
+            [u.uid]
+          ),
+          pgDb.query(
+            `SELECT shortlink_score, website_score, combined_score, recovery_history_json
+             FROM publisher_traffic_quality
+             WHERE publisher_id = $1
+             LIMIT 1`,
+            [u.uid]
+          ).catch(() => ({ rows: [] })),
         ]);
+        if (uRes.rows[0]) {
+          dbAvailableBalance = roundMoney6(uRes.rows[0].available_balance);
+          dbEscrowBalance = roundMoney6(uRes.rows[0].escrow_balance);
+        }
+        pendingRevSum = roundMoney6(revRes.rows[0]?.pending_sum || 0);
+        if (ptqRes.rows[0] && Array.isArray(ptqRes.rows[0].recovery_history_json)) {
+          storedRecoveryHistory = ptqRes.rows[0].recovery_history_json;
+        }
         rawAlerts = aRes.rows.map((r: any) => ({
           ...(r.data && typeof r.data === 'object' ? r.data : {}),
           id: String(r.id),
           targetUserId: u.uid,
+          monetizationSource: resolveAlertMonetizationSource({
+            ...(r.data && typeof r.data === 'object' ? r.data : {}),
+            monetizationSource: r.monetization_source || r.data?.monetizationSource,
+          }),
+          revenueValidationId: String(r.revenue_validation_id || r.data?.revenueValidationId || '') || undefined,
+          heldAmountUsd: r.held_amount_usd !== undefined && Number(r.held_amount_usd) > 0
+            ? roundMoney6(r.held_amount_usd)
+            : roundMoney6(r.data?.heldAmountUsd ?? 0),
           severity: String(r.severity || r.data?.severity || 'medium'),
           status: String(r.status || r.data?.status || 'open'),
           createdAt: r.created_at ? new Date(r.created_at).toISOString() : r.data?.createdAt || new Date().toISOString(),
@@ -6902,6 +7065,15 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           id: String(r.id),
           userId: u.uid,
           fraudAlertId: String(r.fraud_alert_id || r.data?.fraudAlertId || '') || undefined,
+          monetizationSource: resolveAlertMonetizationSource({
+            ...(r.data && typeof r.data === 'object' ? r.data : {}),
+            monetizationSource: r.monetization_source || r.data?.monetizationSource,
+          }),
+          revenueValidationId: String(r.revenue_validation_id || r.data?.revenueValidationId || '') || undefined,
+          refundedUsd: r.refunded_usd !== undefined ? roundMoney6(r.refunded_usd) : roundMoney6(r.data?.refundedUsd ?? 0),
+          scoreBefore: r.score_before !== null && r.score_before !== undefined ? Number(r.score_before) : r.data?.scoreBefore,
+          scoreAfter: r.score_after !== null && r.score_after !== undefined ? Number(r.score_after) : r.data?.scoreAfter,
+          scoreDelta: r.score_delta !== undefined ? Number(r.score_delta) : Number(r.data?.scoreDelta ?? 0),
           status: String(r.status || r.data?.status || 'pending'),
           createdAt: r.created_at ? new Date(r.created_at).toISOString() : r.data?.createdAt || new Date().toISOString(),
           updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : r.data?.updatedAt || new Date().toISOString(),
@@ -6913,6 +7085,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
             id: mapped.id,
             appealId: String(mapped.appealId || mapped.referenceId || ''),
             fraudAlertId: String(mapped.fraudAlertId || appealMatch?.fraudAlertId || '') || undefined,
+            monetizationSource: resolveAlertMonetizationSource(appealMatch || mapped),
             amountUsd: roundMoney6(mapped.amountUsd),
             heldAmountUsd: roundMoney6(mapped.heldAmountUsd ?? appealMatch?.heldAmountUsd ?? mapped.amountUsd),
             remainingHeldUsd: roundMoney6(mapped.remainingHeldUsd ?? appealMatch?.remainingHeldUsd ?? 0),
@@ -6930,6 +7103,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
             id: t.id,
             appealId: String(t.appealId || t.referenceId || ''),
             fraudAlertId: t.fraudAlertId,
+            monetizationSource: resolveAlertMonetizationSource(t),
             amountUsd: roundMoney6(t.amountUsd),
             heldAmountUsd: roundMoney6(t.heldAmountUsd ?? t.amountUsd),
             remainingHeldUsd: roundMoney6(t.remainingHeldUsd ?? 0),
@@ -6941,24 +7115,54 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
       const alerts = rawAlerts.map((a) => mergeAlertWithAppealState(a, rawAppeals));
       const scoreInfo = computePublisherTrafficScore(alerts, rawAppeals);
-      const totalHeldUsd = roundMoney6(
+      const alertsHeldSum = roundMoney6(
         alerts.reduce((sum, a) => sum + Number(a.remainingHeldUsd || 0), 0)
       );
+      const totalHeldUsd = roundMoney6(Math.max(dbEscrowBalance, pendingRevSum, alertsHeldSum));
       const totalRefundedUsd = roundMoney6(
         refundRows.reduce((sum, r) => sum + Number(r.amountUsd || 0), 0)
       );
+      const scoreRecoveryHistory =
+        storedRecoveryHistory.length > 0
+          ? storedRecoveryHistory
+          : rawAppeals
+              .filter((ap) => ap.status === 'approved' && (Number(ap.scoreDelta || 0) > 0 || Number(ap.refundedUsd || 0) > 0))
+              .map((ap) => ({
+                appealId: ap.id,
+                fraudAlertId: ap.fraudAlertId || '',
+                monetizationSource: resolveAlertMonetizationSource(ap),
+                scoreBefore: ap.scoreBefore ?? scoreInfo.combinedScore,
+                scoreAfter: ap.scoreAfter ?? scoreInfo.combinedScore,
+                scoreDelta: Number(ap.scoreDelta || 0),
+                shortlinkScoreBefore: ap.shortlinkScoreBefore,
+                shortlinkScoreAfter: ap.shortlinkScoreAfter,
+                websiteScoreBefore: ap.websiteScoreBefore,
+                websiteScoreAfter: ap.websiteScoreAfter,
+                refundedUsd: roundMoney6(ap.refundedUsd || 0),
+                reason: ap.adminNote || 'Banding trafik disetujui Admin.',
+                reviewedBy: ap.reviewedBy || 'Admin',
+                at: ap.reviewedAt || ap.updatedAt,
+              }));
 
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         qualityScore: scoreInfo.qualityScore,
+        combinedScore: scoreInfo.combinedScore,
+        shortlinkScore: scoreInfo.shortlinkScore,
+        websiteScore: scoreInfo.websiteScore,
+        restoredPointsTotal: scoreInfo.restoredPointsTotal,
         lastApprovedDelta: scoreInfo.lastApprovedDelta,
         scoreStatus: scoreInfo.scoreStatus,
         trafficStatus: scoreInfo.trafficStatus,
+        availableBalanceUsd: dbAvailableBalance,
+        escrowBalanceUsd: dbEscrowBalance,
+        pendingValidationUsd: pendingRevSum,
         totalHeldUsd,
         totalRefundedUsd,
         alerts,
         appeals: rawAppeals,
         refunds: refundRows,
+        scoreRecoveryHistory,
       });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Gagal memuat data kualitas trafik dan banding.' });
@@ -6969,7 +7173,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     try {
       const u = await requireVerifiedUser(req, res);
       if (!u) return;
-      const { fraudAlertId, websiteDomain, message, evidenceUrl, evidenceNote } = req.body || {};
+      const { fraudAlertId, websiteDomain, monetizationSource: bodySource, message, evidenceUrl, evidenceNote } = req.body || {};
       const cleanMessage = String(message || '').trim().slice(0, 2000);
       const cleanEvidenceUrl = String(evidenceUrl || '').trim().slice(0, 512);
       const cleanEvidenceNote = String(evidenceNote || '').trim().slice(0, 1000);
@@ -6990,12 +7194,12 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
       let createdAppeal: Record<string, any> | null = null;
 
-      if (hasDatabaseUrl()) {
+      if (hasDatabaseUrl() || pgDb?.isTransactionalTestHarness) {
         createdAppeal = await pgDb.withTransaction(async (client: any) => {
           let targetAlert: any = null;
           if (cleanAlertId) {
             const aRes = await client.query(
-              `SELECT id, target_user_id, severity, status, data, created_at
+              `SELECT id, target_user_id, severity, status, monetization_source, revenue_validation_id, held_amount_usd, data, created_at
                FROM fraud_alerts
                WHERE id = $1
                FOR UPDATE`,
@@ -7031,13 +7235,36 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
             targetAlert = {
               ...(row.data && typeof row.data === 'object' ? row.data : {}),
               id: String(row.id),
+              monetizationSource: resolveAlertMonetizationSource({
+                ...(row.data && typeof row.data === 'object' ? row.data : {}),
+                monetizationSource: row.monetization_source || row.data?.monetizationSource,
+              }),
+              revenueValidationId: String(row.revenue_validation_id || row.data?.revenueValidationId || '') || undefined,
+              heldAmountUsd: row.held_amount_usd !== undefined && Number(row.held_amount_usd) > 0
+                ? roundMoney6(row.held_amount_usd)
+                : roundMoney6(row.data?.heldAmountUsd ?? 0),
               severity: String(row.severity || row.data?.severity || 'medium'),
               status: String(row.status || row.data?.status || 'open'),
               createdAt: row.created_at ? new Date(row.created_at).toISOString() : row.data?.createdAt || now,
             };
           }
 
-          const heldUsd = targetAlert ? roundMoney6(targetAlert.heldAmountUsd) : 0;
+          let heldUsd = targetAlert ? roundMoney6(targetAlert.heldAmountUsd) : 0;
+          const revenueValidationId = String(targetAlert?.revenueValidationId || req.body?.revenueValidationId || '').trim();
+          if (revenueValidationId) {
+            const rvRes = await client.query(
+              `SELECT publisher_amount_usd, status, source_type FROM revenue_validations WHERE id = $1 AND publisher_id = $2 LIMIT 1`,
+              [revenueValidationId, u.uid]
+            );
+            if (rvRes.rows[0] && (rvRes.rows[0].status === 'pending_validation' || rvRes.rows[0].status === 'under_review')) {
+              heldUsd = Math.max(heldUsd, roundMoney6(rvRes.rows[0].publisher_amount_usd));
+            }
+          }
+          const monetizationSource: 'shortlink' | 'website' = targetAlert
+            ? resolveAlertMonetizationSource(targetAlert)
+            : String(bodySource || '').toLowerCase() === 'shortlink'
+            ? 'shortlink'
+            : 'website';
           const penaltyWeight = targetAlert ? getAlertPenaltyWeight(targetAlert) : 0;
           const uDb = await client.query('SELECT username, full_name FROM users WHERE uid = $1 LIMIT 1', [u.uid]);
           const dbUsername = String(uDb.rows[0]?.username || usernameLabel);
@@ -7049,6 +7276,10 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
             username: dbUsername,
             fullName: dbFullName,
             fraudAlertId: cleanAlertId || undefined,
+            monetizationSource,
+            revenueValidationId: revenueValidationId || undefined,
+            linkId: targetAlert?.linkId || undefined,
+            linkType: targetAlert?.linkType || undefined,
             websiteDomain: String(websiteDomain || targetAlert?.websiteDomain || '').trim() || undefined,
             violationType: targetAlert ? String(targetAlert.reason || 'invalid_traffic') : 'general_traffic_review',
             severity: targetAlert ? targetAlert.severity : undefined,
@@ -7076,14 +7307,30 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
           const idemKey = cleanAlertId ? `appeal_alert:${cleanAlertId}:${now}` : `appeal_gen:${appealId}`;
           await client.query(
-            `INSERT INTO traffic_appeals (id, user_id, status, fraud_alert_id, idempotency_key, data, created_at, updated_at)
-             VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)`,
-            [appeal.id, appeal.userId, appeal.status, cleanAlertId, idemKey, JSON.stringify(appeal), now, now]
+            `INSERT INTO traffic_appeals (
+               id, user_id, status, fraud_alert_id, idempotency_key,
+               monetization_source, revenue_validation_id, data, created_at, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10)`,
+            [
+              appeal.id,
+              appeal.userId,
+              appeal.status,
+              cleanAlertId,
+              idemKey,
+              monetizationSource,
+              revenueValidationId,
+              JSON.stringify(appeal),
+              now,
+              now,
+            ]
           );
 
           if (targetAlert) {
             const nextAlertData = {
               ...targetAlert,
+              monetizationSource,
+              revenueValidationId: revenueValidationId || targetAlert.revenueValidationId || undefined,
+              heldAmountUsd: heldUsd,
               penaltyWeight,
               status: 'appealed',
               activeAppealId: appeal.id,
@@ -7091,15 +7338,22 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
               updatedAt: now,
             };
             await client.query(
-              `UPDATE fraud_alerts SET status = 'appealed', data = $2::jsonb, updated_at = $3 WHERE id = $1`,
-              [cleanAlertId, JSON.stringify(nextAlertData), now]
+              `UPDATE fraud_alerts
+               SET status = 'appealed',
+                   monetization_source = $2,
+                   revenue_validation_id = $3,
+                   held_amount_usd = $4,
+                   data = $5::jsonb,
+                   updated_at = $6
+               WHERE id = $1`,
+              [cleanAlertId, monetizationSource, revenueValidationId, heldUsd, JSON.stringify(nextAlertData), now]
             );
           }
 
           await client.query(
             `INSERT INTO fraud_audit_logs (id, actor_id, actor_role, action, target_type, target_id, publisher_id, advertiser_id, campaign_id, reason, amount_usd, created_at)
              VALUES ($1,$2,'publisher','APPEAL_SUBMITTED','traffic_appeal',$3,$2,'',$4,$5,$6,$7)`,
-            [idGen('faud'), u.uid, appeal.id, String(targetAlert?.campaignId || ''), cleanMessage.slice(0, 300), heldUsd, now]
+            [idGen('faud'), u.uid, appeal.id, String(targetAlert?.campaignId || ''), `[${monetizationSource}] ${cleanMessage}`.slice(0, 300), heldUsd, now]
           );
 
           return appeal;
@@ -7124,12 +7378,19 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         }
         const heldUsd = targetAlert ? roundMoney6(targetAlert.heldAmountUsd) : 0;
         const penaltyWeight = targetAlert ? getAlertPenaltyWeight(targetAlert) : 0;
+        const monetizationSource: 'shortlink' | 'website' = targetAlert
+          ? resolveAlertMonetizationSource(targetAlert)
+          : String(bodySource || '').toLowerCase() === 'shortlink'
+          ? 'shortlink'
+          : 'website';
         createdAppeal = {
           id: appealId,
           userId: u.uid,
           username: usernameLabel,
           fullName: fullNameLabel,
           fraudAlertId: cleanAlertId || undefined,
+          monetizationSource,
+          revenueValidationId: targetAlert?.revenueValidationId || undefined,
           websiteDomain: String(websiteDomain || targetAlert?.websiteDomain || '').trim() || undefined,
           violationType: targetAlert ? String(targetAlert.reason || 'invalid_traffic') : 'general_traffic_review',
           severity: targetAlert ? targetAlert.severity : undefined,
@@ -7156,6 +7417,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         };
         if (targetAlert) {
           targetAlert.status = 'appealed';
+          targetAlert.monetizationSource = monetizationSource;
           targetAlert.penaltyWeight = penaltyWeight;
           targetAlert.activeAppealId = appealId;
           targetAlert.activeAppealStatus = 'pending';
@@ -9002,15 +9264,16 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     let adminFraudAlerts: any[] = (platformStore.fraudAlerts || []).slice(0, 200);
     let adminAppeals: any[] = (platformStore.trafficAppeals || []).slice(0, 200);
-    if (hasDatabaseUrl()) {
+    if (hasDatabaseUrl() || pgDb?.isTransactionalTestHarness) {
       try {
         const [faRes, taRes] = await Promise.all([
           pgDb.query(
-            `SELECT id, target_user_id, severity, status, data, created_at, updated_at
+            `SELECT id, target_user_id, severity, status, monetization_source, revenue_validation_id, held_amount_usd, data, created_at, updated_at
              FROM fraud_alerts ORDER BY created_at DESC LIMIT 200`
           ),
           pgDb.query(
-            `SELECT ta.id, ta.user_id, ta.status, ta.fraud_alert_id, ta.data, ta.created_at, ta.updated_at,
+            `SELECT ta.id, ta.user_id, ta.status, ta.fraud_alert_id, ta.monetization_source, ta.revenue_validation_id, ta.refunded_usd,
+                    ta.score_before, ta.score_after, ta.score_delta, ta.data, ta.created_at, ta.updated_at,
                     u.username AS db_username, u.full_name AS db_full_name
              FROM traffic_appeals ta
              LEFT JOIN users u ON u.uid = ta.user_id
@@ -9021,6 +9284,14 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           ...(r.data && typeof r.data === 'object' ? r.data : {}),
           id: String(r.id),
           targetUserId: String(r.target_user_id || r.data?.targetUserId || ''),
+          monetizationSource: resolveAlertMonetizationSource({
+            ...(r.data && typeof r.data === 'object' ? r.data : {}),
+            monetizationSource: r.monetization_source || r.data?.monetizationSource,
+          }),
+          revenueValidationId: String(r.revenue_validation_id || r.data?.revenueValidationId || '') || undefined,
+          heldAmountUsd: r.held_amount_usd !== undefined && Number(r.held_amount_usd) > 0
+            ? roundMoney6(r.held_amount_usd)
+            : roundMoney6(r.data?.heldAmountUsd ?? 0),
           severity: String(r.severity || r.data?.severity || 'medium'),
           status: String(r.status || r.data?.status || 'open'),
           createdAt: r.created_at ? new Date(r.created_at).toISOString() : r.data?.createdAt || new Date().toISOString(),
@@ -9033,6 +9304,15 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           username: String(r.db_username || r.data?.username || r.user_id || ''),
           fullName: String(r.db_full_name || r.data?.fullName || r.db_username || r.user_id || ''),
           fraudAlertId: String(r.fraud_alert_id || r.data?.fraudAlertId || '') || undefined,
+          monetizationSource: resolveAlertMonetizationSource({
+            ...(r.data && typeof r.data === 'object' ? r.data : {}),
+            monetizationSource: r.monetization_source || r.data?.monetizationSource,
+          }),
+          revenueValidationId: String(r.revenue_validation_id || r.data?.revenueValidationId || '') || undefined,
+          refundedUsd: r.refunded_usd !== undefined ? roundMoney6(r.refunded_usd) : roundMoney6(r.data?.refundedUsd ?? 0),
+          scoreBefore: r.score_before !== null && r.score_before !== undefined ? Number(r.score_before) : r.data?.scoreBefore,
+          scoreAfter: r.score_after !== null && r.score_after !== undefined ? Number(r.score_after) : r.data?.scoreAfter,
+          scoreDelta: r.score_delta !== undefined ? Number(r.score_delta) : Number(r.data?.scoreDelta ?? 0),
           status: String(r.status || r.data?.status || 'pending'),
           createdAt: r.created_at ? new Date(r.created_at).toISOString() : r.data?.createdAt || new Date().toISOString(),
           updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : r.data?.updatedAt || new Date().toISOString(),
@@ -9186,7 +9466,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     if (decision === 'rejected' && cleanAdminNote.length < 5) {
       return res.status(400).json({ error: 'Alasan penolakan banding wajib diisi (minimal 5 karakter).' });
     }
-    if (!hasDatabaseUrl()) {
+    if (!hasDatabaseUrl() && !pgDb?.isTransactionalTestHarness) {
       return res.status(503).json({
         error: 'Database Neon PostgreSQL belum dikonfigurasi untuk memproses keputusan banding dan pengembalian dana secara atomik.',
       });
@@ -9196,7 +9476,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     try {
       const txOut = await pgDb.withTransaction(async (client: any) => {
         const aRes = await client.query(
-          `SELECT id, user_id, status, fraud_alert_id, data, created_at
+          `SELECT id, user_id, status, fraud_alert_id, monetization_source, revenue_validation_id, data, created_at
            FROM traffic_appeals
            WHERE id = $1
            FOR UPDATE`,
@@ -9228,7 +9508,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         let targetAlert: any = null;
         if (appeal.fraudAlertId) {
           const fRes = await client.query(
-            `SELECT id, target_user_id, severity, status, data, created_at
+            `SELECT id, target_user_id, severity, status, monetization_source, revenue_validation_id, held_amount_usd, data, created_at
              FROM fraud_alerts
              WHERE id = $1
              FOR UPDATE`,
@@ -9245,6 +9525,14 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
               ...(fRow.data && typeof fRow.data === 'object' ? fRow.data : {}),
               id: String(fRow.id),
               targetUserId: String(fRow.target_user_id),
+              monetizationSource: resolveAlertMonetizationSource({
+                ...(fRow.data && typeof fRow.data === 'object' ? fRow.data : {}),
+                monetizationSource: fRow.monetization_source || fRow.data?.monetizationSource,
+              }),
+              revenueValidationId: String(fRow.revenue_validation_id || fRow.data?.revenueValidationId || '') || undefined,
+              heldAmountUsd: fRow.held_amount_usd !== undefined && Number(fRow.held_amount_usd) > 0
+                ? roundMoney6(fRow.held_amount_usd)
+                : roundMoney6(fRow.data?.heldAmountUsd ?? 0),
               severity: String(fRow.severity || fRow.data?.severity || 'medium'),
               status: String(fRow.status || fRow.data?.status || 'appealed'),
               createdAt: fRow.created_at ? new Date(fRow.created_at).toISOString() : fRow.data?.createdAt || now,
@@ -9252,29 +9540,70 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           }
         }
 
+        const monetizationSource: 'shortlink' | 'website' = resolveAlertMonetizationSource(
+          targetAlert || { ...appeal, monetizationSource: row.monetization_source || appeal.monetizationSource }
+        );
+        const revenueValidationId = String(
+          targetAlert?.revenueValidationId || row.revenue_validation_id || appeal.revenueValidationId || ''
+        ).trim();
+
+        const uLockRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [appeal.userId]);
+        if (uLockRes.rows.length === 0) {
+          const e: any = new Error('Akun Publisher tidak ditemukan.');
+          e.statusCode = 404;
+          throw e;
+        }
+        let updatedPubUser: Record<string, any> = pgDb.mapUserRow(uLockRes.rows[0]);
+
+        let linkedRevRow: any = null;
+        if (revenueValidationId) {
+          const rvRes = await client.query(
+            `SELECT * FROM revenue_validations WHERE id = $1 AND publisher_id = $2 FOR UPDATE`,
+            [revenueValidationId, appeal.userId]
+          );
+          if (rvRes.rows.length > 0) linkedRevRow = rvRes.rows[0];
+        }
+        const linkedPendingUsd =
+          linkedRevRow && (linkedRevRow.status === 'pending_validation' || linkedRevRow.status === 'under_review')
+            ? roundMoney6(linkedRevRow.publisher_amount_usd)
+            : 0;
+
         const allAlertsRes = await client.query(
-          `SELECT id, severity, status, data FROM fraud_alerts WHERE target_user_id = $1`,
+          `SELECT id, severity, status, monetization_source, held_amount_usd, data FROM fraud_alerts WHERE target_user_id = $1`,
           [appeal.userId]
         );
         const allUserAlerts = allAlertsRes.rows.map((r: any) => ({
           ...(r.data && typeof r.data === 'object' ? r.data : {}),
           id: String(r.id),
+          monetizationSource: resolveAlertMonetizationSource({
+            ...(r.data && typeof r.data === 'object' ? r.data : {}),
+            monetizationSource: r.monetization_source || r.data?.monetizationSource,
+          }),
           severity: String(r.severity || r.data?.severity || 'medium'),
           status: String(r.status || r.data?.status || 'open'),
         }));
 
-        const scoreBefore = computePublisherTrafficScore(allUserAlerts, []).qualityScore;
-        const heldCap = roundMoney6(Math.max(0, Number(targetAlert?.heldAmountUsd ?? appeal.heldAmountUsd ?? 0)));
+        const scoresBefore = computePublisherTrafficScore(allUserAlerts, []);
+        const scoreBefore = scoresBefore.combinedScore;
+        const shortlinkScoreBefore = scoresBefore.shortlinkScore;
+        const websiteScoreBefore = scoresBefore.websiteScore;
+        const heldCap = roundMoney6(
+          Math.max(0, Number(targetAlert?.heldAmountUsd ?? appeal.heldAmountUsd ?? 0), linkedPendingUsd)
+        );
         const existingHistory = Array.isArray(appeal.statusHistory) ? appeal.statusHistory : [];
 
         let refundedUsd = 0;
+        let escrowDeductedUsd = 0;
         let remainingHeldUsd = heldCap;
         let refundTxId = '';
         let refundedAt = '';
         let scoreAfter = scoreBefore;
+        let shortlinkScoreAfter = shortlinkScoreBefore;
+        let websiteScoreAfter = websiteScoreBefore;
         let scoreDelta = 0;
-        let updatedPubUser: Record<string, any> | undefined;
+        let restoredPointsDelta = 0;
         let ledgerEntry: Record<string, any> | undefined;
+        let settledRevIds: string[] = [];
 
         if (decision === 'approved') {
           const hasExplicitRelease = releaseUsd !== undefined && releaseUsd !== null && String(releaseUsd).trim() !== '';
@@ -9294,7 +9623,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           refundedUsd = roundMoney6(Math.min(heldCap, requestedRefund));
           remainingHeldUsd = roundMoney6(Math.max(0, heldCap - refundedUsd));
 
-          // Restore exact penalty weight of this specific alert once (never auto-100 if other violations remain)
+          // Restore exact penalty weight of this specific alert once (never arbitrary inflation)
           if (targetAlert && !targetAlert.scoreRestored && targetAlert.status !== 'approved') {
             const restoredWeight = getAlertPenaltyWeight(targetAlert);
             const updatedAlertsList = allUserAlerts.map((al: any) =>
@@ -9302,8 +9631,19 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
                 ? { ...al, status: 'approved', scoreRestored: true, penaltyWeight: restoredWeight }
                 : al
             );
-            scoreAfter = computePublisherTrafficScore(updatedAlertsList, []).qualityScore;
+            const scoresAfter = computePublisherTrafficScore(updatedAlertsList, []);
+            scoreAfter = scoresAfter.combinedScore;
+            shortlinkScoreAfter = scoresAfter.shortlinkScore;
+            websiteScoreAfter = scoresAfter.websiteScore;
             scoreDelta = Math.max(0, scoreAfter - scoreBefore);
+            restoredPointsDelta = restoredWeight;
+          }
+
+          if (targetAlert?.validationId) {
+            await client.query(
+              `UPDATE fraud_events SET review_status = 'cleared_by_appeal' WHERE validation_id = $1`,
+              [String(targetAlert.validationId)]
+            );
           }
 
           if (refundedUsd > 0) {
@@ -9318,28 +9658,137 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
               throw e;
             }
 
-            const uRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [appeal.userId]);
-            if (uRes.rows.length === 0) {
-              const e: any = new Error('Akun Publisher tidak ditemukan.');
-              e.statusCode = 404;
-              throw e;
-            }
+            const currentEscrow = Math.max(0, roundMoney6(updatedPubUser.escrowBalance || 0));
+            escrowDeductedUsd = roundMoney6(Math.min(currentEscrow, refundedUsd));
+            const nextEscrowBalance = roundMoney6(Math.max(0, currentEscrow - escrowDeductedUsd));
+
             const nextUserRes = await client.query(
               `UPDATE users SET
                  available_balance = ROUND((available_balance + $2)::numeric, 6),
                  total_earnings = ROUND((total_earnings + $2)::numeric, 6),
-                 updated_at = $3
+                 escrow_balance = $3,
+                 updated_at = $4
                WHERE uid = $1
                RETURNING *`,
-              [appeal.userId, refundedUsd, now]
+              [appeal.userId, refundedUsd, nextEscrowBalance, now]
             );
             updatedPubUser = pgDb.mapUserRow(nextUserRes.rows[0]);
+
+            // Reconcile pending revenue_validations rows in Neon inside the same atomic transaction
+            const settleRow = async (rvRow: any, releaseAmtForRow: number) => {
+              const rowPubAmt = roundMoney6(rvRow.publisher_amount_usd || 0);
+              const rowGrossAdv = roundMoney6(rvRow.gross_advertiser_usd || 0);
+              const rowPlatFee = roundMoney6(rvRow.platform_fee_usd || 0);
+              const rvId = String(rvRow.id);
+              const rvAdvUid = String(rvRow.advertiser_id || '');
+              const rvCmpId = String(rvRow.campaign_id || '');
+              const safeNote = `${cleanAdminNote || 'Banding disetujui Admin'} (${monetizationSource})`.slice(0, 300);
+
+              if (releaseAmtForRow >= rowPubAmt - 1e-6) {
+                await client.query(
+                  `UPDATE revenue_validations
+                   SET status = 'validated', reviewed_by = $2, review_note = $3, released_at = $4, updated_at = $4
+                   WHERE id = $1`,
+                  [rvId, actor.username, safeNote, now]
+                );
+                settledRevIds.push(rvId);
+
+                // Confirmed Decision 1: Safely deduct Advertiser balance if available without ever blocking Publisher refund
+                if (monetizationSource === 'website' && rvAdvUid && rowGrossAdv > 0 && rvAdvUid !== appeal.userId) {
+                  const advLockRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [rvAdvUid]);
+                  if (advLockRes.rows.length > 0) {
+                    const advRow = pgDb.mapUserRow(advLockRes.rows[0]);
+                    const totalAdvAvail = roundMoney6(Number(advRow.promoCreditBalance || 0) + Number(advRow.advertiserBalance || 0));
+                    if (totalAdvAvail + 1e-9 >= rowGrossAdv) {
+                      let rem = rowGrossAdv;
+                      let nextPromo = roundMoney6(advRow.promoCreditBalance || 0);
+                      if (nextPromo > 0) {
+                        const used = Math.min(nextPromo, rem);
+                        nextPromo = roundMoney6(nextPromo - used);
+                        rem = roundMoney6(rem - used);
+                      }
+                      const nextAdvBal = roundMoney6(Math.max(0, Number(advRow.advertiserBalance || 0) - rem));
+                      await client.query(
+                        `UPDATE users SET advertiser_balance = $2, promo_credit_balance = $3, updated_at = $4 WHERE uid = $1`,
+                        [rvAdvUid, nextAdvBal, nextPromo, now]
+                      );
+                      await pgDb.pgInsertLedger(
+                        {
+                          id: idGen('tx'),
+                          userId: rvAdvUid,
+                          roleContext: 'advertiser',
+                          type: 'ad_spend',
+                          amountUsd: -rowGrossAdv,
+                          platformFeeUsd: rowPlatFee,
+                          balanceAfterUsd: nextAdvBal,
+                          referenceId: rvCmpId || rvId,
+                          revenueValidationId: rvId,
+                          description: `Tagihan iklan tervalidasi dari persetujuan banding (${appeal.id})`,
+                          status: 'completed',
+                          createdAt: now,
+                        },
+                        client
+                      );
+                    }
+                  }
+                }
+              } else if (releaseAmtForRow > 0) {
+                const remainPub = roundMoney6(Math.max(0, rowPubAmt - releaseAmtForRow));
+                const ratio = rowPubAmt > 0 ? remainPub / rowPubAmt : 0;
+                const remainGross = roundMoney6(rowGrossAdv * ratio);
+                const remainFee = roundMoney6(rowPlatFee * ratio);
+                await client.query(
+                  `UPDATE revenue_validations
+                   SET publisher_amount_usd = $2,
+                       gross_advertiser_usd = $3,
+                       platform_fee_usd = $4,
+                       reviewed_by = $5,
+                       review_note = $6,
+                       updated_at = $7
+                   WHERE id = $1`,
+                  [rvId, remainPub, remainGross, remainFee, actor.username, `Partial appeal release ${releaseAmtForRow.toFixed(6)}: ${safeNote}`, now]
+                );
+                settledRevIds.push(rvId);
+              }
+            };
+
+            let toSettle = refundedUsd;
+            if (linkedRevRow && (linkedRevRow.status === 'pending_validation' || linkedRevRow.status === 'under_review')) {
+              const rowAmt = roundMoney6(linkedRevRow.publisher_amount_usd || 0);
+              const take = Math.min(toSettle, rowAmt);
+              if (take > 0) {
+                await settleRow(linkedRevRow, take);
+                toSettle = roundMoney6(Math.max(0, toSettle - take));
+              }
+            } else {
+              const targetSourceTypes =
+                monetizationSource === 'shortlink' ? ['link_click'] : ['ad_impression', 'ad_click'];
+              const pendingRowsRes = await client.query(
+                `SELECT * FROM revenue_validations
+                 WHERE publisher_id = $1
+                   AND status IN ('pending_validation', 'under_review')
+                   AND source_type = ANY($2::text[])
+                 ORDER BY created_at ASC
+                 FOR UPDATE`,
+                [appeal.userId, targetSourceTypes]
+              );
+              for (const rv of pendingRowsRes.rows) {
+                if (toSettle <= 1e-9) break;
+                const rowAmt = roundMoney6(rv.publisher_amount_usd || 0);
+                if (rowAmt <= 0) continue;
+                const take = Math.min(toSettle, rowAmt);
+                await settleRow(rv, take);
+                toSettle = roundMoney6(Math.max(0, toSettle - take));
+              }
+            }
+
             refundTxId = idGen('tx');
             refundedAt = now;
+            const sourceLabel = monetizationSource === 'shortlink' ? 'Shortlink Monetization' : 'Website Monetization';
             const refundDescription =
               remainingHeldUsd > 0
-                ? 'Pengembalian dana dari banding trafik yang disetujui Admin (pengembalian sebagian).'
-                : 'Pengembalian dana dari banding trafik yang disetujui Admin.';
+                ? `Pengembalian dana banding ${sourceLabel} disetujui Admin (pengembalian sebagian).`
+                : `Pengembalian dana banding ${sourceLabel} disetujui Admin.`;
 
             ledgerEntry = await pgDb.pgInsertLedger(
               {
@@ -9354,8 +9803,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
                 idempotencyKey: refundIdemKey,
                 appealId: appeal.id,
                 fraudAlertId: appeal.fraudAlertId || '',
+                monetizationSource,
+                revenueValidationId: revenueValidationId || settledRevIds[0] || '',
                 heldAmountUsd: heldCap,
                 remainingHeldUsd,
+                escrowDeductedUsd,
                 isAppealRefund: true,
                 description: refundDescription,
                 status: 'completed',
@@ -9365,9 +9817,60 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
             );
           }
 
+          const remRevRes = await client.query(
+            `SELECT COALESCE(SUM(publisher_amount_usd), 0) AS pending_sum
+             FROM revenue_validations
+             WHERE publisher_id = $1 AND status IN ('pending_validation', 'under_review')`,
+            [appeal.userId]
+          );
+          const nextPendingRevenueUsd = roundMoney6(
+            Math.max(roundMoney6(updatedPubUser.escrowBalance || 0), roundMoney6(remRevRes.rows[0]?.pending_sum || 0))
+          );
+
+          const recoveryReason =
+            cleanAdminNote || `Banding ${monetizationSource === 'shortlink' ? 'Shortlink' : 'Website'} disetujui Admin.`;
+          const recoveryEntry = {
+            appealId: appeal.id,
+            fraudAlertId: targetAlert?.id || appeal.fraudAlertId || '',
+            monetizationSource,
+            scoreBefore,
+            scoreAfter,
+            scoreDelta,
+            shortlinkScoreBefore,
+            shortlinkScoreAfter,
+            websiteScoreBefore,
+            websiteScoreAfter,
+            restoredPenaltyWeight: restoredPointsDelta,
+            refundedUsd,
+            remainingHeldUsd,
+            reason: recoveryReason,
+            reviewedBy: actor.username,
+            at: now,
+          };
+
+          if (typeof pgDb.pgSyncPublisherTrafficQualityTx === 'function') {
+            await pgDb.pgSyncPublisherTrafficQualityTx(client, {
+              publisherId: appeal.userId,
+              shortlinkScore: shortlinkScoreAfter,
+              websiteScore: websiteScoreAfter,
+              combinedScore: scoreAfter,
+              pendingRevenueUsd: nextPendingRevenueUsd,
+              validatedRevenueDeltaUsd: refundedUsd,
+              restoredPointsDelta,
+              scoreBefore,
+              scoreAfter,
+              recoveryReason,
+              recoveryAdmin: actor.username,
+              recoveryEntry,
+              nowIso: now,
+            });
+          }
+
           if (targetAlert) {
             const nextAlertData = {
               ...targetAlert,
+              monetizationSource,
+              revenueValidationId: revenueValidationId || targetAlert.revenueValidationId || undefined,
               status: 'approved',
               penaltyWeight: getAlertPenaltyWeight(targetAlert),
               scoreRestored: true,
@@ -9378,24 +9881,38 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
               updatedAt: now,
             };
             await client.query(
-              `UPDATE fraud_alerts SET status = 'approved', data = $2::jsonb, updated_at = $3 WHERE id = $1`,
-              [targetAlert.id, JSON.stringify(nextAlertData), now]
+              `UPDATE fraud_alerts
+               SET status = 'approved',
+                   monetization_source = $2,
+                   revenue_validation_id = $3,
+                   held_amount_usd = $4,
+                   data = $5::jsonb,
+                   updated_at = $6
+               WHERE id = $1`,
+              [targetAlert.id, monetizationSource, revenueValidationId, remainingHeldUsd, JSON.stringify(nextAlertData), now]
             );
           }
 
           appeal.status = 'approved';
-          appeal.adminNote = cleanAdminNote || 'Banding disetujui setelah pemeriksaan trafik oleh Admin.';
+          appeal.monetizationSource = monetizationSource;
+          appeal.revenueValidationId = revenueValidationId || settledRevIds[0] || undefined;
+          appeal.adminNote = recoveryReason;
           appeal.reviewedBy = actor.username;
           appeal.reviewedAt = now;
           appeal.updatedAt = now;
           appeal.heldAmountUsd = heldCap;
           appeal.refundedUsd = refundedUsd;
           appeal.remainingHeldUsd = remainingHeldUsd;
+          appeal.escrowDeductedUsd = escrowDeductedUsd;
           appeal.refundTxId = refundTxId || undefined;
           appeal.refundedAt = refundedAt || undefined;
           appeal.scoreBefore = scoreBefore;
           appeal.scoreAfter = scoreAfter;
           appeal.scoreDelta = scoreDelta;
+          appeal.shortlinkScoreBefore = shortlinkScoreBefore;
+          appeal.shortlinkScoreAfter = shortlinkScoreAfter;
+          appeal.websiteScoreBefore = websiteScoreBefore;
+          appeal.websiteScoreAfter = websiteScoreAfter;
           appeal.statusHistory = [
             ...existingHistory,
             {
@@ -9408,13 +9925,33 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           ];
 
           await client.query(
-            `UPDATE traffic_appeals SET status = 'approved', data = $2::jsonb, updated_at = $3 WHERE id = $1`,
-            [appeal.id, JSON.stringify(appeal), now]
+            `UPDATE traffic_appeals
+             SET status = 'approved',
+                 monetization_source = $2,
+                 revenue_validation_id = $3,
+                 refunded_usd = $4,
+                 score_before = $5,
+                 score_after = $6,
+                 score_delta = $7,
+                 data = $8::jsonb,
+                 updated_at = $9
+             WHERE id = $1`,
+            [
+              appeal.id,
+              monetizationSource,
+              String(appeal.revenueValidationId || ''),
+              refundedUsd,
+              scoreBefore,
+              scoreAfter,
+              scoreDelta,
+              JSON.stringify(appeal),
+              now,
+            ]
           );
 
           await client.query(
-            `INSERT INTO fraud_audit_logs (id, actor_id, actor_role, action, target_type, target_id, publisher_id, advertiser_id, campaign_id, reason, amount_usd, created_at)
-             VALUES ($1,$2,$3,'APPEAL_APPROVED','traffic_appeal',$4,$5,'',$6,$7,$8,$9)`,
+            `INSERT INTO fraud_audit_logs (id, actor_id, actor_role, action, target_type, target_id, publisher_id, advertiser_id, campaign_id, reason, amount_usd, details_json, created_at)
+             VALUES ($1,$2,$3,'APPEAL_APPROVED','traffic_appeal',$4,$5,'',$6,$7,$8,$9::jsonb,$10)`,
             [
               idGen('faud'),
               actor.uid || actor.username,
@@ -9422,8 +9959,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
               appeal.id,
               appeal.userId,
               String(targetAlert?.campaignId || ''),
-              `${appeal.adminNote} (Skor: ${scoreBefore} -> ${scoreAfter}${scoreDelta > 0 ? `, +${scoreDelta}` : ''})`.slice(0, 400),
+              `[${monetizationSource}] ${appeal.adminNote} (Skor: ${scoreBefore} -> ${scoreAfter}${scoreDelta > 0 ? `, +${scoreDelta}` : ''})`.slice(0, 400),
               refundedUsd,
+              JSON.stringify(recoveryEntry),
               now,
             ]
           );
@@ -9441,18 +9979,20 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
               message:
                 refundedUsd > 0
                   ? remainingHeldUsd > 0
-                    ? `Dana yang ditahan telah dikembalikan sebagian ke saldo Anda. Sisa dana ditahan tetap mengikuti hasil pemeriksaan.`
-                    : `Dana yang ditahan telah dikembalikan ke saldo Anda.`
+                    ? `Banding ${monetizationSource === 'shortlink' ? 'Shortlink' : 'Website'} disetujui sebagian ($${refundedUsd.toFixed(4)} dikembalikan ke Available Balance; $${remainingHeldUsd.toFixed(4)} tetap ditahan).`
+                    : `Banding ${monetizationSource === 'shortlink' ? 'Shortlink' : 'Website'} disetujui & $${refundedUsd.toFixed(4)} dikembalikan ke Available Balance.`
                   : `Banding trafik Anda disetujui Admin${scoreDelta > 0 ? ` dan Traffic Quality Score meningkat +${scoreDelta}.` : '.'}`,
               createdAt: now,
             },
             client
           );
         } else {
-          // Rejected: funds remain held, score does not increase
+          // Rejected: zero refund, zero score recovery, funds remain held
           if (targetAlert) {
             const nextAlertData = {
               ...targetAlert,
+              monetizationSource,
+              revenueValidationId: revenueValidationId || targetAlert.revenueValidationId || undefined,
               status: 'rejected',
               scoreRestored: false,
               refundedAmountUsd: 0,
@@ -9462,12 +10002,32 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
               updatedAt: now,
             };
             await client.query(
-              `UPDATE fraud_alerts SET status = 'rejected', data = $2::jsonb, updated_at = $3 WHERE id = $1`,
-              [targetAlert.id, JSON.stringify(nextAlertData), now]
+              `UPDATE fraud_alerts
+               SET status = 'rejected',
+                   monetization_source = $2,
+                   revenue_validation_id = $3,
+                   held_amount_usd = $4,
+                   data = $5::jsonb,
+                   updated_at = $6
+               WHERE id = $1`,
+              [targetAlert.id, monetizationSource, revenueValidationId, heldCap, JSON.stringify(nextAlertData), now]
             );
           }
 
+          if (typeof pgDb.pgSyncPublisherTrafficQualityTx === 'function') {
+            await pgDb.pgSyncPublisherTrafficQualityTx(client, {
+              publisherId: appeal.userId,
+              shortlinkScore: shortlinkScoreBefore,
+              websiteScore: websiteScoreBefore,
+              combinedScore: scoreBefore,
+              restoredPointsDelta: 0,
+              nowIso: now,
+            });
+          }
+
           appeal.status = 'rejected';
+          appeal.monetizationSource = monetizationSource;
+          appeal.revenueValidationId = revenueValidationId || undefined;
           appeal.adminNote = cleanAdminNote;
           appeal.reviewedBy = actor.username;
           appeal.reviewedAt = now;
@@ -9478,6 +10038,10 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           appeal.scoreBefore = scoreBefore;
           appeal.scoreAfter = scoreBefore;
           appeal.scoreDelta = 0;
+          appeal.shortlinkScoreBefore = shortlinkScoreBefore;
+          appeal.shortlinkScoreAfter = shortlinkScoreBefore;
+          appeal.websiteScoreBefore = websiteScoreBefore;
+          appeal.websiteScoreAfter = websiteScoreBefore;
           appeal.statusHistory = [
             ...existingHistory,
             {
@@ -9490,8 +10054,18 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           ];
 
           await client.query(
-            `UPDATE traffic_appeals SET status = 'rejected', data = $2::jsonb, updated_at = $3 WHERE id = $1`,
-            [appeal.id, JSON.stringify(appeal), now]
+            `UPDATE traffic_appeals
+             SET status = 'rejected',
+                 monetization_source = $2,
+                 revenue_validation_id = $3,
+                 refunded_usd = 0,
+                 score_before = $4,
+                 score_after = $4,
+                 score_delta = 0,
+                 data = $5::jsonb,
+                 updated_at = $6
+             WHERE id = $1`,
+            [appeal.id, monetizationSource, revenueValidationId, scoreBefore, JSON.stringify(appeal), now]
           );
 
           await client.query(
@@ -9504,7 +10078,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
               appeal.id,
               appeal.userId,
               String(targetAlert?.campaignId || ''),
-              cleanAdminNote.slice(0, 400),
+              `[${monetizationSource}] ${cleanAdminNote}`.slice(0, 400),
               now,
             ]
           );
@@ -9519,14 +10093,29 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
               relatedId: appeal.id,
               type: 'warning',
               title: 'Banding Trafik Ditolak',
-              message: `Pengajuan banding Anda ditolak Admin. Alasan: ${cleanAdminNote}`,
+              message: `Pengajuan banding Anda ditolak Admin. Dana tetap ditahan sesuai kebijakan. Alasan: ${cleanAdminNote}`,
               createdAt: now,
             },
             client
           );
         }
 
-        return { appeal, updatedPubUser, ledgerEntry, targetAlertId: targetAlert?.id || null };
+        return {
+          appeal,
+          updatedPubUser,
+          ledgerEntry,
+          targetAlertId: targetAlert?.id || null,
+          settledRevIds,
+          monetizationSource,
+          refundedUsd,
+          remainingHeldUsd,
+          scoreBefore,
+          scoreAfter,
+          scoreDelta,
+          shortlinkScore: shortlinkScoreAfter,
+          websiteScore: websiteScoreAfter,
+          combinedScore: scoreAfter,
+        };
       });
 
       // Mirror updates into in-memory cache for immediate realtime consistency
@@ -9546,10 +10135,24 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           memAlert.updatedAt = txOut.appeal.updatedAt;
         }
       }
+      if (txOut.settledRevIds.length > 0 && Array.isArray(platformStore.revenueValidations)) {
+        for (const r of platformStore.revenueValidations) {
+          if (txOut.settledRevIds.includes(String(r.id))) {
+            if (txOut.remainingHeldUsd === 0) {
+              r.status = 'validated';
+              r.releasedAt = now;
+            } else {
+              r.publisherAmountUsd = txOut.remainingHeldUsd;
+            }
+            r.updatedAt = now;
+          }
+        }
+      }
       if (txOut.updatedPubUser) {
         platformStore.users[txOut.appeal.userId] = txOut.updatedPubUser;
         broadcastRealtime(`user:${txOut.appeal.userId}`, 'wallet:updated', {
           availableBalance: txOut.updatedPubUser.availableBalance,
+          escrowBalance: txOut.updatedPubUser.escrowBalance,
           totalEarnings: txOut.updatedPubUser.totalEarnings,
         });
       }
@@ -9559,13 +10162,38 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           : [];
         platformStore.walletTransactions.unshift(txOut.ledgerEntry);
       }
-      broadcastRealtime(`user:${txOut.appeal.userId}`, 'fraud:alert', { appeal: txOut.appeal });
+      platformStore.publisherTrafficQuality = platformStore.publisherTrafficQuality || {};
+      const memPtq = platformStore.publisherTrafficQuality[txOut.appeal.userId] || { publisherId: txOut.appeal.userId };
+      memPtq.qualityScore = txOut.combinedScore;
+      memPtq.combinedScore = txOut.combinedScore;
+      memPtq.shortlinkScore = txOut.shortlinkScore;
+      memPtq.websiteScore = txOut.websiteScore;
+      memPtq.pendingRevenueUsd = txOut.updatedPubUser?.escrowBalance ?? 0;
+      memPtq.updatedAt = now;
+      platformStore.publisherTrafficQuality[txOut.appeal.userId] = memPtq;
+
+      broadcastRealtime(`user:${txOut.appeal.userId}`, 'fraud:alert', {
+        appeal: txOut.appeal,
+        shortlinkScore: txOut.shortlinkScore,
+        websiteScore: txOut.websiteScore,
+        combinedScore: txOut.combinedScore,
+      });
       scheduleSaveStore();
       return res.json({
         ok: true,
         appeal: txOut.appeal,
         refundTransaction: txOut.ledgerEntry || null,
+        monetizationSource: txOut.monetizationSource,
+        refundedUsd: txOut.refundedUsd,
+        remainingHeldUsd: txOut.remainingHeldUsd,
         availableBalance: txOut.updatedPubUser?.availableBalance,
+        escrowBalance: txOut.updatedPubUser?.escrowBalance,
+        shortlinkScore: txOut.shortlinkScore,
+        websiteScore: txOut.websiteScore,
+        combinedScore: txOut.combinedScore,
+        scoreBefore: txOut.scoreBefore,
+        scoreAfter: txOut.scoreAfter,
+        scoreDelta: txOut.scoreDelta,
       });
     } catch (err: any) {
       const status = Number(err?.statusCode || (err?.code === '23505' ? 409 : 500));

@@ -28,6 +28,7 @@ export interface AntiFraudExtensionDeps {
     pgUpsertNotification: (item: Record<string, any>, runner?: any) => Promise<void>;
     pgUpsertUser: (u: Record<string, any>, runner?: any) => Promise<void>;
     pgInsertAuditLog?: (entry: Record<string, any>, runner?: any) => Promise<void>;
+    isTransactionalTestHarness?: boolean;
   };
   verifyFirebaseTokenDetails: (idToken: string) => Promise<{ uid: string; email: string; emailVerified: boolean } | null>;
   resolveAdminActor: (req: Request) => Promise<{
@@ -1132,48 +1133,175 @@ export function attachAntiFraudExtension(deps: AntiFraudExtensionDeps) {
     const uid = authUser.uid;
     ensureAntiFraudStoreState(platformStore);
 
+    const resolveSource = (item: any): 'shortlink' | 'website' => {
+      const raw = String(item?.monetizationSource || item?.sourceType || '').trim().toLowerCase();
+      if (raw === 'shortlink' || raw === 'short_link' || raw === 'direct_link' || raw === 'link_click') return 'shortlink';
+      if (item?.linkId || item?.linkType) return 'shortlink';
+      return 'website';
+    };
+    const penaltyOf = (al: any): number => {
+      const stored = Number(al?.penaltyWeight);
+      if (Number.isFinite(stored) && stored > 0) return Math.max(1, Math.min(40, Math.round(stored)));
+      const sev = String(al?.severity || 'medium').toLowerCase();
+      if (sev === 'critical') return 20;
+      if (sev === 'high') return 15;
+      if (sev === 'low') return 5;
+      return 10;
+    };
+
     const userDoc = platformStore.users?.[uid] || {};
     const pq = platformStore.publisherTrafficQuality?.[uid] || null;
-    const pubValidations = (platformStore.trafficValidations || []).filter((v: any) => String(v.publisherId || '') === uid);
-    const pubImps = (platformStore.impressionValidations || []).filter((v: any) => String(v.publisherId || '') === uid);
-    const pubClks = (platformStore.clickValidations || []).filter((v: any) => String(v.publisherId || '') === uid);
-    const pubRevs = (platformStore.revenueValidations || []).filter((v: any) => String(v.publisherId || '') === uid);
+    let pubValidations = (platformStore.trafficValidations || []).filter((v: any) => String(v.publisherId || '') === uid);
+    let pubImps = (platformStore.impressionValidations || []).filter((v: any) => String(v.publisherId || '') === uid);
+    let pubClks = (platformStore.clickValidations || []).filter((v: any) => String(v.publisherId || '') === uid);
+    let pubRevs = (platformStore.revenueValidations || []).filter((v: any) => String(v.publisherId || '') === uid);
+    let pubAlerts = (platformStore.fraudAlerts || []).filter((a: any) => String(a.targetUserId || '') === uid);
+    let pubAppeals = (platformStore.trafficAppeals || []).filter((a: any) => String(a.userId || '') === uid);
     const pubUnits = Object.values(platformStore.publisherAdUnits || {}).filter((u: any) => String(u.userId || '') === uid) as any[];
+
+    let dbUserRow: any = null;
+    let dbPtqRow: any = null;
+    if ((hasDatabaseUrl() || pgDb?.isTransactionalTestHarness) && typeof pgDb?.query === 'function') {
+      try {
+        const [uRes, ptqRes, tvRes, ivRes, cvRes, rvRes, faRes, taRes] = await Promise.all([
+          pgDb.query(`SELECT available_balance, escrow_balance FROM users WHERE uid = $1 LIMIT 1`, [uid]),
+          pgDb.query(`SELECT * FROM publisher_traffic_quality WHERE publisher_id = $1 LIMIT 1`, [uid]),
+          pgDb.query(`SELECT * FROM traffic_validations WHERE publisher_id = $1 ORDER BY created_at DESC LIMIT 200`, [uid]),
+          pgDb.query(`SELECT status FROM impression_validations WHERE publisher_id = $1 LIMIT 500`, [uid]),
+          pgDb.query(`SELECT status FROM click_validations WHERE publisher_id = $1 LIMIT 500`, [uid]),
+          pgDb.query(
+            `SELECT id, source_type, ad_unit_id, link_id, publisher_amount_usd, risk_score, status, reason, created_at, released_at
+             FROM revenue_validations WHERE publisher_id = $1 ORDER BY created_at DESC LIMIT 200`,
+            [uid]
+          ),
+          pgDb.query(
+            `SELECT id, severity, status, monetization_source, revenue_validation_id, held_amount_usd, data, created_at
+             FROM fraud_alerts WHERE target_user_id = $1 ORDER BY created_at DESC LIMIT 300`,
+            [uid]
+          ),
+          pgDb.query(
+            `SELECT id, status, fraud_alert_id, monetization_source, refunded_usd, score_before, score_after, score_delta, data, created_at, updated_at
+             FROM traffic_appeals WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`,
+            [uid]
+          ),
+        ]);
+        dbUserRow = uRes.rows[0] || null;
+        dbPtqRow = ptqRes.rows[0] || null;
+        if (tvRes.rows.length > 0) {
+          pubValidations = tvRes.rows.map((r: any) => ({
+            id: String(r.id),
+            eventScope: r.event_scope,
+            trafficSource: r.traffic_source,
+            adUnitId: r.ad_unit_id || '',
+            linkId: r.link_id || '',
+            referrerDomain: r.referrer_domain || 'direct',
+            country: r.country || 'ID',
+            device: r.device || 'desktop',
+            riskScore: Number(r.risk_score || 0),
+            riskCategory: r.risk_category || 'valid',
+            validationStatus: r.validation_status || 'validated',
+            detectionReasons: Array.isArray(r.detection_reasons) ? r.detection_reasons : [],
+            createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+          }));
+        }
+        if (ivRes.rows.length > 0) pubImps = ivRes.rows;
+        if (cvRes.rows.length > 0) pubClks = cvRes.rows;
+        if (rvRes.rows.length > 0) {
+          pubRevs = rvRes.rows.map((r: any) => ({
+            id: String(r.id),
+            sourceType: r.source_type,
+            adUnitId: r.ad_unit_id || '',
+            linkId: r.link_id || '',
+            publisherAmountUsd: Number(r.publisher_amount_usd || 0),
+            riskScore: Number(r.risk_score || 0),
+            status: r.status || 'pending_validation',
+            reason: r.reason || 'valid_traffic',
+            createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+            releasedAt: r.released_at ? new Date(r.released_at).toISOString() : null,
+          }));
+        }
+        pubAlerts = faRes.rows.map((r: any) => ({
+          ...(r.data && typeof r.data === 'object' ? r.data : {}),
+          id: String(r.id),
+          severity: String(r.severity || r.data?.severity || 'medium'),
+          status: String(r.status || r.data?.status || 'open'),
+          monetizationSource: r.monetization_source || r.data?.monetizationSource || 'website',
+          heldAmountUsd: Number(r.held_amount_usd ?? r.data?.heldAmountUsd ?? 0),
+        }));
+        pubAppeals = taRes.rows.map((r: any) => ({
+          ...(r.data && typeof r.data === 'object' ? r.data : {}),
+          id: String(r.id),
+          status: String(r.status || r.data?.status || 'pending'),
+          monetizationSource: r.monetization_source || r.data?.monetizationSource || 'website',
+          refundedUsd: Number(r.refunded_usd ?? r.data?.refundedUsd ?? 0),
+          scoreBefore: r.score_before !== null && r.score_before !== undefined ? Number(r.score_before) : r.data?.scoreBefore,
+          scoreAfter: r.score_after !== null && r.score_after !== undefined ? Number(r.score_after) : r.data?.scoreAfter,
+          scoreDelta: Number(r.score_delta ?? r.data?.scoreDelta ?? 0),
+        }));
+      } catch {
+        // Fallback cleanly to in-memory snapshots on transient read error
+      }
+    }
 
     const throttledUnits = pubUnits
       .map((u) => ({ unitId: u.id, unitName: u.name, ...isUnitTemporarilyThrottled(u.id) }))
       .filter((x) => x.throttled);
 
-    const totalVisitors = Math.max(Number(pq?.totalEvents || 0), pubValidations.length);
-    const validTraffic = Math.max(Number(pq?.validEvents || 0), pubValidations.filter((v: any) => v.riskCategory === 'valid').length);
-    const suspiciousTraffic = Math.max(Number(pq?.suspiciousEvents || 0), pubValidations.filter((v: any) => v.riskCategory === 'suspicious').length);
-    const invalidTraffic = Math.max(Number(pq?.invalidEvents || 0), pubValidations.filter((v: any) => v.riskCategory === 'high_risk').length);
+    const totalVisitors = Math.max(Number(dbPtqRow?.total_events ?? pq?.totalEvents ?? 0), pubValidations.length);
+    const validTraffic = Math.max(Number(dbPtqRow?.valid_events ?? pq?.validEvents ?? 0), pubValidations.filter((v: any) => v.riskCategory === 'valid').length);
+    const suspiciousTraffic = Math.max(Number(dbPtqRow?.suspicious_events ?? pq?.suspiciousEvents ?? 0), pubValidations.filter((v: any) => v.riskCategory === 'suspicious').length);
+    const invalidTraffic = Math.max(Number(dbPtqRow?.invalid_events ?? pq?.invalidEvents ?? 0), pubValidations.filter((v: any) => v.riskCategory === 'high_risk').length);
 
-    const validImpressions = Math.max(Number(pq?.validImpressions || 0), pubImps.filter((i: any) => i.status === 'validated').length);
-    const invalidImpressions = Math.max(Number(pq?.invalidImpressions || 0), pubImps.filter((i: any) => i.status === 'rejected').length);
-    const validClicks = Math.max(Number(pq?.validClicks || 0), pubClks.filter((c: any) => c.status === 'validated').length);
-    const invalidClicks = Math.max(Number(pq?.invalidClicks || 0), pubClks.filter((c: any) => c.status === 'rejected').length);
+    const validImpressions = Math.max(Number(dbPtqRow?.valid_impressions ?? pq?.validImpressions ?? 0), pubImps.filter((i: any) => i.status === 'validated').length);
+    const invalidImpressions = Math.max(Number(dbPtqRow?.invalid_impressions ?? pq?.invalidImpressions ?? 0), pubImps.filter((i: any) => i.status === 'rejected').length);
+    const validClicks = Math.max(Number(dbPtqRow?.valid_clicks ?? pq?.validClicks ?? 0), pubClks.filter((c: any) => c.status === 'validated').length);
+    const invalidClicks = Math.max(Number(dbPtqRow?.invalid_clicks ?? pq?.invalidClicks ?? 0), pubClks.filter((c: any) => c.status === 'rejected').length);
 
-    const escrowPendingUsd = Number(userDoc.escrowBalance || 0);
+    let shortlinkPenalty = 0;
+    let websitePenalty = 0;
+    let restoredPoints = 0;
+    for (const al of pubAlerts) {
+      const st = String(al.status || 'open').toLowerCase();
+      const restored = Boolean(al.scoreRestored) || st === 'approved';
+      const w = penaltyOf(al);
+      if (!restored) {
+        if (resolveSource(al) === 'shortlink') shortlinkPenalty += w;
+        else websitePenalty += w;
+      } else {
+        restoredPoints += w;
+      }
+    }
+    const shortlinkScore = Math.max(0, Math.min(100, 100 - shortlinkPenalty));
+    const websiteScore = Math.max(0, Math.min(100, 100 - websitePenalty));
+    const combinedScore = Math.max(0, Math.min(100, 100 - (shortlinkPenalty + websitePenalty)));
+
+    const pendingFromRev = pubRevs
+      .filter((r: any) => r.status === 'pending_validation' || r.status === 'under_review')
+      .reduce((s: number, r: any) => s + Number(r.publisherAmountUsd || 0), 0);
+    const dbEscrow = Number(dbUserRow?.escrow_balance ?? userDoc.escrowBalance ?? 0);
+    const availableBalanceUsd = Number(Number(dbUserRow?.available_balance ?? userDoc.availableBalance ?? 0).toFixed(6));
+    const escrowPendingUsd = Number(Math.max(dbEscrow, pendingFromRev).toFixed(6));
     const validatedRevenueUsd = Number(
       Math.max(
-        Number(pq?.validatedRevenueUsd || 0),
+        Number(dbPtqRow?.validated_revenue_usd ?? pq?.validatedRevenueUsd ?? 0),
         pubRevs.filter((r: any) => r.status === 'validated').reduce((s: number, r: any) => s + Number(r.publisherAmountUsd || 0), 0)
       ).toFixed(6)
     );
     const rejectedRevenueUsd = Number(
       Math.max(
-        Number(pq?.rejectedRevenueUsd || 0),
+        Number(dbPtqRow?.rejected_revenue_usd ?? pq?.rejectedRevenueUsd ?? 0),
         pubRevs.filter((r: any) => r.status === 'rejected' || r.status === 'reversed').reduce((s: number, r: any) => s + Number(r.publisherAmountUsd || 0), 0)
       ).toFixed(6)
     );
 
-    const sourceMap = new Map<string, { source: string; domain: string; total: number; valid: number; suspicious: number; invalid: number }>();
+    const sourceMap = new Map<string, { source: string; monetizationSource: 'shortlink' | 'website'; domain: string; total: number; valid: number; suspicious: number; invalid: number }>();
     const reasonMap = new Map<string, { reasonCode: string; label: string; count: number }>();
     for (const v of pubValidations) {
       const dom = String(v.referrerDomain || 'direct');
-      const srcKey = `${v.trafficSource || 'ad_unit'}:${dom}`;
-      const sRow = sourceMap.get(srcKey) || { source: String(v.trafficSource || 'ad_unit'), domain: dom, total: 0, valid: 0, suspicious: 0, invalid: 0 };
+      const srcType = String(v.trafficSource || 'ad_unit');
+      const mSource: 'shortlink' | 'website' = srcType === 'short_link' || srcType === 'direct_link' ? 'shortlink' : 'website';
+      const srcKey = `${srcType}:${dom}`;
+      const sRow = sourceMap.get(srcKey) || { source: srcType, monetizationSource: mSource, domain: dom, total: 0, valid: 0, suspicious: 0, invalid: 0 };
       sRow.total += 1;
       if (v.riskCategory === 'valid') sRow.valid += 1;
       else if (v.riskCategory === 'suspicious') sRow.suspicious += 1;
@@ -1186,6 +1314,25 @@ export function attachAntiFraudExtension(deps: AntiFraudExtensionDeps) {
         reasonMap.set(rk, cur);
       }
     }
+
+    const dbRecoveryHistory = Array.isArray(dbPtqRow?.recovery_history_json) ? dbPtqRow.recovery_history_json : [];
+    const recoveryHistory =
+      dbRecoveryHistory.length > 0
+        ? dbRecoveryHistory
+        : pubAppeals
+            .filter((ap: any) => ap.status === 'approved' && (Number(ap.scoreDelta || 0) > 0 || Number(ap.refundedUsd || 0) > 0))
+            .map((ap: any) => ({
+              appealId: ap.id,
+              fraudAlertId: ap.fraudAlertId || '',
+              monetizationSource: resolveSource(ap),
+              scoreBefore: ap.scoreBefore ?? combinedScore,
+              scoreAfter: ap.scoreAfter ?? combinedScore,
+              scoreDelta: Number(ap.scoreDelta || 0),
+              refundedUsd: Number(ap.refundedUsd || 0),
+              reason: ap.adminNote || 'Banding disetujui Admin.',
+              reviewedBy: ap.reviewedBy || 'Admin',
+              at: ap.reviewedAt || ap.updatedAt,
+            }));
 
     const sanitizedHistory = pubValidations.slice(0, 50).map((v: any) => ({
       id: v.id,
@@ -1202,13 +1349,21 @@ export function attachAntiFraudExtension(deps: AntiFraudExtensionDeps) {
       createdAt: v.createdAt,
     }));
 
+    const ratioScorePct = totalVisitors > 0 ? Number(((validTraffic / totalVisitors) * 100).toFixed(2)) : 100;
+    const effectiveCombinedScore = pubAlerts.length > 0 ? combinedScore : ratioScorePct;
+
+    res.setHeader('Cache-Control', 'no-store');
     return res.json({
       summary: {
         totalVisitors,
         validTraffic,
         suspiciousTraffic,
         invalidTraffic,
-        qualityScorePct: totalVisitors > 0 ? Number(((validTraffic / totalVisitors) * 100).toFixed(2)) : 100,
+        qualityScorePct: effectiveCombinedScore,
+        combinedScore,
+        shortlinkScore,
+        websiteScore,
+        restoredPoints: Math.max(Number(dbPtqRow?.restored_points || 0), restoredPoints),
         validImpressions,
         invalidImpressions,
         validClicks,
@@ -1217,16 +1372,18 @@ export function attachAntiFraudExtension(deps: AntiFraudExtensionDeps) {
         throttledUnits,
       },
       earnings: {
-        availableBalanceUsd: Number(userDoc.availableBalance || 0),
+        availableBalanceUsd,
         escrowPendingUsd,
         validatedRevenueUsd,
         rejectedRevenueUsd,
       },
       trafficSources: Array.from(sourceMap.values()).sort((a, b) => b.total - a.total).slice(0, 20),
       reasonBreakdown: Array.from(reasonMap.values()).sort((a, b) => b.count - a.count),
+      recoveryHistory,
       revenueHistory: pubRevs.slice(0, 40).map((r: any) => ({
         id: r.id,
         sourceType: r.sourceType,
+        monetizationSource: resolveSource(r),
         adUnitId: r.adUnitId,
         linkId: r.linkId,
         amountUsd: Number(r.publisherAmountUsd || 0),

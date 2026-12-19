@@ -384,14 +384,16 @@ export function AdminNetworkControlTabs({
       });
       const json = await resp.json().catch(() => null);
       if (!resp.ok) throw new Error(json?.error || 'Gagal memproses banding trafik.');
-      const refundedAmt = Number(json?.refundedUsd ?? 0);
+      const refundedAmt = Number(json?.refundedUsd ?? json?.appeal?.refundedUsd ?? 0);
+      const scoreGain = Number(json?.scoreDelta ?? json?.appeal?.scoreDelta ?? 0);
+      const srcLabel = (json?.monetizationSource || appeal.monetizationSource) === 'shortlink' ? 'Shortlink' : 'Website';
       onNotify(
         'success',
         decision === 'approved'
           ? refundedAmt > 0
-            ? 'Banding disetujui & dana yang ditahan telah dikembalikan ke saldo Publisher.'
-            : 'Banding disetujui & skor kualitas trafik Publisher telah diperbarui.'
-          : 'Banding trafik ditolak dan alasan penolakan telah dikirim ke Publisher.'
+            ? `Banding ${srcLabel} disetujui · $${refundedAmt.toFixed(4)} dikembalikan ke saldo Publisher${scoreGain > 0 ? ` (+${scoreGain} skor)` : ''}.`
+            : `Banding ${srcLabel} disetujui & skor kualitas trafik Publisher telah diperbarui${scoreGain > 0 ? ` (+${scoreGain})` : ''}.`
+          : 'Banding trafik ditolak, dana tetap ditahan, dan alasan penolakan telah dikirim ke Publisher.'
       );
       await Promise.all([loadOverview(), onRefresh()]);
     } catch (err: any) {
@@ -1148,6 +1150,10 @@ export function AdminNetworkControlTabs({
                         </p>
                         <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                           Publisher ID: {a.userId}
+                          {' · '}
+                          <span className="font-sans font-semibold text-slate-700 dark:text-slate-200">
+                            {a.monetizationSource === 'shortlink' ? 'Shortlink Monetization' : 'Website Monetization'}
+                          </span>
                           {a.fraudAlertId ? ` · Deteksi: ${a.fraudAlertId}` : ''}
                           {a.websiteDomain ? ` · ${a.websiteDomain}` : ''}
                         </p>
@@ -1326,6 +1332,18 @@ export function AdminNetworkControlTabs({
                                 Skor: {a.scoreBefore ?? '-'} → {a.scoreAfter ?? '-'} (+{a.scoreDelta})
                               </span>
                             )}
+                            {a.monetizationSource === 'shortlink' &&
+                              typeof a.shortlinkScoreAfter === 'number' && (
+                                <span className="text-blue-700 dark:text-blue-400">
+                                  Shortlink: {a.shortlinkScoreBefore ?? '-'} → {a.shortlinkScoreAfter}
+                                </span>
+                              )}
+                            {a.monetizationSource !== 'shortlink' &&
+                              typeof a.websiteScoreAfter === 'number' && (
+                                <span className="text-blue-700 dark:text-blue-400">
+                                  Website: {a.websiteScoreBefore ?? '-'} → {a.websiteScoreAfter}
+                                </span>
+                              )}
                             {Number(a.refundedUsd || 0) > 0 && (
                               <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
                                 Dikembalikan: {formatMoney(Number(a.refundedUsd || 0))}

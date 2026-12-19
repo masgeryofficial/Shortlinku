@@ -755,6 +755,11 @@ export interface FraudAlert {
   id: string;
   targetUserId: string;
   targetUsername?: string;
+  monetizationSource?: 'shortlink' | 'website';
+  linkId?: string;
+  linkType?: 'short' | 'direct';
+  linkCode?: string;
+  revenueValidationId?: string;
   websiteId?: string;
   websiteDomain?: string;
   adUnitId?: string;
@@ -790,6 +795,10 @@ export interface TrafficAppeal {
   username?: string;
   fullName?: string;
   fraudAlertId?: string;
+  monetizationSource?: 'shortlink' | 'website';
+  revenueValidationId?: string;
+  linkId?: string;
+  linkType?: 'short' | 'direct';
   websiteDomain?: string;
   violationType?: string;
   severity?: 'low' | 'medium' | 'high' | 'critical';
@@ -806,6 +815,10 @@ export interface TrafficAppeal {
   scoreBefore?: number;
   scoreAfter?: number;
   scoreDelta?: number;
+  shortlinkScoreBefore?: number;
+  shortlinkScoreAfter?: number;
+  websiteScoreBefore?: number;
+  websiteScoreAfter?: number;
   refundedUsd?: number;
   remainingHeldUsd?: number;
   refundTxId?: string;
@@ -819,6 +832,7 @@ export interface AppealRefundRecord {
   id: string;
   appealId: string;
   fraudAlertId?: string;
+  monetizationSource?: 'shortlink' | 'website';
   amountUsd: number;
   heldAmountUsd: number;
   remainingHeldUsd: number;

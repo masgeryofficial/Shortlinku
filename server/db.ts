@@ -2339,9 +2339,34 @@ export const MIGRATION_STATEMENTS: string[] = [
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
   `CREATE INDEX IF NOT EXISTS idx_advertiser_audience_presets_uid ON advertiser_audience_presets (advertiser_uid, updated_at DESC)`,
+
+  // 81. Additive Appeal Recovery, Held Funds Reconciliation & Monetization-Source Quality Columns
+  `ALTER TABLE publisher_traffic_quality ADD COLUMN IF NOT EXISTS shortlink_score NUMERIC(6, 2) NOT NULL DEFAULT 100`,
+  `ALTER TABLE publisher_traffic_quality ADD COLUMN IF NOT EXISTS website_score NUMERIC(6, 2) NOT NULL DEFAULT 100`,
+  `ALTER TABLE publisher_traffic_quality ADD COLUMN IF NOT EXISTS combined_score NUMERIC(6, 2) NOT NULL DEFAULT 100`,
+  `ALTER TABLE publisher_traffic_quality ADD COLUMN IF NOT EXISTS restored_points INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE publisher_traffic_quality ADD COLUMN IF NOT EXISTS last_score_before NUMERIC(6, 2) NULL`,
+  `ALTER TABLE publisher_traffic_quality ADD COLUMN IF NOT EXISTS last_score_after NUMERIC(6, 2) NULL`,
+  `ALTER TABLE publisher_traffic_quality ADD COLUMN IF NOT EXISTS last_recovery_reason TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE publisher_traffic_quality ADD COLUMN IF NOT EXISTS last_recovery_admin TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE publisher_traffic_quality ADD COLUMN IF NOT EXISTS last_recovery_at TIMESTAMPTZ NULL`,
+  `ALTER TABLE publisher_traffic_quality ADD COLUMN IF NOT EXISTS recovery_history_json JSONB NOT NULL DEFAULT '[]'::jsonb`,
+
+  `ALTER TABLE fraud_alerts ADD COLUMN IF NOT EXISTS monetization_source TEXT NOT NULL DEFAULT 'website'`,
+  `ALTER TABLE fraud_alerts ADD COLUMN IF NOT EXISTS revenue_validation_id TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE fraud_alerts ADD COLUMN IF NOT EXISTS held_amount_usd NUMERIC(18, 6) NOT NULL DEFAULT 0`,
+  `CREATE INDEX IF NOT EXISTS idx_fraud_alerts_rev_id ON fraud_alerts (revenue_validation_id) WHERE revenue_validation_id <> ''`,
+
+  `ALTER TABLE traffic_appeals ADD COLUMN IF NOT EXISTS monetization_source TEXT NOT NULL DEFAULT 'website'`,
+  `ALTER TABLE traffic_appeals ADD COLUMN IF NOT EXISTS revenue_validation_id TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE traffic_appeals ADD COLUMN IF NOT EXISTS refunded_usd NUMERIC(18, 6) NOT NULL DEFAULT 0`,
+  `ALTER TABLE traffic_appeals ADD COLUMN IF NOT EXISTS score_before NUMERIC(6, 2) NULL`,
+  `ALTER TABLE traffic_appeals ADD COLUMN IF NOT EXISTS score_after NUMERIC(6, 2) NULL`,
+  `ALTER TABLE traffic_appeals ADD COLUMN IF NOT EXISTS score_delta NUMERIC(6, 2) NOT NULL DEFAULT 0`,
+  `CREATE INDEX IF NOT EXISTS idx_traffic_appeals_source ON traffic_appeals (user_id, monetization_source, status, created_at DESC)`,
 ];
 
-export const POSTGRES_SCHEMA_VERSION = '2026_12_18_advertiser_center_v5';
+export const POSTGRES_SCHEMA_VERSION = '2026_12_19_appeal_recovery_v6';
 
 export function assertAdditiveStatementsOnly(statements: string[]): void {
   const forbidden = /\b(DROP\s+TABLE|DROP\s+COLUMN|DROP\s+DATABASE|DROP\s+SCHEMA|TRUNCATE\s+TABLE|TRUNCATE\s+|DELETE\s+FROM)\b/i;
@@ -6007,6 +6032,7 @@ export async function txRecordClickAndCredit(params: {
   updatedOwner?: Record<string, any>;
   deduplicated?: boolean;
   persistedValidationId?: string;
+  revenueValidationId?: string;
 }> {
   return runWithSchemaAutoHeal('txRecordClickAndCredit', () =>
     withTransaction(async (client) => {
@@ -6283,10 +6309,12 @@ export async function txRecordClickAndCredit(params: {
       ]
     );
 
+    const createdRevId = params.visitor.isValid && isRealOwner && earned > 0 && persistedValidationId ? revId : undefined;
     return {
       clickRecord,
       updatedOwner,
       ...(persistedValidationId ? { persistedValidationId } : {}),
+      ...(createdRevId ? { revenueValidationId: createdRevId } : {}),
     };
   })
   );
@@ -12037,6 +12065,100 @@ export async function txResolveRevenueValidation(params: {
     );
     return { revenueValidation: upd.rows[0], pubUser, advUser, ledgerEntries };
     })
+  );
+}
+
+export async function pgSyncPublisherTrafficQualityTx(
+  client: any,
+  params: {
+    publisherId: string;
+    shortlinkScore: number;
+    websiteScore: number;
+    combinedScore: number;
+    pendingRevenueUsd?: number;
+    validatedRevenueDeltaUsd?: number;
+    restoredPointsDelta?: number;
+    scoreBefore?: number;
+    scoreAfter?: number;
+    recoveryReason?: string;
+    recoveryAdmin?: string;
+    recoveryEntry?: Record<string, any>;
+    nowIso?: string;
+  }
+): Promise<void> {
+  const pubId = String(params.publisherId || '').trim();
+  if (!pubId || !client) return;
+  const now = params.nowIso || new Date().toISOString();
+  const sScore = Math.max(0, Math.min(100, Number(params.shortlinkScore ?? 100)));
+  const wScore = Math.max(0, Math.min(100, Number(params.websiteScore ?? 100)));
+  const cScore = Math.max(0, Math.min(100, Number(params.combinedScore ?? 100)));
+  const valDelta = roundMoney(Math.max(0, toNum(params.validatedRevenueDeltaUsd, 0)));
+  const restoredDelta = Math.max(0, toInt(params.restoredPointsDelta, 0));
+
+  const curRes = await client.query(
+    `SELECT pending_revenue_usd, validated_revenue_usd, restored_points, recovery_history_json
+     FROM publisher_traffic_quality
+     WHERE publisher_id = $1
+     FOR UPDATE`,
+    [pubId]
+  );
+  const existing = curRes.rows[0] || null;
+  const prevHistory = Array.isArray(existing?.recovery_history_json) ? existing.recovery_history_json : [];
+  const nextHistory = params.recoveryEntry
+    ? [params.recoveryEntry, ...prevHistory].slice(0, 50)
+    : prevHistory;
+
+  const nextPending =
+    params.pendingRevenueUsd !== undefined
+      ? roundMoney(Math.max(0, toNum(params.pendingRevenueUsd, 0)))
+      : roundMoney(Math.max(0, toNum(existing?.pending_revenue_usd, 0) - valDelta));
+  const nextValidated = roundMoney(Math.max(0, toNum(existing?.validated_revenue_usd, 0) + valDelta));
+  const nextRestoredPoints = toInt(existing?.restored_points, 0) + restoredDelta;
+
+  await client.query(
+    `INSERT INTO publisher_traffic_quality (
+      publisher_id, quality_score, shortlink_score, website_score, combined_score,
+      pending_revenue_usd, validated_revenue_usd, restored_points,
+      last_score_before, last_score_after, last_recovery_reason, last_recovery_admin,
+      last_recovery_at, recovery_history_json, last_event_at, updated_at
+    ) VALUES (
+      $1, $2, $3, $4, $5,
+      $6, $7, $8,
+      $9, $10, $11, $12,
+      $13, $14::jsonb, $15, $15
+    )
+    ON CONFLICT (publisher_id) DO UPDATE SET
+      quality_score = EXCLUDED.quality_score,
+      shortlink_score = EXCLUDED.shortlink_score,
+      website_score = EXCLUDED.website_score,
+      combined_score = EXCLUDED.combined_score,
+      pending_revenue_usd = EXCLUDED.pending_revenue_usd,
+      validated_revenue_usd = EXCLUDED.validated_revenue_usd,
+      restored_points = EXCLUDED.restored_points,
+      last_score_before = COALESCE(EXCLUDED.last_score_before, publisher_traffic_quality.last_score_before),
+      last_score_after = COALESCE(EXCLUDED.last_score_after, publisher_traffic_quality.last_score_after),
+      last_recovery_reason = CASE WHEN EXCLUDED.last_recovery_reason <> '' THEN EXCLUDED.last_recovery_reason ELSE publisher_traffic_quality.last_recovery_reason END,
+      last_recovery_admin = CASE WHEN EXCLUDED.last_recovery_admin <> '' THEN EXCLUDED.last_recovery_admin ELSE publisher_traffic_quality.last_recovery_admin END,
+      last_recovery_at = COALESCE(EXCLUDED.last_recovery_at, publisher_traffic_quality.last_recovery_at),
+      recovery_history_json = EXCLUDED.recovery_history_json,
+      updated_at = EXCLUDED.updated_at`,
+    [
+      pubId,
+      cScore,
+      sScore,
+      wScore,
+      cScore,
+      nextPending,
+      nextValidated,
+      nextRestoredPoints,
+      params.scoreBefore ?? null,
+      params.scoreAfter ?? null,
+      String(params.recoveryReason || '').slice(0, 400),
+      String(params.recoveryAdmin || '').slice(0, 120),
+      params.recoveryEntry ? now : null,
+      JSON.stringify(nextHistory),
+      now,
+    ]
   );
 }
 

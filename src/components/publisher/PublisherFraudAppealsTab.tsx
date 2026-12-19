@@ -130,6 +130,9 @@ export function PublisherFraudAppealsTab({
 }: PublisherFraudAppealsTabProps) {
   const { formatMoney } = useCurrency();
   const [qualityScore, setQualityScore] = useState<number>(100);
+  const [shortlinkScore, setShortlinkScore] = useState<number>(100);
+  const [websiteScore, setWebsiteScore] = useState<number>(100);
+  const [availableBalanceUsd, setAvailableBalanceUsd] = useState<number | null>(null);
   const [lastApprovedDelta, setLastApprovedDelta] = useState<number>(0);
   const [scoreStatus, setScoreStatus] = useState<string>('Stabil');
   const [trafficStatus, setTrafficStatus] = useState<string>('Aman');
@@ -138,6 +141,7 @@ export function PublisherFraudAppealsTab({
   const [alerts, setAlerts] = useState<FraudAlert[]>([]);
   const [appeals, setAppeals] = useState<TrafficAppeal[]>([]);
   const [refunds, setRefunds] = useState<AppealRefundRecord[]>([]);
+  const [scoreRecoveryHistory, setScoreRecoveryHistory] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -169,7 +173,12 @@ export function PublisherFraudAppealsTab({
         throw new Error(errJson?.error || 'Gagal memuat data kualitas trafik.');
       }
       const data = await resp.json();
-      setQualityScore(Number(data?.qualityScore ?? 100));
+      setQualityScore(Number(data?.combinedScore ?? data?.qualityScore ?? 100));
+      setShortlinkScore(Number(data?.shortlinkScore ?? 100));
+      setWebsiteScore(Number(data?.websiteScore ?? 100));
+      setAvailableBalanceUsd(
+        data?.availableBalanceUsd !== undefined ? Number(data.availableBalanceUsd) : null
+      );
       setLastApprovedDelta(Number(data?.lastApprovedDelta ?? 0));
       setScoreStatus(String(data?.scoreStatus || 'Stabil'));
       setTrafficStatus(String(data?.trafficStatus || 'Aman'));
@@ -178,12 +187,16 @@ export function PublisherFraudAppealsTab({
       setAlerts(Array.isArray(data?.alerts) ? data.alerts : []);
       setAppeals(Array.isArray(data?.appeals) ? data.appeals : []);
       setRefunds(Array.isArray(data?.refunds) ? data.refunds : []);
+      setScoreRecoveryHistory(
+        Array.isArray(data?.scoreRecoveryHistory) ? data.scoreRecoveryHistory : []
+      );
+      onBalanceRefresh?.();
     } catch (err: any) {
       setLoadError(err?.message || 'Gagal memuat data kualitas trafik.');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [onBalanceRefresh]);
 
   useEffect(() => {
     void loadData();
@@ -382,8 +395,11 @@ export function PublisherFraudAppealsTab({
               <p className={`text-2xl font-bold font-mono tabular-nums ${scoreToneClass}`}>
                 {qualityScore}/100
               </p>
+              <p className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300 mt-1">
+                Shortlink: {shortlinkScore}/100 · Website: {websiteScore}/100
+              </p>
               <p
-                className={`text-xs font-medium mt-1 ${
+                className={`text-xs font-medium mt-0.5 ${
                   lastApprovedDelta > 0 || scoreStatus === 'Meningkat'
                     ? 'text-emerald-700 dark:text-emerald-400'
                     : 'text-slate-500 dark:text-slate-400'
@@ -416,7 +432,12 @@ export function PublisherFraudAppealsTab({
               >
                 {formatMoney(totalHeldUsd)}
               </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              {availableBalanceUsd !== null && (
+                <p className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300 mt-1">
+                  Available Balance: {formatMoney(availableBalanceUsd)}
+                </p>
+              )}
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                 {totalRefundedUsd > 0 ? (
                   <span className="text-emerald-700 dark:text-emerald-400 font-medium">
                     Dana Dikembalikan: {formatMoney(totalRefundedUsd)}
@@ -520,6 +541,10 @@ export function PublisherFraudAppealsTab({
                           {alert.reason}
                         </p>
                         <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          <span className="font-sans font-semibold text-slate-700 dark:text-slate-200">
+                            {alert.monetizationSource === 'shortlink' ? 'Shortlink' : 'Website'}
+                          </span>
+                          {' · '}
                           {alert.id}
                           {alert.websiteDomain ? ` · ${alert.websiteDomain}` : ''}
                           {alert.severity ? ` · ${alert.severity.toUpperCase()}` : ''}
@@ -639,6 +664,10 @@ export function PublisherFraudAppealsTab({
                         {appeal.violationType || 'Invalid Traffic'}
                       </p>
                       <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                        <span className="font-sans font-semibold text-slate-700 dark:text-slate-200">
+                          {appeal.monetizationSource === 'shortlink' ? 'Shortlink Monetization' : 'Website Monetization'}
+                        </span>
+                        {' · '}
                         Banding: {appeal.id}
                         {appeal.fraudAlertId ? ` · Deteksi: ${appeal.fraudAlertId}` : ''}
                         {appeal.websiteDomain ? ` · ${appeal.websiteDomain}` : ''}
@@ -816,6 +845,8 @@ export function PublisherFraudAppealsTab({
                         'Pengembalian dana dari banding trafik yang disetujui Admin.'}
                       {ref.appealId && (
                         <span className="block font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          {ref.monetizationSource === 'shortlink' ? 'Shortlink Monetization' : 'Website Monetization'}
+                          {' · '}
                           Banding: {ref.appealId}
                           {ref.fraudAlertId ? ` · Deteksi: ${ref.fraudAlertId}` : ''}
                         </span>
@@ -840,6 +871,41 @@ export function PublisherFraudAppealsTab({
           </div>
         )}
       </div>
+
+      {/* 8. Riwayat Pemulihan Traffic Quality Score */}
+      {scoreRecoveryHistory.length > 0 && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2 font-semibold text-sm text-slate-900 dark:text-white">
+            <TrendingUp className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <h2>Riwayat Pemulihan Skor Kualitas Trafik</h2>
+          </div>
+          <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+            {scoreRecoveryHistory.map((rec: any, idx: number) => (
+              <div key={`${rec.appealId || idx}`} className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="space-y-0.5">
+                  <p className="font-semibold text-slate-900 dark:text-white">
+                    {rec.monetizationSource === 'shortlink' ? 'Shortlink Monetization' : 'Website Monetization'} · Banding {rec.appealId}
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {rec.reason || 'Penalti dibatalkan setelah banding disetujui Admin'} ({rec.reviewedBy || 'Admin'} · {formatDateTimeId(rec.at)})
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums shrink-0">
+                  <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                    Skor Gabungan: {rec.scoreBefore ?? '-'} → {rec.scoreAfter ?? '-'}
+                    {Number(rec.scoreDelta || 0) > 0 ? ` (+${rec.scoreDelta})` : ''}
+                  </span>
+                  {Number(rec.refundedUsd || 0) > 0 && (
+                    <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                      +{formatMoney(Number(rec.refundedUsd || 0))}
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Modal: Ajukan Banding Trafik ke Admin */}
       {selectedAlert && (
