@@ -1,21 +1,24 @@
 /**
- * Automated Audit Script: User Registration, Firestore `users` Sync & Email Verification
+ * Automated Audit Script: User Registration, Firebase/Neon/Firestore Sync & Email Templates
  *
  * Usage:
- *   npm run audit:users              # Runs full static + live end-to-end audit
- *   npm run audit:users -- --static  # Runs static verification only (no network calls)
+ *   bun run audit:users              # Runs full static + live end-to-end audit
+ *   bun run audit:users -- --static  # Runs static verification only (no network calls)
  */
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { createDefaultEmailTemplates, EMAIL_TEMPLATE_META_LIST } from '../server/emailTemplatesCatalog.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 
+type CheckStatus = 'PASS' | 'FAIL' | 'BLOCKED';
+
 interface CheckResult {
   name: string;
-  passed: boolean;
+  status: CheckStatus;
   detail: string;
 }
 
@@ -24,9 +27,14 @@ const STATIC_ONLY = process.argv.includes('--static');
 const BASE_URL = process.env.AUDIT_BASE_URL || 'http://127.0.0.1:3000';
 
 function record(name: string, passed: boolean, detail: string) {
-  results.push({ name, passed, detail });
-  const icon = passed ? 'PASS' : 'FAIL';
-  console.log(`[${icon}] ${name}: ${detail}`);
+  const status: CheckStatus = passed ? 'PASS' : 'FAIL';
+  results.push({ name, status, detail });
+  console.log(`[${status}] ${name}: ${detail}`);
+}
+
+function recordBlocked(name: string, detail: string) {
+  results.push({ name, status: 'BLOCKED', detail });
+  console.log(`[BLOCKED] ${name}: ${detail}`);
 }
 
 function readText(relPath: string): string {
@@ -70,6 +78,15 @@ function fromFsValue(v: any): any {
   return undefined;
 }
 
+function renderCatalogPreview(subject: string, html: string, vars: Record<string, string>) {
+  const replace = (raw: string) =>
+    String(raw || '').replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, key) => vars[key] ?? '');
+  return {
+    subject: replace(subject).trim(),
+    html: replace(html).trim(),
+  };
+}
+
 function runStaticChecks() {
   // 1. Blueprint schema fields
   const blueprint = JSON.parse(readText('firebase-blueprint.json'));
@@ -91,7 +108,8 @@ function runStaticChecks() {
   const allowsUnverifiedUserCreate =
     /match \/users\/\{uid\}[\s\S]*?allow create:\s*if isValidId\(uid\) && isSignedIn\(\) && isOwner\(uid\)/.test(rules);
   const enforcesCreateAntiSpoof =
-    rules.includes("incoming().emailVerified == request.auth.token.email_verified");
+    rules.includes('incoming().emailVerified == request.auth.token.email_verified') &&
+    rules.includes('data.emailVerified == request.auth.token.email_verified');
   const allowsOwnerEmailSync =
     rules.includes("incoming().diff(existing()).affectedKeys().hasOnly(['emailVerified', 'emailVerifiedAt', 'updatedAt'])");
   const allowsUnverifiedPrivateCreate =
@@ -104,34 +122,113 @@ function runStaticChecks() {
       : 'Check match /users/{uid} and /private/info rules in firestore.rules.'
   );
 
-  // 3. dbService.ts diagnostic routine + create payload
+  // 3. dbService.ts real Firestore diagnostic & repair (must not be a stub returning repaired: false)
   const dbService = readText('src/lib/dbService.ts');
-  const hasDiagnosticFn = dbService.includes('export async function diagnoseAndRepairUserFirestoreDoc');
-  const setsInitialEmailVerified =
-    dbService.includes('emailVerified: Boolean(firebaseUser.emailVerified)') &&
-    dbService.includes('smtpEmailVerified: Boolean(firebaseUser.emailVerified)');
+  const diagStart = dbService.indexOf('export async function diagnoseAndRepairUserFirestoreDoc');
+  const diagEnd = diagStart >= 0 ? dbService.indexOf('\nexport async function ', diagStart + 10) : -1;
+  const diagSlice = diagStart >= 0 ? dbService.slice(diagStart, diagEnd > diagStart ? diagEnd : diagStart + 12000) : '';
+  const hasRealUserAndPrivateCheck =
+    diagSlice.includes("doc(db, 'users', uid)") &&
+    diagSlice.includes("doc(db, 'users', uid, 'private', 'info')") &&
+    diagSlice.includes('getDoc(');
+  const hasRealRepairWrites =
+    diagSlice.includes('setDoc(userRef,') &&
+    diagSlice.includes('setDoc(privRef,') &&
+    diagSlice.includes('repaired: repairedDocs.length > 0');
+  const honorsDeletedGuard =
+    diagSlice.includes("deletionStatus === 'deleted'") &&
+    diagSlice.includes("accountStatus === 'deleted'");
+  const hasTransientRetry = diagSlice.includes('withFirestoreRetry');
+  const enforcesAntiSpoofCreate =
+    diagSlice.includes('emailVerified: authEmailVerified') &&
+    diagSlice.includes('smtpEmailVerified: authEmailVerified');
+  const ensureCallsBackend = dbService.includes("'/api/user/ensure'");
+  const diagPassed =
+    hasRealUserAndPrivateCheck &&
+    hasRealRepairWrites &&
+    honorsDeletedGuard &&
+    hasTransientRetry &&
+    enforcesAntiSpoofCreate &&
+    ensureCallsBackend;
   record(
-    'dbService Diagnostic & Initial User Write',
-    hasDiagnosticFn && setsInitialEmailVerified,
-    hasDiagnosticFn && setsInitialEmailVerified
-      ? 'diagnoseAndRepairUserFirestoreDoc exported and ensureUserDocuments initializes emailVerified.'
-      : 'Missing diagnostic routine or emailVerified initialization in src/lib/dbService.ts.'
+    'dbService Real Firestore Diagnostic & Repair',
+    diagPassed,
+    diagPassed
+      ? 'diagnoseAndRepairUserFirestoreDoc checks users/{uid} & private/info, repairs missing docs safely, retries transient failures, enforces anti-spoof claims, and protects deleted accounts.'
+      : `Diagnostic check failed (check=${hasRealUserAndPrivateCheck}, repair=${hasRealRepairWrites}, deletedGuard=${honorsDeletedGuard}, retry=${hasTransientRetry}, antiSpoof=${enforcesAntiSpoofCreate}, ensure=${ensureCallsBackend}).`
   );
 
-  // 4. AuthContext integration
+  // 4. server.ts /api/user/ensure Neon enforcement & no silent memory fallback
+  const serverSrc = readText('server.ts');
+  const hasEnsureEndpoint = serverSrc.includes("app.post('/api/user/ensure'");
+  const hasDbGuard =
+    serverSrc.includes('function isUnitTestMemoryFallbackAllowed()') &&
+    serverSrc.includes("process.env.ALLOW_AUTH_MEMORY_FALLBACK === '1' && process.env.NODE_ENV === 'test'") &&
+    serverSrc.includes("code: 'DB_CONFIG_MISSING'") &&
+    serverSrc.includes('res.status(503).json');
+  const ensureCallsPgSync = serverSrc.includes('await pgSyncAuthenticatedUser({');
+  const noPolicyOffFlipInServer =
+    !serverSrc.includes('tokenUser.emailVerified || !liveSettings?.requireEmailSmtpVerification');
+  const serverPassed = hasEnsureEndpoint && hasDbGuard && ensureCallsPgSync && noPolicyOffFlipInServer;
+  record(
+    'Backend /api/user/ensure Neon Guard & Anti-Spoof',
+    serverPassed,
+    serverPassed
+      ? '/api/user/ensure enforces Neon PostgreSQL (503 when unconfigured outside unit test harness), calls pgSyncAuthenticatedUser(), and never flips verified flags when verification policy is OFF.'
+      : `Check server.ts guards (endpoint=${hasEnsureEndpoint}, dbGuard=${hasDbGuard}, pgSync=${ensureCallsPgSync}, noPolicyFlip=${noPolicyOffFlipInServer}).`
+  );
+
+  // 5. server/db.ts consistency between pgSyncAuthenticatedUser & pgUpsertUserProfileSafe
+  const serverDb = readText('server/db.ts');
+  const stripComments = (src: string) => src.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
+  const syncFnStart = serverDb.indexOf('export async function pgSyncAuthenticatedUser');
+  const syncFnEnd = syncFnStart >= 0 ? serverDb.indexOf('\nexport async function ', syncFnStart + 10) : -1;
+  const syncFnSlice = stripComments(
+    syncFnStart >= 0 ? serverDb.slice(syncFnStart, syncFnEnd > syncFnStart ? syncFnEnd : syncFnStart + 15000) : ''
+  );
+  const safeFnStart = serverDb.indexOf('export async function pgUpsertUserProfileSafe');
+  const safeFnEnd = safeFnStart >= 0 ? serverDb.indexOf('\nexport async function ', safeFnStart + 10) : -1;
+  const safeFnSlice = stripComments(
+    safeFnStart >= 0 ? serverDb.slice(safeFnStart, safeFnEnd > safeFnStart ? safeFnEnd : safeFnStart + 8000) : ''
+  );
+  const noUntrustedPatchSpoof =
+    !safeFnSlice.includes('profilePatch.smtpEmailVerified') &&
+    !safeFnSlice.includes('profilePatch.emailVerified');
+  const noPolicyOffFlipInDb = !syncFnSlice.includes('!liveSettings?.requireEmailSmtpVerification');
+  const checksUsedAt =
+    syncFnSlice.includes('email_activations') && safeFnSlice.includes('email_activations');
+  const checksAutoLinkVerification =
+    syncFnSlice.includes('if (!input.emailVerified || !candidateEmailVerified)') &&
+    syncFnSlice.includes("code = 'OAUTH_IDENTITY_MISMATCH'");
+  const dbPassed = noUntrustedPatchSpoof && noPolicyOffFlipInDb && checksUsedAt && checksAutoLinkVerification;
+  record(
+    'Neon DB Sync Consistency & Anti-Spoof',
+    dbPassed,
+    dbPassed
+      ? 'pgSyncAuthenticatedUser and pgUpsertUserProfileSafe separate Firebase/SMTP booleans, check email_activations.used_at, reject untrusted client booleans, and guard auto-linking.'
+      : `Check server/db.ts (noPatchSpoof=${noUntrustedPatchSpoof}, noPolicyFlip=${noPolicyOffFlipInDb}, usedAt=${checksUsedAt}, autoLinkGuard=${checksAutoLinkVerification}).`
+  );
+
+  // 6. AuthContext integration & truthful verification separation
   const authCtx = readText('src/context/AuthContext.tsx');
   const runsDiagInAuth = authCtx.includes('diagnoseAndRepairUserFirestoreDoc(user');
   const forcesIdTokenRefresh = authCtx.includes('getIdToken(true)');
   const triggersSmtpAlways = authCtx.includes('/api/registration/send-activation');
+  const separatesFbAndSmtp =
+    authCtx.includes('const firebaseEmailVerified =') &&
+    authCtx.includes('let smtpEmailVerified =') &&
+    authCtx.includes('emailVerified: firebaseEmailVerified') &&
+    authCtx.includes('smtpEmailVerified,');
+  const authPassed = runsDiagInAuth && forcesIdTokenRefresh && triggersSmtpAlways && separatesFbAndSmtp;
   record(
-    'AuthContext Sync & SMTP Activation',
-    runsDiagInAuth && forcesIdTokenRefresh && triggersSmtpAlways,
-    runsDiagInAuth && forcesIdTokenRefresh && triggersSmtpAlways
-      ? 'AuthContext executes Firestore diagnostic routine, refreshes Firebase ID tokens, and invokes SMTP activation.'
-      : 'Missing diagnostic routine, token refresh, or SMTP activation trigger in AuthContext.tsx.'
+    'AuthContext Sync & Verification Separation',
+    authPassed,
+    authPassed
+      ? 'AuthContext runs Firestore diagnostics/repair, refreshes Firebase tokens, triggers SMTP activation, and separates Firebase vs SMTP flags.'
+      : `Check AuthContext.tsx (diag=${runsDiagInAuth}, refresh=${forcesIdTokenRefresh}, smtp=${triggersSmtpAlways}, separate=${separatesFbAndSmtp}).`
   );
 
-  // 5. AdminPanel user merge
+  // 7. AdminPanel user merge
   const adminPanel = readText('src/components/AdminPanel.tsx');
   const mergesServerAndFirestoreUsers =
     adminPanel.includes('for (const su of (sum?.users || []) as UserProfile[])') &&
@@ -144,26 +241,71 @@ function runStaticChecks() {
       : 'AdminPanel does not merge backend fallback users with Firestore users.'
   );
 
-  // 6. All 9 Email Templates exist in backend emailService
-  const emailSvc = readText('server/emailTemplatesCatalog.ts');
-  const requiredTemplates = [
+  // 8. Central Email Templates Catalog (all templates from createDefaultEmailTemplates)
+  const catalog = createDefaultEmailTemplates('https://shortlinku.app');
+  const expectedKeys = EMAIL_TEMPLATE_META_LIST.map((m) => m.key);
+  const criticalKeys = [
     'welcome',
+    'pub_email_verification',
+    'pub_email_verified',
+    'adv_email_verification',
+    'adv_email_verified',
     'password_reset',
+    'password_email_change',
     'account_suspension',
     'publisher_payout_proof',
-    'password_email_change',
     'advertiser_invoice',
     'advertiser_payment_proof',
     'suspicious_device',
     'suspicious_login',
   ];
-  const missingTpls = requiredTemplates.filter((t) => !emailSvc.includes(`${t}:`));
+  const sampleVars: Record<string, string> = {
+    siteName: 'SHORTLINKU',
+    year: '2026',
+    fullName: 'Audit User',
+    username: 'audituser',
+    email: 'audit@example.com',
+    ctaUrl: 'https://shortlinku.app/dashboard',
+    ctaText: 'Buka Dashboard',
+    resetUrl: 'https://shortlinku.app/reset-password?token=test',
+    verifyUrl: 'https://shortlinku.app/verify-email?token=test',
+    loginUrl: 'https://shortlinku.app/login',
+    dashboardUrl: 'https://shortlinku.app/dashboard',
+    amount: '$10.00',
+    invoiceNumber: 'INV-TEST-001',
+    reason: 'Pengujian audit',
+    deviceInfo: 'Chrome / Android',
+    ipAddress: '127.0.0.1',
+    location: 'Indonesia',
+    time: '2026-12-19 09:00 WIB',
+  };
+
+  const catalogMap = catalog as Record<string, { subject: string; html: string } | undefined>;
+  const missingCatalogKeys = expectedKeys.filter((k) => !catalogMap[k]);
+  const missingCriticalKeys = criticalKeys.filter((k) => !catalogMap[k]);
+  const emptyOrBrokenTemplates: string[] = [];
+  for (const key of expectedKeys) {
+    const tpl = catalogMap[key];
+    if (!tpl || !String(tpl.subject || '').trim() || !String(tpl.html || '').trim()) {
+      emptyOrBrokenTemplates.push(`${key}(empty)`);
+      continue;
+    }
+    const rendered = renderCatalogPreview(tpl.subject, tpl.html, sampleVars);
+    if (!rendered.subject || !rendered.html || rendered.html.length < 100) {
+      emptyOrBrokenTemplates.push(`${key}(render)`);
+    }
+  }
+  const tplPassed =
+    expectedKeys.length > 0 &&
+    missingCatalogKeys.length === 0 &&
+    missingCriticalKeys.length === 0 &&
+    emptyOrBrokenTemplates.length === 0;
   record(
-    'SMTP Email Templates Coverage (9 Templates)',
-    missingTpls.length === 0,
-    missingTpls.length === 0
-      ? 'All 9 required email templates are defined in server/emailTemplatesCatalog.ts.'
-      : `Missing templates in emailTemplatesCatalog.ts: ${missingTpls.join(', ')}`
+    `Central Email Templates Catalog (${expectedKeys.length} Templates)`,
+    tplPassed,
+    tplPassed
+      ? `All ${expectedKeys.length} catalog templates from createDefaultEmailTemplates() (including all ${criticalKeys.length} critical auth/security/billing/payout templates) exist and render cleanly.`
+      : `Template issues: missingCatalog=[${missingCatalogKeys.join(',')}], missingCritical=[${missingCriticalKeys.join(',')}], broken=[${emptyOrBrokenTemplates.join(',')}].`
   );
 }
 
@@ -175,31 +317,34 @@ async function runLiveAudit() {
   const fsDocBase = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbId}/documents`;
 
   if (!apiKey || !projectId) {
-    record('Live Config Check', false, 'Missing apiKey or projectId in firebase-applet-config.json.');
+    recordBlocked('Live Firebase Config Check', 'Missing apiKey or projectId in firebase-applet-config.json.');
     return;
   }
 
-  // Check if local server is reachable
+  // Check if local server is reachable (report BLOCKED honestly if not started)
   let serverOnline = false;
   try {
-    const ping = await fetch(`${BASE_URL}/api/public/stats`);
+    const ping = await fetch(`${BASE_URL}/api/healthz`);
     serverOnline = ping.ok;
   } catch {
     serverOnline = false;
   }
-  record(
-    'Backend Server Reachability',
-    serverOnline,
-    serverOnline
-      ? `Server reachable at ${BASE_URL}.`
-      : `Server not reachable at ${BASE_URL}; backend HTTP checks skipped.`
-  );
+  if (serverOnline) {
+    record('Backend Server Reachability', true, `Server reachable at ${BASE_URL}.`);
+  } else {
+    recordBlocked(
+      'Backend Server Reachability',
+      `Local server not running/reachable at ${BASE_URL}; live HTTP endpoint tests marked BLOCKED (not an implementation FAIL).`
+    );
+  }
 
   const suffix = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   const tempEmail = `audit.sync.${suffix}@example.com`;
   const tempPassword = `Shortlinku#${suffix}99`;
   let uid = '';
   let idToken = '';
+  let createdUserDoc = false;
+  let createdPrivDoc = false;
 
   try {
     // A. Sign up a temporary user in Firebase Auth
@@ -240,7 +385,7 @@ async function runLiveAudit() {
     const authVerified = Boolean(lookupJson?.users?.[0]?.emailVerified);
     record(
       'Live Firebase Auth Sign-Up',
-      true,
+      authVerified === false,
       `Created temp Auth user uid=${uid}, emailVerified=${authVerified}.`
     );
 
@@ -291,12 +436,12 @@ async function runLiveAudit() {
         body: JSON.stringify({ fields: toFsValue(userPayload).mapValue.fields }),
       }
     );
-    const createUserOk = createUserResp.ok;
+    createdUserDoc = createUserResp.ok;
     const createUserBody = await createUserResp.text();
     record(
       'Live Firestore `users` Create (Unverified User)',
-      createUserOk,
-      createUserOk
+      createdUserDoc,
+      createdUserDoc
         ? `Successfully wrote users/${uid} to Firestore (status=${initialStatus}).`
         : `Failed creating users/${uid} (${createUserResp.status}): ${createUserBody.slice(0, 240)}`
     );
@@ -326,12 +471,12 @@ async function runLiveAudit() {
         body: JSON.stringify({ fields: toFsValue(privPayload).mapValue.fields }),
       }
     );
-    const createPrivOk = createPrivResp.ok;
+    createdPrivDoc = createPrivResp.ok;
     const createPrivBody = await createPrivResp.text();
     record(
       'Live Firestore `users/{uid}/private/info` Create',
-      createPrivOk,
-      createPrivOk
+      createdPrivDoc,
+      createdPrivDoc
         ? `Successfully wrote users/${uid}/private/info.`
         : `Failed creating private/info (${createPrivResp.status}): ${createPrivBody.slice(0, 240)}`
     );
@@ -377,8 +522,45 @@ async function runLiveAudit() {
         : `Expected 403 PERMISSION_DENIED when spoofing emailVerified=true, got HTTP ${spoofResp.status}.`
     );
 
-    // F. Test backend SMTP activation & user-state sync endpoints if server is online
+    // F. Test backend /api/user/ensure, anti-spoofing, activation status & SMTP delivery
     if (serverOnline) {
+      const ensureResp = await fetch(`${BASE_URL}/api/user/ensure`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          opts: {
+            fullName: userPayload.fullName,
+            username: userPayload.username,
+            country: 'Indonesia',
+            role: 'publisher',
+            emailVerified: true,
+            smtpEmailVerified: true,
+            authMode: 'register',
+          },
+        }),
+      });
+      const ensureJson: any = await ensureResp.json().catch(() => null);
+      if (ensureResp.ok && ensureJson?.profile) {
+        const spoofIgnored =
+          ensureJson.profile.emailVerified === false && ensureJson.profile.smtpEmailVerified === false;
+        record(
+          'Backend /api/user/ensure & Anti-Spoof',
+          spoofIgnored,
+          spoofIgnored
+            ? `uid=${ensureJson.profile.uid} created/synced in Neon; spoofed emailVerified/smtpEmailVerified ignored (both remained false).`
+            : `Unexpected verified flags after spoof attempt: emailVerified=${String(ensureJson.profile.emailVerified)}, smtpEmailVerified=${String(ensureJson.profile.smtpEmailVerified)}.`
+        );
+      } else {
+        record(
+          'Backend /api/user/ensure & Anti-Spoof',
+          false,
+          `/api/user/ensure returned HTTP ${ensureResp.status}: ${ensureJson?.code || ''} ${ensureJson?.error || ''}`
+        );
+      }
+
       const actResp = await fetch(`${BASE_URL}/api/registration/send-activation`, {
         method: 'POST',
         headers: {
@@ -407,13 +589,18 @@ async function runLiveAudit() {
         headers: { Authorization: `Bearer ${idToken}` },
       });
       const statusJson: any = await statusResp.json().catch(() => null);
-      const statusOk = statusResp.ok && statusJson?.uid === uid && statusJson?.firebaseEmailVerified === false;
+      const statusOk =
+        statusResp.ok &&
+        statusJson?.uid === uid &&
+        statusJson?.firebaseEmailVerified === false &&
+        statusJson?.emailVerified === false &&
+        statusJson?.smtpEmailVerified === false;
       record(
         'Backend Activation Status Endpoint',
         statusOk,
         statusOk
-          ? `uid=${statusJson?.uid}, lastDeliveryStatus=${statusJson?.lastDeliveryStatus}, mode=${statusJson?.lastDeliverySmtpMode}`
-          : `Unexpected activation-status response (${statusResp.status})`
+          ? `uid=${statusJson?.uid}, firebaseEmailVerified=false, smtpEmailVerified=false, mode=${statusJson?.lastDeliverySmtpMode}`
+          : `Unexpected activation-status response (${statusResp.status}): ${JSON.stringify(statusJson || {}).slice(0, 200)}`
       );
 
       const syncResp = await fetch(`${BASE_URL}/api/sync/user-state`, {
@@ -423,7 +610,7 @@ async function runLiveAudit() {
           Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({
-          profile: userPayload,
+          profile: { ...userPayload, emailVerified: true, smtpEmailVerified: true },
           privateInfo: privPayload,
         }),
       });
@@ -431,12 +618,27 @@ async function runLiveAudit() {
         'Backend User Snapshot Sync (/api/sync/user-state)',
         syncResp.ok,
         syncResp.ok
-          ? `User ${uid} synced into backend platformStore for Admin Panel visibility.`
+          ? `User ${uid} synced cleanly via /api/sync/user-state.`
           : `Failed syncing user-state: HTTP ${syncResp.status}`
       );
     }
   } finally {
-    // Clean up temporary Auth account
+    // Clean up temporary Firestore documents (never touches real user accounts)
+    if (uid && idToken) {
+      if (createdPrivDoc) {
+        await fetch(`${fsDocBase}/users/${encodeURIComponent(uid)}/private/info`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${idToken}` },
+        }).catch(() => {});
+      }
+      if (createdUserDoc) {
+        await fetch(`${fsDocBase}/users/${encodeURIComponent(uid)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${idToken}` },
+        }).catch(() => {});
+      }
+    }
+    // Clean up temporary Firebase Auth account
     if (idToken) {
       await fetch(
         `https://identitytoolkit.googleapis.com/v1/accounts:delete?key=${encodeURIComponent(apiKey)}`,
@@ -451,15 +653,17 @@ async function runLiveAudit() {
 }
 
 async function main() {
-  console.log('=== Shortlinku Registration & Email Verification Audit ===');
+  console.log('=== Shortlinku Registration, Neon, Firestore & Email Audit ===');
   runStaticChecks();
   if (!STATIC_ONLY) {
     await runLiveAudit();
   }
-  const failed = results.filter((r) => !r.passed);
-  console.log('==========================================================');
-  console.log(`Total Checks: ${results.length} | Passed: ${results.length - failed.length} | Failed: ${failed.length}`);
-  if (failed.length > 0) {
+  const passed = results.filter((r) => r.status === 'PASS').length;
+  const failed = results.filter((r) => r.status === 'FAIL').length;
+  const blocked = results.filter((r) => r.status === 'BLOCKED').length;
+  console.log('==============================================================');
+  console.log(`Total Checks: ${results.length} | PASS: ${passed} | FAIL: ${failed} | BLOCKED: ${blocked}`);
+  if (failed > 0) {
     process.exitCode = 1;
   }
 }

@@ -2739,12 +2739,10 @@ function mergeExtra(row: QueryResultRow, mapped: Record<string, any>): Record<st
 
 export function mapUserRow(row: QueryResultRow): Record<string, any> {
   const extra = row?.extra_data && typeof row.extra_data === 'object' ? row.extra_data : {};
-  const isVerified = Boolean(
-    row.email_verified ||
-      extra.smtpEmailVerified ||
-      extra.emailVerified ||
-      row.email_verified_at ||
-      extra.emailVerifiedAt
+  const fbVerified = Boolean(row.email_verified || extra.emailVerified);
+  const smtpVerified = Boolean(extra.smtpEmailVerified);
+  const legacyTimestampOnlyVerified = Boolean(
+    row.email_verified_at && !fbVerified && !smtpVerified
   );
   const verifiedAt = row.email_verified_at
     ? new Date(row.email_verified_at).toISOString()
@@ -2780,8 +2778,8 @@ export function mapUserRow(row: QueryResultRow): Record<string, any> {
     ...(row.identity_verification_id ? { identityVerificationId: String(row.identity_verification_id) } : {}),
     ...(row.identity_reviewed_by_type ? { identityReviewedByType: String(row.identity_reviewed_by_type) } : {}),
     ...(row.identity_rejection_reason ? { identityRejectionReason: String(row.identity_rejection_reason) } : {}),
-    emailVerified: isVerified,
-    smtpEmailVerified: isVerified,
+    emailVerified: fbVerified || legacyTimestampOnlyVerified,
+    smtpEmailVerified: smtpVerified,
     ...(verifiedAt ? { emailVerifiedAt: verifiedAt } : {}),
     deletionStatus: String(
       row.account_status === 'deleted' || row.deletion_status === 'deleted'
@@ -3189,14 +3187,16 @@ export async function pgUpsertUser(u: Record<string, any>, runner?: SqlRunner): 
   const uid = String(u.uid);
   const createdAt = toTimestampOrNull(u.createdAt) || new Date().toISOString();
   const updatedAt = toTimestampOrNull(u.updatedAt) || new Date().toISOString();
-  const isVerified = Boolean(u.emailVerified || u.smtpEmailVerified || u.emailVerifiedAt);
-  const emailVerifiedAt = isVerified
+  const fbVerified = Boolean(u.emailVerified);
+  const smtpVerified = Boolean(u.smtpEmailVerified);
+  const anyVerified = Boolean(fbVerified || smtpVerified || u.emailVerifiedAt);
+  const emailVerifiedAt = anyVerified
     ? toTimestampOrNull(u.emailVerifiedAt) || updatedAt
     : null;
   const normalizedUser = {
     ...u,
-    emailVerified: isVerified,
-    smtpEmailVerified: isVerified,
+    emailVerified: fbVerified,
+    smtpEmailVerified: smtpVerified,
     ...(emailVerifiedAt ? { emailVerifiedAt } : {}),
   };
   const extra = extractExtra(normalizedUser, [
@@ -3224,11 +3224,14 @@ export async function pgUpsertUser(u: Record<string, any>, runner?: SqlRunner): 
   const authProvider = String(u.authProvider || '').trim().slice(0, 32);
   const oauthProvider = String(u.oauthProvider || '').trim().slice(0, 32);
   const oauthSubjectId = String(u.oauthSubjectId || '').trim().slice(0, 128);
-  if (isVerified) {
+  if (smtpVerified) {
     extra.smtpEmailVerified = true;
-    if (emailVerifiedAt) extra.emailVerifiedAt = emailVerifiedAt;
   } else {
     delete extra.smtpEmailVerified;
+  }
+  if (emailVerifiedAt) {
+    extra.emailVerifiedAt = emailVerifiedAt;
+  } else {
     delete extra.emailVerifiedAt;
   }
   const deletionStatus = String(u.deletionStatus || 'none');
@@ -3324,9 +3327,21 @@ export async function pgUpsertUser(u: Record<string, any>, runner?: SqlRunner): 
       oauth_provider = CASE WHEN COALESCE(EXCLUDED.oauth_provider, '') <> '' THEN EXCLUDED.oauth_provider ELSE users.oauth_provider END,
       oauth_subject_id = CASE WHEN COALESCE(EXCLUDED.oauth_subject_id, '') <> '' THEN EXCLUDED.oauth_subject_id ELSE users.oauth_subject_id END,
       extra_data = (COALESCE(users.extra_data, '{}'::jsonb) || EXCLUDED.extra_data) || CASE
-        WHEN (users.email_verified OR EXCLUDED.email_verified)
+        WHEN (
+          users.extra_data->'smtpEmailVerified' = 'true'::jsonb
+          OR EXCLUDED.extra_data->'smtpEmailVerified' = 'true'::jsonb
+        )
         THEN jsonb_build_object(
           'smtpEmailVerified', true,
+          'emailVerifiedAt', COALESCE(
+            users.email_verified_at::text,
+            EXCLUDED.email_verified_at::text,
+            users.extra_data->>'emailVerifiedAt',
+            EXCLUDED.extra_data->>'emailVerifiedAt'
+          )
+        )
+        WHEN (users.email_verified OR EXCLUDED.email_verified)
+        THEN jsonb_build_object(
           'emailVerifiedAt', COALESCE(
             users.email_verified_at::text,
             EXCLUDED.email_verified_at::text,
@@ -3366,7 +3381,7 @@ export async function pgUpsertUser(u: Record<string, any>, runner?: SqlRunner): 
       u.identityVerificationId ? String(u.identityVerificationId) : null,
       u.identityReviewedByType ? String(u.identityReviewedByType) : null,
       u.identityRejectionReason ? String(u.identityRejectionReason) : null,
-      isVerified,
+      fbVerified,
       emailVerifiedAt,
       deletionStatus,
       deletionRequestedAt,
@@ -3404,7 +3419,7 @@ export async function pgUpsertUser(u: Record<string, any>, runner?: SqlRunner): 
 export async function pgUpsertUserProfileSafe(
   uid: string,
   profilePatch: Record<string, any>,
-  opts: { email?: string; emailVerified?: boolean; defaultRole?: string } = {}
+  opts: { email?: string; emailVerified?: boolean; smtpEmailVerified?: boolean; defaultRole?: string } = {}
 ): Promise<Record<string, any>> {
   return withTransaction(async (client) => {
     const existingRes = await client.query(
@@ -3417,10 +3432,19 @@ export async function pgUpsertUserProfileSafe(
       [uid, JSON.stringify([uid])]
     );
     const now = new Date().toISOString();
+    const matchedAuthoritativeUid = existingRes.rows.length > 0 ? String(existingRes.rows[0].uid) : uid;
+    const actRes = await client.query(
+      `SELECT used_at FROM email_activations WHERE uid IN ($1, $2) AND used_at IS NOT NULL ORDER BY used_at ASC LIMIT 1`,
+      [matchedAuthoritativeUid, uid]
+    ).catch(() => ({ rows: [] as any[] }));
+    const actUsedAt = actRes.rows[0]?.used_at ? new Date(actRes.rows[0].used_at).toISOString() : undefined;
+
     if (existingRes.rows.length === 0) {
       const requestedRole = String(profilePatch.role || opts.defaultRole || 'publisher').toLowerCase();
       const safeInitialRole = ['publisher', 'advertiser', 'both'].includes(requestedRole) ? requestedRole : 'publisher';
-      const initVerified = Boolean(opts.emailVerified ?? profilePatch.smtpEmailVerified ?? profilePatch.emailVerified);
+      // NEVER trust untrusted client booleans (profilePatch.emailVerified / smtpEmailVerified)
+      const initFbVerified = Boolean(opts.emailVerified);
+      const initSmtpVerified = Boolean(opts.smtpEmailVerified || actUsedAt);
       const preserveEmptyUsername = profilePatch.profileCompleted === false && profilePatch.username !== undefined;
       const initialUsername = preserveEmptyUsername
         ? String(profilePatch.username || '').trim()
@@ -3443,9 +3467,9 @@ export async function pgUpsertUserProfileSafe(
         promoCreditBalance: 0,
         country: String(profilePatch.country || 'Indonesia'),
         phone: String(profilePatch.phone || ''),
-        emailVerified: initVerified,
-        smtpEmailVerified: initVerified,
-        ...(initVerified ? { emailVerifiedAt: now } : {}),
+        emailVerified: initFbVerified,
+        smtpEmailVerified: initSmtpVerified,
+        ...(initFbVerified || initSmtpVerified ? { emailVerifiedAt: actUsedAt || now } : {}),
         identityVerified: false,
         identityVerificationStatus: 'unverified',
         profileCompleted: Boolean(profilePatch.profileCompleted),
@@ -3525,16 +3549,12 @@ export async function pgUpsertUserProfileSafe(
       }
     }
     if (opts.email && !existing.email) next.email = opts.email;
-    const isVerified = Boolean(
-      existing.emailVerified ||
-        existing.smtpEmailVerified ||
-        existing.emailVerifiedAt ||
-        opts.emailVerified
-    );
-    next.emailVerified = isVerified;
-    next.smtpEmailVerified = isVerified;
-    if (isVerified && !next.emailVerifiedAt) {
-      next.emailVerifiedAt = now;
+    const nextFbVerified = Boolean(existing.emailVerified || opts.emailVerified);
+    const nextSmtpVerified = Boolean(existing.smtpEmailVerified || opts.smtpEmailVerified || actUsedAt);
+    next.emailVerified = nextFbVerified;
+    next.smtpEmailVerified = nextSmtpVerified;
+    if ((nextFbVerified || nextSmtpVerified) && !next.emailVerifiedAt) {
+      next.emailVerifiedAt = String(actUsedAt || now);
     }
     await pgUpsertUser(next, client);
     const fresh = await client.query('SELECT * FROM users WHERE uid = $1', [authoritativeUid]);
@@ -3786,12 +3806,14 @@ export async function pgSyncAuthenticatedUser(
 
     if (matchedRow) {
       const cur = mapUserRow(matchedRow);
-      const shouldBeVerified = Boolean(
+      const nextFbVerified = Boolean(
         input.isSuperAdmin ||
           input.emailVerified ||
+          cur.emailVerified
+      );
+      const nextSmtpVerified = Boolean(
+        input.isSuperAdmin ||
           cur.smtpEmailVerified ||
-          cur.emailVerified ||
-          cur.emailVerifiedAt ||
           actUsedAt
       );
 
@@ -3847,10 +3869,16 @@ export async function pgSyncAuthenticatedUser(
         updatedUser.profileCompletedAt = cur.profileCompletedAt || now;
         updatedUser.updatedAt = now;
         dirty = true;
-      } else if (shouldBeVerified && (!cur.emailVerified || !cur.smtpEmailVerified || !cur.emailVerifiedAt)) {
-        updatedUser.emailVerified = true;
-        updatedUser.smtpEmailVerified = true;
-        updatedUser.emailVerifiedAt = String(cur.emailVerifiedAt || actUsedAt || now);
+      } else if (
+        nextFbVerified !== Boolean(cur.emailVerified) ||
+        nextSmtpVerified !== Boolean(cur.smtpEmailVerified) ||
+        ((nextFbVerified || nextSmtpVerified) && !cur.emailVerifiedAt)
+      ) {
+        updatedUser.emailVerified = nextFbVerified;
+        updatedUser.smtpEmailVerified = nextSmtpVerified;
+        if (nextFbVerified || nextSmtpVerified) {
+          updatedUser.emailVerifiedAt = String(cur.emailVerifiedAt || actUsedAt || now);
+        }
         updatedUser.updatedAt = now;
         dirty = true;
       }
@@ -3877,14 +3905,11 @@ export async function pgSyncAuthenticatedUser(
     }
 
     // 6. New user creation (atomic & idempotent)
+    // Verification policy OFF allows access WITHOUT falsely flipping verified booleans to true.
     const liveSettings = input.settings || {};
     const initialStatus = !input.isSuperAdmin && liveSettings?.requireRegistrationApproval ? 'pending' : 'active';
-    const smtpEmailVerified = Boolean(
-      input.isSuperAdmin ||
-        input.emailVerified ||
-        actUsedAt ||
-        !liveSettings?.requireEmailSmtpVerification
-    );
+    const firebaseEmailVerified = Boolean(input.isSuperAdmin || input.emailVerified);
+    const smtpEmailVerified = Boolean(input.isSuperAdmin || actUsedAt);
     const allowedRolesList =
       Array.isArray(liveSettings?.allowedRegistrationRoles) && liveSettings.allowedRegistrationRoles.length > 0
         ? liveSettings.allowedRegistrationRoles
@@ -3974,9 +3999,9 @@ export async function pgSyncAuthenticatedUser(
       promoCreditBalance: 0,
       country: cleanCountry,
       phone: cleanPhone,
-      emailVerified: Boolean(input.emailVerified || smtpEmailVerified),
-      smtpEmailVerified: Boolean(input.emailVerified || smtpEmailVerified),
-      ...(input.emailVerified || smtpEmailVerified ? { emailVerifiedAt: actUsedAt || now } : {}),
+      emailVerified: firebaseEmailVerified,
+      smtpEmailVerified,
+      ...(firebaseEmailVerified || smtpEmailVerified ? { emailVerifiedAt: actUsedAt || now } : {}),
       identityVerified: false,
       identityVerificationStatus: 'unverified',
       profileCompleted,
@@ -9152,7 +9177,7 @@ export async function pgMarkEmailActivationVerifiedAndActivateUser(input: {
       role: existingUser?.role || rec.role || 'publisher',
       status: preservedStatus,
       smtpEmailVerified: true,
-      emailVerified: true,
+      emailVerified: Boolean(existingUser?.emailVerified),
       emailVerifiedAt: existingUser?.emailVerifiedAt || finalUsedAt,
       deletionStatus: existingUser?.deletionStatus || 'none',
       referralCode: existingUser?.referralCode || uid.slice(0, 8).toUpperCase(),
@@ -9375,7 +9400,7 @@ export async function pgGetAdvertiserDeliveryBreakdown(advertiserId: string): Pr
     })),
     recentEvents: recentRes.rows.map((r) => ({
       id: String(r.id),
-      eventType: r.event_type === 'click' ? 'click' : 'impression',
+      eventType: (r.event_type === 'click' ? 'click' : 'impression') as 'impression' | 'click',
       campaignId: String(r.campaign_id),
       websiteDomain: String(r.website_domain || 'direct-link-gate'),
       sourceType: String(r.source_type || 'publisher_slot'),

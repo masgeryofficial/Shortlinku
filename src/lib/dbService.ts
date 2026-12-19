@@ -49,8 +49,8 @@ import {
 } from './themePresets';
 import { SEEDED_ARTICLES } from './articleSeeds';
 import { SEEDED_HELP_ARTICLES } from './helpCenterSeeds';
-import { auth, db } from './firebase';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { auth, db } from './firebase';
 
 export const ACCOUNT_DELETION_GRACE_DAYS = 30;
 export const ACCOUNT_DELETION_GRACE_MS = ACCOUNT_DELETION_GRACE_DAYS * 86400000;
@@ -810,76 +810,193 @@ export interface UserSyncDiagnostics {
   privateDocExists: boolean;
   authEmailVerified: boolean;
   firestoreEmailVerified: boolean;
+  smtpEmailVerified?: boolean;
   repaired: boolean;
+  repairedDocs?: string[];
   checkedAt: string;
   error?: string;
 }
 
+function isTransientFirestoreError(err: any): boolean {
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    code === 'resource-exhausted' ||
+    code === 'aborted' ||
+    msg.includes('unavailable') ||
+    msg.includes('deadline') ||
+    msg.includes('network')
+  );
+}
+
+async function withFirestoreRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
+  let lastErr: any;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err: any) {
+      lastErr = err;
+      if (attempt >= maxAttempts || !isTransientFirestoreError(err)) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 350 * attempt));
+    }
+  }
+  throw lastErr;
+}
+
 export async function diagnoseAndRepairUserFirestoreDoc(
   firebaseUser: User,
-  opts?: {
-    fullName?: string;
-    username?: string;
-    phone?: string;
-    country?: string;
-    role?: 'publisher' | 'advertiser' | 'both';
-    referredBy?: string;
-  }
+  opts?: { fullName?: string; username?: string; phone?: string; country?: string; role?: 'publisher' | 'advertiser' | 'both'; referredBy?: string }
 ): Promise<UserSyncDiagnostics> {
   const checkedAt = new Date().toISOString();
+  const uid = String(firebaseUser.uid || '').trim();
   const authEmailVerified = Boolean(firebaseUser.emailVerified);
+
+  if (!uid) {
+    return {
+      ok: false,
+      uid: '',
+      userDocExists: false,
+      privateDocExists: false,
+      authEmailVerified,
+      firestoreEmailVerified: false,
+      smtpEmailVerified: false,
+      repaired: false,
+      repairedDocs: [],
+      checkedAt,
+      error: 'UID pengguna Firebase tidak valid.',
+    };
+  }
+
   let userDocExists = false;
   let privateDocExists = false;
   let firestoreEmailVerified = false;
-  let repaired = false;
+  let smtpEmailVerified = false;
+  const repairedDocs: string[] = [];
 
   try {
-    const profile = await getUserProfileDoc(firebaseUser.uid);
-    if (!profile) {
-      throw new Error('Profil Neon tidak tersedia; dokumen Firestore tidak dibuat.');
+    // 1. Fetch authoritative profile from Neon backend (single transient retry)
+    let profile: UserProfile | null = null;
+    try {
+      profile = await withFirestoreRetry(() => getUserProfileDoc(uid), 2);
+    } catch (profileError) {
+      throw new Error(
+        'Tidak dapat membaca profil Neon. Sinkronisasi Firestore dihentikan demi keamanan akun.'
+      );
     }
 
-    // Refresh token so Firestore rules receive the latest email_verified claim.
-    await firebaseUser.getIdToken(true);
+    if (!profile) {
+      throw new Error(
+        'Profil Neon tidak ditemukan. Dokumen Firestore tidak dibuat atau dipulihkan.'
+      );
+    }
 
-    const userRef = doc(db, 'users', firebaseUser.uid);
-    const privateRef = doc(db, 'users', firebaseUser.uid, 'private', 'info');
+    // 2. Honor permanent account deletion tombstone — never recreate deleted accounts
+    if (profile && (profile.deletionStatus === 'deleted' || profile.accountStatus === 'deleted')) {
+      return {
+        ok: false,
+        uid,
+        userDocExists: false,
+        privateDocExists: false,
+        authEmailVerified,
+        firestoreEmailVerified: false,
+        smtpEmailVerified: false,
+        repaired: false,
+        repairedDocs: [],
+        checkedAt,
+        error: 'Akun telah dihapus secara permanen dan tidak dapat dipulihkan.',
+      };
+    }
 
-    let userSnap = await getDoc(userRef);
-    let privateSnap = await getDoc(privateRef);
+    smtpEmailVerified = Boolean(profile?.smtpEmailVerified);
+
+    // 3. Check actual Firestore documents: users/{uid} and users/{uid}/private/info
+    const userRef = doc(db, 'users', uid);
+    const privRef = doc(db, 'users', uid, 'private', 'info');
+
+    const [userSnap, privSnap] = await Promise.all([
+      withFirestoreRetry(() => getDoc(userRef), 2),
+      withFirestoreRetry(() => getDoc(privRef), 2),
+    ]);
 
     userDocExists = userSnap.exists();
-    privateDocExists = privateSnap.exists();
+    privateDocExists = privSnap.exists();
 
+    const existingUserData = userDocExists ? (userSnap.data() as Record<string, any>) : null;
+    if (existingUserData) {
+      if (existingUserData.deletionStatus === 'deleted') {
+        return {
+          ok: false,
+          uid,
+          userDocExists: true,
+          privateDocExists,
+          authEmailVerified,
+          firestoreEmailVerified: Boolean(existingUserData.emailVerified),
+          smtpEmailVerified: Boolean(existingUserData.smtpEmailVerified || smtpEmailVerified),
+          repaired: false,
+          repairedDocs: [],
+          checkedAt,
+          error: 'Dokumen akun Firestore berstatus terhapus permanen.',
+        };
+      }
+      firestoreEmailVerified = Boolean(existingUserData.emailVerified);
+      smtpEmailVerified = Boolean(smtpEmailVerified || existingUserData.smtpEmailVerified);
+    }
+
+    const now = new Date().toISOString();
+    const trustedEmail = String(profile?.email || firebaseUser.email || '').trim();
+
+    // 4. Safely recreate missing users/{uid} strictly following firestore.rules (isValidUserCreateProfile)
     if (!userDocExists) {
-      const allowedRoles = ['publisher', 'advertiser', 'both'];
-      const role = allowedRoles.includes(String(profile.role))
-        ? profile.role
-        : opts?.role;
-
-      const username = String(opts?.username || profile.username || '').trim();
-      const fullName = String(opts?.fullName || profile.fullName || firebaseUser.displayName || username).trim();
-      const referralCode = String(profile.referralCode || '').trim();
-      const status = profile.status;
-
-      if (!role || !allowedRoles.includes(role) ||
-          !['active', 'pending'].includes(String(status)) ||
-          username.length < 2 || username.length > 64 ||
-          !fullName || fullName.length > 120 ||
-          referralCode.length < 3 || referralCode.length > 32) {
-        throw new Error('Data profil Neon belum memenuhi aturan pembuatan dokumen Firestore. Profil Neon tetap aman.');
+      let createStatus: 'active' | 'pending' = profile?.status === 'pending' ? 'pending' : 'active';
+      try {
+        const pubSettingsSnap = await withFirestoreRetry(
+          () => getDoc(doc(db, 'admin_settings', 'public')),
+          1
+        );
+        if (pubSettingsSnap.exists()) {
+          const reqApproval = pubSettingsSnap.data()?.requireRegistrationApproval;
+          if (typeof reqApproval === 'boolean') {
+            createStatus = reqApproval ? 'pending' : 'active';
+          }
+        }
+      } catch {
+        // Fallback to backend profile status
       }
 
-      const now = new Date().toISOString();
-      const createdAt = typeof profile.createdAt === 'string' ? profile.createdAt : now;
+      const rawRole = String(profile?.role || opts?.role || 'publisher').toLowerCase();
+      const safeCreateRole: 'publisher' | 'advertiser' | 'both' =
+        rawRole === 'advertiser' ? 'advertiser' : rawRole === 'both' ? 'both' : 'publisher';
 
-      const userData: Record<string, unknown> = {
-        uid: firebaseUser.uid,
-        username,
-        fullName,
-        role,
-        status,
-        referralCode,
+      const rawUsername = String(profile?.username || opts?.username || '').trim();
+      const fallbackUsername = `user_${uid.replace(/[^a-zA-Z0-9_]/g, '').slice(0, 10) || 'acct'}`;
+      const safeUsername = (rawUsername.length >= 2 ? rawUsername : fallbackUsername).slice(0, 64);
+
+      const rawFullName = String(
+        profile?.fullName ||
+          opts?.fullName ||
+          firebaseUser.displayName ||
+          trustedEmail.split('@')[0] ||
+          'Pengguna Shortlinku'
+      ).trim();
+      const safeFullName = (rawFullName.length >= 1 ? rawFullName : 'Pengguna Shortlinku').slice(0, 120);
+
+      const rawReferral = String(profile?.referralCode || uid.slice(0, 8)).trim().toUpperCase();
+      const safeReferralCode = (rawReferral.length >= 3 ? rawReferral : `SL${uid.slice(0, 6)}`.toUpperCase()).slice(0, 32);
+
+      const createPayload: Record<string, any> = {
+        uid,
+        username: safeUsername,
+        fullName: safeFullName,
+        avatarUrl: String(profile?.avatarUrl || firebaseUser.photoURL || '').slice(0, 350000),
+        role: safeCreateRole,
+        activeWorkspace: safeCreateRole === 'advertiser' ? 'advertiser' : 'publisher',
+        status: createStatus,
+        deletionStatus: 'none',
+        referralCode: safeReferralCode,
         availableBalance: 0,
         pendingBalance: 0,
         totalPaid: 0,
@@ -887,83 +1004,77 @@ export async function diagnoseAndRepairUserFirestoreDoc(
         advertiserBalance: 0,
         promoCreditBalance: 0,
         sessionEpoch: 1,
+        phone: String(profile?.phone || opts?.phone || '').slice(0, 40),
+        country: String(profile?.country || opts?.country || 'Indonesia').slice(0, 80),
+        language: String(profile?.language || 'id').slice(0, 20),
+        timezone: String(profile?.timezone || 'Asia/Jakarta').slice(0, 64),
+        // Anti-spoof: client create MUST match Firebase Auth token email_verified claim
         emailVerified: authEmailVerified,
         smtpEmailVerified: authEmailVerified,
-        createdAt,
+        ...(authEmailVerified ? { emailVerifiedAt: String(profile?.emailVerifiedAt || now).slice(0, 64) } : {}),
+        createdAt: String(profile?.createdAt || now).slice(0, 64),
         updatedAt: now,
       };
-
-      if (profile.avatarUrl && typeof profile.avatarUrl === 'string' && profile.avatarUrl.length <= 350000) userData.avatarUrl = profile.avatarUrl;
-      if (profile.activeWorkspace === 'publisher' || profile.activeWorkspace === 'advertiser') userData.activeWorkspace = profile.activeWorkspace;
-      if (profile.deletionStatus === 'none') userData.deletionStatus = 'none';
-      if (opts?.referredBy && opts.referredBy.length <= 128) userData.referredBy = opts.referredBy;
-      if (typeof profile.phone === 'string' && profile.phone.length <= 40) userData.phone = profile.phone;
-      if (typeof profile.country === 'string' && profile.country.length <= 80) userData.country = profile.country;
-      if (typeof profile.language === 'string' && profile.language.length <= 20) userData.language = profile.language;
-      if (typeof profile.timezone === 'string' && profile.timezone.length <= 64) userData.timezone = profile.timezone;
-      if (typeof profile.preferredDateFormat === 'string' && ['DD/MM/YYYY', 'MM/DD/YYYY', 'YYYY-MM-DD', 'DD MMM YYYY'].includes(profile.preferredDateFormat)) userData.preferredDateFormat = profile.preferredDateFormat;
-      if (typeof profile.preferredTimeFormat === 'string' && ['24h', '12h'].includes(profile.preferredTimeFormat)) userData.preferredTimeFormat = profile.preferredTimeFormat;
-      if (typeof profile.preferredCurrency === 'string' && ['USD', 'IDR', 'EUR', 'GBP', 'SGD'].includes(profile.preferredCurrency)) userData.preferredCurrency = profile.preferredCurrency;
-      if (authEmailVerified && typeof profile.emailVerifiedAt === 'string') userData.emailVerifiedAt = profile.emailVerifiedAt;
-
-      await setDoc(userRef, userData);
-      userDocExists = true;
-      repaired = true;
-      userSnap = await getDoc(userRef);
-    }
-
-    if (!privateDocExists) {
-      const email = String(firebaseUser.email || profile.email || '').trim();
-      if (email.length < 3 || email.length > 200) {
-        throw new Error('Email Firebase tidak valid untuk membuat dokumen private/info.');
+      if (profile?.referredBy || opts?.referredBy) {
+        createPayload.referredBy = String(profile?.referredBy || opts?.referredBy).slice(0, 128);
       }
 
-      const now = new Date().toISOString();
-      const privateData: Record<string, unknown> = {
-        uid: firebaseUser.uid,
-        email,
+      await withFirestoreRetry(() => setDoc(userRef, createPayload), 2);
+      userDocExists = true;
+      firestoreEmailVerified = authEmailVerified;
+      repairedDocs.push(`users/${uid}`);
+    }
+
+    // 5. Safely recreate missing users/{uid}/private/info strictly following firestore.rules (isValidUserPrivate)
+    if (!privateDocExists) {
+      const profileExtra = (profile || {}) as Record<string, any>;
+      const safeEmail = trustedEmail.length >= 3 ? trustedEmail.slice(0, 200) : `${uid.slice(0, 12)}@users.shortlinku`;
+      const privatePayload: Record<string, any> = {
+        uid,
+        email: safeEmail,
+        phone: String(profile?.phone || opts?.phone || '').slice(0, 40),
+        country: String(profile?.country || opts?.country || 'Indonesia').slice(0, 80),
+        language: String(profile?.language || 'id').slice(0, 20),
+        timezone: String(profile?.timezone || 'Asia/Jakarta').slice(0, 64),
+        twoFactorEnabled: Boolean(profileExtra.twoFactorEnabled),
+        emailNotifications: profileExtra.emailNotifications !== false,
+        privacyPublicProfile: Boolean(profileExtra.privacyPublicProfile),
         emailVerified: authEmailVerified,
         updatedAt: now,
       };
 
-      if (typeof profile.phone === 'string' && profile.phone.length <= 40) privateData.phone = profile.phone;
-      if (typeof profile.country === 'string' && profile.country.length <= 80) privateData.country = profile.country;
-      if (typeof profile.language === 'string' && profile.language.length <= 20) privateData.language = profile.language;
-      if (typeof profile.timezone === 'string' && profile.timezone.length <= 64) privateData.timezone = profile.timezone;
-      if (typeof profile.preferredDateFormat === 'string' && profile.preferredDateFormat.length <= 32) privateData.preferredDateFormat = profile.preferredDateFormat;
-      if (typeof profile.preferredTimeFormat === 'string' && profile.preferredTimeFormat.length <= 16) privateData.preferredTimeFormat = profile.preferredTimeFormat;
-
-      await setDoc(privateRef, privateData);
+      await withFirestoreRetry(() => setDoc(privRef, privatePayload), 2);
       privateDocExists = true;
-      repaired = true;
-      privateSnap = await getDoc(privateRef);
+      repairedDocs.push(`users/${uid}/private/info`);
     }
 
-    const userData = userSnap.exists() ? userSnap.data() : {};
-    const privateData = privateSnap.exists() ? privateSnap.data() : {};
-    firestoreEmailVerified = Boolean(userData.emailVerified || privateData.emailVerified);
-
+    const ok = Boolean(userDocExists && privateDocExists);
     return {
-      ok: userDocExists && privateDocExists,
-      uid: firebaseUser.uid,
+      ok,
+      uid,
       userDocExists,
       privateDocExists,
       authEmailVerified,
       firestoreEmailVerified,
-      repaired,
+      smtpEmailVerified,
+      repaired: repairedDocs.length > 0,
+      repairedDocs,
       checkedAt,
+      ...(ok ? {} : { error: 'Dokumen Firestore belum lengkap setelah upaya pemulihan.' }),
     };
   } catch (err: any) {
     return {
       ok: false,
-      uid: firebaseUser.uid,
+      uid,
       userDocExists,
       privateDocExists,
       authEmailVerified,
       firestoreEmailVerified,
-      repaired,
+      smtpEmailVerified,
+      repaired: repairedDocs.length > 0,
+      repairedDocs,
       checkedAt,
-      error: err?.message || 'Gagal memeriksa atau memperbaiki dokumen Firestore.',
+      error: err?.message || 'Gagal memeriksa atau memulihkan dokumen Firestore pengguna.',
     };
   }
 }

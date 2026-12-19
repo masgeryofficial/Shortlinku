@@ -499,7 +499,7 @@ export async function probePublicAssetAnonymous(
   }
 
   try {
-    const resolvedAddrs = await dns.lookup(parsed.hostname, { all: true }).catch(() => []);
+    const resolvedAddrs: Array<{ address: string; family: number }> = await dns.lookup(parsed.hostname, { all: true }).catch(() => []);
     if (resolvedAddrs.some((entry) => isPrivateOrReservedIp(entry.address))) {
       return {
         url: urlStr,
