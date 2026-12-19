@@ -146,6 +146,7 @@ import {
   withTransaction,
   flushStoreMetadataToPostgres,
   pgGetUserCredentialByEmail,
+  pgGetUserCredentialByUsername,
   pgUpdateUserPasswordCredentials,
   pgCreatePasswordResetToken,
   pgVerifyPasswordResetToken,
@@ -9872,80 +9873,184 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     }
   });
 
-  app.post('/api/auth/login-precheck', async (req: Request, res: Response) => {
-    const correlationId = createAuthCorrelationId();
-    try {
-      const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
-      const password = String(req.body?.password || '');
-      const liveSettings = await getLivePlatformSettings();
-      if (liveSettings?.authEmailLoginEnabled === false) {
-        return res.status(403).json({
-          code: 'AUTH_EMAIL_LOGIN_DISABLED',
-          error: 'Login menggunakan email dan kata sandi sedang dinonaktifkan oleh administrator.',
-        });
-      }
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || !password) {
-        return res.status(400).json({ error: 'Email dan kata sandi wajib diisi.' });
-      }
-      if (!requireDatabaseForAuthSyncOrReply(res, correlationId, 'login_precheck_db_guard', '/api/auth/login-precheck')) {
-        return;
-      }
-      if (hasDatabaseUrl()) {
-        await ensurePostgresSchemaReady();
-      }
-      const matched = await findUserByEmailForReset(cleanEmail);
-      const localStoreUser = matched?.uid ? platformStore.users?.[matched.uid] : null;
-      const effectiveHash = String(matched?.passwordHash || localStoreUser?.passwordHash || '');
-      const isLocalOverride = Boolean(matched?.localPasswordOverride || localStoreUser?.localPasswordOverride);
+  const loginPrecheckLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Terlalu banyak percobaan login. Coba lagi dalam 15 menit.' },
+});
 
-      if (matched && isLocalOverride && effectiveHash) {
-        const ok = bcrypt.compareSync(password, effectiveHash);
-        if (!ok) {
-          return res.status(401).json({
-            code: 'auth/wrong-password',
-            error: 'Email atau kata sandi salah.',
-          });
-        }
-        const token = signUserLocalToken({
-          uid: String(matched.uid),
-          email: cleanEmail,
-          emailVerified: true,
-          sessionEpoch: Number(matched.sessionEpoch || localStoreUser?.sessionEpoch || 1),
-        });
-        return res.json({
-          mode: 'local_session',
-          token,
-          user: {
-            uid: String(matched.uid),
-            email: cleanEmail,
-            fullName: String(matched.fullName || localStoreUser?.fullName || cleanEmail.split('@')[0]),
-            emailVerified: true,
-          },
-        });
-      }
+app.post('/api/auth/login-precheck', loginPrecheckLimiter, async (req: Request, res: Response) => {
+  const correlationId = createAuthCorrelationId();
+  try {
+    const identifier = String(req.body?.identifier ?? req.body?.email ?? '').trim();
+    const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(identifier);
+    const cleanIdentifier = identifier.toLowerCase();
+    const password = String(req.body?.password || '');
 
-      return res.json({ mode: 'firebase' });
-    } catch (err: any) {
-      const classified = classifyDbOrSyncError(err);
-      logAuthSyncFailure({
-        correlationId,
-        stage: 'login_precheck',
-        operation: 'findUserByEmailForReset',
-        pgCode: classified.pgCode,
-        statusCode: classified.statusCode,
-        message: err?.message || classified.message,
-      });
-      return res.status(classified.statusCode).json({
-        ok: false,
-        code: classified.code,
-        error: classified.message,
-        correlationId,
-        retryable: classified.retryable,
+    if (!identifier || identifier.length > 254 || !password || password.length > 1024) {
+      return res.status(400).json({ error: 'Username/email dan kata sandi wajib diisi.' });
+    }
+
+    const liveSettings = await getLivePlatformSettings();
+    if (liveSettings?.authEmailLoginEnabled === false) {
+      return res.status(403).json({
+        code: 'AUTH_EMAIL_LOGIN_DISABLED',
+        error: 'Login menggunakan email dan kata sandi sedang dinonaktifkan oleh administrator.',
       });
     }
-  });
 
-  app.post('/api/auth/forgot-password', passwordResetNotifyLimiter, async (req: Request, res: Response) => {
+    if (!isEmail && (!/^[a-zA-Z0-9_.-]{3,32}$/.test(identifier))) {
+      return res.status(401).json({
+        code: 'auth/wrong-password',
+        error: 'Username atau kata sandi salah.',
+      });
+    }
+
+    if (!requireDatabaseForAuthSyncOrReply(res, correlationId, 'login_precheck_db_guard', '/api/auth/login-precheck')) {
+      return;
+    }
+
+    if (hasDatabaseUrl()) await ensurePostgresSchemaReady();
+
+    let matched: any = null;
+    if (isEmail) {
+      matched = await findUserByEmailForReset(cleanIdentifier);
+    } else {
+      matched = await pgGetUserCredentialByUsername(cleanIdentifier).catch(() => null);
+      if (!matched) {
+        matched = Object.values(platformStore.users || {}).find(
+          (u: any) => u && String(u.username || '').trim().toLowerCase() === cleanIdentifier
+        ) || null;
+      }
+    }
+
+    if (!isEmail && !matched) {
+      return res.status(401).json({
+        code: 'auth/wrong-password',
+        error: 'Username atau kata sandi salah.',
+      });
+    }
+
+    const resolvedEmail = String(matched?.email || (isEmail ? cleanIdentifier : '')).trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(resolvedEmail)) {
+      return res.status(401).json({
+        code: 'auth/wrong-password',
+        error: 'Username atau kata sandi salah.',
+      });
+    }
+
+    const localStoreUser = matched?.uid ? platformStore.users?.[matched.uid] : null;
+    const effectiveHash = String(matched?.passwordHash || localStoreUser?.passwordHash || '');
+    const isLocalOverride = Boolean(matched?.localPasswordOverride || localStoreUser?.localPasswordOverride);
+
+    if (matched && isLocalOverride && effectiveHash) {
+      const ok = bcrypt.compareSync(password, effectiveHash);
+      if (!ok) {
+        return res.status(401).json({
+          code: 'auth/wrong-password',
+          error: 'Username/email atau kata sandi salah.',
+        });
+      }
+
+      const token = signUserLocalToken({
+        uid: String(matched.uid),
+        email: resolvedEmail,
+        emailVerified: true,
+        sessionEpoch: Number(matched.sessionEpoch || localStoreUser?.sessionEpoch || 1),
+      });
+
+      return res.json({
+        mode: 'local_session',
+        token,
+        user: {
+          uid: String(matched.uid),
+          email: resolvedEmail,
+          fullName: String(matched.fullName || localStoreUser?.fullName || resolvedEmail.split('@')[0]),
+          emailVerified: true,
+        },
+      });
+    }
+
+    if (!API_KEY) {
+      return res.status(503).json({
+        code: 'AUTH_PROVIDER_UNAVAILABLE',
+        error: 'Konfigurasi autentikasi sedang tidak tersedia. Silakan coba lagi.',
+        retryable: true,
+      });
+    }
+
+    let firebaseResponse: Awaited<ReturnType<typeof fetch>>;
+    try {
+      firebaseResponse = await fetch(
+        'https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=' + encodeURIComponent(API_KEY),
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: resolvedEmail,
+            password,
+            returnSecureToken: true,
+          }),
+          signal: AbortSignal.timeout(10000),
+        }
+      );
+    } catch (firebaseError: any) {
+      console.warn('[auth:' + correlationId + '] FIREBASE_LOGIN_UPSTREAM_ERROR', firebaseError?.name || 'Error');
+      return res.status(503).json({
+        code: 'AUTH_PROVIDER_UNAVAILABLE',
+        error: 'Layanan autentikasi sedang sibuk. Silakan coba lagi.',
+        retryable: true,
+        correlationId,
+      });
+    }
+
+    const firebaseData: any = await firebaseResponse.json().catch(() => ({}));
+
+    if (!firebaseResponse.ok) {
+      const firebaseCode = String(firebaseData?.error?.message || '');
+      if (
+        firebaseResponse.status === 429 ||
+        firebaseResponse.status >= 500 ||
+        firebaseCode === 'TOO_MANY_ATTEMPTS_TRY_LATER'
+      ) {
+        return res.status(503).json({
+          code: 'AUTH_PROVIDER_UNAVAILABLE',
+          error: 'Layanan autentikasi sedang sibuk. Silakan coba lagi.',
+          retryable: true,
+          correlationId,
+        });
+      }
+
+      return res.status(401).json({
+        code: 'auth/wrong-password',
+        error: 'Username/email atau kata sandi salah.',
+      });
+    }
+
+    return res.json({ mode: 'firebase', resolvedEmail });
+  } catch (err: any) {
+    const classified = classifyDbOrSyncError(err);
+    logAuthSyncFailure({
+      correlationId,
+      stage: 'login_precheck',
+      operation: 'resolve_username_and_verify_password',
+      pgCode: classified.pgCode,
+      statusCode: classified.statusCode,
+      message: err?.message || classified.message,
+    });
+    return res.status(classified.statusCode).json({
+      ok: false,
+      code: classified.code,
+      error: classified.message,
+      correlationId,
+      retryable: classified.retryable,
+    });
+  }
+});
+
+app.post('/api/auth/forgot-password', passwordResetNotifyLimiter, async (req: Request, res: Response) => {
     try {
       const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
@@ -16080,7 +16185,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
               mismatchCount = 1;
             }
             const counts = primaryBranch?.tableCounts || {};
-            const totalRows = Object.values(counts).reduce((acc: number, v: any) => acc + Number(v || 0), 0);
+            const totalRows = Object.values(counts as Record<string, unknown>).reduce<number>((acc, v) => acc + Number(v || 0), 0);
             neonBackups.push({
               folderName: entry.name,
               createdAt: String(manifest.createdAt || ''),
@@ -22133,7 +22238,7 @@ Tugas evaluasi:
       return;
     }
     try {
-      let slot = null;
+      let slot: Awaited<ReturnType<typeof pgGetSingleTestimonialSlot>> = null;
       let outboxHistory: any[] = [];
       if (isNeonLiveReady()) {
         slot = await pgGetSingleTestimonialSlot(slotId);
@@ -24999,7 +25104,7 @@ Tugas evaluasi:
     if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
     if (!hasDatabaseUrl()) return res.status(503).json({ error: 'Neon PostgreSQL tidak tersedia.' });
     const body = req.body || {};
-    const existing = await pgListSeoRedirects().catch(() => []);
+    const existing: Awaited<ReturnType<typeof pgListSeoRedirects>> = await pgListSeoRedirects().catch(() => []);
     const valid = validateRedirectRule(body.sourcePath, body.targetUrl, existing, body.id);
     if (!valid.ok) return res.status(400).json({ error: valid.error });
     const dup = existing.find((r) => r.sourcePath.toLowerCase() === valid.sourcePath.toLowerCase() && r.id !== body.id);

@@ -163,7 +163,7 @@ interface AuthContextValue {
   needsProfileCompletion: boolean;
   loading: boolean;
   signInWithGoogle: (referredBy?: string, authMode?: 'login' | 'register', googleIdToken?: string) => Promise<AuthResultInfo>;
-  loginWithEmail: (email: string, password: string) => Promise<AuthResultInfo>;
+  loginWithEmail: (identifier: string, password: string) => Promise<AuthResultInfo>;
   registerWithEmail: (data: {
     fullName: string;
     username: string;
@@ -964,7 +964,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const loginWithEmail = async (email: string, password: string): Promise<AuthResultInfo> => {
+  const loginWithEmail = async (identifier: string, password: string): Promise<AuthResultInfo> => {
     const latestSettings = await getPlatformSettings({ force: true }).catch(() => platformSettings);
     setPlatformSettings(latestSettings);
     if (latestSettings.authEmailLoginEnabled === false) {
@@ -980,14 +980,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     pendingAuthOptsRef.current = loginOpts;
     lastSyncOptsRef.current = loginOpts;
     try {
+      let firebaseEmail = String(identifier || '').trim();
       const preRes = await fetch('/api/auth/login-precheck', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password }),
+        body: JSON.stringify({ identifier, password }),
       }).catch(() => null);
 
       if (preRes) {
         const preData = await preRes.json().catch(() => null);
+        if (preData?.mode === 'firebase' && preData?.resolvedEmail) firebaseEmail = String(preData.resolvedEmail).trim().toLowerCase();
         if (!preRes.ok) {
           const isServerOrSyncFailure = preRes.status >= 500 || Boolean(preData?.retryable);
           const err: any = new Error(
@@ -1008,7 +1010,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           const sess: StoredLocalAuthSession = {
             token: String(preData.token),
             uid: String(preData.user.uid),
-            email: String(preData.user.email || email),
+            email: String(preData.user.email || identifier),
             fullName: String(preData.user.fullName || ''),
           };
           writeStoredLocalAuthSession(sess);
@@ -1018,8 +1020,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(firebaseEmail)) throw new Error('Email akun tidak ditemukan.');
       writeStoredLocalAuthSession(null);
-      const cred = await signInWithEmailAndPassword(auth, email, password);
+      const cred = await signInWithEmailAndPassword(auth, firebaseEmail, password);
       try {
         const idToken = await cred.user.getIdToken();
         void fetch('/api/auth/register-credentials', {

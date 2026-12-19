@@ -156,7 +156,7 @@ async function main() {
   const backupRoot = path.join(ROOT_DIR, 'data', 'backups', `neon_backup_${stamp}`);
   fs.mkdirSync(backupRoot, { recursive: true });
 
-  const branchReports = [];
+  const branchReports: Awaited<ReturnType<typeof backupSingleSource>>[] = [];
   for (const src of sources) {
     console.log(`[db:backup] Exporting ${src.label} (${src.envVar}) read-only...`);
     const rep = await backupSingleSource(src, backupRoot);

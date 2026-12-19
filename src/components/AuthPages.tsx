@@ -316,9 +316,9 @@ export function AuthPages({
   const handleEmailLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitLockRef.current || busy) return;
-    const cleanEmail = email.trim();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      setError('Format alamat email tidak valid.');
+    const cleanIdentifier = email.trim();
+    if (!cleanIdentifier || cleanIdentifier.length > 254) {
+      setError('Username atau email tidak valid.');
       return;
     }
     if (!password) {
@@ -332,7 +332,7 @@ export function AuthPages({
     setLastErrorRetryable(false);
     setNeedsEmailProviderHint(false);
     try {
-      const res = await loginWithEmail(cleanEmail, password);
+      const res = await loginWithEmail(cleanIdentifier, password);
       onSuccess(res);
     } catch (err: any) {
       if (err?.code === 'auth/operation-not-allowed') {
@@ -583,8 +583,13 @@ export function AuthPages({
     }
   };
 
+  const loginIdentifier = email.trim();
+  const isLoginIdentifierValid =
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(loginIdentifier) ||
+    /^[a-zA-Z0-9_.-]{3,32}$/.test(loginIdentifier);
+
   const isLoginFormValid =
-    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) && password.length > 0;
+    isLoginIdentifierValid && password.length > 0;
 
   const isRegisterPasswordCompliant =
     password.length >= minPasswordLen &&
@@ -873,19 +878,19 @@ export function AuthPages({
             <form onSubmit={handleEmailLogin} className="space-y-4">
               <div>
                 <label htmlFor="login-email" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
-                  Email
+                  Username atau email
                 </label>
                 <div className="relative">
                   <Mail className="w-4 h-4 text-slate-400 dark:text-slate-300 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
                   <input
                     id="login-email"
                     data-sl-preserve-bg="true"
-                    type="email"
-                    autoComplete="email"
+                    type="text"
+                    autoComplete="username"
                     required
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    placeholder="nama@domain.com"
+                    placeholder="Masukkan username atau email"
                     className={`${authInputClass} pl-10 pr-3.5`}
                   />
                 </div>

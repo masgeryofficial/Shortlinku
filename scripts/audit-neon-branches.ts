@@ -173,7 +173,7 @@ async function main() {
     return;
   }
 
-  const results = [];
+  const results: Awaited<ReturnType<typeof auditEndpoint>>[] = [];
   for (const s of sources) {
     const res = await auditEndpoint(s);
     results.push(res);

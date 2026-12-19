@@ -882,8 +882,16 @@ export async function diagnoseAndRepairUserFirestoreDoc(
     let profile: UserProfile | null = null;
     try {
       profile = await withFirestoreRetry(() => getUserProfileDoc(uid), 2);
-    } catch {
-      profile = null;
+    } catch (profileError) {
+      throw new Error(
+        'Tidak dapat membaca profil Neon. Sinkronisasi Firestore dihentikan demi keamanan akun.'
+      );
+    }
+
+    if (!profile) {
+      throw new Error(
+        'Profil Neon tidak ditemukan. Dokumen Firestore tidak dibuat atau dipulihkan.'
+      );
     }
 
     // 2. Honor permanent account deletion tombstone — never recreate deleted accounts
