@@ -145,7 +145,7 @@ function runStaticChecks() {
   );
 
   // 6. All 9 Email Templates exist in backend emailService
-  const emailSvc = readText('server/emailService.ts');
+  const emailSvc = readText('server/emailTemplatesCatalog.ts');
   const requiredTemplates = [
     'welcome',
     'password_reset',
@@ -162,8 +162,8 @@ function runStaticChecks() {
     'SMTP Email Templates Coverage (9 Templates)',
     missingTpls.length === 0,
     missingTpls.length === 0
-      ? 'All 9 required email templates are defined in server/emailService.ts.'
-      : `Missing templates in emailService.ts: ${missingTpls.join(', ')}`
+      ? 'All 9 required email templates are defined in server/emailTemplatesCatalog.ts.'
+      : `Missing templates in emailTemplatesCatalog.ts: ${missingTpls.join(', ')}`
   );
 }
 

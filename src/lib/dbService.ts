@@ -49,7 +49,8 @@ import {
 } from './themePresets';
 import { SEEDED_ARTICLES } from './articleSeeds';
 import { SEEDED_HELP_ARTICLES } from './helpCenterSeeds';
-import { auth } from './firebase';
+import { auth, db } from './firebase';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
 
 export const ACCOUNT_DELETION_GRACE_DAYS = 30;
 export const ACCOUNT_DELETION_GRACE_MS = ACCOUNT_DELETION_GRACE_DAYS * 86400000;
@@ -816,33 +817,153 @@ export interface UserSyncDiagnostics {
 
 export async function diagnoseAndRepairUserFirestoreDoc(
   firebaseUser: User,
-  _opts?: { fullName?: string; username?: string; phone?: string; country?: string; role?: 'publisher' | 'advertiser' | 'both'; referredBy?: string }
+  opts?: {
+    fullName?: string;
+    username?: string;
+    phone?: string;
+    country?: string;
+    role?: 'publisher' | 'advertiser' | 'both';
+    referredBy?: string;
+  }
 ): Promise<UserSyncDiagnostics> {
   const checkedAt = new Date().toISOString();
   const authEmailVerified = Boolean(firebaseUser.emailVerified);
+  let userDocExists = false;
+  let privateDocExists = false;
+  let firestoreEmailVerified = false;
+  let repaired = false;
+
   try {
     const profile = await getUserProfileDoc(firebaseUser.uid);
+    if (!profile) {
+      throw new Error('Profil Neon tidak tersedia; dokumen Firestore tidak dibuat.');
+    }
+
+    // Refresh token so Firestore rules receive the latest email_verified claim.
+    await firebaseUser.getIdToken(true);
+
+    const userRef = doc(db, 'users', firebaseUser.uid);
+    const privateRef = doc(db, 'users', firebaseUser.uid, 'private', 'info');
+
+    let userSnap = await getDoc(userRef);
+    let privateSnap = await getDoc(privateRef);
+
+    userDocExists = userSnap.exists();
+    privateDocExists = privateSnap.exists();
+
+    if (!userDocExists) {
+      const allowedRoles = ['publisher', 'advertiser', 'both'];
+      const role = allowedRoles.includes(String(profile.role))
+        ? profile.role
+        : opts?.role;
+
+      const username = String(opts?.username || profile.username || '').trim();
+      const fullName = String(opts?.fullName || profile.fullName || firebaseUser.displayName || username).trim();
+      const referralCode = String(profile.referralCode || '').trim();
+      const status = profile.status;
+
+      if (!role || !allowedRoles.includes(role) ||
+          !['active', 'pending'].includes(String(status)) ||
+          username.length < 2 || username.length > 64 ||
+          !fullName || fullName.length > 120 ||
+          referralCode.length < 3 || referralCode.length > 32) {
+        throw new Error('Data profil Neon belum memenuhi aturan pembuatan dokumen Firestore. Profil Neon tetap aman.');
+      }
+
+      const now = new Date().toISOString();
+      const createdAt = typeof profile.createdAt === 'string' ? profile.createdAt : now;
+
+      const userData: Record<string, unknown> = {
+        uid: firebaseUser.uid,
+        username,
+        fullName,
+        role,
+        status,
+        referralCode,
+        availableBalance: 0,
+        pendingBalance: 0,
+        totalPaid: 0,
+        totalEarnings: 0,
+        advertiserBalance: 0,
+        promoCreditBalance: 0,
+        sessionEpoch: 1,
+        emailVerified: authEmailVerified,
+        smtpEmailVerified: authEmailVerified,
+        createdAt,
+        updatedAt: now,
+      };
+
+      if (profile.avatarUrl && typeof profile.avatarUrl === 'string' && profile.avatarUrl.length <= 350000) userData.avatarUrl = profile.avatarUrl;
+      if (profile.activeWorkspace === 'publisher' || profile.activeWorkspace === 'advertiser') userData.activeWorkspace = profile.activeWorkspace;
+      if (profile.deletionStatus === 'none') userData.deletionStatus = 'none';
+      if (opts?.referredBy && opts.referredBy.length <= 128) userData.referredBy = opts.referredBy;
+      if (typeof profile.phone === 'string' && profile.phone.length <= 40) userData.phone = profile.phone;
+      if (typeof profile.country === 'string' && profile.country.length <= 80) userData.country = profile.country;
+      if (typeof profile.language === 'string' && profile.language.length <= 20) userData.language = profile.language;
+      if (typeof profile.timezone === 'string' && profile.timezone.length <= 64) userData.timezone = profile.timezone;
+      if (typeof profile.preferredDateFormat === 'string' && ['DD/MM/YYYY', 'MM/DD/YYYY', 'YYYY-MM-DD', 'DD MMM YYYY'].includes(profile.preferredDateFormat)) userData.preferredDateFormat = profile.preferredDateFormat;
+      if (typeof profile.preferredTimeFormat === 'string' && ['24h', '12h'].includes(profile.preferredTimeFormat)) userData.preferredTimeFormat = profile.preferredTimeFormat;
+      if (typeof profile.preferredCurrency === 'string' && ['USD', 'IDR', 'EUR', 'GBP', 'SGD'].includes(profile.preferredCurrency)) userData.preferredCurrency = profile.preferredCurrency;
+      if (authEmailVerified && typeof profile.emailVerifiedAt === 'string') userData.emailVerifiedAt = profile.emailVerifiedAt;
+
+      await setDoc(userRef, userData);
+      userDocExists = true;
+      repaired = true;
+      userSnap = await getDoc(userRef);
+    }
+
+    if (!privateDocExists) {
+      const email = String(firebaseUser.email || profile.email || '').trim();
+      if (email.length < 3 || email.length > 200) {
+        throw new Error('Email Firebase tidak valid untuk membuat dokumen private/info.');
+      }
+
+      const now = new Date().toISOString();
+      const privateData: Record<string, unknown> = {
+        uid: firebaseUser.uid,
+        email,
+        emailVerified: authEmailVerified,
+        updatedAt: now,
+      };
+
+      if (typeof profile.phone === 'string' && profile.phone.length <= 40) privateData.phone = profile.phone;
+      if (typeof profile.country === 'string' && profile.country.length <= 80) privateData.country = profile.country;
+      if (typeof profile.language === 'string' && profile.language.length <= 20) privateData.language = profile.language;
+      if (typeof profile.timezone === 'string' && profile.timezone.length <= 64) privateData.timezone = profile.timezone;
+      if (typeof profile.preferredDateFormat === 'string' && profile.preferredDateFormat.length <= 32) privateData.preferredDateFormat = profile.preferredDateFormat;
+      if (typeof profile.preferredTimeFormat === 'string' && profile.preferredTimeFormat.length <= 16) privateData.preferredTimeFormat = profile.preferredTimeFormat;
+
+      await setDoc(privateRef, privateData);
+      privateDocExists = true;
+      repaired = true;
+      privateSnap = await getDoc(privateRef);
+    }
+
+    const userData = userSnap.exists() ? userSnap.data() : {};
+    const privateData = privateSnap.exists() ? privateSnap.data() : {};
+    firestoreEmailVerified = Boolean(userData.emailVerified || privateData.emailVerified);
+
     return {
-      ok: Boolean(profile),
+      ok: userDocExists && privateDocExists,
       uid: firebaseUser.uid,
-      userDocExists: Boolean(profile),
-      privateDocExists: Boolean(profile),
+      userDocExists,
+      privateDocExists,
       authEmailVerified,
-      firestoreEmailVerified: Boolean(profile?.emailVerified || profile?.smtpEmailVerified),
-      repaired: false,
+      firestoreEmailVerified,
+      repaired,
       checkedAt,
     };
   } catch (err: any) {
     return {
       ok: false,
       uid: firebaseUser.uid,
-      userDocExists: false,
-      privateDocExists: false,
+      userDocExists,
+      privateDocExists,
       authEmailVerified,
-      firestoreEmailVerified: false,
-      repaired: false,
+      firestoreEmailVerified,
+      repaired,
       checkedAt,
-      error: err?.message || 'Gagal memverifikasi profil PostgreSQL.',
+      error: err?.message || 'Gagal memeriksa atau memperbaiki dokumen Firestore.',
     };
   }
 }
