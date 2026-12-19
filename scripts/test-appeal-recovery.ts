@@ -867,6 +867,7 @@ async function runTests() {
     if (token === 'token_pub_1') return { uid: 'pub_1', email: 'pub@test.local', emailVerified: true };
     if (token === 'token_pub_2') return { uid: 'pub_2', email: 'pub2@test.local', emailVerified: true };
     if (token === 'token_pub_legacy') return { uid: 'pub_legacy', email: 'legacy@test.local', emailVerified: true };
+    if (token === 'token_pub_recovery_cap') return { uid: 'pub_recovery_cap', email: 'recoverycap@test.local', emailVerified: true };
     return null;
   };
   const resolveAdminActor = async (req: Request) => {
@@ -1714,6 +1715,267 @@ async function runTests() {
       assert.equal(tqAfter.summary.combinedScore, 100);
       assert.equal(faAfter.totalHeldUsd, 0);
       assert.equal(tqAfter.earnings.escrowPendingUsd, 0);
+    });
+
+    // Test J: Recovery-Adjusted Capped 0-100 Score, Green Pulih/Aman Status, Single-Credit $1.80 Refund & Fresh Post-Approval Alert
+    await runCase('Test J: Live Recovery Cap (>100 old Website penalty, +130 restored, $1.80 refund, fresh alert & partial)', async () => {
+      const uid = 'pub_recovery_cap';
+      const tOld = '2026-12-01T08:00:00.000Z';
+      const tApproved = '2026-12-10T10:00:00.000Z';
+      const tFresh = '2026-12-15T12:00:00.000Z';
+
+      dbState.users.set(uid, {
+        uid,
+        username: 'recovery_cap_pub',
+        email: 'recoverycap@test.local',
+        role: 'publisher',
+        available_balance: 21.56,
+        escrow_balance: 1.8,
+        total_earnings: 21.56,
+        advertiser_balance: 0,
+        promo_credit_balance: 0,
+        created_at: tOld,
+        updated_at: tOld,
+      });
+
+      // Seed 25 historical Website bot alerts x 20 penalty = 500 total penalty points
+      for (let i = 1; i <= 25; i++) {
+        const aid = `frd_hist_${i}`;
+        const isAppealed = i <= 6; // 6 x 20 = 120; plus 1 partial of 10 = 130 restored total
+        const isPartial = i === 7;
+        const held = i === 1 ? 1.8 : 0;
+        dbState.fraud_alerts.set(aid, {
+          id: aid,
+          target_user_id: uid,
+          ad_unit_id: 'adu_web_1',
+          campaign_id: 'cmp_web_1',
+          severity: 'critical',
+          status: i === 1 ? 'appealed' : isAppealed ? 'approved' : isPartial ? 'partially_approved' : 'open',
+          monetization_source: 'website',
+          revenue_validation_id: i === 1 ? 'rv_cap_1' : '',
+          held_amount_usd: held,
+          data: {
+            id: aid,
+            targetUserId: uid,
+            monetizationSource: 'website',
+            revenueValidationId: i === 1 ? 'rv_cap_1' : '',
+            severity: 'critical',
+            status: i === 1 ? 'appealed' : isAppealed ? 'approved' : isPartial ? 'partially_approved' : 'open',
+            penaltyWeight: 20,
+            remainingPenaltyWeight: i === 1 ? 20 : isAppealed ? 0 : isPartial ? 10 : 20,
+            scoreRestored: i >= 2 && i <= 6,
+            heldAmountUsd: held,
+            remainingHeldUsd: held,
+            refundedAmountUsd: 0,
+            createdAt: tOld,
+            updatedAt: tOld,
+          },
+          created_at: tOld,
+          updated_at: tOld,
+        });
+      }
+
+      dbState.revenue_validations.set('rv_cap_1', {
+        id: 'rv_cap_1',
+        publisher_id: uid,
+        advertiser_id: '',
+        campaign_id: 'cmp_web_1',
+        source_type: 'ad_impression',
+        ad_unit_id: 'adu_web_1',
+        link_id: '',
+        gross_advertiser_usd: 1.8,
+        publisher_amount_usd: 1.8,
+        platform_fee_usd: 0,
+        risk_score: 75,
+        status: 'pending_validation',
+        reason: 'bot_spike',
+        created_at: tOld,
+        updated_at: tOld,
+      });
+
+      // Earlier approved appeal restoring 110 points (6 alerts 2..6 = 100 + alert 7 partial = 10 -> 110)
+      dbState.traffic_appeals.set('apl_cap_prior', {
+        id: 'apl_cap_prior',
+        user_id: uid,
+        status: 'approved',
+        fraud_alert_id: 'frd_hist_2',
+        monetization_source: 'website',
+        revenue_validation_id: '',
+        refunded_usd: 0,
+        score_before: 0,
+        score_after: 100,
+        score_delta: 100,
+        data: {
+          id: 'apl_cap_prior',
+          userId: uid,
+          status: 'approved',
+          monetizationSource: 'website',
+          fraudAlertId: 'frd_hist_2',
+          scoreBefore: 0,
+          scoreAfter: 100,
+          scoreDelta: 100,
+          reviewedAt: '2026-12-09T10:00:00.000Z',
+        },
+        created_at: tOld,
+        updated_at: '2026-12-09T10:00:00.000Z',
+      });
+
+      // Pending appeal on frd_hist_1 holding $1.80 (20 points -> total restored = 130)
+      dbState.traffic_appeals.set('apl_cap_final', {
+        id: 'apl_cap_final',
+        user_id: uid,
+        status: 'pending',
+        fraud_alert_id: 'frd_hist_1',
+        monetization_source: 'website',
+        revenue_validation_id: 'rv_cap_1',
+        refunded_usd: 0,
+        score_before: null,
+        score_after: null,
+        score_delta: 0,
+        data: {
+          id: 'apl_cap_final',
+          userId: uid,
+          status: 'pending',
+          monetizationSource: 'website',
+          fraudAlertId: 'frd_hist_1',
+          revenueValidationId: 'rv_cap_1',
+          heldAmountUsd: 1.8,
+          remainingHeldUsd: 1.8,
+        },
+        created_at: tOld,
+        updated_at: tOld,
+      });
+
+      // Admin approves $1.80 refund on apl_cap_final
+      const approveRes = await fetch(`${baseUrl}/api/admin/appeals/apl_cap_final/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-test-admin': '1' },
+        body: JSON.stringify({ decision: 'approved', adminNote: 'Traffic valid, release $1.80', releaseUsd: 1.8 }),
+      });
+      const approveJson: any = await approveRes.json();
+      assert.equal(approveRes.status, 200);
+      assert.equal(approveJson.refundedUsd, 1.8);
+      assert.equal(approveJson.remainingHeldUsd, 0);
+      assert.equal(approveJson.combinedScore, 100);
+      assert.equal(approveJson.shortlinkScore, 100);
+      assert.equal(approveJson.websiteScore, 100);
+      assert.equal(dbState.users.get(uid)?.escrow_balance, 0);
+      assert.equal(dbState.users.get(uid)?.available_balance, 23.36); // Increased exactly once by $1.80
+
+      // Both Publisher endpoints MUST match 100/100, Pulih, Aman, scoreSaturated=false, held=0, refunded=1.8
+      const faRes = await (await fetch(`${baseUrl}/api/publisher/fraud-appeals`, { headers: { Authorization: 'Bearer token_pub_recovery_cap' } })).json() as any;
+      const tqRes = await (await fetch(`${baseUrl}/api/publisher/traffic-quality`, { headers: { Authorization: 'Bearer token_pub_recovery_cap' } })).json() as any;
+      assert.equal(faRes.combinedScore, 100);
+      assert.equal(faRes.shortlinkScore, 100);
+      assert.equal(faRes.websiteScore, 100);
+      assert.equal(faRes.restoredPointsTotal, 130);
+      assert.equal(faRes.scoreStatus, 'Pulih');
+      assert.equal(faRes.trafficStatus, 'Aman');
+      assert.equal(faRes.scoreSaturated, false);
+      assert.equal(faRes.totalHeldUsd, 0);
+      assert.equal(faRes.totalRefundedUsd, 1.8);
+      assert.equal(faRes.availableBalanceUsd, 23.36);
+
+      assert.equal(tqRes.summary.combinedScore, 100);
+      assert.equal(tqRes.summary.qualityScorePct, 100);
+      assert.equal(tqRes.summary.shortlinkScore, 100);
+      assert.equal(tqRes.summary.websiteScore, 100);
+      assert.equal(tqRes.summary.scoreStatus, 'Pulih');
+      assert.equal(tqRes.summary.trafficStatus, 'Aman');
+      assert.equal(tqRes.summary.scoreSaturated, false);
+      assert.equal(tqRes.earnings.escrowPendingUsd, 0);
+      assert.equal(tqRes.earnings.totalRefundedUsd, 1.8);
+      assert.equal(tqRes.earnings.availableBalanceUsd, 23.36);
+
+      // Fresh post-approval high-risk alert (-15) MUST reduce recovered score to 85/100 and flag Perlu Perhatian
+      const futureIso = new Date(Date.now() + 60_000).toISOString();
+      dbState.fraud_alerts.set('frd_fresh_after', {
+        id: 'frd_fresh_after',
+        target_user_id: uid,
+        ad_unit_id: 'adu_web_1',
+        campaign_id: 'cmp_web_1',
+        severity: 'high',
+        status: 'open',
+        monetization_source: 'website',
+        revenue_validation_id: '',
+        held_amount_usd: 0,
+        data: {
+          id: 'frd_fresh_after',
+          targetUserId: uid,
+          monetizationSource: 'website',
+          severity: 'high',
+          status: 'open',
+          penaltyWeight: 15,
+          remainingPenaltyWeight: 15,
+          scoreRestored: false,
+          createdAt: futureIso,
+          updatedAt: futureIso,
+        },
+        created_at: futureIso,
+        updated_at: futureIso,
+      });
+
+      const faFresh = await (await fetch(`${baseUrl}/api/publisher/fraud-appeals`, { headers: { Authorization: 'Bearer token_pub_recovery_cap' } })).json() as any;
+      const tqFresh = await (await fetch(`${baseUrl}/api/publisher/traffic-quality`, { headers: { Authorization: 'Bearer token_pub_recovery_cap' } })).json() as any;
+      assert.equal(faFresh.websiteScore, 85);
+      assert.equal(faFresh.combinedScore, 85);
+      assert.equal(faFresh.scoreStatus, 'Stabil');
+      assert.equal(faFresh.trafficStatus, 'Perlu Perhatian');
+      assert.equal(tqFresh.summary.combinedScore, 85);
+      assert.equal(tqFresh.summary.trafficStatus, 'Perlu Perhatian');
+
+      // Direct unit check: partial 50% approval (15 weight -> 7 restored, 8 remaining) = 92/100 & Meningkat
+      const { computeUnifiedTrafficScores } = await import('../server/appealScoreEngine.ts');
+      const partialRes = computeUnifiedTrafficScores(
+        [
+          {
+            id: 'al_part',
+            monetizationSource: 'website',
+            severity: 'high',
+            status: 'partially_approved',
+            penaltyWeight: 15,
+            remainingPenaltyWeight: 8,
+            scoreRestored: false,
+            createdAt: tOld,
+            updatedAt: tApproved,
+          },
+        ],
+        [
+          {
+            id: 'ap_part',
+            fraudAlertId: 'al_part',
+            status: 'approved',
+            monetizationSource: 'website',
+            refundedUsd: 0.5,
+            remainingHeldUsd: 0.5,
+            scoreDelta: 7,
+            reviewedAt: tApproved,
+          },
+        ]
+      );
+      assert.equal(partialRes.combinedScore, 92);
+      assert.equal(partialRes.scoreStatus, 'Meningkat');
+      assert.equal(partialRes.trafficStatus, 'Aman');
+      assert.equal(partialRes.scoreSaturated, false);
+
+      // Direct unit check: no appeals + 1 open high-risk alert (15) = 85/100, Stabil / Perlu Perhatian
+      const noAppealRes = computeUnifiedTrafficScores(
+        [
+          {
+            id: 'al_open',
+            monetizationSource: 'website',
+            severity: 'high',
+            status: 'open',
+            penaltyWeight: 15,
+            remainingPenaltyWeight: 15,
+            createdAt: tFresh,
+          },
+        ],
+        []
+      );
+      assert.equal(noAppealRes.combinedScore, 85);
+      assert.equal(noAppealRes.scoreStatus, 'Stabil');
+      assert.equal(noAppealRes.trafficStatus, 'Perlu Perhatian');
     });
 
     // Optional live Vercel Preview read-only verification if PREVIEW_BASE_URL is provided

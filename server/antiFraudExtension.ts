@@ -1220,17 +1220,24 @@ export function attachAntiFraudExtension(deps: AntiFraudExtensionDeps) {
           severity: String(r.severity || r.data?.severity || 'medium'),
           status: String(r.status || r.data?.status || 'open'),
           monetizationSource: r.monetization_source || r.data?.monetizationSource || 'website',
+          revenueValidationId: String(r.revenue_validation_id || r.data?.revenueValidationId || '') || undefined,
           heldAmountUsd: Number(r.held_amount_usd ?? r.data?.heldAmountUsd ?? 0),
+          createdAt: r.created_at ? new Date(r.created_at).toISOString() : r.data?.createdAt,
+          updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : r.data?.updatedAt,
         }));
         pubAppeals = taRes.rows.map((r: any) => ({
           ...(r.data && typeof r.data === 'object' ? r.data : {}),
           id: String(r.id),
           status: String(r.status || r.data?.status || 'pending'),
+          fraudAlertId: String(r.fraud_alert_id || r.data?.fraudAlertId || '') || undefined,
+          revenueValidationId: String(r.revenue_validation_id || r.data?.revenueValidationId || '') || undefined,
           monetizationSource: r.monetization_source || r.data?.monetizationSource || 'website',
           refundedUsd: Number(r.refunded_usd ?? r.data?.refundedUsd ?? 0),
           scoreBefore: r.score_before !== null && r.score_before !== undefined ? Number(r.score_before) : r.data?.scoreBefore,
           scoreAfter: r.score_after !== null && r.score_after !== undefined ? Number(r.score_after) : r.data?.scoreAfter,
           scoreDelta: Number(r.score_delta ?? r.data?.scoreDelta ?? 0),
+          createdAt: r.created_at ? new Date(r.created_at).toISOString() : r.data?.createdAt,
+          updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : r.data?.updatedAt,
         }));
       } catch {
         // Fallback cleanly to in-memory snapshots on transient read error
@@ -1353,6 +1360,11 @@ export function attachAntiFraudExtension(deps: AntiFraudExtensionDeps) {
         escrowBalanceUsd: heldInfo.escrowBalanceUsd,
         pendingValidationUsd: heldInfo.pendingValidationUsd,
         alertsHeldUsd: heldInfo.alertsHeldUsd,
+        totalRefundedUsd: roundUsd6(
+          pubAppeals
+            .filter((ap: any) => String(ap?.status || '').toLowerCase() === 'approved')
+            .reduce((sum: number, ap: any) => sum + Number(ap?.refundedUsd || 0), 0)
+        ),
         validatedRevenueUsd,
         rejectedRevenueUsd,
       },

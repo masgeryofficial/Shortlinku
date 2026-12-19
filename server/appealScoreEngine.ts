@@ -229,10 +229,17 @@ export interface UnifiedTrafficScoreSummary {
   shortlinkViolationsCount: number;
   websiteViolationsCount: number;
   lastApprovedDelta: number;
-  scoreStatus: 'Meningkat' | 'Stabil' | 'Perlu Perhatian';
+  scoreStatus: 'Pulih' | 'Meningkat' | 'Stabil' | 'Perlu Perhatian';
   trafficStatus: 'Aman' | 'Menunggu Peninjauan' | 'Perlu Perhatian';
   hasPendingAppeal: boolean;
   scoreSaturated: boolean;
+  hasFreshHighRiskAlert: boolean;
+}
+
+function parseTimestampMs(val: unknown): number {
+  if (!val) return 0;
+  const ms = new Date(val as any).getTime();
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
 }
 
 export function computeUnifiedTrafficScores(
@@ -242,13 +249,42 @@ export function computeUnifiedTrafficScores(
   const safeAppeals = Array.isArray(appeals) ? appeals : [];
   const safeAlerts = Array.isArray(alerts) ? alerts : [];
 
-  const sortedApproved = safeAppeals
-    .filter((ap) => String(ap?.status || '').toLowerCase() === 'approved' && Number(ap?.scoreDelta || 0) > 0)
+  const approvedAppeals = safeAppeals.filter(
+    (ap) => String(ap?.status || '').toLowerCase() === 'approved'
+  );
+  const sortedApproved = approvedAppeals
+    .filter((ap) => Number(ap?.scoreDelta || 0) > 0)
     .sort(
       (a, b) =>
-        new Date(b.reviewedAt || b.updatedAt || b.createdAt || 0).getTime() -
-        new Date(a.reviewedAt || a.updatedAt || a.createdAt || 0).getTime()
+        parseTimestampMs(b.reviewedAt || b.updatedAt || b.createdAt) -
+        parseTimestampMs(a.reviewedAt || a.updatedAt || a.createdAt)
     );
+
+  const reconciledAlerts =
+    safeAppeals.length > 0
+      ? safeAlerts.map((rawAl) => reconcileAlertReadView(rawAl, safeAppeals))
+      : safeAlerts;
+
+  // Determine the latest approved recovery timestamp per source (shortlink | website).
+  // Alerts created at/before this timestamp are treated as historical pre-recovery alerts;
+  // alerts created strictly after are treated as fresh unappealed violations.
+  const latestApprovedTsBySource: Record<MonetizationSource, number> = {
+    shortlink: 0,
+    website: 0,
+  };
+  const hasApprovedBySource: Record<MonetizationSource, boolean> = {
+    shortlink: false,
+    website: false,
+  };
+
+  for (const ap of approvedAppeals) {
+    const src = resolveMonetizationSource(ap);
+    hasApprovedBySource[src] = true;
+    const ts = parseTimestampMs(ap.reviewedAt || ap.updatedAt || ap.createdAt);
+    if (ts > latestApprovedTsBySource[src]) {
+      latestApprovedTsBySource[src] = ts;
+    }
+  }
 
   let unresolvedShortlinkPenalty = 0;
   let unresolvedWebsitePenalty = 0;
@@ -256,58 +292,149 @@ export function computeUnifiedTrafficScores(
   let shortlinkViolationsCount = 0;
   let websiteViolationsCount = 0;
   let hasPendingAlert = false;
-  let hasHighRiskOpen = false;
+  let hasHistoricalHighRiskOpen = false;
+  let hasFreshHighRiskOpen = false;
 
-  for (const rawAl of safeAlerts) {
-    const al = safeAppeals.length > 0 ? reconcileAlertReadView(rawAl, safeAppeals) : rawAl;
+  const sourceBuckets: Record<
+    MonetizationSource,
+    {
+      historicalBasePenalty: number;
+      historicalRemainingPenalty: number;
+      restoredPoints: number;
+      freshRemainingPenalty: number;
+    }
+  > = {
+    shortlink: {
+      historicalBasePenalty: 0,
+      historicalRemainingPenalty: 0,
+      restoredPoints: 0,
+      freshRemainingPenalty: 0,
+    },
+    website: {
+      historicalBasePenalty: 0,
+      historicalRemainingPenalty: 0,
+      restoredPoints: 0,
+      freshRemainingPenalty: 0,
+    },
+  };
+
+  // Pre-pass: gather alert-level approval timestamps so direct unit calls without appeals array
+  // still properly classify historical vs fresh alerts.
+  const preparedAlerts = reconciledAlerts.map((al) => {
     const st = String(al?.status || 'open').toLowerCase();
     const baseWeight = getAlertBasePenaltyWeight(al);
     const remainingWeight = getAlertRemainingPenaltyWeight(al, safeAppeals);
     const restoredWeight = Math.max(0, baseWeight - remainingWeight);
     const source = resolveMonetizationSource(al);
 
+    if (
+      restoredWeight > 0 ||
+      Boolean(al?.scoreRestored) ||
+      st === 'approved' ||
+      st === 'resolved'
+    ) {
+      hasApprovedBySource[source] = true;
+      const alertApprovalTs = Math.max(
+        parseTimestampMs(al?.resolvedAt),
+        parseTimestampMs(al?.updatedAt),
+        parseTimestampMs(al?.createdAt)
+      );
+      if (alertApprovalTs > latestApprovedTsBySource[source]) {
+        latestApprovedTsBySource[source] = alertApprovalTs;
+      }
+    }
+
+    return { al, st, baseWeight, remainingWeight, restoredWeight, source };
+  });
+
+  for (const item of preparedAlerts) {
+    const { al, st, baseWeight, remainingWeight, restoredWeight, source } = item;
     if (source === 'shortlink') shortlinkViolationsCount += 1;
     else websiteViolationsCount += 1;
 
     restoredPointsTotal += restoredWeight;
+    const bucket = sourceBuckets[source];
+    const alertCreatedTs = parseTimestampMs(al?.createdAt);
+    const cutoffTs = latestApprovedTsBySource[source];
+    const isFresh =
+      hasApprovedBySource[source] &&
+      cutoffTs > 0 &&
+      alertCreatedTs > cutoffTs &&
+      remainingWeight > 0;
+
+    if (isFresh) {
+      bucket.freshRemainingPenalty += remainingWeight;
+    } else {
+      bucket.historicalBasePenalty += baseWeight;
+      bucket.historicalRemainingPenalty += remainingWeight;
+      bucket.restoredPoints += restoredWeight;
+    }
+
     if (remainingWeight > 0) {
       if (source === 'shortlink') unresolvedShortlinkPenalty += remainingWeight;
       else unresolvedWebsitePenalty += remainingWeight;
+
       if (st === 'appealed') hasPendingAlert = true;
-      if (
-        (st === 'open' || st === 'investigating' || st === 'partially_approved' || st === 'flagged') &&
-        (al.severity === 'high' || al.severity === 'critical')
-      ) {
-        hasHighRiskOpen = true;
+
+      const isOpenHighRisk =
+        (st === 'open' ||
+          st === 'investigating' ||
+          st === 'partially_approved' ||
+          st === 'flagged') &&
+        (al.severity === 'high' || al.severity === 'critical');
+
+      if (isOpenHighRisk) {
+        if (isFresh) hasFreshHighRiskOpen = true;
+        else hasHistoricalHighRiskOpen = true;
       }
     }
   }
 
-  const unresolvedPenalty = unresolvedShortlinkPenalty + unresolvedWebsitePenalty;
-  const shortlinkScore = Math.max(0, Math.min(100, 100 - unresolvedShortlinkPenalty));
-  const websiteScore = Math.max(0, Math.min(100, 100 - unresolvedWebsitePenalty));
-  const combinedScore = Math.max(0, Math.min(100, 100 - unresolvedPenalty));
-  const hasPendingAppeal =
-    hasPendingAlert || safeAppeals.some((ap) => String(ap?.status || '').toLowerCase() === 'pending');
-  const lastApprovedDelta =
-    sortedApproved.length > 0
-      ? Number(sortedApproved[0].scoreDelta || 0)
-      : 0;
-  const hasAnyRecovered = lastApprovedDelta > 0 || restoredPointsTotal > 0;
+  const computeSourceScore = (source: MonetizationSource): number => {
+    const b = sourceBuckets[source];
+    if (!hasApprovedBySource[source]) {
+      return Math.max(0, Math.min(100, 100 - b.historicalRemainingPenalty));
+    }
+    const preRecoveryPenaltyCap = Math.min(100, b.historicalBasePenalty);
+    const baselineScore = Math.min(
+      100,
+      Math.max(0, 100 - preRecoveryPenaltyCap) + b.restoredPoints
+    );
+    return Math.max(0, Math.min(100, baselineScore - b.freshRemainingPenalty));
+  };
 
-  const scoreStatus: 'Meningkat' | 'Stabil' | 'Perlu Perhatian' =
-    hasAnyRecovered && combinedScore >= 50
+  const unresolvedPenalty = unresolvedShortlinkPenalty + unresolvedWebsitePenalty;
+  const shortlinkScore = computeSourceScore('shortlink');
+  const websiteScore = computeSourceScore('website');
+  const combinedScore = Math.max(
+    0,
+    Math.min(100, 100 - ((100 - shortlinkScore) + (100 - websiteScore)))
+  );
+
+  const hasPendingAppeal =
+    hasPendingAlert ||
+    safeAppeals.some((ap) => String(ap?.status || '').toLowerCase() === 'pending');
+  const lastApprovedDelta =
+    sortedApproved.length > 0 ? Number(sortedApproved[0].scoreDelta || 0) : 0;
+  const hasAnyRecovered =
+    lastApprovedDelta > 0 || restoredPointsTotal > 0 || approvedAppeals.length > 0;
+
+  const scoreStatus: 'Pulih' | 'Meningkat' | 'Stabil' | 'Perlu Perhatian' =
+    hasAnyRecovered && combinedScore === 100 && !hasFreshHighRiskOpen
+      ? 'Pulih'
+      : hasAnyRecovered && !hasFreshHighRiskOpen && combinedScore > 0
       ? 'Meningkat'
       : combinedScore >= 85
       ? 'Stabil'
       : 'Perlu Perhatian';
+
   const trafficStatus: 'Aman' | 'Menunggu Peninjauan' | 'Perlu Perhatian' =
-    hasPendingAppeal && combinedScore < 85
+    hasPendingAppeal
       ? 'Menunggu Peninjauan'
-      : combinedScore >= 85 && !hasHighRiskOpen
+      : !hasFreshHighRiskOpen &&
+        ((hasAnyRecovered && combinedScore > 0) ||
+          (combinedScore >= 85 && !hasHistoricalHighRiskOpen))
       ? 'Aman'
-      : hasPendingAppeal
-      ? 'Menunggu Peninjauan'
       : 'Perlu Perhatian';
 
   return {
@@ -325,7 +452,8 @@ export function computeUnifiedTrafficScores(
     scoreStatus,
     trafficStatus,
     hasPendingAppeal,
-    scoreSaturated: unresolvedPenalty > 100,
+    scoreSaturated: combinedScore === 0 && unresolvedPenalty > 100,
+    hasFreshHighRiskAlert: hasFreshHighRiskOpen,
   };
 }
 

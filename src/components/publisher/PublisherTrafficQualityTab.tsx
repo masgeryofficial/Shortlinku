@@ -207,28 +207,93 @@ export function PublisherTrafficQualityTab({
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">
           <div className="flex items-center justify-between">
             <p className="text-xs text-slate-500 dark:text-slate-400">Traffic Quality Score</p>
-            <ShieldCheck className="w-4 h-4 text-emerald-600" />
+            <ShieldCheck
+              className={`w-4 h-4 ${
+                String(s.scoreStatus || '').toLowerCase() === 'pulih' ||
+                String(s.scoreStatus || '').toLowerCase() === 'meningkat' ||
+                Number(s.lastApprovedDelta || 0) > 0 ||
+                Number(s.combinedScore ?? s.qualityScorePct ?? 100) >= 80
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : Number(s.combinedScore ?? s.qualityScorePct ?? 100) >= 55
+                  ? 'text-amber-600 dark:text-amber-400'
+                  : 'text-red-600 dark:text-red-400'
+              }`}
+            />
           </div>
           {showSkeleton ? (
             <div className="h-8 w-24 bg-slate-100 dark:bg-slate-800 rounded animate-pulse mt-1" />
           ) : (
-            <>
-              <p className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-                {Number(s.combinedScore ?? s.qualityScorePct ?? 100)}/100
-              </p>
-              <p className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                Shortlink: {Number(s.shortlinkScore ?? 100)}/100 · Website: {Number(s.websiteScore ?? 100)}/100
-              </p>
-              {(Number(s.lastApprovedDelta || 0) > 0 || Number(s.restoredPoints || 0) > 0) && (
-                <p className="text-[11px] font-semibold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-                  {Number(s.lastApprovedDelta || 0) > 0 ? `+${Number(s.lastApprovedDelta)} banding disetujui · ` : ''}
-                  {Number(s.restoredPoints || 0) > 0 ? `+${Number(s.restoredPoints)} poin dipulihkan` : ''}
-                </p>
-              )}
-              <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                {Number(s.validTraffic || 0)} valid · {Number(s.suspiciousTraffic || 0)} susp · {Number(s.invalidTraffic || 0)} invalid
-              </p>
-            </>
+            (() => {
+              const displayScore = Number(s.combinedScore ?? s.qualityScorePct ?? 100);
+              const rawStatus = String(s.scoreStatus || (displayScore >= 85 ? 'Stabil' : 'Perlu Perhatian'));
+              const rawTraffic = String(s.trafficStatus || '');
+              const isRecovered =
+                rawStatus.toLowerCase() === 'pulih' ||
+                rawStatus.toLowerCase() === 'meningkat' ||
+                Number(s.lastApprovedDelta || 0) > 0 ||
+                Number(s.restoredPoints || 0) > 0;
+              const scoreColor =
+                isRecovered || displayScore >= 80
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : displayScore >= 55
+                  ? 'text-amber-700 dark:text-amber-400'
+                  : 'text-red-700 dark:text-red-400';
+              const isTrafficSafe =
+                rawTraffic.toLowerCase().includes('aman') ||
+                rawTraffic.toLowerCase().includes('pulih');
+              const isTrafficPending =
+                rawTraffic.toLowerCase().includes('menunggu') ||
+                rawTraffic.toLowerCase().includes('peninjauan');
+              return (
+                <>
+                  <p className={`text-2xl font-bold font-mono tabular-nums ${scoreColor}`}>
+                    {displayScore}/100
+                  </p>
+                  <p className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                    Shortlink: {Number(s.shortlinkScore ?? 100)}/100 · Website: {Number(s.websiteScore ?? 100)}/100
+                  </p>
+                  <p
+                    className={`text-[11px] font-medium ${
+                      isRecovered
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : rawStatus === 'Stabil'
+                        ? 'text-slate-600 dark:text-slate-300'
+                        : 'text-red-700 dark:text-red-400'
+                    }`}
+                  >
+                    Status: {rawStatus}
+                    {Number(s.restoredPoints || 0) > 0 ? ` · +${Number(s.restoredPoints)} poin dipulihkan` : ''}
+                  </p>
+                  {rawTraffic && (
+                    <p
+                      className={`text-[11px] font-semibold ${
+                        isTrafficSafe
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : isTrafficPending
+                          ? 'text-amber-700 dark:text-amber-400'
+                          : 'text-red-700 dark:text-red-400'
+                      }`}
+                    >
+                      {isTrafficSafe
+                        ? isRecovered
+                          ? 'Trafik Aman (Pulih)'
+                          : 'Trafik Aman'
+                        : isTrafficPending
+                        ? 'Menunggu Peninjauan'
+                        : rawTraffic}
+                    </p>
+                  )}
+                  {Boolean(s.scoreSaturated) && displayScore === 0 && (
+                    <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                      Skor tertahan di batas 0 karena akumulasi penalti aktif &gt; 100.
+                    </p>
+                  )}
+                  <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    {Number(s.validTraffic || 0)} valid · {Number(s.suspiciousTraffic || 0)} susp · {Number(s.invalidTraffic || 0)} invalid
+                  </p>
+                </>
+              );
+            })()
           )}
         </div>
 
@@ -248,21 +313,43 @@ export function PublisherTrafficQualityTab({
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">
           <div className="flex items-center justify-between">
             <p className="text-xs text-slate-500 dark:text-slate-400">Pendapatan Escrow Tertahan</p>
-            <ShieldAlert className="w-4 h-4 text-amber-600" />
+            <ShieldAlert
+              className={`w-4 h-4 ${
+                Number(earn.escrowPendingUsd || 0) > 0
+                  ? 'text-amber-600'
+                  : 'text-emerald-600'
+              }`}
+            />
           </div>
           {showSkeleton ? (
             <div className="h-8 w-28 bg-slate-100 dark:bg-slate-800 rounded animate-pulse mt-1" />
           ) : (
             <>
-              <p className="text-2xl font-bold font-mono tabular-nums text-amber-700 dark:text-amber-400">
+              <p
+                className={`text-2xl font-bold font-mono tabular-nums ${
+                  Number(earn.escrowPendingUsd || 0) > 0
+                    ? 'text-amber-700 dark:text-amber-400'
+                    : 'text-slate-900 dark:text-white'
+                }`}
+              >
                 {Number(earn.escrowPendingUsd || 0) > 0 && Number(earn.escrowPendingUsd || 0) < 0.01
                   ? `$${Number(earn.escrowPendingUsd).toFixed(6).replace(/0+$/, '')}`
                   : formatUsdClean(Number(earn.escrowPendingUsd || 0))}
               </p>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                {Number(earn.escrowPendingUsd || 0) > 0
-                  ? 'Menunggu validasi atau hasil banding'
-                  : 'Tidak ada saldo yang ditahan'}
+                {Number(earn.totalRefundedUsd || 0) > 0 ? (
+                  <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                    Dana Dikembalikan:{' '}
+                    {Number(earn.totalRefundedUsd) < 0.01
+                      ? `$${Number(earn.totalRefundedUsd).toFixed(6).replace(/0+$/, '')}`
+                      : formatUsdClean(Number(earn.totalRefundedUsd))}{' '}
+                    (masuk Available Balance)
+                  </span>
+                ) : Number(earn.escrowPendingUsd || 0) > 0 ? (
+                  'Menunggu validasi atau hasil banding'
+                ) : (
+                  'Tidak ada saldo yang ditahan'
+                )}
               </p>
             </>
           )}

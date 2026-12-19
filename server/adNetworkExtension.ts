@@ -9512,11 +9512,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
         const [allAlertsRes, existingAppealsRes] = await Promise.all([
           client.query(
-            `SELECT id, severity, status, monetization_source, revenue_validation_id, held_amount_usd, data FROM fraud_alerts WHERE target_user_id = $1`,
+            `SELECT id, severity, status, monetization_source, revenue_validation_id, held_amount_usd, data, created_at, updated_at FROM fraud_alerts WHERE target_user_id = $1`,
             [appeal.userId]
           ),
           client.query(
-            `SELECT id, status, fraud_alert_id, revenue_validation_id, monetization_source, refunded_usd, score_delta, data, updated_at
+            `SELECT id, status, fraud_alert_id, revenue_validation_id, monetization_source, refunded_usd, score_delta, data, created_at, updated_at
              FROM traffic_appeals WHERE user_id = $1 AND status = 'approved' AND id <> $2`,
             [appeal.userId, appeal.id]
           ).catch(() => ({ rows: [] as any[] })),
@@ -9530,6 +9530,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           refundedUsd: roundMoney6(r.refunded_usd ?? r.data?.refundedUsd ?? 0),
           scoreDelta: Number(r.score_delta ?? r.data?.scoreDelta ?? 0),
           remainingHeldUsd: r.data?.remainingHeldUsd !== undefined ? roundMoney6(r.data.remainingHeldUsd) : undefined,
+          createdAt: r.created_at ? new Date(r.created_at).toISOString() : r.data?.createdAt,
+          updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : r.data?.updatedAt,
         }));
         const allUserAlerts = allAlertsRes.rows.map((r: any) => ({
           ...(r.data && typeof r.data === 'object' ? r.data : {}),
@@ -9542,6 +9544,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           heldAmountUsd: r.held_amount_usd !== null && r.held_amount_usd !== undefined ? roundMoney6(r.held_amount_usd) : roundMoney6(r.data?.heldAmountUsd ?? 0),
           severity: String(r.severity || r.data?.severity || 'medium'),
           status: String(r.status || r.data?.status || 'open'),
+          createdAt: r.created_at ? new Date(r.created_at).toISOString() : r.data?.createdAt,
+          updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : r.data?.updatedAt,
         }));
 
         const scoresBefore = computePublisherTrafficScore(allUserAlerts, otherApprovedAppeals);
@@ -9616,6 +9620,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
                     scoreRestored: alertFullyResolved,
                     penaltyWeight: getAlertPenaltyWeight(targetAlert),
                     remainingPenaltyWeight: nextRemainingPenalty,
+                    resolvedAt: now,
+                    updatedAt: now,
                   }
                 : al
             );

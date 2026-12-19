@@ -383,20 +383,31 @@ export function PublisherFraudAppealsTab({
   };
 
   const scoreToneClass = useMemo(() => {
-    if (lastApprovedDelta > 0 || qualityScore >= 80) {
+    const st = scoreStatus.toLowerCase();
+    if (
+      st === 'pulih' ||
+      st === 'meningkat' ||
+      lastApprovedDelta > 0 ||
+      qualityScore >= 80
+    ) {
       return 'text-emerald-700 dark:text-emerald-400';
     }
     if (qualityScore >= 55) {
       return 'text-amber-700 dark:text-amber-400';
     }
     return 'text-red-700 dark:text-red-400';
-  }, [lastApprovedDelta, qualityScore]);
+  }, [scoreStatus, lastApprovedDelta, qualityScore]);
 
   const trafficStatusMeta = useMemo(() => {
     const normalized = trafficStatus.toLowerCase();
-    if (normalized.includes('aman')) {
+    if (normalized.includes('aman') || normalized.includes('pulih')) {
       return {
-        label: 'Trafik Aman',
+        label:
+          scoreStatus.toLowerCase() === 'pulih' ||
+          lastApprovedDelta > 0 ||
+          restoredPointsTotal > 0
+            ? 'Trafik Aman (Pulih)'
+            : 'Trafik Aman',
         colorClass: 'text-emerald-700 dark:text-emerald-400',
         icon: <ShieldCheck className="w-5 h-5 shrink-0" />,
       };
@@ -413,7 +424,7 @@ export function PublisherFraudAppealsTab({
       colorClass: 'text-red-700 dark:text-red-400',
       icon: <ShieldAlert className="w-5 h-5 shrink-0" />,
     };
-  }, [trafficStatus]);
+  }, [trafficStatus, scoreStatus, lastApprovedDelta, restoredPointsTotal]);
 
   const isInitialSkeleton = loading && !hasLoadedOnce;
 
@@ -487,17 +498,22 @@ export function PublisherFraudAppealsTab({
               </p>
               <p
                 className={`text-xs font-medium mt-0.5 ${
-                  lastApprovedDelta > 0 || restoredPointsTotal > 0 || scoreStatus === 'Meningkat'
+                  lastApprovedDelta > 0 ||
+                  restoredPointsTotal > 0 ||
+                  scoreStatus === 'Pulih' ||
+                  scoreStatus === 'Meningkat'
                     ? 'text-emerald-700 dark:text-emerald-400'
-                    : 'text-slate-500 dark:text-slate-400'
+                    : scoreStatus === 'Stabil'
+                    ? 'text-slate-600 dark:text-slate-300'
+                    : 'text-red-700 dark:text-red-400'
                 }`}
               >
                 Status: {scoreStatus}
                 {restoredPointsTotal > 0 ? ` · +${restoredPointsTotal} poin dipulihkan` : ''}
               </p>
-              {scoreSaturated && (
+              {scoreSaturated && qualityScore === 0 && (
                 <p className="text-[11px] text-amber-700 dark:text-amber-400 mt-0.5">
-                  Skor tertahan di batas 0 karena akumulasi penalti &gt; 100. Pulihkan alert lain untuk menaikkan skor.
+                  Skor tertahan di batas 0 karena akumulasi penalti aktif &gt; 100. Pulihkan alert lain untuk menaikkan skor.
                 </p>
               )}
             </div>
@@ -538,7 +554,8 @@ export function PublisherFraudAppealsTab({
                     Dana Dikembalikan:{' '}
                     {totalRefundedUsd < 0.01
                       ? `$${totalRefundedUsd.toFixed(6).replace(/0+$/, '')}`
-                      : formatMoney(totalRefundedUsd)}
+                      : formatMoney(totalRefundedUsd)}{' '}
+                    (masuk Available Balance)
                   </span>
                 ) : totalHeldUsd > 0 ? (
                   'Menunggu validasi atau hasil banding'
