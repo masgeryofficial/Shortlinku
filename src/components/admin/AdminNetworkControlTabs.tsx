@@ -123,6 +123,7 @@ export function AdminNetworkControlTabs({
   >({});
   const [appealBusyId, setAppealBusyId] = useState<string | null>(null);
   const [reconcileBusy, setReconcileBusy] = useState(false);
+  const [downloadingZip, setDownloadingZip] = useState(false);
   const [reconcilePreview, setReconcilePreview] = useState<{
     dryRun: boolean;
     scannedApprovedAppeals: number;
@@ -490,6 +491,35 @@ export function AdminNetworkControlTabs({
       onNotifyRef.current('error', err?.message || 'Gagal menjalankan rekonsiliasi banding lama.');
     } finally {
       setReconcileBusy(false);
+    }
+  };
+
+  const handleDownloadExportZip = async () => {
+    setDownloadingZip(true);
+    try {
+      const headers = await buildAdminHeaders();
+      const resp = await fetch('/api/admin/export-zip', {
+        method: 'GET',
+        headers,
+      });
+      if (!resp.ok) {
+        const errJson = await resp.json().catch(() => null);
+        throw new Error(errJson?.error || 'Gagal mengunduh file export ZIP.');
+      }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'shortlinku-appeal-recovery-v6-export.zip';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+      onNotifyRef.current('success', 'Unduhan shortlinku-appeal-recovery-v6-export.zip dimulai.');
+    } catch (err: any) {
+      onNotifyRef.current('error', err?.message || 'Gagal mengunduh file export ZIP.');
+    } finally {
+      setDownloadingZip(false);
     }
   };
 
@@ -1169,6 +1199,15 @@ export function AdminNetworkControlTabs({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleDownloadExportZip()}
+              disabled={downloadingZip}
+              className="inline-flex items-center gap-1.5 px-3 py-2 border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 text-xs font-semibold rounded-lg hover:bg-emerald-100 dark:hover:bg-emerald-950/50 cursor-pointer disabled:opacity-60"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{downloadingZip ? 'Menyiapkan ZIP...' : 'Download ZIP'}</span>
+            </button>
             <button
               type="button"
               onClick={() => void handleLegacyReconcile(true)}

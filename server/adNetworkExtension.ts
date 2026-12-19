@@ -10215,6 +10215,26 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     }
   });
 
+  // Admin-only download of the verified clean export archive (zero unauthenticated exposure).
+  app.get('/api/admin/export-zip', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor?.authorized) {
+      return res.status(403).json({ error: 'Akses ditolak.' });
+    }
+    const exportFilename = 'shortlinku-appeal-recovery-v6-export.zip';
+    const exportPath = path.resolve(process.cwd(), exportFilename);
+    if (!fs.existsSync(exportPath) || !fs.statSync(exportPath).isFile()) {
+      return res.status(404).json({ error: 'File export ZIP tidak ditemukan di root workspace.' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.download(exportPath, exportFilename, (err) => {
+      if (err && !res.headersSent) {
+        res.status(500).json({ error: 'Gagal mengirim file export ZIP.' });
+      }
+    });
+  });
+
   // Safe, idempotent reconciliation for legacy already-approved appeals (dry-run by default).
   // Never issues duplicate refunds: strictly cross-checks wallet_ledger and only reconciles
   // stale fraud_alerts statuses/penalties/held flags, stuck explicitly-linked revenue_validations,
