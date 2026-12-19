@@ -373,7 +373,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
         const diag = await diagnoseAndRepairUserFirestoreDoc(user, effectiveOpts);
         setUserSyncDiagnostics(diag);
-        if (!diag.ok && diag.error && settings.requireEmailSmtpVerification && !user.emailVerified) {
+        if (!diag.ok && diag.error) {
           setVerificationSyncError(diag.error);
         } else {
           setVerificationSyncError(null);
@@ -487,10 +487,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return { role: finalProfile.role, isAdmin: false, restricted: notice };
       }
 
-      let smtpEmailVerified = Boolean(
-        user.emailVerified ||
-          finalProfile.smtpEmailVerified ||
-          finalProfile.emailVerified ||
+      const firebaseEmailVerified = Boolean(isProtectedSuperAdmin || user.emailVerified || finalProfile.emailVerified);
+      let smtpEmailVerified = Boolean(isProtectedSuperAdmin || finalProfile.smtpEmailVerified);
+      let isEmailAccessVerified = Boolean(
+        isProtectedSuperAdmin ||
+          firebaseEmailVerified ||
+          smtpEmailVerified ||
           finalProfile.emailVerifiedAt
       );
       if (!isProtectedSuperAdmin && !user.emailVerified) {
@@ -502,10 +504,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           });
           if (statusRes.ok) {
             const statusJson = await statusRes.json().catch(() => null);
-            if (statusJson?.smtpEmailVerified || statusJson?.emailVerified || statusJson?.firebaseEmailVerified) {
+            if (statusJson?.smtpEmailVerified) {
               smtpEmailVerified = true;
             }
-            const nextDeliveryStatus: EmailVerificationDeliveryInfo['status'] = smtpEmailVerified
+            if (
+              statusJson?.isVerified ||
+              statusJson?.smtpEmailVerified ||
+              statusJson?.emailVerified ||
+              statusJson?.firebaseEmailVerified
+            ) {
+              isEmailAccessVerified = true;
+            }
+            const nextDeliveryStatus: EmailVerificationDeliveryInfo['status'] = isEmailAccessVerified
               ? 'verified'
               : statusJson?.lastDeliveryStatus === 'failed'
               ? 'failed'
@@ -535,17 +545,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setEmailVerificationDelivery({
           status: 'verified',
           recipient: user.email || priv.email || '',
-          smtpEmailVerified: true,
+          smtpEmailVerified: Boolean(isProtectedSuperAdmin || smtpEmailVerified),
           firebaseEmailVerified: Boolean(user.emailVerified),
         });
       }
 
-      if (smtpEmailVerified && (!finalProfile.smtpEmailVerified || !finalProfile.emailVerified)) {
-        finalProfile = { ...finalProfile, smtpEmailVerified: true, emailVerified: true };
+      if (
+        finalProfile.emailVerified !== firebaseEmailVerified ||
+        finalProfile.smtpEmailVerified !== smtpEmailVerified
+      ) {
+        finalProfile = {
+          ...finalProfile,
+          emailVerified: firebaseEmailVerified,
+          smtpEmailVerified,
+        };
       }
 
       if (settings.requireEmailSmtpVerification && !isProtectedSuperAdmin && !user.emailVerified) {
-        if (!smtpEmailVerified) {
+        if (!isEmailAccessVerified) {
           const notice: AccountRestrictionInfo = {
             uid: user.uid,
             username: finalProfile.username,
@@ -612,7 +629,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       setRestrictedAccountNotice(null);
 
-      if (user.emailVerified || smtpEmailVerified) {
+      if (isEmailAccessVerified) {
         try {
           const syncRes = await syncPublisherClicksAndEarnings(user.uid);
           if (syncRes.addedEarnings > 0) {
@@ -653,13 +670,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const syncedProfile: UserProfile = {
         ...finalProfile,
         email: finalProfile.email || user.email || priv.email || '',
-        emailVerified: Boolean(user.emailVerified || smtpEmailVerified),
-        smtpEmailVerified: Boolean(user.emailVerified || smtpEmailVerified),
+        emailVerified: firebaseEmailVerified,
+        smtpEmailVerified,
       };
       const syncedPrivate: UserPrivate = {
         ...priv,
         email: priv.email || user.email || '',
-        emailVerified: Boolean(user.emailVerified || smtpEmailVerified),
+        emailVerified: isEmailAccessVerified,
       };
       setProfile(syncedProfile);
       setPrivateInfo(syncedPrivate);

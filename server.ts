@@ -1640,6 +1640,10 @@ function logAuthSyncFailure(params: {
   );
 }
 
+function isUnitTestMemoryFallbackAllowed(): boolean {
+  return process.env.ALLOW_AUTH_MEMORY_FALLBACK === '1' && process.env.NODE_ENV === 'test';
+}
+
 function requireDatabaseForAuthSyncOrReply(
   res: Response,
   correlationId: string,
@@ -1647,18 +1651,17 @@ function requireDatabaseForAuthSyncOrReply(
   operation: string,
   uid?: string
 ): boolean {
-  if (hasDatabaseUrl() || isNonVercelPreviewWithFailedAuth()) {
+  if (hasDatabaseUrl()) {
+    return true;
+  }
+  if (isUnitTestMemoryFallbackAllowed()) {
     return true;
   }
   const activeDb = resolveActiveDatabaseConfig();
   const mode = resolveDeploymentMode();
-  const mustRequireDb = IS_VERCEL_RUNTIME || mode === 'vercel-preview' || mode === 'production';
-  if (!mustRequireDb) {
-    return true;
-  }
   const msg =
     activeDb.blockedReason ||
-    'Database belum dikonfigurasi. Sinkronisasi profil pengguna ditolak agar data akun tidak hilang pada runtime serverless.';
+    'Database Neon PostgreSQL belum dikonfigurasi. Sinkronisasi profil pengguna ditolak agar data akun tidak hilang atau jatuh ke penyimpanan memori.';
   logAuthSyncFailure({
     correlationId,
     stage,
@@ -1670,7 +1673,7 @@ function requireDatabaseForAuthSyncOrReply(
   });
   res.status(503).json({
     ok: false,
-    code: 'DB_PREVIEW_NOT_CONFIGURED',
+    code: 'DB_CONFIG_MISSING',
     error: msg,
     deploymentMode: mode,
     correlationId,
@@ -9364,7 +9367,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       const resolvedWorkspace =
         existingUser?.activeWorkspace || (resolvedRole === 'advertiser' ? 'advertiser' : 'publisher');
 
-      if (!record.usedAt || !existingUser?.smtpEmailVerified || !existingUser?.emailVerified) {
+      if (!record.usedAt || !existingUser?.smtpEmailVerified) {
         const healed = await pgMarkEmailActivationVerifiedAndActivateUser({
           uid: targetUid,
           activationRecord: record,
@@ -9378,6 +9381,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         }
       }
 
+      const nextFbVerified = Boolean(existingUser?.emailVerified);
       return res.json({
         ok: true,
         alreadyVerified: true,
@@ -9386,7 +9390,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         activeWorkspace: resolvedWorkspace,
         email: record.email || existingUser?.email,
         fullName: record.fullName || existingUser?.fullName,
-        emailVerified: true,
+        emailVerified: nextFbVerified,
         smtpEmailVerified: true,
         emailVerifiedAt: verifiedAt,
       });
@@ -9416,11 +9420,12 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
 
     if (!platformStore.emailActivations) platformStore.emailActivations = {};
     platformStore.emailActivations[targetUid] = committed.activation as EmailActivationRecord;
+    const preservedFbVerified = Boolean(existingUser?.emailVerified || committed.user?.emailVerified);
     platformStore.users[targetUid] = {
       ...(existingUser || {}),
       ...committed.user,
       smtpEmailVerified: true,
-      emailVerified: true,
+      emailVerified: preservedFbVerified,
       emailVerifiedAt: now,
     };
 
@@ -9498,7 +9503,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       activeWorkspace: resolvedWorkspace,
       email: record.email,
       fullName: record.fullName,
-      emailVerified: true,
+      emailVerified: preservedFbVerified,
       smtpEmailVerified: true,
       emailVerifiedAt: now,
     });
@@ -10124,23 +10129,29 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     const smtpPub = getPublicSmtpStatus();
     const isSuperAdmin =
       tokenUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() && Boolean(tokenUser.emailVerified);
-    const verified =
+    const firebaseEmailVerified = Boolean(isSuperAdmin || tokenUser.emailVerified || u?.emailVerified);
+    const smtpEmailVerified = Boolean(isSuperAdmin || u?.smtpEmailVerified || act?.usedAt);
+    const isVerified = Boolean(
       isSuperAdmin ||
-      Boolean(tokenUser.emailVerified) ||
-      Boolean(u?.smtpEmailVerified) ||
-      Boolean(u?.emailVerified) ||
-      Boolean(u?.emailVerifiedAt) ||
-      Boolean(act?.usedAt);
+        firebaseEmailVerified ||
+        smtpEmailVerified ||
+        u?.emailVerifiedAt
+    );
 
-    const verifiedAt = verified
+    const verifiedAt = isVerified
       ? String(u?.emailVerifiedAt || act?.usedAt || new Date().toISOString())
       : null;
 
-    if (verified && u && (!u.smtpEmailVerified || !u.emailVerified || !u.emailVerifiedAt)) {
+    if (
+      u &&
+      ((firebaseEmailVerified && !u.emailVerified) ||
+        (smtpEmailVerified && !u.smtpEmailVerified) ||
+        (isVerified && !u.emailVerifiedAt))
+    ) {
       const repaired = {
         ...u,
-        smtpEmailVerified: true,
-        emailVerified: true,
+        smtpEmailVerified: Boolean(u.smtpEmailVerified || smtpEmailVerified),
+        emailVerified: Boolean(u.emailVerified || firebaseEmailVerified),
         emailVerifiedAt: verifiedAt || new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
@@ -10162,8 +10173,9 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     return res.json({
       uid,
       email: u?.email || act?.email || tokenUser.email,
-      smtpEmailVerified: verified,
-      emailVerified: verified,
+      smtpEmailVerified,
+      emailVerified: firebaseEmailVerified,
+      isVerified,
       emailVerifiedAt: verifiedAt,
       firebaseEmailVerified: Boolean(tokenUser.emailVerified),
       requireEmailSmtpVerification: Boolean(liveSettings?.requireEmailSmtpVerification),
@@ -11283,14 +11295,16 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
   function upsertPreviewUserInMemory(
     uid: string,
     profilePatch: Record<string, any>,
-    opts: { email?: string; emailVerified?: boolean; defaultRole?: string } = {}
+    opts: { email?: string; emailVerified?: boolean; smtpEmailVerified?: boolean; defaultRole?: string } = {}
   ): Record<string, any> {
     const now = new Date().toISOString();
     const existing = platformStore.users[uid];
     if (!existing) {
       const requestedRole = String(profilePatch.role || opts.defaultRole || 'publisher').toLowerCase();
       const safeInitialRole = ['publisher', 'advertiser', 'both'].includes(requestedRole) ? requestedRole : 'publisher';
-      const initVerified = Boolean(opts.emailVerified ?? profilePatch.smtpEmailVerified ?? profilePatch.emailVerified);
+      // Never trust untrusted client booleans (profilePatch.emailVerified / smtpEmailVerified)
+      const initFbVerified = Boolean(opts.emailVerified);
+      const initSmtpVerified = Boolean(opts.smtpEmailVerified);
       const created: Record<string, any> = {
         uid,
         username: String(profilePatch.username || `user_${uid.slice(0, 6)}`),
@@ -11311,9 +11325,9 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         promoCreditBalance: 0,
         country: String(profilePatch.country || 'Indonesia'),
         phone: String(profilePatch.phone || ''),
-        emailVerified: initVerified,
-        smtpEmailVerified: initVerified,
-        ...(initVerified ? { emailVerifiedAt: now } : {}),
+        emailVerified: initFbVerified,
+        smtpEmailVerified: initSmtpVerified,
+        ...(initFbVerified || initSmtpVerified ? { emailVerifiedAt: now } : {}),
         identityVerified: false,
         identityVerificationStatus: 'unverified',
         sessionEpoch: 1,
@@ -11346,15 +11360,11 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       if (profilePatch[k] !== undefined) next[k] = profilePatch[k];
     }
     if (opts.email) next.email = opts.email;
-    const isVerified = Boolean(
-      existing.emailVerified ||
-        existing.smtpEmailVerified ||
-        existing.emailVerifiedAt ||
-        opts.emailVerified
-    );
-    next.emailVerified = isVerified;
-    next.smtpEmailVerified = isVerified;
-    if (isVerified && !next.emailVerifiedAt) next.emailVerifiedAt = now;
+    const nextFbVerified = Boolean(existing.emailVerified || opts.emailVerified);
+    const nextSmtpVerified = Boolean(existing.smtpEmailVerified || opts.smtpEmailVerified);
+    next.emailVerified = nextFbVerified;
+    next.smtpEmailVerified = nextSmtpVerified;
+    if ((nextFbVerified || nextSmtpVerified) && !next.emailVerifiedAt) next.emailVerifiedAt = now;
     platformStore.users[uid] = next;
     return next;
   }
@@ -11373,8 +11383,11 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       if (!tokenUser) return;
       resolvedUid = tokenUser.tokenUid;
 
+      stage = 'db_readiness';
+      if (!requireDatabaseForAuthSyncOrReply(res, correlationId, 'cached_profile_db_guard', '/api/user/cached-profile', resolvedUid)) {
+        return;
+      }
       if (hasDatabaseUrl()) {
-        stage = 'db_readiness';
         const schemaOk = await ensurePostgresSchemaReady();
         if (!schemaOk) {
           throw Object.assign(new Error('Database belum siap untuk memuat profil pengguna.'), {
@@ -11461,19 +11474,14 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       const uid = tokenUser.uid;
       let existing = platformStore.users[uid] || null;
       if (existing) {
-        const isVerified = Boolean(
-          isSuperAdmin ||
-            tokenUser.emailVerified ||
-            existing.smtpEmailVerified ||
-            existing.emailVerified ||
-            existing.emailVerifiedAt
-        );
+        const nextFbVerified = Boolean(isSuperAdmin || tokenUser.emailVerified || existing.emailVerified);
+        const nextSmtpVerified = Boolean(isSuperAdmin || existing.smtpEmailVerified);
         const profile = {
           ...existing,
           uid,
           role: isSuperAdmin ? 'super_admin' : existing.role || opts.role || 'publisher',
-          smtpEmailVerified: isVerified,
-          emailVerified: isVerified,
+          smtpEmailVerified: nextSmtpVerified,
+          emailVerified: nextFbVerified,
         };
         const privateInfo = {
           uid,
@@ -11485,10 +11493,10 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
           twoFactorEnabled: Boolean(existing.twoFactorEnabled),
           emailNotifications: existing.emailNotifications !== false,
           privacyPublicProfile: Boolean(existing.privacyPublicProfile),
-          emailVerified: isVerified,
+          emailVerified: Boolean(nextFbVerified || nextSmtpVerified),
           updatedAt: existing.updatedAt || now,
         };
-        return res.json({ profile, privateInfo, source: 'preview_memory', correlationId });
+        return res.json({ profile, privateInfo, source: 'unit_test_memory', correlationId });
       }
 
       const cleanProvidedUsername = String(opts.username || '').trim();
@@ -11509,7 +11517,8 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         },
         {
           email: tokenUser.email || `${uid.slice(0, 12)}@users.shortlinku`,
-          emailVerified: Boolean(isSuperAdmin || tokenUser.emailVerified || !liveSettings?.requireEmailSmtpVerification),
+          emailVerified: Boolean(isSuperAdmin || tokenUser.emailVerified),
+          smtpEmailVerified: Boolean(isSuperAdmin),
           defaultRole: requestedRole,
         }
       );
@@ -11698,6 +11707,9 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       if (!tokenUser) return;
 
       uid = tokenUser.uid;
+      if (!requireDatabaseForAuthSyncOrReply(res, correlationId, 'sync_user_state_db_guard', '/api/sync/user-state', uid)) {
+        return;
+      }
       if (hasDatabaseUrl()) {
         await ensurePostgresSchemaReady();
       }
@@ -11937,17 +11949,19 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         return res.status(404).json({ ok: false, code: 'PROFILE_NOT_FOUND', error: 'Profil pengguna tidak ditemukan.', correlationId });
       }
       const authoritativeUid = String(profile.uid || uid);
-      const isVerified = Boolean(
-        tokenUser.emailVerified ||
-          profile.smtpEmailVerified ||
-          profile.emailVerified ||
-          profile.emailVerifiedAt ||
-          pgAct?.usedAt
-      );
-      if (isVerified && (!profile.smtpEmailVerified || !profile.emailVerified)) {
-        profile.smtpEmailVerified = true;
-        profile.emailVerified = true;
-        profile.emailVerifiedAt = String(profile.emailVerifiedAt || pgAct?.usedAt || new Date().toISOString());
+      const nextFbVerified = Boolean(tokenUser.emailVerified || profile.emailVerified);
+      const nextSmtpVerified = Boolean(profile.smtpEmailVerified || pgAct?.usedAt);
+      const isVerified = Boolean(nextFbVerified || nextSmtpVerified || profile.emailVerifiedAt);
+      if (
+        (nextFbVerified && !profile.emailVerified) ||
+        (nextSmtpVerified && !profile.smtpEmailVerified) ||
+        (isVerified && !profile.emailVerifiedAt)
+      ) {
+        profile.emailVerified = nextFbVerified;
+        profile.smtpEmailVerified = nextSmtpVerified;
+        if (isVerified && !profile.emailVerifiedAt) {
+          profile.emailVerifiedAt = String(pgAct?.usedAt || new Date().toISOString());
+        }
         if (hasDatabaseUrl()) {
           await pgUpsertUser(profile).catch(() => {});
         }
@@ -12096,7 +12110,8 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
           syncRes.syncStatus === 'PROFILE_COMPLETED' ? 'PROFILE_SYNCED' : syncRes.syncStatus;
         actUsedAt = syncRes.actUsedAt;
       } else {
-        stage = 'preview_memory_sync';
+        // Reached ONLY when isUnitTestMemoryFallbackAllowed() is true (requireDatabaseForAuthSyncOrReply guarded above)
+        stage = 'unit_test_memory_sync';
         const cleanEmail = tokenUser.email.trim().toLowerCase();
         let existingMem: Record<string, any> | null = platformStore.users[tokenUser.tokenUid] || null;
         if (!existingMem && cleanEmail) {
@@ -12163,7 +12178,8 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
             },
             {
               email: tokenUser.email || `${tokenUser.tokenUid.slice(0, 12)}@users.shortlinku`,
-              emailVerified: Boolean(isSuperAdmin || tokenUser.emailVerified || !liveSettings?.requireEmailSmtpVerification),
+              emailVerified: Boolean(isSuperAdmin || tokenUser.emailVerified),
+              smtpEmailVerified: Boolean(isSuperAdmin),
               defaultRole: requestedRole,
             }
           );
@@ -12173,16 +12189,11 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
 
       const authoritativeUid = String(profile.uid || tokenUser.tokenUid);
       resolvedUid = authoritativeUid;
-      const finalVerified = Boolean(
-        isSuperAdmin ||
-          tokenUser.emailVerified ||
-          profile.smtpEmailVerified ||
-          profile.emailVerified ||
-          profile.emailVerifiedAt ||
-          actUsedAt
-      );
-      profile.smtpEmailVerified = finalVerified;
-      profile.emailVerified = finalVerified;
+      const finalFbVerified = Boolean(isSuperAdmin || tokenUser.emailVerified || profile.emailVerified);
+      const finalSmtpVerified = Boolean(isSuperAdmin || profile.smtpEmailVerified || actUsedAt);
+      const finalAnyVerified = Boolean(finalFbVerified || finalSmtpVerified || profile.emailVerifiedAt);
+      profile.emailVerified = finalFbVerified;
+      profile.smtpEmailVerified = finalSmtpVerified;
 
       platformStore.users[authoritativeUid] = { ...(platformStore.users[authoritativeUid] || {}), ...profile };
       const privateInfo = {
@@ -12195,7 +12206,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         twoFactorEnabled: Boolean(profile.twoFactorEnabled),
         emailNotifications: profile.emailNotifications !== false,
         privacyPublicProfile: Boolean(profile.privacyPublicProfile),
-        emailVerified: finalVerified,
+        emailVerified: finalAnyVerified,
         updatedAt: profile.updatedAt || now,
       };
       if (opts?.authMode === 'login' || opts?.authMode === 'register' || isNew) {
