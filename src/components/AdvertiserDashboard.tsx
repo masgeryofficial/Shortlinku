@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Megaphone,
   Plus,
@@ -59,6 +59,11 @@ import {
   RefreshCw,
   Film,
   XCircle,
+  Users,
+  UserRound,
+  ArrowLeft,
+  ChevronRight,
+  FolderOpen,
 } from 'lucide-react';
 import { upload } from '@vercel/blob/client';
 import { QRCodeSVG } from 'qrcode.react';
@@ -166,8 +171,13 @@ import {
   ADVERTISER_TAB_SUBPATHS,
   AdvertiserTab,
   getAdvertiserTabFullPath,
+  parseAdvertiserRoute,
   resolveAdvertiserTabFromSubPath,
 } from '../lib/advertiserRoutes';
+import { AdvertiserCenterOverview } from './advertiser/AdvertiserCenterOverview';
+import { AdvertiserCenterMediaLibrary } from './advertiser/AdvertiserCenterMediaLibrary';
+import { AdvertiserCenterAudience } from './advertiser/AdvertiserCenterAudience';
+import { AdvertiserCenterCampaignDetail } from './advertiser/AdvertiserCenterCampaignDetail';
 
 function formatAdvertiserAdTypeLabel(adType?: string): string {
   switch (String(adType || '').toLowerCase()) {
@@ -205,17 +215,19 @@ const ADV_MENU_ITEMS: {
   label: string;
   icon: React.ComponentType<{ className?: string }>;
 }[] = [
-  { id: 'campaigns', label: 'Kampanye Saya', icon: Megaphone },
-  { id: 'create', label: 'Buat Kampanye', icon: Plus },
-  { id: 'reports', label: 'Laporan Performa', icon: FileBarChart2 },
-  { id: 'traffic_quality', label: 'Traffic Quality', icon: ShieldCheck },
-  { id: 'conversion_tracking', label: 'Tracking Konversi', icon: Crosshair },
-  { id: 'webhooks', label: 'Webhooks', icon: Webhook },
-  { id: 'billing', label: 'Saldo & Invoice', icon: Wallet },
-  { id: 'activity_log', label: 'Log Aktivitas', icon: History },
-  { id: 'premium', label: 'Premium', icon: Crown },
-  { id: 'support', label: 'Support Center', icon: LifeBuoy },
-  { id: 'account_settings', label: 'Pengaturan Akun', icon: Settings },
+  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { id: 'campaigns', label: 'Campaign Saya', icon: Megaphone },
+  { id: 'create', label: 'Buat Campaign', icon: Plus },
+  { id: 'analytics', label: 'Statistik & Analytics', icon: ChartNoAxesCombined },
+  { id: 'wallet', label: 'Saldo & Wallet', icon: Wallet },
+  { id: 'topup', label: 'Top-Up Saldo', icon: CreditCard },
+  { id: 'transactions', label: 'Riwayat Transaksi', icon: History },
+  { id: 'media', label: 'Media Library', icon: FolderOpen },
+  { id: 'audience', label: 'Target Audiens', icon: Users },
+  { id: 'profile', label: 'Profil', icon: UserRound },
+  { id: 'settings', label: 'Pengaturan', icon: Settings },
+  { id: 'notifications', label: 'Notifikasi', icon: Bell },
+  { id: 'help', label: 'Bantuan', icon: LifeBuoy },
 ];
 
 interface AdvertiserDashboardProps {
@@ -268,12 +280,23 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     | 'status'
   >('impressions');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  const parsedRoute = useMemo(() => parseAdvertiserRoute(subPath), [subPath]);
   const [tab, setTabState] = useState<AdvertiserTab>(() => resolveAdvertiserTabFromSubPath(subPath));
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const autoEditedCampaignIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    setTabState(resolveAdvertiserTabFromSubPath(subPath));
-  }, [subPath]);
+    setTabState(parsedRoute.activeNav);
+  }, [parsedRoute.activeNav]);
+
+  const goSubPath = useCallback(
+    (nextSub: string) => {
+      const parsed = parseAdvertiserRoute(nextSub);
+      setTabState(parsed.activeNav);
+      onSubPathChange?.(nextSub);
+    },
+    [onSubPathChange]
+  );
 
   const setTab = useCallback(
     (nextTab: AdvertiserTab) => {
@@ -1933,7 +1956,49 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
 
   const handleEditCampaign = (cmp: AdCampaign, opts?: { focusCpc?: boolean }) => {
     populateCampaignFormFrom(cmp, 'edit', opts);
+    onSubPathChange?.(`campaigns/${encodeURIComponent(cmp.id)}/edit`);
   };
+
+  const handleDuplicateCampaign = async (cmp: AdCampaign) => {
+    if (!auth.currentUser) {
+      handleCloneCampaign(cmp);
+      return;
+    }
+    try {
+      const idToken = await auth.currentUser.getIdToken();
+      const resp = await fetch(`/api/advertiser/campaigns/${encodeURIComponent(cmp.id)}/duplicate`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+      });
+      const json = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        throw new Error(json?.error || 'Gagal menduplikasi campaign.');
+      }
+      await loadCampaigns();
+      onNotify('success', `Campaign "${cmp.name}" berhasil diduplikasi sebagai Draft.`);
+      if (json?.campaign?.id) {
+        goSubPath(`campaigns/${encodeURIComponent(String(json.campaign.id))}`);
+      }
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Gagal menduplikasi campaign.');
+    }
+  };
+
+  useEffect(() => {
+    if (parsedRoute.section !== 'campaign_edit' || !parsedRoute.entityId) {
+      autoEditedCampaignIdRef.current = null;
+      return;
+    }
+    if (autoEditedCampaignIdRef.current === parsedRoute.entityId) return;
+    const found = campaigns.find((c) => c.id === parsedRoute.entityId);
+    if (found) {
+      autoEditedCampaignIdRef.current = found.id;
+      populateCampaignFormFrom(found, 'edit');
+    }
+  }, [parsedRoute.section, parsedRoute.entityId, campaigns]);
 
   const getMinBidFloor = (model: PricingModel): number => {
     if (model === 'cpc') {
@@ -2725,15 +2790,25 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
 
   const handleSelectAdvertiserNotification = (notif: NotificationItem) => {
     const allowedTabs: AdvertiserTab[] = [
+      'dashboard',
       'campaigns',
       'create',
+      'analytics',
+      'wallet',
+      'topup',
+      'transactions',
+      'media',
+      'audience',
+      'profile',
+      'settings',
+      'notifications',
+      'help',
       'reports',
       'traffic_quality',
       'conversion_tracking',
       'webhooks',
       'billing',
       'activity_log',
-      'notifications',
       'premium',
       'support',
       'account_settings',
@@ -2744,18 +2819,18 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     }
     const hay = `${notif.category || ''} ${notif.title || ''} ${notif.message || ''}`.toLowerCase();
     if (notif.type === 'payment' || hay.includes('top up') || hay.includes('top-up') || hay.includes('saldo') || hay.includes('invoice')) {
-      setTab('billing');
+      setTab('wallet');
     } else if (notif.type === 'campaign' || hay.includes('kampanye') || hay.includes('cpc') || hay.includes('bid') || hay.includes('budget')) {
       setTab('campaigns');
     } else if (hay.includes('tiket') || hay.includes('support')) {
-      setTab('support');
+      setTab('help');
     } else {
       setTab('notifications');
     }
   };
 
   const handleOpenAdvertiserNotifSettings = () => {
-    setTab('account_settings');
+    setTab('settings');
     window.setTimeout(() => {
       window.dispatchEvent(new CustomEvent('shortlinku:open-notif-settings'));
     }, 80);
@@ -2781,11 +2856,6 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       onNotify('error', err?.message || 'Gagal keluar dari akun.');
     }
   };
-
-  const activeMenuLabel =
-    tab === 'notifications'
-      ? 'Semua Notifikasi'
-      : ADV_MENU_ITEMS.find((item) => item.id === tab)?.label || 'Kampanye Saya';
 
   const topbarSearchResults = (() => {
     const q = topbarSearch.trim().toLowerCase();
@@ -2838,24 +2908,29 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
 
   return (
     <div className="sl-app-shell min-h-screen bg-[#F7F9FE] dark:bg-slate-950 dark:text-slate-100 flex transition-colors">
-      {/* Desktop Sidebar */}
-      <aside className="sl-sidebar-native hidden lg:flex lg:flex-col w-64 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 shrink-0">
-        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-          <BrandMark onClick={() => onNavigate('landing')} />
+      {/* Desktop Sidebar (Dark Navy Advertiser Center) */}
+      <aside className="dark sl-sidebar-native hidden lg:flex lg:flex-col w-64 bg-[#0F172A] text-slate-200 border-r border-slate-800 shrink-0">
+        <div className="px-5 py-4 border-b border-slate-800/90 flex items-center justify-between">
+          <div className="flex flex-col">
+            <BrandMark inverted onClick={() => onNavigate('landing')} />
+            <span className="mt-1 text-[10px] font-mono uppercase tracking-widest text-blue-400">
+              Advertiser Center
+            </span>
+          </div>
         </div>
 
         <div
           role="button"
           tabIndex={0}
-          onClick={() => setTab('account_settings')}
+          onClick={() => setTab('profile')}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
-              setTab('account_settings');
+              setTab('profile');
             }
           }}
-          className="px-4 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-3 text-left hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
-          title="Buka Pengaturan Akun"
+          className="px-4 py-3.5 border-b border-slate-800/90 flex items-center gap-3 text-left hover:bg-slate-800/60 transition-colors cursor-pointer"
+          title="Buka Profil Advertiser"
         >
           {profile.avatarUrl && !avatarLoadError ? (
             <img
@@ -2863,30 +2938,30 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
               alt={profile.fullName}
               referrerPolicy="no-referrer"
               onError={() => setAvatarLoadError(true)}
-              className="w-10 h-10 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0 bg-slate-100 dark:bg-slate-800"
+              className="w-10 h-10 rounded-full object-cover border border-slate-700 shrink-0 bg-slate-800"
             />
           ) : (
-            <div className="w-10 h-10 rounded-full bg-blue-700 text-white text-sm font-bold flex items-center justify-center shrink-0">
+            <div className="w-10 h-10 rounded-full bg-blue-600 text-white text-sm font-bold flex items-center justify-center shrink-0">
               {(profile.fullName || profile.username || 'A').charAt(0).toUpperCase()}
             </div>
           )}
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1 min-w-0">
-              <p data-no-translate="true" className="text-xs font-bold text-slate-900 dark:text-white truncate">
+              <p data-no-translate="true" className="text-xs font-bold text-white truncate">
                 {profile.fullName}
               </p>
               <VerificationBadge user={profile} size="sm" />
             </div>
-            <p data-no-translate="true" className="text-[11px] text-slate-500 dark:text-slate-400 truncate font-mono">
+            <p data-no-translate="true" className="text-[11px] text-slate-400 truncate font-mono">
               @{profile.username}
             </p>
           </div>
         </div>
 
-        <nav className="flex-1 overflow-y-auto p-3 space-y-0.5" aria-label="Menu Advertiser">
+        <nav className="flex-1 overflow-y-auto p-3 space-y-0.5" aria-label="Menu Advertiser Center">
           {ADV_MENU_ITEMS.map((item) => {
             const Icon = item.icon;
-            const active = tab === item.id;
+            const active = parsedRoute.activeNav === item.id;
             const href = getAdvertiserTabFullPath(item.id);
             return (
               <a
@@ -2895,52 +2970,59 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                 onClick={(e) => {
                   if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
                     e.preventDefault();
+                    if (item.id === 'create') resetCampaignForm();
                     setTab(item.id);
                   }
                 }}
-                className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium transition-colors cursor-pointer ${
+                aria-current={active ? 'page' : undefined}
+                className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
                   active
-                    ? 'bg-gradient-to-r from-blue-600 to-blue-500 text-white shadow-[0_4px_14px_rgba(37,99,235,0.28)]'
-                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white'
+                    ? 'bg-blue-600 text-white shadow-[0_4px_14px_rgba(37,99,235,0.35)]'
+                    : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
                 }`}
               >
                 <Icon className="w-4 h-4 shrink-0" />
                 <span className="truncate">{item.label}</span>
+                {item.id === 'notifications' && unreadNotifCount > 0 && (
+                  <span className="ml-auto text-[10px] font-mono tabular-nums font-bold px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-200">
+                    {unreadNotifCount > 99 ? '99+' : unreadNotifCount}
+                  </span>
+                )}
               </a>
             );
           })}
         </nav>
 
-        <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+        <div className="p-3 border-t border-slate-800/90 space-y-1.5">
           <CurrencyMenu variant="sidebar" />
           <LanguageMenu variant="sidebar" />
           <button
             type="button"
             onClick={toggleTheme}
             aria-label={theme === 'dark' ? 'Aktifkan Mode Terang' : 'Aktifkan Mode Malam'}
-            className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100/80 dark:bg-slate-800 hover:bg-slate-200/80 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+            className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 transition-colors cursor-pointer"
           >
             <span className="flex items-center gap-2">
               {theme === 'dark' ? (
                 <Sun className="w-4 h-4 text-amber-400" />
               ) : (
-                <Moon className="w-4 h-4 text-slate-700" />
+                <Moon className="w-4 h-4 text-slate-300" />
               )}
               <span>{theme === 'dark' ? 'Mode Terang' : 'Mode Malam'}</span>
             </span>
-            <span className="text-[10px] font-mono uppercase text-slate-500 dark:text-slate-400">
+            <span className="text-[10px] font-mono uppercase text-slate-400">
               {theme === 'dark' ? 'DARK' : 'LIGHT'}
             </span>
           </button>
           <button
             type="button"
             onClick={() => void handleSwitchWorkspaceToPublisher()}
-            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
           >
             {profile.role === 'both' ? (
-              <ArrowLeftRight className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0" />
+              <ArrowLeftRight className="w-4 h-4 text-blue-400 shrink-0" />
             ) : (
-              <LayoutDashboard className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0" />
+              <LayoutDashboard className="w-4 h-4 text-blue-400 shrink-0" />
             )}
             <span>{profile.role === 'both' ? 'Pindah ke Publisher' : 'Publisher Dashboard'}</span>
           </button>
@@ -2948,7 +3030,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
             <button
               type="button"
               onClick={() => onNavigate('admin')}
-              className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/60 cursor-pointer"
+              className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold text-blue-400 hover:bg-blue-950/60 cursor-pointer"
             >
               <ShieldCheck className="w-4 h-4 shrink-0" />
               <span>Admin Panel</span>
@@ -2957,25 +3039,30 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
           <button
             type="button"
             onClick={handleLogout}
-            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 cursor-pointer"
+            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold text-red-400 hover:bg-red-950/40 cursor-pointer"
           >
             <LogOut className="w-4 h-4 shrink-0" />
-            <span>Keluar</span>
+            <span>Logout</span>
           </button>
         </div>
       </aside>
 
-      {/* Mobile Drawer */}
+      {/* Mobile Drawer (Dark Navy) */}
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div className="fixed inset-0 bg-slate-900/50" onClick={() => setMobileMenuOpen(false)} />
-          <aside className="sl-sidebar-native relative w-72 max-w-[80vw] bg-white dark:bg-slate-900 h-full flex flex-col border-r border-slate-200 dark:border-slate-800 z-10">
-            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-              <BrandMark onClick={() => onNavigate('landing')} />
+          <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs" onClick={() => setMobileMenuOpen(false)} />
+          <aside className="dark sl-sidebar-native relative w-72 max-w-[82vw] bg-[#0F172A] text-slate-200 h-full flex flex-col border-r border-slate-800 z-10">
+            <div className="px-5 py-4 border-b border-slate-800/90 flex items-center justify-between">
+              <div className="flex flex-col">
+                <BrandMark inverted onClick={() => onNavigate('landing')} />
+                <span className="mt-1 text-[10px] font-mono uppercase tracking-widest text-blue-400">
+                  Advertiser Center
+                </span>
+              </div>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
-                className="text-slate-500 dark:text-slate-400 cursor-pointer"
+                className="text-slate-400 hover:text-white cursor-pointer"
                 aria-label="Tutup menu"
               >
                 <X className="w-5 h-5" />
@@ -2986,17 +3073,17 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
               role="button"
               tabIndex={0}
               onClick={() => {
-                setTab('account_settings');
+                setTab('profile');
                 setMobileMenuOpen(false);
               }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
-                  setTab('account_settings');
+                  setTab('profile');
                   setMobileMenuOpen(false);
                 }
               }}
-              className="px-4 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-3 text-left hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+              className="px-4 py-3.5 border-b border-slate-800/90 flex items-center gap-3 text-left hover:bg-slate-800/60 transition-colors cursor-pointer"
             >
               {profile.avatarUrl && !avatarLoadError ? (
                 <img
@@ -3004,30 +3091,30 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                   alt={profile.fullName}
                   referrerPolicy="no-referrer"
                   onError={() => setAvatarLoadError(true)}
-                  className="w-10 h-10 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0 bg-slate-100 dark:bg-slate-800"
+                  className="w-10 h-10 rounded-full object-cover border border-slate-700 shrink-0 bg-slate-800"
                 />
               ) : (
-                <div className="w-10 h-10 rounded-full bg-blue-700 text-white text-sm font-bold flex items-center justify-center shrink-0">
+                <div className="w-10 h-10 rounded-full bg-blue-600 text-white text-sm font-bold flex items-center justify-center shrink-0">
                   {(profile.fullName || profile.username || 'A').charAt(0).toUpperCase()}
                 </div>
               )}
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-1 min-w-0">
-                  <p data-no-translate="true" className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                  <p data-no-translate="true" className="text-xs font-bold text-white truncate">
                     {profile.fullName}
                   </p>
                   <VerificationBadge user={profile} size="sm" />
                 </div>
-                <p data-no-translate="true" className="text-[11px] text-slate-500 dark:text-slate-400 truncate font-mono">
+                <p data-no-translate="true" className="text-[11px] text-slate-400 truncate font-mono">
                   @{profile.username}
                 </p>
               </div>
             </div>
 
-            <nav className="flex-1 overflow-y-auto p-3 space-y-0.5" aria-label="Menu Mobile Advertiser">
+            <nav className="flex-1 overflow-y-auto p-3 space-y-0.5" aria-label="Menu Mobile Advertiser Center">
               {ADV_MENU_ITEMS.map((item) => {
                 const Icon = item.icon;
-                const active = tab === item.id;
+                const active = parsedRoute.activeNav === item.id;
                 const href = getAdvertiserTabFullPath(item.id);
                 return (
                   <a
@@ -3036,41 +3123,43 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                     onClick={(e) => {
                       if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
                         e.preventDefault();
+                        if (item.id === 'create') resetCampaignForm();
                         setTab(item.id);
                         setMobileMenuOpen(false);
                       }
                     }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium cursor-pointer ${
+                    aria-current={active ? 'page' : undefined}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-xs font-medium cursor-pointer ${
                       active
-                        ? 'bg-gradient-to-r from-blue-600 to-blue-500 text-white shadow-sm'
-                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        ? 'bg-blue-600 text-white shadow-sm'
+                        : 'text-slate-300 hover:bg-slate-800 hover:text-white'
                     }`}
                   >
                     <Icon className="w-4 h-4 shrink-0" />
-                    <span>{item.label}</span>
+                    <span className="truncate">{item.label}</span>
                   </a>
                 );
               })}
             </nav>
 
-            <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+            <div className="p-3 border-t border-slate-800/90 space-y-1.5">
               <CurrencyMenu variant="sidebar" />
               <LanguageMenu variant="sidebar" onSelectComplete={() => setMobileMenuOpen(false)} />
               <button
                 type="button"
                 onClick={toggleTheme}
                 aria-label={theme === 'dark' ? 'Aktifkan Mode Terang' : 'Aktifkan Mode Malam'}
-                className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100/80 dark:bg-slate-800 hover:bg-slate-200/80 dark:hover:bg-slate-700 cursor-pointer"
+                className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 cursor-pointer"
               >
                 <span className="flex items-center gap-2">
                   {theme === 'dark' ? (
                     <Sun className="w-4 h-4 text-amber-400" />
                   ) : (
-                    <Moon className="w-4 h-4 text-slate-700" />
+                    <Moon className="w-4 h-4 text-slate-300" />
                   )}
                   <span>{theme === 'dark' ? 'Mode Terang' : 'Mode Malam'}</span>
                 </span>
-                <span className="text-[10px] font-mono uppercase text-slate-500 dark:text-slate-400">
+                <span className="text-[10px] font-mono uppercase text-slate-400">
                   {theme === 'dark' ? 'DARK' : 'LIGHT'}
                 </span>
               </button>
@@ -3080,9 +3169,9 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                   setMobileMenuOpen(false);
                   void handleSwitchWorkspaceToPublisher();
                 }}
-                className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
               >
-                <LayoutDashboard className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0" />
+                <LayoutDashboard className="w-4 h-4 text-blue-400 shrink-0" />
                 <span>{profile.role === 'both' ? 'Pindah ke Publisher' : 'Publisher Dashboard'}</span>
               </button>
               {isAdmin && (
@@ -3092,7 +3181,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                     setMobileMenuOpen(false);
                     onNavigate('admin');
                   }}
-                  className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/60 cursor-pointer"
+                  className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold text-blue-400 hover:bg-blue-950/60 cursor-pointer"
                 >
                   <ShieldCheck className="w-4 h-4 shrink-0" />
                   <span>Admin Panel</span>
@@ -3104,10 +3193,10 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                   setMobileMenuOpen(false);
                   await handleLogout();
                 }}
-                className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 cursor-pointer"
+                className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold text-red-400 hover:bg-red-950/40 cursor-pointer"
               >
                 <LogOut className="w-4 h-4 shrink-0" />
-                <span>Keluar</span>
+                <span>Logout</span>
               </button>
             </div>
           </aside>
@@ -3130,15 +3219,29 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
             <div className="lg:hidden min-w-0 shrink-0">
               <BrandMark compactOnMobile onClick={() => onNavigate('landing')} />
             </div>
-            <h1 className="hidden lg:block text-sm sm:text-base font-bold text-[#14264B] dark:text-white truncate">
-              Dashboard Advertiser
-              {tab !== 'campaigns' && (
-                <span className="font-normal text-slate-400 dark:text-slate-500">
-                  {' '}
-                  · {activeMenuLabel}
-                </span>
-              )}
-            </h1>
+            <nav aria-label="Breadcrumb Advertiser Center" className="hidden lg:flex items-center gap-1.5 text-xs min-w-0">
+              {parsedRoute.breadcrumbs.map((bc, idx) => {
+                const isLast = idx === parsedRoute.breadcrumbs.length - 1;
+                return (
+                  <React.Fragment key={`${bc.subPath}-${idx}`}>
+                    {idx > 0 && <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />}
+                    {isLast ? (
+                      <span className="font-bold text-slate-900 dark:text-white truncate">
+                        {bc.label}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => goSubPath(bc.subPath)}
+                        className="text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 truncate cursor-pointer"
+                      >
+                        {bc.label}
+                      </button>
+                    )}
+                  </React.Fragment>
+                );
+              })}
+            </nav>
           </div>
 
           {/* Global Navigation Search Bar */}
@@ -3294,34 +3397,34 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                     type="button"
                     onClick={() => {
                       setProfileMenuOpen(false);
-                      setTab('account_settings');
+                      setTab('settings');
                     }}
                     className="w-full text-left px-4 py-2 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
                   >
                     <Settings className="w-3.5 h-3.5 text-slate-400" />
-                    <span>Pengaturan Akun</span>
+                    <span>Pengaturan</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => {
                       setProfileMenuOpen(false);
-                      setTab('billing');
+                      setTab('wallet');
                     }}
                     className="w-full text-left px-4 py-2 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
                   >
                     <Wallet className="w-3.5 h-3.5 text-slate-400" />
-                    <span>Saldo &amp; Invoice</span>
+                    <span>Saldo &amp; Wallet</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => {
                       setProfileMenuOpen(false);
-                      setTab('reports');
+                      setTab('analytics');
                     }}
                     className="w-full text-left px-4 py-2 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
                   >
                     <FileBarChart2 className="w-3.5 h-3.5 text-slate-400" />
-                    <span>Laporan Performa</span>
+                    <span>Statistik &amp; Analytics</span>
                   </button>
                   <button
                     type="button"
@@ -3371,7 +3474,44 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
             <AdvertiserDashboardSkeleton />
           ) : (
             <>
-          {tab === 'campaigns' && (
+          {parsedRoute.section === 'dashboard' && (
+            <AdvertiserCenterOverview
+              campaigns={campaigns}
+              topups={topups}
+              availableBalanceUsd={profile.advertiserBalance || 0}
+              loading={loading}
+              onCreateCampaign={() => {
+                resetCampaignForm();
+                setTab('create');
+              }}
+              onOpenCampaigns={() => setTab('campaigns')}
+              onOpenCampaignDetail={(campaignId) => goSubPath(`campaigns/${encodeURIComponent(campaignId)}`)}
+              onOpenTopUp={() => setTab('topup')}
+              onOpenAnalytics={() => goSubPath('analytics')}
+            />
+          )}
+
+          {parsedRoute.section === 'campaign_detail' && (
+            <AdvertiserCenterCampaignDetail
+              campaign={campaigns.find((c) => c.id === parsedRoute.entityId)}
+              onBack={() => setTab('campaigns')}
+              onEdit={(c) => handleEditCampaign(c)}
+              onToggleStatus={(c) => void handleToggleCampaignStatus(c)}
+              onDuplicate={(c) => void handleDuplicateCampaign(c)}
+              onDelete={async (c) => {
+                try {
+                  await deleteAdCampaignDoc(c.id);
+                  await loadCampaigns();
+                  onNotify('info', 'Campaign dihapus.');
+                  setTab('campaigns');
+                } catch (err: any) {
+                  onNotify('error', err?.message || 'Gagal menghapus campaign.');
+                }
+              }}
+            />
+          )}
+
+          {parsedRoute.section === 'campaigns' && (
             <>
               {/* Electric Blue Welcome Banner with Inline Vector Analytics Illustration */}
               <section
@@ -3976,7 +4116,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
           )}
 
         {/* Campaigns Homepage View */}
-        {tab === 'campaigns' && (
+        {parsedRoute.section === 'campaigns' && (
           <div className="space-y-6">
             {/* Campaign Performance Analytics & Daily Trends */}
             <AdvertiserPerformanceCharts
@@ -4534,9 +4674,17 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
                                 )}
                                 <button
                                   type="button"
-                                  onClick={() => handleCloneCampaign(c)}
-                                  title="Clone Campaign"
-                                  className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-[#1769FF] cursor-pointer"
+                                  onClick={() => goSubPath(`campaigns/${encodeURIComponent(c.id)}`)}
+                                  title="Detail Campaign"
+                                  className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 cursor-pointer"
+                                >
+                                  <FileText className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDuplicateCampaign(c)}
+                                  title="Duplikasi Campaign (Draft)"
+                                  className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-blue-600 cursor-pointer"
                                 >
                                   <CopyPlus className="w-3.5 h-3.5" />
                                 </button>
@@ -4646,7 +4794,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
         )}
 
         {/* Create / Clone / Edit Campaign Tab + Live Multi-Device Preview */}
-        {tab === 'create' && (
+        {(parsedRoute.section === 'create' || parsedRoute.section === 'campaign_edit') && (
           <div className="space-y-6">
             <div>
               <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
@@ -5585,8 +5733,36 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
           </div>
         )}
 
-        {/* Ad Conversion Tracking Tab */}
-        {tab === 'conversion_tracking' && (
+        {/* Analytics Hub Header + Segmented Tabs */}
+        {parsedRoute.section === 'analytics' && (
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-1.5 inline-flex flex-wrap gap-1">
+            {[
+              { id: 'overview', label: 'Ringkasan', sub: 'analytics' },
+              { id: 'campaigns', label: 'Performa Campaign', sub: 'analytics/campaigns' },
+              { id: 'traffic', label: 'Kualitas Trafik', sub: 'analytics/traffic' },
+              { id: 'conversions', label: 'Tracking Konversi', sub: 'analytics/conversions' },
+            ].map((st) => {
+              const active = parsedRoute.subTab === st.id;
+              return (
+                <button
+                  key={st.id}
+                  type="button"
+                  onClick={() => goSubPath(st.sub)}
+                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-blue-600 text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {st.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Ad Conversion Tracking Tab (inside Analytics hub) */}
+        {parsedRoute.section === 'analytics' && parsedRoute.subTab === 'conversions' && (
           <div className="space-y-6">
             <div>
               <h1 className="text-2xl font-bold text-slate-900 dark:text-white">Tracking Konversi</h1>
@@ -5598,16 +5774,106 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
           </div>
         )}
 
-        {/* Billing & Invoice Tab */}
-        {tab === 'billing' && (
+        {/* Saldo & Wallet / Top-Up Saldo / Riwayat Transaksi */}
+        {(parsedRoute.section === 'wallet' || parsedRoute.section === 'topup' || parsedRoute.section === 'transactions') && (
           <div className="space-y-6">
-            <div>
-              <h1 className="text-2xl font-bold text-slate-900 dark:text-white">Saldo &amp; Invoice</h1>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Kelola top-up saldo iklan, ajukan refund, dan pantau mutasi wallet serta invoice resmi Anda.
-              </p>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
+                  {parsedRoute.section === 'topup'
+                    ? 'Top-Up Saldo Iklan'
+                    : parsedRoute.section === 'transactions'
+                    ? 'Riwayat Transaksi & Ledger'
+                    : 'Saldo & Wallet'}
+                </h1>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  {parsedRoute.section === 'topup'
+                    ? 'Buat invoice top-up saldo iklan melalui metode pembayaran resmi yang aktif.'
+                    : parsedRoute.section === 'transactions'
+                    ? 'Catatan historis top-up, pemakaian anggaran campaign, dan mutasi saldo Advertiser.'
+                    : 'Pantau saldo iklan tersedia, invoice pembayaran, dan peringatan saldo rendah. Saldo iklan digunakan khusus untuk campaign.'}
+                </p>
+              </div>
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-1 inline-flex gap-1 self-start">
+                <button
+                  type="button"
+                  onClick={() => setTab('wallet')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                    parsedRoute.section === 'wallet'
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  Saldo &amp; Wallet
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab('topup')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                    parsedRoute.section === 'topup'
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  Top-Up Saldo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab('transactions')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                    parsedRoute.section === 'transactions'
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  Riwayat Transaksi
+                </button>
+              </div>
             </div>
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            {parsedRoute.section === 'wallet' && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+                  <p className="text-[11px] uppercase tracking-wide text-slate-500 dark:text-slate-400 font-semibold">
+                    Saldo Tersedia
+                  </p>
+                  <p className="mt-2 text-2xl font-mono font-bold tabular-nums text-blue-600 dark:text-blue-400">
+                    {formatMoney(profile.advertiserBalance || 0)}
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    Khusus untuk belanja campaign iklan Shortlinku
+                  </p>
+                </div>
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+                  <p className="text-[11px] uppercase tracking-wide text-slate-500 dark:text-slate-400 font-semibold">
+                    Top-Up Menunggu
+                  </p>
+                  <p className="mt-2 text-2xl font-mono font-bold tabular-nums text-amber-600 dark:text-amber-400">
+                    {formatMoney(
+                      topups
+                        .filter((t) => String(t.status || '').toLowerCase() === 'pending')
+                        .reduce((acc, t) => acc + Math.max(0, Number(t.amountUsd || 0)), 0)
+                    )}
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    {topups.filter((t) => String(t.status || '').toLowerCase() === 'pending').length} invoice pending
+                  </p>
+                </div>
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+                  <p className="text-[11px] uppercase tracking-wide text-slate-500 dark:text-slate-400 font-semibold">
+                    Total Belanja Iklan
+                  </p>
+                  <p className="mt-2 text-2xl font-mono font-bold tabular-nums text-slate-900 dark:text-white">
+                    {formatMoney(
+                      campaigns.reduce((acc, c) => acc + Math.max(0, Number(c.spentBudget || 0)), 0)
+                    )}
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    Akumulasi seluruh campaign Anda
+                  </p>
+                </div>
+              </div>
+            )}
+            <div className={parsedRoute.section === 'transactions' ? 'hidden' : 'grid grid-cols-1 lg:grid-cols-12 gap-6'}>
               {/* Self-Service Top-Up Card */}
               <form
                 onSubmit={handleCreateTopup}
@@ -6071,13 +6337,15 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
           </div>
         )}
 
-        {/* Reports Tab (D3.js CTR/Conversions + Recharts Ad Performance Analytics) */}
-        {tab === 'reports' && (
+        {/* Reports / Analytics Overview & Campaigns Tab */}
+        {parsedRoute.section === 'analytics' && (parsedRoute.subTab === 'overview' || parsedRoute.subTab === 'campaigns') && (
           <div className="space-y-6">
             <div>
-              <h1 className="text-2xl font-bold text-slate-900 dark:text-white">Laporan Performa</h1>
+              <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
+                {parsedRoute.subTab === 'campaigns' ? 'Performa Campaign' : 'Statistik & Analytics'}
+              </h1>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Analisis tren impresi, klik valid, CTR, konversi, dan ekspor data performa kampanye Anda.
+                Analisis tren impresi, klik valid, CTR, konversi, dan ekspor data performa campaign Anda.
               </p>
             </div>
             <CampaignAnalyticsD3 campaigns={campaigns} />
@@ -6091,16 +6359,134 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
           </div>
         )}
 
-        {/* Traffic Quality & Fraud Protection Report */}
-        {tab === 'traffic_quality' && (
+        {/* Traffic Quality & Fraud Protection Report (inside Analytics hub) */}
+        {parsedRoute.section === 'analytics' && parsedRoute.subTab === 'traffic' && (
           <AdvertiserTrafficQualityTab onNotify={onNotify} />
         )}
 
-        {/* Webhooks Tab */}
-        {tab === 'webhooks' && <AdvertiserWebhooksTab onNotify={onNotify} />}
+        {/* Media Library & Detail */}
+        {(parsedRoute.section === 'media' || parsedRoute.section === 'media_detail') && (
+          <AdvertiserCenterMediaLibrary
+            campaigns={campaigns}
+            selectedMediaId={parsedRoute.section === 'media_detail' ? parsedRoute.entityId : undefined}
+            onOpenMediaDetail={(mediaId) => goSubPath(`media/${encodeURIComponent(mediaId)}`)}
+            onBackToList={() => goSubPath('media')}
+            onNotify={onNotify}
+          />
+        )}
 
-        {/* Activity Log Tab */}
-        {tab === 'activity_log' && (
+        {/* Target Audiens Presets */}
+        {parsedRoute.section === 'audience' && (
+          <AdvertiserCenterAudience onNotify={onNotify} />
+        )}
+
+        {/* Profil Advertiser */}
+        {parsedRoute.section === 'profile' && (
+          <div className="space-y-6 max-w-3xl">
+            <div>
+              <h1 className="text-2xl font-bold text-slate-900 dark:text-white">Profil Advertiser</h1>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Identitas akun Advertiser yang terhubung dengan autentikasi Firebase dan Neon PostgreSQL.
+              </p>
+            </div>
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-4 border-b border-slate-100 dark:border-slate-800 pb-5">
+                {profile.avatarUrl && !avatarLoadError ? (
+                  <img
+                    src={profile.avatarUrl}
+                    alt={profile.fullName}
+                    referrerPolicy="no-referrer"
+                    className="w-16 h-16 rounded-full object-cover border border-slate-200 dark:border-slate-700"
+                  />
+                ) : (
+                  <div className="w-16 h-16 rounded-full bg-blue-600 text-white text-xl font-bold flex items-center justify-center">
+                    {(profile.fullName || profile.username || 'A').charAt(0).toUpperCase()}
+                  </div>
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <h2 data-no-translate="true" className="text-lg font-bold text-slate-900 dark:text-white truncate">
+                      {profile.fullName}
+                    </h2>
+                    <VerificationBadge user={profile} size="sm" />
+                  </div>
+                  <p data-no-translate="true" className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                    @{profile.username}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTab('settings')}
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-lg cursor-pointer self-start sm:self-center"
+                >
+                  Ubah Pengaturan
+                </button>
+              </div>
+              <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+                <div>
+                  <dt className="text-slate-500 dark:text-slate-400">Email Akun</dt>
+                  <dd className="mt-1 font-semibold text-slate-900 dark:text-white break-all">
+                    {privateInfo?.email || firebaseUser?.email || profile.email || '-'}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-slate-500 dark:text-slate-400">Peran Workspace</dt>
+                  <dd className="mt-1 font-mono uppercase font-semibold text-slate-900 dark:text-white">
+                    {profile.role || 'advertiser'}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-slate-500 dark:text-slate-400">Saldo Iklan Saat Ini</dt>
+                  <dd className="mt-1 font-mono tabular-nums font-bold text-blue-600 dark:text-blue-400">
+                    {formatMoney(profile.advertiserBalance || 0)}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-slate-500 dark:text-slate-400">ID Pengguna (UID)</dt>
+                  <dd className="mt-1 font-mono text-[11px] text-slate-700 dark:text-slate-300 break-all">
+                    {profile.uid}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+          </div>
+        )}
+
+        {/* Settings Hub Header + Segmented Tabs */}
+        {parsedRoute.section === 'settings' && (
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-1.5 inline-flex flex-wrap gap-1">
+            {[
+              { id: 'general', label: 'Umum & Keamanan', sub: 'settings' },
+              { id: 'webhooks', label: 'Webhooks', sub: 'settings/webhooks' },
+              { id: 'premium', label: 'Premium', sub: 'settings/premium' },
+              { id: 'activity-log', label: 'Log Aktivitas', sub: 'settings/activity-log' },
+            ].map((st) => {
+              const active = parsedRoute.subTab === st.id;
+              return (
+                <button
+                  key={st.id}
+                  type="button"
+                  onClick={() => goSubPath(st.sub)}
+                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-blue-600 text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {st.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Webhooks Tab (inside Settings hub) */}
+        {parsedRoute.section === 'settings' && parsedRoute.subTab === 'webhooks' && (
+          <AdvertiserWebhooksTab onNotify={onNotify} />
+        )}
+
+        {/* Activity Log Tab (inside Settings hub) */}
+        {parsedRoute.section === 'settings' && parsedRoute.subTab === 'activity-log' && (
           <AdvertiserActivityLogTab
             uid={profile.uid}
             campaigns={campaigns}
@@ -6240,8 +6626,8 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
           </div>
         )}
 
-        {/* Premium Membership Tab */}
-        {tab === 'premium' && (
+        {/* Premium Membership Tab (inside Settings hub) */}
+        {parsedRoute.section === 'settings' && parsedRoute.subTab === 'premium' && (
           <PublisherPremiumTab
             roleContext="advertiser"
             profile={profile}
@@ -6253,8 +6639,8 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
           />
         )}
 
-        {/* Support Center Tab (Separated Support Tickets vs Live Chat) */}
-        {tab === 'support' && (
+        {/* Support Center Tab (Help Hub) */}
+        {parsedRoute.section === 'help' && (
           <div className="space-y-6">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
@@ -6546,8 +6932,8 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
           </div>
         )}
 
-        {/* Pengaturan Akun Advertiser Tab (Umum, Ubah Kata Sandi, Autentikasi & Keamanan) */}
-        {tab === 'account_settings' && (
+        {/* Pengaturan Akun Advertiser Tab (General & Security inside Settings hub) */}
+        {parsedRoute.section === 'settings' && parsedRoute.subTab === 'general' && (
           <AdvertiserAccountSettingsTab
             profile={profile}
             privateInfo={privateInfo}
@@ -6579,6 +6965,26 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
               onNavigate('landing');
             }}
           />
+        )}
+        {/* In-shell 404 Not Found for invalid /advertiser/* routes */}
+        {parsedRoute.section === 'not_found' && (
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-10 text-center space-y-4 max-w-lg mx-auto">
+            <p className="text-3xl font-mono font-bold text-slate-900 dark:text-white">404</p>
+            <h1 className="text-lg font-bold text-slate-900 dark:text-white">
+              Halaman Advertiser Tidak Ditemukan
+            </h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Alamat yang Anda buka tidak tersedia di Advertiser Center atau ID campaign/media tidak valid.
+            </p>
+            <button
+              type="button"
+              onClick={() => setTab('dashboard')}
+              className="inline-flex items-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Kembali ke Dashboard</span>
+            </button>
+          </div>
         )}
             </>
           )}

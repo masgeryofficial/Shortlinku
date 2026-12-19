@@ -21,34 +21,34 @@ export interface AdvertiserBottomNavItem {
 
 const ADVERTISER_BOTTOM_NAV_ITEMS: AdvertiserBottomNavItem[] = [
   {
-    tab: 'campaigns',
-    label: 'Beranda',
-    route: getAdvertiserTabFullPath('campaigns'),
+    tab: 'dashboard',
+    label: 'Dashboard',
+    route: getAdvertiserTabFullPath('dashboard'),
     icon: House,
   },
   {
-    tab: 'reports',
-    label: 'Laporan Performa',
-    route: getAdvertiserTabFullPath('reports'),
+    tab: 'analytics',
+    label: 'Analytics',
+    route: getAdvertiserTabFullPath('analytics'),
     icon: ChartNoAxesCombined,
   },
   {
     tab: 'create',
-    label: 'Buat Kampanye',
+    label: 'Buat Campaign',
     route: getAdvertiserTabFullPath('create'),
     icon: Plus,
     isCenter: true,
   },
   {
-    tab: 'billing',
-    label: 'Saldo & Invoice',
-    route: getAdvertiserTabFullPath('billing'),
+    tab: 'wallet',
+    label: 'Wallet',
+    route: getAdvertiserTabFullPath('wallet'),
     icon: Wallet,
   },
   {
-    tab: 'account_settings',
-    label: 'Pengaturan Akun',
-    route: getAdvertiserTabFullPath('account_settings'),
+    tab: 'profile',
+    label: 'Profil',
+    route: getAdvertiserTabFullPath('profile'),
     icon: UserRound,
   },
 ];

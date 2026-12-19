@@ -168,9 +168,16 @@ import {
   pgPurgeExpiredKycRecords,
   pgUpsertAdvertiserVideoAsset,
   pgListAdvertiserVideoAssets,
+  pgGetAdvertiserVideoAssetById,
+  pgUpdateAdvertiserVideoAssetMeta,
+  pgMarkAdvertiserVideoAssetDeleteState,
+  pgAcquireAdvertiserMediaDeleteLock,
   pgLinkAdvertiserVideoAssetToCampaign,
   pgDeleteAdvertiserVideoAssetByUrl,
   pgCountCampaignsUsingVideoUrl,
+  pgListAdvertiserAudiencePresets,
+  pgUpsertAdvertiserAudiencePreset,
+  pgDeleteAdvertiserAudiencePreset,
   pgGetPublisherMonetizationSummary,
   txRunDailyRevenueSettlement,
   pgGetRevenueReconciliationReport,
@@ -4448,6 +4455,19 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     }
   }
 
+  const ADVERTISER_MEDIA_IMAGE_MIMES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'] as const;
+
+  function isSafeHttpMediaUrl(rawUrl: string): boolean {
+    const clean = String(rawUrl || '').trim();
+    if (!clean) return true;
+    try {
+      const parsed = new URL(clean);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      return clean.startsWith('/');
+    }
+  }
+
   function isOwnedVercelBlobVideoUrl(rawUrl: string, uid: string): boolean {
     if (!isVercelBlobVideoUrl(rawUrl)) return false;
     const safeUid = toSafeAdvertiserFolderUid(uid);
@@ -4457,28 +4477,42 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       const normalizedPath = decodeURIComponent(parsed.pathname).replace(/^\/+/, '');
       return (
         normalizedPath.startsWith(`advertisers/${safeUid}/videos/`) ||
-        normalizedPath.startsWith(`advertisers/${uid}/videos/`)
+        normalizedPath.startsWith(`advertisers/${uid}/videos/`) ||
+        normalizedPath.startsWith(`advertisers/${safeUid}/images/`) ||
+        normalizedPath.startsWith(`advertisers/${uid}/images/`) ||
+        normalizedPath.startsWith(`advertisers/${safeUid}/thumbnails/`) ||
+        normalizedPath.startsWith(`advertisers/${uid}/thumbnails/`)
       );
     } catch {
       return false;
     }
   }
 
-  function validateAdvertiserVideoPathname(rawPathname: string, uid: string): { ok: true; pathname: string } | { ok: false; error: string } {
+  function validateAdvertiserVideoPathname(rawPathname: string, uid: string): { ok: true; pathname: string; kind: 'video' | 'image' | 'thumbnail' } | { ok: false; error: string } {
     const safeUid = toSafeAdvertiserFolderUid(uid);
     const cleaned = String(rawPathname || '').trim().replace(/^\/+/, '');
     if (!safeUid || !cleaned || cleaned.includes('..') || cleaned.includes('\\')) {
-      return { ok: false, error: 'Folder penyimpanan video tidak valid.' };
+      return { ok: false, error: 'Folder penyimpanan media tidak valid.' };
     }
-    const expectedPrefix = `advertisers/${safeUid}/videos/`;
-    if (!cleaned.startsWith(expectedPrefix)) {
-      return { ok: false, error: 'Folder penyimpanan video harus berada di direktori akun Advertiser Anda.' };
+    const videoPrefix = `advertisers/${safeUid}/videos/`;
+    const imagePrefix = `advertisers/${safeUid}/images/`;
+    const thumbPrefix = `advertisers/${safeUid}/thumbnails/`;
+    if (cleaned.startsWith(videoPrefix)) {
+      const filePart = cleaned.slice(videoPrefix.length);
+      if (!filePart || filePart.includes('/') || !/\.(mp4|webm|mov)$/i.test(filePart)) {
+        return { ok: false, error: 'Format file video tidak didukung. Gunakan MP4, WebM, atau MOV.' };
+      }
+      return { ok: true, pathname: cleaned, kind: 'video' };
     }
-    const filePart = cleaned.slice(expectedPrefix.length);
-    if (!filePart || filePart.includes('/') || !/\.(mp4|webm|mov)$/i.test(filePart)) {
-      return { ok: false, error: 'Format file video tidak didukung. Gunakan MP4, WebM, atau MOV.' };
+    if (cleaned.startsWith(imagePrefix) || cleaned.startsWith(thumbPrefix)) {
+      const prefix = cleaned.startsWith(thumbPrefix) ? thumbPrefix : imagePrefix;
+      const filePart = cleaned.slice(prefix.length);
+      if (!filePart || filePart.includes('/') || !/\.(jpg|jpeg|png|webp|gif)$/i.test(filePart)) {
+        return { ok: false, error: 'Format gambar tidak didukung. Gunakan JPG, PNG, WebP, atau GIF.' };
+      }
+      return { ok: true, pathname: cleaned, kind: cleaned.startsWith(thumbPrefix) ? 'thumbnail' : 'image' };
     }
-    return { ok: true, pathname: cleaned };
+    return { ok: false, error: 'Folder penyimpanan media harus berada di direktori akun Advertiser Anda.' };
   }
 
   async function verifyAdvertiserCampaignOwnership(
@@ -4516,7 +4550,18 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     originalFilename?: string;
     contentType?: string;
     sizeBytes?: number;
+    durationSec?: number;
+    width?: number;
+    height?: number;
+    aspectRatio?: string;
+    thumbnailUrl?: string;
+    assetKind?: 'video' | 'image' | 'thumbnail';
+    uploadStatus?: string;
+    processingStatus?: string;
   }): Promise<AdvertiserVideoAssetRecord> {
+    const computedKind: 'video' | 'image' | 'thumbnail' =
+      input.assetKind ||
+      (String(input.contentType || '').toLowerCase().startsWith('image/') ? 'image' : 'video');
     if (hasDatabaseUrl()) {
       const saved = await pgUpsertAdvertiserVideoAsset({
         advertiserUid: input.advertiserUid,
@@ -4526,6 +4571,14 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         originalFilename: input.originalFilename,
         contentType: input.contentType,
         sizeBytes: input.sizeBytes,
+        durationSec: input.durationSec,
+        width: input.width,
+        height: input.height,
+        aspectRatio: input.aspectRatio,
+        thumbnailUrl: input.thumbnailUrl,
+        assetKind: computedKind,
+        uploadStatus: input.uploadStatus || 'completed',
+        processingStatus: input.processingStatus || 'ready',
         storageProvider: 'vercel_blob',
         status: 'ready',
       });
@@ -4534,21 +4587,32 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     const now = new Date().toISOString();
     const list = memoryAdvertiserVideoAssets.get(input.advertiserUid) || [];
     const existingIdx = list.findIndex((x) => x.blobUrl === input.blobUrl);
+    const prev = existingIdx >= 0 ? list[existingIdx] : undefined;
     const record: AdvertiserVideoAssetRecord = {
-      id: existingIdx >= 0 ? list[existingIdx].id : `vid_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+      id: prev ? prev.id : `vid_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
       advertiserUid: input.advertiserUid,
-      campaignId: String(input.campaignId || (existingIdx >= 0 ? list[existingIdx].campaignId : '') || ''),
+      campaignId: String(input.campaignId || prev?.campaignId || ''),
       blobUrl: input.blobUrl,
-      pathname: String(input.pathname || (existingIdx >= 0 ? list[existingIdx].pathname : '') || ''),
-      originalFilename: String(input.originalFilename || (existingIdx >= 0 ? list[existingIdx].originalFilename : '') || ''),
-      contentType: String(input.contentType || 'video/mp4'),
-      sizeBytes: Math.max(0, Number(input.sizeBytes || (existingIdx >= 0 ? list[existingIdx].sizeBytes : 0)) || 0),
+      pathname: String(input.pathname || prev?.pathname || ''),
+      originalFilename: String(input.originalFilename || prev?.originalFilename || ''),
+      contentType: String(input.contentType || prev?.contentType || 'video/mp4'),
+      sizeBytes: Math.max(0, Number(input.sizeBytes || prev?.sizeBytes || 0) || 0),
+      durationSec: Math.max(0, Number(input.durationSec ?? prev?.durationSec ?? 0) || 0),
+      width: Math.max(0, Math.round(Number(input.width ?? prev?.width ?? 0) || 0)),
+      height: Math.max(0, Math.round(Number(input.height ?? prev?.height ?? 0) || 0)),
+      aspectRatio: String(input.aspectRatio ?? prev?.aspectRatio ?? ''),
+      thumbnailUrl: String(input.thumbnailUrl ?? prev?.thumbnailUrl ?? ''),
+      assetKind: computedKind,
+      uploadStatus: String(input.uploadStatus || prev?.uploadStatus || 'completed'),
+      processingStatus: String(input.processingStatus || prev?.processingStatus || 'ready'),
+      blobDeleteStatus: prev?.blobDeleteStatus || 'active',
+      blobDeleteError: prev?.blobDeleteError || '',
       storageProvider: 'vercel_blob',
       status: 'ready',
-      createdAt: existingIdx >= 0 ? list[existingIdx].createdAt : now,
+      createdAt: prev ? prev.createdAt : now,
       updatedAt: now,
     };
-    const nextList = [record, ...list.filter((x) => x.blobUrl !== input.blobUrl)].slice(0, 30);
+    const nextList = [record, ...list.filter((x) => x.blobUrl !== input.blobUrl)].slice(0, 100);
     memoryAdvertiserVideoAssets.set(input.advertiserUid, nextList);
     return record;
   }
@@ -4581,7 +4645,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
 
       // 1. Authenticated metadata confirmation after direct client upload completes
-      if (body.action === 'confirm_video') {
+      if (body.action === 'confirm_video' || body.action === 'confirm_media') {
         try {
           const tokenUser = await resolveOperationalUser(req, res);
           if (!tokenUser) return;
@@ -4592,9 +4656,17 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
           const contentType = String(body.contentType || 'video/mp4').trim().toLowerCase();
           const sizeBytes = Number(body.sizeBytes || 0);
           const campaignId = String(body.campaignId || '').trim();
+          const durationSec = Math.max(0, Number(body.durationSec || 0) || 0);
+          const width = Math.max(0, Math.round(Number(body.width || 0) || 0));
+          const height = Math.max(0, Math.round(Number(body.height || 0) || 0));
+          const aspectRatio = String(body.aspectRatio || '').trim().slice(0, 24);
+          const thumbnailUrl = String(body.thumbnailUrl || '').trim();
+          const rawKind = String(body.assetKind || '').trim();
+          const isImageMime = (ADVERTISER_MEDIA_IMAGE_MIMES as readonly string[]).includes(contentType);
+          const isVideoMime = (ADVERTISER_VIDEO_ALLOWED_MIMES as readonly string[]).includes(contentType);
 
           if (!isOwnedVercelBlobVideoUrl(blobUrl, uid)) {
-            return res.status(403).json({ error: 'URL video Blob tidak valid atau bukan milik akun Advertiser Anda.' });
+            return res.status(403).json({ error: 'URL media Blob tidak valid atau bukan milik akun Advertiser Anda.' });
           }
           if (pathname) {
             const pathCheck = validateAdvertiserVideoPathname(pathname, uid);
@@ -4602,11 +4674,19 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
               return res.status(403).json({ error: pathCheck.error });
             }
           }
-          if (!ADVERTISER_VIDEO_ALLOWED_MIMES.includes(contentType as any)) {
-            return res.status(400).json({ error: 'Format video tidak didukung. Gunakan MP4, WebM, atau MOV.' });
+          if (!isVideoMime && !isImageMime) {
+            return res.status(400).json({ error: 'Format media tidak didukung. Gunakan MP4, WebM, MOV, JPG, PNG, WebP, atau GIF.' });
           }
-          if (!Number.isFinite(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_ADVERTISER_VIDEO_BYTES) {
-            return res.status(400).json({ error: 'Ukuran video harus antara 1 byte hingga 500 MB.' });
+          const maxBytes = isVideoMime ? MAX_ADVERTISER_VIDEO_BYTES : 20 * 1024 * 1024;
+          if (!Number.isFinite(sizeBytes) || sizeBytes <= 0 || sizeBytes > maxBytes) {
+            return res.status(400).json({
+              error: isVideoMime
+                ? 'Ukuran video harus antara 1 byte hingga 500 MB.'
+                : 'Ukuran gambar harus antara 1 byte hingga 20 MB.',
+            });
+          }
+          if (thumbnailUrl && !isSafeHttpMediaUrl(thumbnailUrl)) {
+            return res.status(400).json({ error: 'URL thumbnail tidak valid.' });
           }
           if (campaignId) {
             const ownCheck = await verifyAdvertiserCampaignOwnership(uid, campaignId);
@@ -4614,6 +4694,9 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
               return res.status(ownCheck.status).json({ error: ownCheck.error });
             }
           }
+
+          const assetKind: 'video' | 'image' | 'thumbnail' =
+            rawKind === 'thumbnail' ? 'thumbnail' : isImageMime ? 'image' : 'video';
 
           const asset = await saveAdvertiserVideoMetadata({
             advertiserUid: uid,
@@ -4623,10 +4706,18 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
             originalFilename,
             contentType,
             sizeBytes,
+            durationSec,
+            width,
+            height,
+            aspectRatio,
+            thumbnailUrl,
+            assetKind,
+            uploadStatus: 'completed',
+            processingStatus: 'ready',
           });
           return res.json({ ok: true, asset });
         } catch (err: any) {
-          return res.status(500).json({ error: err?.message || 'Gagal menyimpan metadata video ke database.' });
+          return res.status(500).json({ error: err?.message || 'Gagal menyimpan metadata media ke database.' });
         }
       }
 
@@ -4689,9 +4780,12 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
               }
             }
 
+            const isImgUpload = pathCheck.kind === 'image' || pathCheck.kind === 'thumbnail';
             return {
-              allowedContentTypes: [...ADVERTISER_VIDEO_ALLOWED_MIMES],
-              maximumSizeInBytes: MAX_ADVERTISER_VIDEO_BYTES,
+              allowedContentTypes: isImgUpload
+                ? [...ADVERTISER_MEDIA_IMAGE_MIMES]
+                : [...ADVERTISER_VIDEO_ALLOWED_MIMES],
+              maximumSizeInBytes: isImgUpload ? 20 * 1024 * 1024 : MAX_ADVERTISER_VIDEO_BYTES,
               addRandomSuffix: true,
               allowOverwrite: false,
               tokenPayload: JSON.stringify({
@@ -4699,6 +4793,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
                 campaignId: parsedCampaignId,
                 originalFilename: parsedOriginalFilename,
                 sizeBytes: parsedSizeBytes,
+                assetKind: pathCheck.kind,
               }),
             };
           },
@@ -4723,6 +4818,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
               originalFilename: String(meta.originalFilename || ''),
               contentType: blob.contentType || 'video/mp4',
               sizeBytes: Number(meta.sizeBytes || 0),
+              assetKind: meta.assetKind === 'image' || meta.assetKind === 'thumbnail' ? meta.assetKind : 'video',
             });
           },
         });
@@ -14346,6 +14442,431 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       return res.json({ ok: true, id });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Gagal menghapus kampanye.' });
+    }
+  });
+
+  // --- Advertiser Center: Campaign Detail & Duplicate ---
+  app.get('/api/advertiser/campaigns/:id', async (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const id = String(req.params.id || '').trim();
+      let campaign: Record<string, any> | null = null;
+      if (hasDatabaseUrl()) {
+        const q = await pgQuery(
+          'SELECT * FROM ad_campaigns WHERE id = $1 AND advertiser_id = $2 LIMIT 1',
+          [id, uid]
+        );
+        if (q.rows.length > 0) {
+          campaign = mapCampaignRow(q.rows[0]);
+        }
+      }
+      if (!campaign && platformStore.campaigns?.[id] && String(platformStore.campaigns[id].advertiserId || '') === uid) {
+        campaign = platformStore.campaigns[id];
+      }
+      if (!campaign) {
+        return res.status(404).json({ error: 'Kampanye tidak ditemukan atau bukan milik akun Anda.' });
+      }
+      return res.json({ ok: true, campaign });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat detail kampanye.' });
+    }
+  });
+
+  app.post('/api/advertiser/campaigns/:id/duplicate', async (req: Request, res: Response) => {
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const srcId = String(req.params.id || '').trim();
+      let source: Record<string, any> | null = null;
+      if (hasDatabaseUrl()) {
+        const q = await pgQuery(
+          'SELECT * FROM ad_campaigns WHERE id = $1 AND advertiser_id = $2 LIMIT 1',
+          [srcId, uid]
+        );
+        if (q.rows.length > 0) source = mapCampaignRow(q.rows[0]);
+      }
+      if (!source && platformStore.campaigns?.[srcId] && String(platformStore.campaigns[srcId].advertiserId || '') === uid) {
+        source = platformStore.campaigns[srcId];
+      }
+      if (!source) {
+        return res.status(404).json({ error: 'Kampanye sumber tidak ditemukan atau bukan milik Anda.' });
+      }
+      const now = new Date().toISOString();
+      const newId = `cmp_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const cloned: Record<string, any> = {
+        ...source,
+        id: newId,
+        advertiserId: uid,
+        name: `${String(source.name || 'Campaign').slice(0, 100)} (Salinan)`,
+        status: 'draft',
+        spentUsd: 0,
+        spentTodayUsd: 0,
+        impressions: 0,
+        clicks: 0,
+        validClicks: 0,
+        invalidClicks: 0,
+        conversions: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      if (hasDatabaseUrl()) {
+        await pgUpsertCampaign(cloned);
+      }
+      platformStore.campaigns[newId] = cloned;
+      cachedFsCampaignsEntry = null;
+      saveStoreNow();
+      return res.status(201).json({ ok: true, campaign: cloned });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menduplikasi kampanye.' });
+    }
+  });
+
+  // --- Advertiser Center: Media Library CRUD (Vercel Blob + Neon Metadata) ---
+  app.get('/api/advertiser/media', async (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const rawItems = hasDatabaseUrl()
+        ? await pgListAdvertiserVideoAssets(uid, 100)
+        : (memoryAdvertiserVideoAssets.get(uid) || []).filter((a) => a.status !== 'deleted');
+
+      const campaignList = hasDatabaseUrl()
+        ? (await pgQuery('SELECT id, name, status, video_url, image_url FROM ad_campaigns WHERE advertiser_id = $1', [uid])).rows
+        : Object.values(platformStore.campaigns || {})
+            .filter((c: any) => c && c.advertiserId === uid)
+            .map((c: any) => ({
+              id: c.id,
+              name: c.name,
+              status: c.status,
+              video_url: c.videoUrl || '',
+              image_url: c.imageUrl || '',
+            }));
+
+      const items = rawItems.map((item) => {
+        const linkedCampaigns = campaignList
+          .filter(
+            (c: any) =>
+              (c.video_url && String(c.video_url).trim() === item.blobUrl) ||
+              (c.image_url && String(c.image_url).trim() === item.blobUrl) ||
+              (item.campaignId && String(c.id) === item.campaignId)
+          )
+          .map((c: any) => ({
+            id: String(c.id),
+            name: String(c.name || c.id),
+            status: String(c.status || 'draft'),
+          }));
+        return {
+          ...item,
+          linkedCampaigns,
+        };
+      });
+
+      const blobConfigured = Boolean(String(process.env.BLOB_READ_WRITE_TOKEN || '').trim());
+      return res.json({
+        ok: true,
+        items,
+        blobConfigured,
+        maxVideoBytes: MAX_ADVERTISER_VIDEO_BYTES,
+        maxImageBytes: 20 * 1024 * 1024,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat Media Library.' });
+    }
+  });
+
+  app.get('/api/advertiser/media/:id', async (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const assetId = String(req.params.id || '').trim();
+      const asset = hasDatabaseUrl()
+        ? await pgGetAdvertiserVideoAssetById(uid, assetId)
+        : (memoryAdvertiserVideoAssets.get(uid) || []).find((a) => a.id === assetId) || null;
+      if (!asset || asset.status === 'deleted') {
+        return res.status(404).json({ error: 'Media tidak ditemukan atau bukan milik akun Anda.' });
+      }
+      const campaignList = hasDatabaseUrl()
+        ? (await pgQuery('SELECT id, name, status, video_url, image_url FROM ad_campaigns WHERE advertiser_id = $1', [uid])).rows
+        : Object.values(platformStore.campaigns || {})
+            .filter((c: any) => c && c.advertiserId === uid)
+            .map((c: any) => ({
+              id: c.id,
+              name: c.name,
+              status: c.status,
+              video_url: c.videoUrl || '',
+              image_url: c.imageUrl || '',
+            }));
+      const linkedCampaigns = campaignList
+        .filter(
+          (c: any) =>
+            (c.video_url && String(c.video_url).trim() === asset.blobUrl) ||
+            (c.image_url && String(c.image_url).trim() === asset.blobUrl) ||
+            (asset.campaignId && String(c.id) === asset.campaignId)
+        )
+        .map((c: any) => ({
+          id: String(c.id),
+          name: String(c.name || c.id),
+          status: String(c.status || 'draft'),
+        }));
+      return res.json({ ok: true, asset: { ...asset, linkedCampaigns } });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat detail media.' });
+    }
+  });
+
+  app.patch('/api/advertiser/media/:id', async (req: Request, res: Response) => {
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const assetId = String(req.params.id || '').trim();
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
+
+      const existing = hasDatabaseUrl()
+        ? await pgGetAdvertiserVideoAssetById(uid, assetId)
+        : (memoryAdvertiserVideoAssets.get(uid) || []).find((a) => a.id === assetId) || null;
+      if (!existing || existing.status === 'deleted') {
+        return res.status(404).json({ error: 'Media tidak ditemukan atau bukan milik akun Anda.' });
+      }
+
+      if (body.campaignId !== undefined && String(body.campaignId || '').trim() !== '') {
+        const own = await verifyAdvertiserCampaignOwnership(uid, String(body.campaignId).trim());
+        if (!own.ok) return res.status(own.status).json({ error: own.error });
+      }
+      if (body.thumbnailUrl !== undefined && !isSafeHttpMediaUrl(String(body.thumbnailUrl || ''))) {
+        return res.status(400).json({ error: 'URL thumbnail harus diawali http:// atau https://.' });
+      }
+
+      const patch = {
+        ...(body.originalFilename !== undefined ? { originalFilename: String(body.originalFilename).trim().slice(0, 240) } : {}),
+        ...(body.campaignId !== undefined ? { campaignId: String(body.campaignId || '').trim() } : {}),
+        ...(body.thumbnailUrl !== undefined ? { thumbnailUrl: String(body.thumbnailUrl || '').trim() } : {}),
+        ...(body.durationSec !== undefined ? { durationSec: Math.max(0, Number(body.durationSec) || 0) } : {}),
+        ...(body.width !== undefined ? { width: Math.max(0, Math.round(Number(body.width) || 0)) } : {}),
+        ...(body.height !== undefined ? { height: Math.max(0, Math.round(Number(body.height) || 0)) } : {}),
+        ...(body.aspectRatio !== undefined ? { aspectRatio: String(body.aspectRatio || '').trim().slice(0, 24) } : {}),
+      };
+
+      let updated: AdvertiserVideoAssetRecord | null = null;
+      if (hasDatabaseUrl()) {
+        updated = await pgUpdateAdvertiserVideoAssetMeta(uid, assetId, patch);
+      } else {
+        const list = memoryAdvertiserVideoAssets.get(uid) || [];
+        const idx = list.findIndex((a) => a.id === assetId);
+        if (idx >= 0) {
+          updated = { ...list[idx], ...patch, updatedAt: new Date().toISOString() };
+          list[idx] = updated;
+          memoryAdvertiserVideoAssets.set(uid, list);
+        }
+      }
+      if (!updated) return res.status(404).json({ error: 'Gagal memperbarui metadata media.' });
+      return res.json({ ok: true, asset: updated });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memperbarui media.' });
+    }
+  });
+
+  async function executeSafeAdvertiserMediaDelete(
+    uid: string,
+    assetId: string,
+    res: Response,
+    opts: { requireBlobToken: boolean }
+  ): Promise<void> {
+    const blobToken = String(process.env.BLOB_READ_WRITE_TOKEN || '').trim();
+    if (hasDatabaseUrl()) {
+      const lock = await pgAcquireAdvertiserMediaDeleteLock(uid, assetId);
+      if (!lock.ok) {
+        res.status(lock.status).json({
+          error: lock.error,
+          code: lock.code,
+          ...(lock.linkedCampaigns ? { linkedCampaigns: lock.linkedCampaigns } : {}),
+        });
+        return;
+      }
+      const asset = lock.asset;
+      const needsBlobDelete = isVercelBlobVideoUrl(asset.blobUrl);
+      if (needsBlobDelete || opts.requireBlobToken) {
+        if (!blobToken) {
+          await pgMarkAdvertiserVideoAssetDeleteState(
+            uid,
+            asset.id,
+            'delete_failed',
+            'BLOB_READ_WRITE_TOKEN belum tersedia di server.'
+          );
+          res.status(503).json({
+            error: 'Konfigurasi Vercel Blob (BLOB_READ_WRITE_TOKEN) belum tersedia untuk menghapus file dari storage.',
+            retryable: true,
+          });
+          return;
+        }
+        try {
+          await del(asset.blobUrl, { token: blobToken });
+        } catch (blobErr: any) {
+          const msg = String(blobErr?.message || 'Gagal menghapus file di Vercel Blob.');
+          await pgMarkAdvertiserVideoAssetDeleteState(uid, asset.id, 'delete_failed', msg);
+          res.status(502).json({
+            error: `Penghapusan file di Vercel Blob gagal dan ditandai untuk retry: ${msg}`,
+            retryable: true,
+          });
+          return;
+        }
+      }
+      await pgMarkAdvertiserVideoAssetDeleteState(uid, asset.id, 'deleted', '');
+      res.json({ ok: true, id: asset.id, status: 'deleted' });
+      return;
+    }
+
+    // In-memory fallback (no DATABASE_URL) with identical 409/ownership protections
+    const list = memoryAdvertiserVideoAssets.get(uid) || [];
+    const asset = list.find((a) => a.id === assetId) || null;
+    if (!asset || asset.status === 'deleted') {
+      res.status(404).json({ error: 'Media tidak ditemukan atau bukan milik akun Anda.' });
+      return;
+    }
+    if (asset.blobDeleteStatus === 'delete_in_progress') {
+      res.status(409).json({
+        error: 'Penghapusan media sedang diproses oleh permintaan lain. Mohon tunggu sebentar.',
+        code: 'DELETE_IN_PROGRESS',
+      });
+      return;
+    }
+    const activeUsing = Object.values(platformStore.campaigns || {})
+      .filter(
+        (c: any) =>
+          c &&
+          c.advertiserId === uid &&
+          (String(c.videoUrl || '').trim() === asset.blobUrl ||
+            String(c.imageUrl || '').trim() === asset.blobUrl) &&
+          ['active', 'pending', 'pending_review'].includes(String(c.status || '').toLowerCase())
+      )
+      .map((c: any) => ({ id: String(c.id), name: String(c.name || c.id), status: String(c.status) }));
+    if (activeUsing.length > 0) {
+      res.status(409).json({
+        error: `Media masih digunakan oleh campaign aktif/pending (${activeUsing.map((c) => c.name).join(', ')}). Ganti media pada campaign terlebih dahulu sebelum menghapus.`,
+        code: 'IN_USE',
+        linkedCampaigns: activeUsing,
+      });
+      return;
+    }
+    asset.blobDeleteStatus = 'delete_in_progress';
+    const needsBlobDelete = isVercelBlobVideoUrl(asset.blobUrl);
+    if (needsBlobDelete || opts.requireBlobToken) {
+      if (!blobToken) {
+        asset.blobDeleteStatus = 'delete_failed';
+        asset.blobDeleteError = 'BLOB_READ_WRITE_TOKEN belum tersedia di server.';
+        res.status(503).json({
+          error: 'BLOB_READ_WRITE_TOKEN belum dikonfigurasi di server.',
+          retryable: true,
+        });
+        return;
+      }
+      try {
+        await del(asset.blobUrl, { token: blobToken });
+      } catch (blobErr: any) {
+        const msg = String(blobErr?.message || 'Gagal menghapus file di Vercel Blob.');
+        asset.blobDeleteStatus = 'delete_failed';
+        asset.blobDeleteError = msg;
+        res.status(502).json({
+          error: `Penghapusan file di Vercel Blob gagal dan ditandai untuk retry: ${msg}`,
+          retryable: true,
+        });
+        return;
+      }
+    }
+    memoryAdvertiserVideoAssets.set(
+      uid,
+      list.filter((a) => a.id !== asset.id)
+    );
+    res.json({ ok: true, id: asset.id, status: 'deleted' });
+  }
+
+  app.delete('/api/advertiser/media/:id', async (req: Request, res: Response) => {
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const assetId = String(req.params.id || '').trim();
+      await executeSafeAdvertiserMediaDelete(uid, assetId, res, { requireBlobToken: false });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menghapus media.' });
+    }
+  });
+
+  app.post('/api/advertiser/media/:id/retry-delete', async (req: Request, res: Response) => {
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const uid = tokenUser.uid;
+      const assetId = String(req.params.id || '').trim();
+      await executeSafeAdvertiserMediaDelete(uid, assetId, res, { requireBlobToken: true });
+    } catch (err: any) {
+      return res.status(502).json({ error: err?.message || 'Retry penghapusan Blob gagal.' });
+    }
+  });
+
+  // --- Advertiser Center: Audience Targeting Presets (only ad-server supported attributes) ---
+  app.get('/api/advertiser/audience-presets', async (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const items = hasDatabaseUrl() ? await pgListAdvertiserAudiencePresets(tokenUser.uid) : [];
+      return res.json({ ok: true, items });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal memuat preset audiens.' });
+    }
+  });
+
+  app.post('/api/advertiser/audience-presets', async (req: Request, res: Response) => {
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
+      const name = String(body.name || '').trim();
+      if (name.length < 2) {
+        return res.status(400).json({ error: 'Nama preset audiens minimal 2 karakter.' });
+      }
+      if (!hasDatabaseUrl()) {
+        return res.status(503).json({ error: 'Database Neon belum terhubung untuk menyimpan preset audiens.' });
+      }
+      const saved = await pgUpsertAdvertiserAudiencePreset({
+        id: body.id ? String(body.id) : undefined,
+        advertiserUid: tokenUser.uid,
+        name,
+        countries: Array.isArray(body.countries) ? body.countries : [],
+        regions: Array.isArray(body.regions) ? body.regions : [],
+        devices: Array.isArray(body.devices) ? body.devices : [],
+        operatingSystems: Array.isArray(body.operatingSystems) ? body.operatingSystems : [],
+        browsers: Array.isArray(body.browsers) ? body.browsers : [],
+        notes: String(body.notes || ''),
+      });
+      return res.status(201).json({ ok: true, preset: saved });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menyimpan preset audiens.' });
+    }
+  });
+
+  app.delete('/api/advertiser/audience-presets/:id', async (req: Request, res: Response) => {
+    try {
+      const tokenUser = await resolveOperationalUser(req, res);
+      if (!tokenUser) return;
+      const id = String(req.params.id || '').trim();
+      if (!hasDatabaseUrl()) {
+        return res.status(503).json({ error: 'Database Neon belum terhubung.' });
+      }
+      const ok = await pgDeleteAdvertiserAudiencePreset(tokenUser.uid, id);
+      if (!ok) return res.status(404).json({ error: 'Preset audiens tidak ditemukan.' });
+      return res.json({ ok: true, id });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Gagal menghapus preset audiens.' });
     }
   });
 

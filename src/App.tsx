@@ -23,6 +23,7 @@ import { ToastContainer, ToastMessage } from './components/ToastBar';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { generateId } from './lib/defaults';
 import { requestAppealEmailLink, resolveEmailAppealToken } from './lib/dbService';
+import { normalizeLegacyAdvertiserSubPath } from './lib/advertiserRoutes';
 
 type ViewName =
   | 'landing'
@@ -109,7 +110,13 @@ function parseRoute(pathname: string, historyState?: any): ParsedRoute {
     const rest = clean.startsWith('/advertiser/dashboard/')
       ? clean.slice('/advertiser/dashboard/'.length)
       : '';
-    return { view: 'advertiser', param: rest.replace(/^\/+|\/+$/g, '') };
+    const norm = normalizeLegacyAdvertiserSubPath(rest);
+    return { view: 'advertiser', param: norm.subPath };
+  }
+  if (clean.startsWith('/advertiser/')) {
+    const rest = clean.slice('/advertiser/'.length).replace(/^\/+|\/+$/g, '');
+    const norm = normalizeLegacyAdvertiserSubPath(rest);
+    return { view: 'advertiser', param: norm.subPath };
   }
   if (clean === '/admin/login' || clean === '/admin/log-in') {
     return { view: 'admin-login', param: clean === '/admin/log-in' ? 'log-in' : 'login' };
@@ -631,7 +638,22 @@ function AppRouter() {
     if (route.view === 'admin' && isAdmin && window.location.pathname === '/admin') {
       window.history.replaceState({}, '', '/admin/dashboard');
     }
-  }, [route.view, isAdmin]);
+    if (route.view === 'advertiser') {
+      const current = window.location.pathname.replace(/\/+$/, '') || '/';
+      if (current === '/advertiser/dashboard' || current.startsWith('/advertiser/dashboard/')) {
+        const cleanParam = String(route.param || '').replace(/^\/+|\/+$/g, '');
+        const nextUrl = cleanParam ? `/advertiser/${cleanParam}` : '/advertiser';
+        window.history.replaceState({}, '', nextUrl);
+      } else if (current.startsWith('/advertiser/')) {
+        const rest = current.slice('/advertiser/'.length);
+        const norm = normalizeLegacyAdvertiserSubPath(rest);
+        if (norm.wasLegacy) {
+          const nextUrl = norm.subPath ? `/advertiser/${norm.subPath}` : '/advertiser';
+          window.history.replaceState({}, '', nextUrl);
+        }
+      }
+    }
+  }, [route.view, route.param, isAdmin]);
 
   const navigate = useCallback((view: ViewName, subPath?: string) => {
     const pathMap: Record<ViewName, string> = {
@@ -652,7 +674,7 @@ function AppRouter() {
       'reset-password': '/reset-password',
       'reset-password-success': '/reset-password/success',
       dashboard: '/publisher',
-      advertiser: '/advertiser/dashboard',
+      advertiser: '/advertiser',
       admin: '/admin/dashboard',
       'admin-login': '/admin/login',
       help: '/pusat-bantuan',
@@ -671,7 +693,7 @@ function AppRouter() {
       view === 'dashboard' && normalizedDashSub
         ? `/publisher/${normalizedDashSub}`
         : view === 'advertiser' && cleanSub
-        ? `/advertiser/dashboard/${cleanSub}`
+        ? `/advertiser/${cleanSub}`
         : view === 'admin' && cleanSub
         ? `/admin/dashboard/${cleanSub}`
         : view === 'articles' && cleanSub
@@ -1079,7 +1101,12 @@ function AppRouter() {
     terms: 'terms',
     privacy: 'privacy',
   };
-  const publicPageSlug = publicSlugMap[route.view];
+  const isAuthedAdvertiserAtRoot =
+    route.view === 'advertiser_public' &&
+    Boolean(firebaseUser) &&
+    (profile?.role === 'advertiser' ||
+      (profile?.role === 'both' && profile?.activeWorkspace === 'advertiser'));
+  const publicPageSlug = isAuthedAdvertiserAtRoot ? undefined : publicSlugMap[route.view];
 
   const routeKey = `${route.view}:${route.param || ''}`;
 
@@ -1133,9 +1160,13 @@ function AppRouter() {
           onNotify={notify}
         />
       )}
-      {route.view === 'advertiser' && (
+      {(route.view === 'advertiser' ||
+        (route.view === 'advertiser_public' &&
+          firebaseUser &&
+          (profile?.role === 'advertiser' ||
+            (profile?.role === 'both' && profile?.activeWorkspace === 'advertiser')))) && (
         <AdvertiserDashboard
-          subPath={route.param}
+          subPath={route.view === 'advertiser' ? route.param : ''}
           onSubPathChange={(nextSub) => navigate('advertiser', nextSub)}
           onNavigate={(v) => navigate(v)}
           onNotify={notify}

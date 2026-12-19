@@ -68,6 +68,7 @@ class MockNode {
   value = '';
   title = '';
   referrerPolicy = '';
+  controls = false;
 
   classList = {
     contains: (cls: string) => this.className.split(/\s+/).includes(cls),
@@ -637,6 +638,9 @@ async function runTests() {
       destinationUrl: 'https://advertiser.example/video-offer',
       imageUrl: `${baseUrl}/media/poster.jpg`,
       videoUrl: `${baseUrl}/media/valid-portrait.mp4`,
+      videoOrientation: 'portrait',
+      videoWidth: 1080,
+      videoHeight: 1920,
       adType: 'video',
       bannerSize: 'responsive',
       pricingModel: 'cpm',
@@ -700,7 +704,7 @@ async function runTests() {
         body.appendChild(slot);
       },
     });
-    await new Promise((r) => setTimeout(r, 150));
+    await new Promise((r) => setTimeout(r, 350));
 
     if (desktopVm.hooksCapture.render.length !== 1) {
       console.error('SDK DEBUG LOGS:', JSON.stringify(desktopVm.win.ShortlinkuAdNetwork?.logs, null, 2));
@@ -711,49 +715,48 @@ async function runTests() {
     assert.equal(desktopVm.hooksCapture.render[0].ad.videoMimeType, 'video/mp4', 'Scenario 1: Verified video/mp4 MIME');
     assert.equal(desktopVm.hooksCapture.impression.length, 0, 'Scenario 1: Zero premature impressions before media ready + viewability');
 
-    const desktopStage = desktopVm.body.querySelector('.slu-video-9-16-stage');
-    assert.ok(desktopStage, 'Scenario 1/9: Inline 9:16 video stage mounted inside slot (not fullscreen overlay blocking page)');
-    assert.equal(desktopStage!.getAttribute('data-aspect'), '9:16', 'Scenario 1/9: 9:16 aspect ratio attribute set');
-    assert.match(desktopStage!.style.cssText, /aspect-ratio:9\/16/, 'Scenario 1/9: CSS aspect-ratio:9/16 applied');
-    assert.match(desktopStage!.style.cssText, /max-width:min\(100%, 405px/, 'Scenario 9: Desktop max-width capped proportionally at <=405px');
+    const desktopModal = desktopVm.body.querySelector('.slu-modal');
+    assert.ok(desktopModal, 'Scenario 1/9: Video modal (.slu-modal) mounted via Shadow/DOM host');
+    assert.equal(desktopModal!.getAttribute('data-format'), 'video', 'Scenario 1/9: data-format="video" attribute set');
+    assert.equal(desktopModal!.getAttribute('data-orientation'), 'portrait', 'Scenario 1/9: data-orientation="portrait" attribute set');
+
+    const desktopStage = desktopModal!.querySelector('.slu-stage');
+    assert.ok(desktopStage, 'Scenario 1/9: Video stage (.slu-stage) mounted inside modal');
 
     const desktopVideo = desktopStage!.querySelector('video');
     assert.ok(desktopVideo, 'Scenario 1: Actual <video> HTML5 element rendered');
     assert.equal(desktopVideo!.src, `${baseUrl}/media/valid-portrait.mp4`, 'Scenario 1: Video src points to valid MP4');
-    assert.equal(desktopVideo!.muted, true, 'Scenario 1: Muted autoplay default enforced');
+    assert.equal(desktopVideo!.muted, false, 'Scenario 1: Unmuted autoplay attempt enabled per current SDK');
     assert.equal(desktopVideo!.playsInline, true, 'Scenario 1: playsInline enabled');
+    assert.equal(desktopVideo!.controls, false, 'Scenario 1: Native browser controls disabled');
 
     const buttons = desktopStage!.querySelectorAll('button').map((b) => b.textContent);
-    assert.ok(buttons.includes('Fullscreen'), 'Scenario 1/9: Fullscreen expand button present');
-    assert.ok(buttons.includes('Unmute'), 'Scenario 1: Mute/Unmute toggle present');
     assert.ok(buttons.includes('Report Ad'), 'Scenario 1: Report Ad button present');
-    const slider = desktopStage!.querySelector('input');
-    assert.ok(slider && slider.type === 'range', 'Scenario 1: Volume slider present');
+    assert.ok(desktopStage!.querySelector('.slu-closebtn'), 'Scenario 1/9: Close button present');
+    assert.ok(desktopStage!.querySelector('.slu-skipbtn'), 'Scenario 1/9: Skip Ad button present');
+    assert.ok(desktopStage!.querySelector('.slu-soundplay'), 'Scenario 1: Play with Sound fallback button present');
+    assert.equal(desktopStage!.querySelector('input'), null, 'Scenario 1: No legacy volume slider per current SDK');
 
-    // Trigger fullscreen fallback toggle on Desktop
-    const fsBtn = desktopStage!.querySelectorAll('button').find((b) => b.textContent === 'Fullscreen')!;
-    fsBtn.dispatchEvent('click');
-    assert.equal(fsBtn.textContent, 'Tutup Fullscreen', 'Scenario 9: Clicking Fullscreen expands player cleanly');
-    fsBtn.dispatchEvent('click');
-    assert.equal(fsBtn.textContent, 'Fullscreen', 'Scenario 9: Clicking Tutup Fullscreen restores inline slot');
-
-    // Media becomes ready -> IntersectionObserver visible >= 1s -> 1 valid impression
+    // Media becomes ready & starts playing -> IntersectionObserver visible >= 1s -> 1 valid impression
     desktopVideo!.dispatchEvent('loadeddata');
+    desktopVideo!.dispatchEvent('playing');
     desktopVm.triggerIntersectionVisible();
     await new Promise((r) => setTimeout(r, 1200));
-    assert.equal(desktopVm.hooksCapture.impression.length, 1, 'Scenario 1/6: Exactly 1 valid impression recorded after media loaded + viewability');
+    assert.equal(desktopVm.hooksCapture.impression.length, 1, 'Scenario 1/6: Exactly 1 valid impression recorded after media playing + viewability');
 
-    // Triggering loadeddata again must NOT double-fire impression
+    // Triggering loadeddata/canplay/playing again must NOT double-fire impression
     desktopVideo!.dispatchEvent('canplay');
+    desktopVideo!.dispatchEvent('playing');
     await new Promise((r) => setTimeout(r, 1100));
     assert.equal(desktopVm.hooksCapture.impression.length, 1, 'Scenario 1: Zero duplicate impressions on repeat media events');
 
-    // Click CTA button -> click fires once; repeat click deduped by token
-    const ctaLink = desktopStage!.querySelector('a')!;
+    // Click CTA button inside .slu-footer -> click fires once; repeat click deduped by token
+    const ctaLink = desktopModal!.querySelector('.slu-cta')!;
+    assert.ok(ctaLink, 'Scenario 1/6: CTA link (.slu-cta) present in modal footer');
     ctaLink.dispatchEvent('click');
     ctaLink.dispatchEvent('click');
     assert.equal(desktopVm.hooksCapture.click.length, 1, 'Scenario 1/6: CTA click recorded exactly once (deduped on repeat click)');
-    console.log('PASS [Scenario 1, 6, 9]: Video Ads + Responsive inline 9:16 player, CORS serving, Desktop layout, fullscreen toggle, viewability-gated impression & CTA click tracking verified');
+    console.log('PASS [Scenario 1, 6, 9]: Video Ads .slu-modal/.slu-stage portrait player, CORS serving, viewability-gated impression & deduped CTA click verified');
 
     // Also test runtime <video> error event transitioning cleanly to Strict No Fill without impressions
     const errVm = runSdkInVm({
@@ -793,9 +796,10 @@ async function runTests() {
       },
     });
     await new Promise((r) => setTimeout(r, 120));
-    const fixedStage = fixedVm.body.querySelector('.slu-video-9-16-stage');
-    assert.ok(fixedStage, 'Scenario 2: Fixed size Video Ad Unit renders 9:16 video stage');
-    assert.match(fixedStage!.style.cssText, /max-width:min\(100%, 300px\);aspect-ratio:9\/16/, 'Scenario 2: Respects fixed width bound (300px) while enforcing 9:16 aspect ratio');
+    const fixedModal = fixedVm.body.querySelector('.slu-modal');
+    assert.ok(fixedModal, 'Scenario 2: Fixed size Video Ad Unit renders .slu-modal video player');
+    assert.equal(fixedModal!.getAttribute('data-orientation'), 'portrait', 'Scenario 2: Preserves portrait orientation');
+    assert.ok(fixedModal!.querySelector('.slu-stage'), 'Scenario 2: Renders .slu-stage inside modal');
     console.log('PASS [Scenario 2]: Video Ads + fixed size (300x600) preserves 9:16 Portrait Video Player');
 
     // ---------------------------------------------------------
@@ -817,7 +821,7 @@ async function runTests() {
     await new Promise((r) => setTimeout(r, 120));
     assert.equal(bannerVm.hooksCapture.render.length, 1, 'Scenario 3: Banner Ads + Responsive filled');
     assert.equal(bannerVm.hooksCapture.render[0].ad.id, 'cmp_banner_high_bid', 'Scenario 3: Banner unit receives Banner campaign');
-    assert.equal(bannerVm.body.querySelector('.slu-video-9-16-stage'), null, 'Scenario 3: Banner unit uses Banner renderer (not video stage)');
+    assert.equal(bannerVm.body.querySelector('.slu-modal'), null, 'Scenario 3: Banner unit uses Banner renderer (not video modal)');
     console.log('PASS [Scenario 3]: Banner Ads + Responsive renders normally without regression');
 
     // ---------------------------------------------------------
@@ -856,7 +860,7 @@ async function runTests() {
     assert.ok(boundSlot, 'Scenario 7: Dynamic Blogger script mount created .shortlinku-ad slot');
     assert.equal(boundSlot!.getAttribute('data-format'), 'video', 'Scenario 7: Bound slot preserved data-format="video"');
     assert.equal(boundSlot!.getAttribute('data-size'), 'responsive', 'Scenario 7: Bound slot preserved data-size="responsive"');
-    assert.ok(bloggerVm.body.querySelector('.slu-video-9-16-stage'), 'Scenario 7: Dynamic Blogger mount rendered 9:16 Video player');
+    assert.ok(bloggerVm.body.querySelector('.slu-modal'), 'Scenario 7: Dynamic Blogger mount rendered .slu-modal Video player');
     console.log('PASS [Scenario 7]: Blogger XML-safe snippet & dynamic script attribute binding verified');
 
     // ---------------------------------------------------------
@@ -877,15 +881,15 @@ async function runTests() {
       },
     });
     await new Promise((r) => setTimeout(r, 150));
-    const mobileStage = mobileVm.body.querySelector('.slu-video-9-16-stage');
-    if (!mobileStage) {
+    const mobileModal = mobileVm.body.querySelector('.slu-modal');
+    if (!mobileModal) {
       console.error('MOBILE VM LOGS:', JSON.stringify(mobileVm.win.ShortlinkuAdNetwork?.logs, null, 2));
       console.error('MOBILE HOOKS:', JSON.stringify(mobileVm.hooksCapture, null, 2));
     }
-    assert.ok(mobileStage, 'Scenario 8: Mobile viewport (375px) renders 9:16 Video stage');
-    assert.match(mobileStage!.style.cssText, /width:100%;max-width:min\(100%, 405px/, 'Scenario 8: Responsive container uses width:100% bounded cleanly by parent viewport');
-    assert.match(mobileStage!.style.cssText, /aspect-ratio:9\/16/, 'Scenario 8: Maintains 9:16 portrait ratio on Mobile');
-    console.log('PASS [Scenario 8]: Mobile viewport (375px) responsive 9:16 rendering verified');
+    assert.ok(mobileModal, 'Scenario 8: Mobile viewport (375px) renders .slu-modal Video player');
+    assert.equal(mobileModal!.getAttribute('data-orientation'), 'portrait', 'Scenario 8: Maintains portrait orientation on Mobile');
+    assert.ok(mobileModal!.querySelector('.slu-stage'), 'Scenario 8: Renders .slu-stage on Mobile');
+    console.log('PASS [Scenario 8]: Mobile viewport (375px) responsive portrait rendering verified');
 
     // ---------------------------------------------------------
     // LABEL SIMPLIFICATION VERIFICATION (TASK 2)

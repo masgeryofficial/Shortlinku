@@ -2310,9 +2310,37 @@ export const MIGRATION_STATEMENTS: string[] = [
   `ALTER TABLE traffic_appeals ADD COLUMN IF NOT EXISTS idempotency_key TEXT DEFAULT ''`,
   `CREATE INDEX IF NOT EXISTS idx_traffic_appeals_alert_id ON traffic_appeals (fraud_alert_id) WHERE fraud_alert_id <> ''`,
   `ALTER TABLE wallet_ledger ADD COLUMN IF NOT EXISTS idempotency_key TEXT DEFAULT ''`,
+
+  // 79. Additive Advertiser Center Media Library metadata & orphan retry tracking
+  `ALTER TABLE advertiser_video_assets ADD COLUMN IF NOT EXISTS duration_sec DOUBLE PRECISION NOT NULL DEFAULT 0`,
+  `ALTER TABLE advertiser_video_assets ADD COLUMN IF NOT EXISTS width INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE advertiser_video_assets ADD COLUMN IF NOT EXISTS height INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE advertiser_video_assets ADD COLUMN IF NOT EXISTS aspect_ratio TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE advertiser_video_assets ADD COLUMN IF NOT EXISTS thumbnail_url TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE advertiser_video_assets ADD COLUMN IF NOT EXISTS asset_kind TEXT NOT NULL DEFAULT 'video'`,
+  `ALTER TABLE advertiser_video_assets ADD COLUMN IF NOT EXISTS upload_status TEXT NOT NULL DEFAULT 'completed'`,
+  `ALTER TABLE advertiser_video_assets ADD COLUMN IF NOT EXISTS processing_status TEXT NOT NULL DEFAULT 'ready'`,
+  `ALTER TABLE advertiser_video_assets ADD COLUMN IF NOT EXISTS blob_delete_status TEXT NOT NULL DEFAULT 'active'`,
+  `ALTER TABLE advertiser_video_assets ADD COLUMN IF NOT EXISTS blob_delete_error TEXT NOT NULL DEFAULT ''`,
+
+  // 80. Advertiser saved audience targeting presets (only ad-server supported attributes)
+  `CREATE TABLE IF NOT EXISTS advertiser_audience_presets (
+    id TEXT PRIMARY KEY,
+    advertiser_uid TEXT NOT NULL,
+    name TEXT NOT NULL,
+    countries JSONB NOT NULL DEFAULT '[]'::jsonb,
+    regions JSONB NOT NULL DEFAULT '[]'::jsonb,
+    devices JSONB NOT NULL DEFAULT '[]'::jsonb,
+    operating_systems JSONB NOT NULL DEFAULT '[]'::jsonb,
+    browsers JSONB NOT NULL DEFAULT '[]'::jsonb,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_advertiser_audience_presets_uid ON advertiser_audience_presets (advertiser_uid, updated_at DESC)`,
 ];
 
-export const POSTGRES_SCHEMA_VERSION = '2026_12_18_traffic_appeals_refund_v4';
+export const POSTGRES_SCHEMA_VERSION = '2026_12_18_advertiser_center_v5';
 
 export function assertAdditiveStatementsOnly(statements: string[]): void {
   const forbidden = /\b(DROP\s+TABLE|DROP\s+COLUMN|DROP\s+DATABASE|DROP\s+SCHEMA|TRUNCATE\s+TABLE|TRUNCATE\s+|DELETE\s+FROM)\b/i;
@@ -11257,6 +11285,16 @@ export interface AdvertiserVideoAssetRecord {
   originalFilename: string;
   contentType: string;
   sizeBytes: number;
+  durationSec: number;
+  width: number;
+  height: number;
+  aspectRatio: string;
+  thumbnailUrl: string;
+  assetKind: 'video' | 'image' | 'thumbnail';
+  uploadStatus: string;
+  processingStatus: string;
+  blobDeleteStatus: string;
+  blobDeleteError: string;
   storageProvider: string;
   status: string;
   createdAt: string;
@@ -11264,6 +11302,10 @@ export interface AdvertiserVideoAssetRecord {
 }
 
 export function mapAdvertiserVideoAssetRow(row: any): AdvertiserVideoAssetRecord {
+  const extra = row?.extra_data && typeof row.extra_data === 'object' ? row.extra_data : {};
+  const rawKind = String(row.asset_kind || extra.assetKind || (String(row.content_type || '').startsWith('image/') ? 'image' : 'video'));
+  const assetKind: 'video' | 'image' | 'thumbnail' =
+    rawKind === 'thumbnail' ? 'thumbnail' : rawKind === 'image' ? 'image' : 'video';
   return {
     id: String(row.id || ''),
     advertiserUid: String(row.advertiser_uid || ''),
@@ -11273,6 +11315,16 @@ export function mapAdvertiserVideoAssetRow(row: any): AdvertiserVideoAssetRecord
     originalFilename: String(row.original_filename || ''),
     contentType: String(row.content_type || 'video/mp4'),
     sizeBytes: Number(row.size_bytes || 0),
+    durationSec: Number(row.duration_sec ?? extra.durationSec ?? 0),
+    width: Number(row.width ?? extra.width ?? 0),
+    height: Number(row.height ?? extra.height ?? 0),
+    aspectRatio: String(row.aspect_ratio || extra.aspectRatio || ''),
+    thumbnailUrl: String(row.thumbnail_url || extra.thumbnailUrl || ''),
+    assetKind,
+    uploadStatus: String(row.upload_status || extra.uploadStatus || 'completed'),
+    processingStatus: String(row.processing_status || extra.processingStatus || 'ready'),
+    blobDeleteStatus: String(row.blob_delete_status || extra.blobDeleteStatus || 'active'),
+    blobDeleteError: String(row.blob_delete_error || extra.blobDeleteError || ''),
     storageProvider: String(row.storage_provider || 'vercel_blob'),
     status: String(row.status || 'ready'),
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
@@ -11289,6 +11341,14 @@ export async function pgUpsertAdvertiserVideoAsset(input: {
   originalFilename?: string;
   contentType?: string;
   sizeBytes?: number;
+  durationSec?: number;
+  width?: number;
+  height?: number;
+  aspectRatio?: string;
+  thumbnailUrl?: string;
+  assetKind?: 'video' | 'image' | 'thumbnail';
+  uploadStatus?: string;
+  processingStatus?: string;
   storageProvider?: string;
   status?: string;
   extraData?: Record<string, any>;
@@ -11304,12 +11364,16 @@ export async function pgUpsertAdvertiserVideoAsset(input: {
   const res = await query(
     `INSERT INTO advertiser_video_assets (
       id, advertiser_uid, campaign_id, blob_url, pathname,
-      original_filename, content_type, size_bytes, storage_provider, status,
-      extra_data, created_at, updated_at
+      original_filename, content_type, size_bytes,
+      duration_sec, width, height, aspect_ratio, thumbnail_url,
+      asset_kind, upload_status, processing_status,
+      storage_provider, status, extra_data, created_at, updated_at
     ) VALUES (
       $1,$2,$3,$4,$5,
-      $6,$7,$8,$9,$10,
-      $11::jsonb,$12,$13
+      $6,$7,$8,
+      $9,$10,$11,$12,$13,
+      $14,$15,$16,
+      $17,$18,$19::jsonb,$20,$21
     )
     ON CONFLICT (blob_url) DO UPDATE SET
       campaign_id = CASE
@@ -11332,6 +11396,29 @@ export async function pgUpsertAdvertiserVideoAsset(input: {
         WHEN EXCLUDED.size_bytes > 0 THEN EXCLUDED.size_bytes
         ELSE advertiser_video_assets.size_bytes
       END,
+      duration_sec = CASE
+        WHEN EXCLUDED.duration_sec > 0 THEN EXCLUDED.duration_sec
+        ELSE advertiser_video_assets.duration_sec
+      END,
+      width = CASE
+        WHEN EXCLUDED.width > 0 THEN EXCLUDED.width
+        ELSE advertiser_video_assets.width
+      END,
+      height = CASE
+        WHEN EXCLUDED.height > 0 THEN EXCLUDED.height
+        ELSE advertiser_video_assets.height
+      END,
+      aspect_ratio = CASE
+        WHEN EXCLUDED.aspect_ratio <> '' THEN EXCLUDED.aspect_ratio
+        ELSE advertiser_video_assets.aspect_ratio
+      END,
+      thumbnail_url = CASE
+        WHEN EXCLUDED.thumbnail_url <> '' THEN EXCLUDED.thumbnail_url
+        ELSE advertiser_video_assets.thumbnail_url
+      END,
+      asset_kind = COALESCE(NULLIF(EXCLUDED.asset_kind, ''), advertiser_video_assets.asset_kind),
+      upload_status = COALESCE(NULLIF(EXCLUDED.upload_status, ''), advertiser_video_assets.upload_status),
+      processing_status = COALESCE(NULLIF(EXCLUDED.processing_status, ''), advertiser_video_assets.processing_status),
       status = EXCLUDED.status,
       extra_data = COALESCE(advertiser_video_assets.extra_data, '{}'::jsonb) || EXCLUDED.extra_data,
       updated_at = EXCLUDED.updated_at
@@ -11345,6 +11432,14 @@ export async function pgUpsertAdvertiserVideoAsset(input: {
       String(input.originalFilename || '').trim(),
       String(input.contentType || 'video/mp4').trim() || 'video/mp4',
       Math.max(0, Math.round(Number(input.sizeBytes || 0) || 0)),
+      Math.max(0, Number(input.durationSec || 0) || 0),
+      Math.max(0, Math.round(Number(input.width || 0) || 0)),
+      Math.max(0, Math.round(Number(input.height || 0) || 0)),
+      String(input.aspectRatio || '').trim(),
+      String(input.thumbnailUrl || '').trim(),
+      input.assetKind || (String(input.contentType || '').startsWith('image/') ? 'image' : 'video'),
+      String(input.uploadStatus || 'completed').trim(),
+      String(input.processingStatus || 'ready').trim(),
       String(input.storageProvider || 'vercel_blob').trim() || 'vercel_blob',
       String(input.status || 'ready').trim() || 'ready',
       JSON.stringify(input.extraData || {}),
@@ -11353,6 +11448,296 @@ export async function pgUpsertAdvertiserVideoAsset(input: {
     ]
   );
   return res.rows.length > 0 ? mapAdvertiserVideoAssetRow(res.rows[0]) : null;
+}
+
+export async function pgGetAdvertiserVideoAssetById(
+  advertiserUid: string,
+  assetId: string
+): Promise<AdvertiserVideoAssetRecord | null> {
+  if (!hasDatabaseUrl() || !advertiserUid || !assetId) return null;
+  const res = await query(
+    `SELECT * FROM advertiser_video_assets
+     WHERE id = $1 AND advertiser_uid = $2
+     LIMIT 1`,
+    [String(assetId).trim(), String(advertiserUid).trim()]
+  );
+  return res.rows.length > 0 ? mapAdvertiserVideoAssetRow(res.rows[0]) : null;
+}
+
+export async function pgUpdateAdvertiserVideoAssetMeta(
+  advertiserUid: string,
+  assetId: string,
+  patch: {
+    originalFilename?: string;
+    campaignId?: string;
+    thumbnailUrl?: string;
+    durationSec?: number;
+    width?: number;
+    height?: number;
+    aspectRatio?: string;
+    processingStatus?: string;
+  }
+): Promise<AdvertiserVideoAssetRecord | null> {
+  if (!hasDatabaseUrl() || !advertiserUid || !assetId) return null;
+  const fields: string[] = ['updated_at = NOW()'];
+  const values: any[] = [String(assetId).trim(), String(advertiserUid).trim()];
+  let idx = 3;
+  if (patch.originalFilename !== undefined) {
+    fields.push(`original_filename = $${idx++}`);
+    values.push(String(patch.originalFilename).trim().slice(0, 240));
+  }
+  if (patch.campaignId !== undefined) {
+    fields.push(`campaign_id = $${idx++}`);
+    values.push(String(patch.campaignId).trim());
+  }
+  if (patch.thumbnailUrl !== undefined) {
+    fields.push(`thumbnail_url = $${idx++}`);
+    values.push(String(patch.thumbnailUrl).trim());
+  }
+  if (patch.durationSec !== undefined) {
+    fields.push(`duration_sec = $${idx++}`);
+    values.push(Math.max(0, Number(patch.durationSec) || 0));
+  }
+  if (patch.width !== undefined) {
+    fields.push(`width = $${idx++}`);
+    values.push(Math.max(0, Math.round(Number(patch.width) || 0)));
+  }
+  if (patch.height !== undefined) {
+    fields.push(`height = $${idx++}`);
+    values.push(Math.max(0, Math.round(Number(patch.height) || 0)));
+  }
+  if (patch.aspectRatio !== undefined) {
+    fields.push(`aspect_ratio = $${idx++}`);
+    values.push(String(patch.aspectRatio).trim().slice(0, 24));
+  }
+  if (patch.processingStatus !== undefined) {
+    fields.push(`processing_status = $${idx++}`);
+    values.push(String(patch.processingStatus).trim().slice(0, 40));
+  }
+  const res = await query(
+    `UPDATE advertiser_video_assets
+     SET ${fields.join(', ')}
+     WHERE id = $1 AND advertiser_uid = $2
+     RETURNING *`,
+    values
+  );
+  return res.rows.length > 0 ? mapAdvertiserVideoAssetRow(res.rows[0]) : null;
+}
+
+export async function pgMarkAdvertiserVideoAssetDeleteState(
+  advertiserUid: string,
+  assetId: string,
+  state: 'deleted' | 'delete_failed' | 'delete_in_progress' | 'active',
+  errorMessage = ''
+): Promise<void> {
+  if (!hasDatabaseUrl() || !advertiserUid || !assetId) return;
+  await query(
+    `UPDATE advertiser_video_assets
+     SET status = CASE WHEN $3 = 'deleted' THEN 'deleted' ELSE status END,
+         blob_delete_status = $3,
+         blob_delete_error = $4,
+         updated_at = NOW()
+     WHERE id = $1 AND advertiser_uid = $2`,
+    [String(assetId).trim(), String(advertiserUid).trim(), state, String(errorMessage || '').slice(0, 500)]
+  );
+}
+
+export type AcquireMediaDeleteLockResult =
+  | { ok: true; asset: AdvertiserVideoAssetRecord }
+  | { ok: false; status: 404 | 409; code: 'NOT_FOUND' | 'ALREADY_DELETED' | 'DELETE_IN_PROGRESS' | 'IN_USE'; error: string; linkedCampaigns?: { id: string; name: string; status: string }[] };
+
+export async function pgAcquireAdvertiserMediaDeleteLock(
+  advertiserUid: string,
+  assetId: string
+): Promise<AcquireMediaDeleteLockResult> {
+  const uid = String(advertiserUid || '').trim();
+  const cleanId = String(assetId || '').trim();
+  if (!hasDatabaseUrl() || !uid || !cleanId) {
+    return {
+      ok: false,
+      status: 404,
+      code: 'NOT_FOUND',
+      error: 'Media tidak ditemukan atau bukan milik akun Anda.',
+    };
+  }
+  return withTransaction(async (client) => {
+    const assetRes = await client.query(
+      `SELECT * FROM advertiser_video_assets
+       WHERE id = $1 AND advertiser_uid = $2
+       FOR UPDATE`,
+      [cleanId, uid]
+    );
+    if (assetRes.rows.length === 0) {
+      return {
+        ok: false,
+        status: 404,
+        code: 'NOT_FOUND',
+        error: 'Media tidak ditemukan atau bukan milik akun Anda.',
+      };
+    }
+    const asset = mapAdvertiserVideoAssetRow(assetRes.rows[0]);
+    if (asset.status === 'deleted' || asset.blobDeleteStatus === 'deleted') {
+      return {
+        ok: false,
+        status: 404,
+        code: 'ALREADY_DELETED',
+        error: 'Media sudah dihapus sebelumnya.',
+      };
+    }
+    if (asset.blobDeleteStatus === 'delete_in_progress') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'DELETE_IN_PROGRESS',
+        error: 'Penghapusan media sedang diproses oleh permintaan lain. Mohon tunggu sebentar.',
+      };
+    }
+    const refRes = await client.query(
+      `SELECT id, name, status FROM ad_campaigns
+       WHERE advertiser_id = $1
+         AND (video_url = $2 OR image_url = $2)
+         AND LOWER(COALESCE(status, 'draft')) IN ('active', 'pending', 'pending_review')
+       LIMIT 5
+       FOR SHARE`,
+      [uid, asset.blobUrl]
+    );
+    if (refRes.rows.length > 0) {
+      const linkedCampaigns = refRes.rows.map((r: any) => ({
+        id: String(r.id || ''),
+        name: String(r.name || r.id || ''),
+        status: String(r.status || 'active'),
+      }));
+      return {
+        ok: false,
+        status: 409,
+        code: 'IN_USE',
+        error: `Media masih digunakan oleh campaign aktif/pending (${linkedCampaigns.map((c) => c.name).join(', ')}). Ganti media pada campaign terlebih dahulu sebelum menghapus.`,
+        linkedCampaigns,
+      };
+    }
+    await client.query(
+      `UPDATE advertiser_video_assets
+       SET blob_delete_status = 'delete_in_progress',
+           blob_delete_error = '',
+           updated_at = NOW()
+       WHERE id = $1 AND advertiser_uid = $2`,
+      [cleanId, uid]
+    );
+    return {
+      ok: true,
+      asset: {
+        ...asset,
+        blobDeleteStatus: 'delete_in_progress',
+        blobDeleteError: '',
+      },
+    };
+  });
+}
+
+export interface AdvertiserAudiencePresetRecord {
+  id: string;
+  advertiserUid: string;
+  name: string;
+  countries: string[];
+  regions: string[];
+  devices: string[];
+  operatingSystems: string[];
+  browsers: string[];
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+function mapAudiencePresetRow(row: any): AdvertiserAudiencePresetRecord {
+  const arr = (v: any): string[] =>
+    Array.isArray(v) ? v.map((x) => String(x || '').trim()).filter(Boolean) : [];
+  return {
+    id: String(row.id || ''),
+    advertiserUid: String(row.advertiser_uid || ''),
+    name: String(row.name || ''),
+    countries: arr(row.countries),
+    regions: arr(row.regions),
+    devices: arr(row.devices),
+    operatingSystems: arr(row.operating_systems),
+    browsers: arr(row.browsers),
+    notes: String(row.notes || ''),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  };
+}
+
+export async function pgListAdvertiserAudiencePresets(advertiserUid: string): Promise<AdvertiserAudiencePresetRecord[]> {
+  if (!hasDatabaseUrl() || !advertiserUid) return [];
+  const res = await query(
+    `SELECT * FROM advertiser_audience_presets
+     WHERE advertiser_uid = $1
+     ORDER BY updated_at DESC
+     LIMIT 100`,
+    [String(advertiserUid).trim()]
+  );
+  return res.rows.map(mapAudiencePresetRow);
+}
+
+export async function pgUpsertAdvertiserAudiencePreset(input: {
+  id?: string;
+  advertiserUid: string;
+  name: string;
+  countries?: string[];
+  regions?: string[];
+  devices?: string[];
+  operatingSystems?: string[];
+  browsers?: string[];
+  notes?: string;
+}): Promise<AdvertiserAudiencePresetRecord | null> {
+  if (!hasDatabaseUrl() || !input.advertiserUid || !input.name) return null;
+  const id =
+    String(input.id || '').trim() ||
+    `aud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const sanitizeList = (v?: string[]) =>
+    JSON.stringify(
+      Array.from(
+        new Set(
+          (Array.isArray(v) ? v : []).map((x) => String(x || '').trim().slice(0, 64)).filter(Boolean)
+        )
+      ).slice(0, 60)
+    );
+  const res = await query(
+    `INSERT INTO advertiser_audience_presets (
+      id, advertiser_uid, name, countries, regions, devices, operating_systems, browsers, notes, created_at, updated_at
+    ) VALUES ($1,$2,$3,$4::jsonb,$5::jsonb,$6::jsonb,$7::jsonb,$8::jsonb,$9,NOW(),NOW())
+    ON CONFLICT (id) DO UPDATE SET
+      name = EXCLUDED.name,
+      countries = EXCLUDED.countries,
+      regions = EXCLUDED.regions,
+      devices = EXCLUDED.devices,
+      operating_systems = EXCLUDED.operating_systems,
+      browsers = EXCLUDED.browsers,
+      notes = EXCLUDED.notes,
+      updated_at = NOW()
+    WHERE advertiser_audience_presets.advertiser_uid = EXCLUDED.advertiser_uid
+    RETURNING *`,
+    [
+      id,
+      String(input.advertiserUid).trim(),
+      String(input.name).trim().slice(0, 120),
+      sanitizeList(input.countries),
+      sanitizeList(input.regions),
+      sanitizeList(input.devices),
+      sanitizeList(input.operatingSystems),
+      sanitizeList(input.browsers),
+      String(input.notes || '').trim().slice(0, 400),
+    ]
+  );
+  return res.rows.length > 0 ? mapAudiencePresetRow(res.rows[0]) : null;
+}
+
+export async function pgDeleteAdvertiserAudiencePreset(advertiserUid: string, presetId: string): Promise<boolean> {
+  if (!hasDatabaseUrl() || !advertiserUid || !presetId) return false;
+  const res = await query(
+    `DELETE FROM advertiser_audience_presets WHERE id = $1 AND advertiser_uid = $2`,
+    [String(presetId).trim(), String(advertiserUid).trim()]
+  );
+  return Number(res.rowCount || 0) > 0;
 }
 
 export async function pgListAdvertiserVideoAssets(advertiserUid: string, limit = 30): Promise<AdvertiserVideoAssetRecord[]> {
