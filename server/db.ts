@@ -10328,6 +10328,44 @@ export async function pgGetUserCredentialByEmail(email: string): Promise<{
   };
 }
 
+export async function pgGetUserCredentialByUsername(username: string): Promise<{
+  uid: string;
+  email: string;
+  fullName: string;
+  username: string;
+  role: string;
+  status: string;
+  accountStatus: string;
+  passwordHash: string;
+  localPasswordOverride: boolean;
+} | null> {
+  const cleanUsername = String(username || '').trim().toLowerCase();
+  if (!cleanUsername || !hasDatabaseUrl()) return null;
+  const res = await query(
+    `SELECT uid, email, full_name, username, role, status, account_status, password_hash, local_password_override
+     FROM users
+     WHERE LOWER(username) = $1
+       AND COALESCE(account_status, 'active') <> 'deleted'
+       AND COALESCE(deletion_status, 'none') <> 'deleted'
+     ORDER BY created_at ASC
+     LIMIT 1`,
+    [cleanUsername]
+  );
+  if (res.rows.length === 0) return null;
+  const r = res.rows[0];
+  return {
+    uid: String(r.uid),
+    email: String(r.email || ''),
+    fullName: String(r.full_name || ''),
+    username: String(r.username || ''),
+    role: String(r.role || 'publisher'),
+    status: String(r.status || 'active'),
+    accountStatus: String(r.account_status || 'active'),
+    passwordHash: String(r.password_hash || ''),
+    localPasswordOverride: Boolean(r.local_password_override),
+  };
+}
+
 export async function pgUpdateUserPasswordCredentials(input: {
   uid: string;
   passwordHash: string;
