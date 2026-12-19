@@ -50,6 +50,7 @@ import {
   resolveMonetizationSource as engineResolveMonetizationSource,
   roundUsd6,
 } from './appealScoreEngine.ts';
+import { ensureCleanExportZip, EXPORT_ZIP_FILENAME } from './exportZipBuilder.ts';
 
 export interface PgDbBridge {
   query: <T extends Record<string, any> = any>(sql: string, params?: any[]) => Promise<{ rows: T[]; rowCount: number | null }>;
@@ -10215,24 +10216,27 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     }
   });
 
-  // Admin-only download of the verified clean export archive (zero unauthenticated exposure).
+  // Admin-only download of the verified clean export archive (auto-built on demand when missing).
   app.get('/api/admin/export-zip', async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
     if (!actor?.authorized) {
       return res.status(403).json({ error: 'Akses ditolak.' });
     }
-    const exportFilename = 'shortlinku-appeal-recovery-v6-export.zip';
-    const exportPath = path.resolve(process.cwd(), exportFilename);
-    if (!fs.existsSync(exportPath) || !fs.statSync(exportPath).isFile()) {
-      return res.status(404).json({ error: 'File export ZIP tidak ditemukan di root workspace.' });
+    try {
+      const archive = await ensureCleanExportZip(process.cwd());
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('X-Export-File-Count', String(archive.fileCount));
+      return res.download(archive.zipPath, EXPORT_ZIP_FILENAME, (err) => {
+        if (err && !res.headersSent) {
+          res.status(500).json({ error: 'Gagal mengirim file export ZIP.' });
+        }
+      });
+    } catch {
+      return res.status(500).json({
+        error: 'Gagal menyiapkan file export ZIP otomatis. Silakan coba beberapa saat lagi.',
+      });
     }
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    return res.download(exportPath, exportFilename, (err) => {
-      if (err && !res.headersSent) {
-        res.status(500).json({ error: 'Gagal mengirim file export ZIP.' });
-      }
-    });
   });
 
   // Safe, idempotent reconciliation for legacy already-approved appeals (dry-run by default).
