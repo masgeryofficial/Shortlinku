@@ -583,8 +583,13 @@ export function AuthPages({
     }
   };
 
+  const loginIdentifier = email.trim();
+  const isLoginIdentifierValid =
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(loginIdentifier) ||
+    /^[a-zA-Z0-9_.-]{3,32}$/.test(loginIdentifier);
+
   const isLoginFormValid =
-    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) && password.length > 0;
+    isLoginIdentifierValid && password.length > 0;
 
   const isRegisterPasswordCompliant =
     password.length >= minPasswordLen &&
