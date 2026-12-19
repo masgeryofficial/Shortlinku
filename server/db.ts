@@ -631,6 +631,7 @@ export const EXPECTED_SHORTLINKU_TABLES: readonly string[] = [
   'payment_webhook_logs',
   'publisher_events',
   'advertiser_video_assets',
+  'advertiser_audience_presets',
   'homepage_testimonials',
   'testimonial_assets',
   'testimonial_sync_outbox',
