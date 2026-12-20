@@ -1,0 +1,6 @@
+.tmp-auth-test/
+.tmp-production-check/
+src/lib/dbService.ts.before-neon-guard
+
+# Exclude local backup files from deployment
+*.before*

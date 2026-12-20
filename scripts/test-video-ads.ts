@@ -160,7 +160,14 @@ class MockNode {
   }
 
   getBoundingClientRect() {
-    return { left: 0, width: 100, top: 0, height: 100 };
+    return {
+      left: 0,
+      top: 0,
+      right: 100,
+      bottom: 100,
+      width: 100,
+      height: 100,
+    };
   }
 
   play() {
@@ -273,6 +280,7 @@ function runSdkInVm(options: {
   const elementsById: Record<string, MockNode> = {};
   const listeners: Record<string, Array<(ev?: any) => void>> = {};
   const ioInstances: Array<{ cb: (entries: any[]) => void; targets: MockNode[] }> = [];
+  const intervalCallbacks: Array<{ callback: (...args: any[]) => void; delay: number; active: boolean }> = [];
 
   const doc = {
     head,
@@ -380,8 +388,14 @@ function runSdkInVm(options: {
     decodeURIComponent,
     setTimeout,
     clearTimeout,
-    setInterval,
-    clearInterval,
+    setInterval: (callback: (...args: any[]) => void, delay = 0) => {
+      const timer = { callback, delay: Number(delay), active: true };
+      intervalCallbacks.push(timer);
+      return timer;
+    },
+    clearInterval: (timer: any) => {
+      if (timer && typeof timer === 'object' && 'active' in timer) timer.active = false;
+    },
     console,
     fetch: (url: string, init?: any) => {
       const headers = new Headers(init?.headers || {});
@@ -405,6 +419,11 @@ function runSdkInVm(options: {
     body,
     win,
     hooksCapture,
+    triggerInterval: (delay: number) => {
+      for (const timer of intervalCallbacks) {
+        if (timer.active && timer.delay === delay) timer.callback();
+      }
+    },
     triggerIntersectionVisible: () => {
       for (const inst of ioInstances) {
         for (const t of inst.targets) {
@@ -683,6 +702,93 @@ async function runTests() {
     assert.equal(invalidVidJson.reason, 'no_video_inventory', 'Scenario 5: Reason is no_video_inventory');
     console.log('PASS [Scenario 5]: Video Ads rejects 404, text/html, image, and unsafe video URLs with Strict No Fill');
 
+
+    // ---------------------------------------------------------
+    // SCENARIO 10: Responsive Banner strict format
+    // ---------------------------------------------------------
+    const nativeWrongFormat = {
+      ...bannerCampaign,
+      id: 'cmp_native_wrong_format',
+      adType: 'native',
+      bidRate: 9999,
+    };
+
+    setCampaigns({
+      cmp_banner_format_test: { ...bannerCampaign, id: 'cmp_banner_format_test' },
+      cmp_native_wrong_format: nativeWrongFormat,
+    });
+
+    const responsiveFormatResp = await fetch(
+      `${baseUrl}/api/ad-unit/serve/unit_banner_resp`,
+      { headers: { Origin: 'https://external-blog.example' } }
+    );
+    const responsiveFormatJson: any = await responsiveFormatResp.json();
+
+    assert.equal(responsiveFormatJson.filled, true, 'Scenario 10: Responsive Banner should find eligible banner inventory');
+    assert.equal(responsiveFormatJson.ad?.id, 'cmp_banner_format_test', 'Scenario 10: Responsive Banner must reject higher-bid Native creative');
+    assert.equal(responsiveFormatJson.ad?.adType, 'banner', 'Scenario 10: Responsive Banner must return banner creative only');
+    console.log('PASS [Scenario 10]: Responsive Banner rejects non-banner creative even when its bid is higher');
+
+    // ---------------------------------------------------------
+    // SCENARIO 11: Display Banner strict format
+    // ---------------------------------------------------------
+    platformStore.publisherAdUnits.unit_display_test = {
+      ...platformStore.publisherAdUnits.unit_banner_resp,
+      id: 'unit_display_test',
+      name: 'Strict Display Banner Test',
+      format: 'display_banner',
+    };
+
+    setCampaigns({
+      cmp_display_banner_test: { ...bannerCampaign, id: 'cmp_display_banner_test' },
+      cmp_display_native_wrong: {
+        ...nativeWrongFormat,
+        id: 'cmp_display_native_wrong',
+        bidRate: 9999,
+      },
+    });
+
+    const displayFormatResp = await fetch(
+      `${baseUrl}/api/ad-unit/serve/unit_display_test`,
+      { headers: { Origin: 'https://external-blog.example' } }
+    );
+    const displayFormatJson: any = await displayFormatResp.json();
+
+    assert.equal(displayFormatJson.filled, true, 'Scenario 11: Display Banner should find eligible banner inventory');
+    assert.equal(displayFormatJson.ad?.id, 'cmp_display_banner_test', 'Scenario 11: Display Banner must reject Native creative');
+    assert.ok(
+      ['banner', 'display', 'image'].includes(displayFormatJson.ad?.adType),
+      'Scenario 11: Display Banner must return a banner-compatible creative'
+    );
+    console.log('PASS [Scenario 11]: Display Banner rejects non-banner creative');
+
+    // ---------------------------------------------------------
+    // SCENARIO 12: blockedIds campaign rotation
+    // ---------------------------------------------------------
+    setCampaigns({
+      cmp_rotation_first: {
+        ...bannerCampaign,
+        id: 'cmp_rotation_first',
+        bidRate: 500,
+      },
+      cmp_rotation_second: {
+        ...bannerCampaign,
+        id: 'cmp_rotation_second',
+        title: 'Second Rotation Banner',
+        bidRate: 100,
+      },
+    });
+
+    const rotationResp = await fetch(
+      `${baseUrl}/api/ad-unit/serve/unit_banner_resp?blockedIds=cmp_rotation_first`,
+      { headers: { Origin: 'https://external-blog.example' } }
+    );
+    const rotationJson: any = await rotationResp.json();
+
+    assert.equal(rotationJson.filled, true, 'Scenario 12: Rotation should find another eligible campaign');
+    assert.equal(rotationJson.ad?.id, 'cmp_rotation_second', 'Scenario 12: blockedIds must exclude the previously served campaign');
+    console.log('PASS [Scenario 12]: blockedIds selects a different eligible banner campaign');
+
     // ---------------------------------------------------------
     // SCENARIO 1 + 6 + 9: Video Ads + Responsive + External CORS + Desktop Viewport (1280px)
     // ---------------------------------------------------------
@@ -823,6 +929,44 @@ async function runTests() {
     assert.equal(bannerVm.hooksCapture.render[0].ad.id, 'cmp_banner_high_bid', 'Scenario 3: Banner unit receives Banner campaign');
     assert.equal(bannerVm.body.querySelector('.slu-modal'), null, 'Scenario 3: Banner unit uses Banner renderer (not video modal)');
     console.log('PASS [Scenario 3]: Banner Ads + Responsive renders normally without regression');
+
+    // ---------------------------------------------------------
+    // SCENARIO 13: Automatic SDK Banner Rotation (60 seconds)
+    // ---------------------------------------------------------
+    setCampaigns({
+      cmp_rotation_sdk_second: {
+        ...bannerCampaign,
+        id: 'cmp_rotation_sdk_second',
+        title: 'Second SDK Rotation Banner',
+        bidRate: 100,
+      },
+    });
+
+    bannerVm.triggerInterval(60000);
+    await new Promise((r) => setTimeout(r, 180));
+
+    assert.equal(
+      bannerVm.hooksCapture.render.length,
+      2,
+      'Scenario 13: SDK timer must render a second banner after rotation'
+    );
+    assert.equal(
+      bannerVm.hooksCapture.render[1].ad.id,
+      'cmp_rotation_sdk_second',
+      'Scenario 13: SDK rotation must request and render a different campaign'
+    );
+    assert.equal(
+      bannerVm.body.querySelector('.slu-modal'),
+      null,
+      'Scenario 13: Banner rotation must not create a video modal'
+    );
+    console.log('PASS [Scenario 13]: 60-second SDK timer rotates to a different banner campaign');
+
+    // Restore video inventory for the following independent SDK scenarios.
+    setCampaigns({
+      cmp_banner_high_bid: bannerCampaign,
+      cmp_video_valid: validVideoCampaign,
+    });
 
     // ---------------------------------------------------------
     // SCENARIO 7: Blogger XML Embed Compatibility + bindScriptAttributes

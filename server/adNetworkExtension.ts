@@ -1973,8 +1973,13 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       } else if (unitFmt === 'responsive' || unitFmt === 'responsive_banner') {
         if (adFmt === 'responsive') formatWeight = 2.8;
         else if (adFmt === 'banner' || adFmt === 'display' || adFmt === 'image') formatWeight = 1.9;
+        else continue;
       } else if (unitFmt === 'display_banner') {
-        if (adFmt === 'banner' || adFmt === 'display' || adFmt === 'image') formatWeight = 2.2;
+        if (adFmt === 'banner' || adFmt === 'display' || adFmt === 'image') {
+          formatWeight = 2.2;
+        } else {
+          continue;
+        }
       }
 
       // Advertiser premium priority boost
@@ -3821,6 +3826,149 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     } catch(_) { return false; }
   }
 
+
+  function startBannerRotation(el, unitId, size, slotFormat, initialRes, debugOn, isTest, baseServeUrl, initialBlockedIds) {
+    if (!el || isTest || typeof el.getBoundingClientRect !== 'function') return;
+    if (!initialRes || !initialRes.filled || !initialRes.ad || initialRes.ad.isFallback) return;
+    if (initialRes.isTestAd || initialRes.ad.isTestAd || initialRes.useGoogleAdSense) return;
+    if (el.getAttribute('data-slu-rotation-started') === '1') return;
+
+    var initialFormat = String((initialRes.unit && initialRes.unit.format) || slotFormat || '').toLowerCase();
+    var allowedUnitFormats = ['display_banner', 'responsive', 'responsive_banner', 'banner', 'display'];
+    if (allowedUnitFormats.indexOf(initialFormat) === -1) return;
+
+    function isBannerAd(ad) {
+      var fmt = String((ad && ad.adType) || '').toLowerCase();
+      return ['banner', 'display', 'image', 'responsive'].indexOf(fmt) !== -1;
+    }
+
+    if (!isBannerAd(initialRes.ad)) return;
+
+    el.setAttribute('data-slu-rotation-started', '1');
+
+    var blockedIds = [];
+    (initialBlockedIds || []).forEach(function(id) {
+      if (id && blockedIds.indexOf(String(id)) === -1) blockedIds.push(String(id));
+    });
+
+    var currentId = String(initialRes.ad.id || '');
+    if (currentId && blockedIds.indexOf(currentId) === -1) blockedIds.push(currentId);
+
+    var rotationBusy = false;
+    var rotationStopped = false;
+    var rotationTimer = null;
+
+    function slotIsViewable() {
+      if (rotationStopped || !el.parentNode || document.visibilityState === 'hidden') return false;
+      var rect;
+      try { rect = el.getBoundingClientRect(); } catch(_) { return false; }
+      if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+
+      var left = Math.max(0, rect.left);
+      var top = Math.max(0, rect.top);
+      var right = Math.min(window.innerWidth || 0, rect.right);
+      var bottom = Math.min(window.innerHeight || 0, rect.bottom);
+      var visibleArea = Math.max(0, right - left) * Math.max(0, bottom - top);
+      var totalArea = rect.width * rect.height;
+
+      return totalArea > 0 && visibleArea / totalArea >= 0.5;
+    }
+
+    function rotateBanner() {
+      if (rotationBusy || rotationStopped) return;
+
+      if (!el.parentNode || blockedIds.length >= 200) {
+        rotationStopped = true;
+        if (rotationTimer) clearInterval(rotationTimer);
+        recordStep(debugOn, 'banner_rotation_stopped', {
+          unitId: unitId,
+          reason: !el.parentNode ? 'slot_removed' : 'campaign_limit'
+        });
+        return;
+      }
+
+      if (!slotIsViewable()) return;
+
+      rotationBusy = true;
+      var requestUrl;
+
+      try {
+        var url = new URL(baseServeUrl, origin);
+        var af = collectAfSignals();
+
+        url.searchParams.set('blockedIds', blockedIds.join(','));
+        url.searchParams.set('sid', af.sessionId);
+        url.searchParams.set('wd', af.webdriverDetected ? '1' : '0');
+        url.searchParams.set('sw', String(af.screenWidth));
+        url.searchParams.set('sh', String(af.screenHeight));
+        url.searchParams.set('ck', af.cookiesEnabled ? '1' : '0');
+        url.searchParams.set('vis', af.visibilityState);
+        url.searchParams.set('jsOk', af.jsChallengeOk ? '1' : '0');
+        url.searchParams.set('ts', String(af.timestampMs));
+
+        requestUrl = url.toString();
+      } catch(_) {
+        rotationBusy = false;
+        return;
+      }
+
+      recordStep(debugOn, 'banner_rotation_request', {
+        unitId: unitId,
+        excludedCampaigns: blockedIds.length
+      });
+
+      fetch(requestUrl, { method: 'GET', mode: 'cors' })
+        .then(function(r) {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.json();
+        })
+        .then(function(nextRes) {
+          if (!nextRes || !nextRes.filled || !nextRes.ad || nextRes.ad.isFallback) {
+            recordStep(debugOn, 'banner_rotation_no_fill', { unitId: unitId });
+            return;
+          }
+
+          var nextId = String(nextRes.ad.id || '');
+          if (!nextId || nextId === currentId || blockedIds.indexOf(nextId) !== -1) return;
+          if (!isBannerAd(nextRes.ad)) {
+            recordStep(debugOn, 'banner_rotation_rejected_format', {
+              unitId: unitId,
+              campaignId: nextId,
+              adType: nextRes.ad.adType || ''
+            });
+            return;
+          }
+
+          if (nextRes.isTestAd || nextRes.ad.isTestAd || nextRes.useGoogleAdSense) return;
+
+          blockedIds.push(nextId);
+          currentId = nextId;
+
+          recordStep(debugOn, 'banner_rotation_render', {
+            unitId: unitId,
+            campaignId: nextId
+          });
+
+          renderCreative(el, unitId, size, slotFormat, nextRes, debugOn, false);
+        })
+        .catch(function(err) {
+          recordStep(debugOn, 'banner_rotation_error', {
+            unitId: unitId,
+            error: String(err && err.message || 'network_error')
+          });
+        })
+        .then(function() {
+          rotationBusy = false;
+        });
+    }
+
+    rotationTimer = setInterval(rotateBanner, 60000);
+    recordStep(debugOn, 'banner_rotation_started', {
+      unitId: unitId,
+      intervalSeconds: 60
+    });
+  }
+
   function processSlot(el) {
     if (!el || el.getAttribute('data-loaded')) return;
     var unitId = el.getAttribute('data-unit') || el.getAttribute('data-ad-unit') || el.getAttribute('data-shortlinku-unit');
@@ -3861,6 +4009,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       })
       .then(function(res) {
         renderCreative(el, unitId, size, slotFormat, res, debugOn, isTest);
+        startBannerRotation(el, unitId, size, slotFormat, res, debugOn, isTest, serveUrl, blockedList);
       })
       .catch(function(err) {
         var msg = String(err && err.message || 'CORS or Network fetch error');

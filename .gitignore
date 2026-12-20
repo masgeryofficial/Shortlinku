@@ -7,3 +7,9 @@ coverage/
 .env*
 !.env.example
 .alchemy/
+
+# Local build and test artifacts
+.build/
+.tmp-auth-test/
+.tmp-production-check/
+*.before*
