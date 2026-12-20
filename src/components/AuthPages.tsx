@@ -617,10 +617,10 @@ export function AuthPages({
     newResetPassword === confirmResetPassword;
 
   const authInputClass =
-    'w-full min-h-[44px] py-2.5 border border-[#CBD5E1] dark:border-[#475569] bg-white dark:bg-[#1E293B] text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-400 rounded-xl text-sm transition-colors focus:outline-none focus:ring-2 focus:ring-[#2563EB] dark:focus:ring-[#3B82F6] focus:border-[#2563EB] dark:focus:border-[#3B82F6]';
+    'w-full min-h-[46px] py-2.5 border border-slate-200 dark:border-slate-600 bg-slate-50 dark:bg-[#1E293B] text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-400 rounded-xl text-sm transition-all focus:outline-none focus:ring-2 focus:ring-violet-500/30 dark:focus:ring-violet-400/30 focus:border-violet-500 dark:focus:border-violet-400';
 
   const authPrimaryButtonClass =
-    'w-full min-h-[46px] py-2.5 px-4 inline-flex items-center justify-center gap-2 border border-transparent bg-[#2563EB] hover:bg-[#1D4ED8] active:bg-[#1E40AF] active:scale-[0.99] text-white text-sm font-semibold tracking-[0.01em] rounded-xl shadow-xs transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6] focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#0F172A] disabled:bg-slate-200 disabled:text-slate-500 disabled:border-[#CBD5E1] disabled:hover:bg-slate-200 dark:disabled:bg-[#1E293B] dark:disabled:text-slate-400 dark:disabled:border-[#334155] dark:disabled:hover:bg-[#1E293B] disabled:shadow-none disabled:active:scale-100 disabled:cursor-not-allowed';
+    'w-full min-h-[50px] py-3 px-4 inline-flex items-center justify-center gap-2 border border-transparent bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-700 hover:via-indigo-700 hover:to-blue-700 active:scale-[0.99] text-white text-sm font-bold tracking-wide rounded-2xl shadow-lg shadow-indigo-600/20 transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#111B32] disabled:from-slate-400 disabled:via-slate-400 disabled:to-slate-500 disabled:text-white disabled:border-transparent disabled:shadow-none dark:disabled:from-slate-600 dark:disabled:via-slate-600 dark:disabled:to-slate-700 disabled:active:scale-100 disabled:cursor-not-allowed';
 
   const googleLoginEnabled = platformSettings.authGoogleLoginEnabled !== false;
   const googleRegisterEnabled = platformSettings.authGoogleRegisterEnabled !== false;
@@ -640,11 +640,11 @@ export function AuthPages({
   return (
     <div
       data-sl-preserve-bg="true"
-      className="min-h-screen bg-slate-50 dark:bg-[#060B17] text-slate-900 dark:text-slate-100 flex flex-col overflow-x-clip transition-colors duration-200"
+      className="min-h-screen bg-gradient-to-br from-indigo-50 via-white to-violet-100 dark:from-[#080B1F] dark:via-[#11102B] dark:to-[#071A32] text-slate-900 dark:text-slate-100 flex flex-col overflow-x-clip transition-colors duration-200"
     >
       <header
         data-sl-preserve-bg="true"
-        className="w-full bg-white/95 dark:bg-[#0B1221]/95 backdrop-blur-md border-b border-[#E5E7EB] dark:border-[#1E293B] px-4 sm:px-6 py-3"
+        className="w-full bg-white/55 dark:bg-[#080B1F]/45 backdrop-blur-xl border-b border-white/50 dark:border-white/10 px-4 sm:px-6 py-3"
       >
         <div className="max-w-5xl mx-auto flex items-center justify-between">
           <button
@@ -675,7 +675,7 @@ export function AuthPages({
         </div>
       </header>
 
-      <main className="flex-1 flex items-center justify-center px-4 py-6 sm:py-10">
+      <main className="flex-1 flex items-start sm:items-center justify-center px-3 py-5 sm:px-4 sm:py-12">
         {mode === 'reset-success' && isResetSuccessAuthorized ? (
           <div
             data-testid="password-reset-success-card"
@@ -726,10 +726,10 @@ export function AuthPages({
         ) : (
         <div
           data-sl-preserve-bg="true"
-          className="w-full max-w-md bg-white dark:bg-[#0F172A] border border-[#E5E7EB] dark:border-[#334155] rounded-2xl p-5 sm:p-8 space-y-6 shadow-sm dark:shadow-[0_18px_42px_-12px_rgba(0,0,0,0.65)]"
+          className="w-full max-w-md sm:max-w-lg bg-white/95 dark:bg-[#111B32]/95 backdrop-blur-xl border border-white/80 dark:border-white/10 rounded-2xl sm:rounded-3xl p-4 sm:p-9 space-y-5 sm:space-y-6 shadow-xl shadow-indigo-900/10 dark:shadow-black/40"
         >
           <div className="space-y-1.5">
-            <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
+            <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
               {mode === 'login'
                 ? 'Masuk ke Shortlinku'
                 : mode === 'register'
@@ -847,7 +847,7 @@ export function AuthPages({
                 data-sl-preserve-bg="true"
                 disabled={busy}
                 onClick={handleGoogle}
-                className="w-full min-h-[46px] flex items-center justify-center gap-3 px-4 py-2.5 rounded-xl border border-[#CBD5E1] dark:border-[#475569] bg-white dark:bg-[#1E293B] hover:bg-slate-50 dark:hover:bg-[#273549] active:bg-slate-100 dark:active:bg-[#334155] active:scale-[0.99] text-sm font-semibold text-slate-800 dark:text-white shadow-xs transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6] focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#0F172A] disabled:opacity-65 disabled:cursor-not-allowed disabled:active:scale-100"
+                className="w-full min-h-[50px] flex items-center justify-center gap-3 px-4 py-3 rounded-2xl border border-slate-200 dark:border-slate-600 bg-white dark:bg-[#1E293B] hover:bg-slate-50 dark:hover:bg-[#273549] active:scale-[0.99] text-sm font-semibold text-slate-800 dark:text-white shadow-md shadow-slate-900/5 transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#111B32] disabled:opacity-65 disabled:cursor-not-allowed disabled:active:scale-100"
               >
                 {authAction === 'google' && busy ? (
                   <Loader2 className="w-[18px] h-[18px] animate-spin shrink-0 text-slate-600 dark:text-white" aria-hidden="true" />
