@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from 'react';
 import {
-  Home,
   Mail,
   Lock,
   User,
@@ -25,6 +24,7 @@ import { confirmPasswordReset, verifyPasswordResetCode } from 'firebase/auth';
 import { auth, googleOAuthClientId } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useCurrency } from '../context/CurrencyContext';
+import { LanguageMenu } from './LanguageMenu';
 import { useTheme } from '../context/ThemeContext';
 import { ALL_COUNTRIES } from '../lib/countries';
 import { formatAuthErrorMessage, isRetryableAuthSyncError } from '../lib/authErrors';
@@ -617,7 +617,7 @@ export function AuthPages({
     newResetPassword === confirmResetPassword;
 
   const authInputClass =
-    'w-full min-h-[46px] py-2.5 border border-slate-200 dark:border-slate-600 bg-slate-50 dark:bg-[#1E293B] text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-400 rounded-xl text-sm transition-all focus:outline-none focus:ring-2 focus:ring-violet-500/30 dark:focus:ring-violet-400/30 focus:border-violet-500 dark:focus:border-violet-400';
+    'w-full min-h-[48px] py-3 border border-[#DCE3F2] dark:border-slate-600 bg-slate-50 dark:bg-[#1E293B] text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-400 rounded-xl text-sm transition-all focus:outline-none focus:ring-2 focus:ring-violet-500/30 dark:focus:ring-violet-400/30 focus:border-violet-500 dark:focus:border-violet-400';
 
   const authPrimaryButtonClass =
     'w-full min-h-[50px] py-3 px-4 inline-flex items-center justify-center gap-2 border border-transparent bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-700 hover:via-indigo-700 hover:to-blue-700 active:scale-[0.99] text-white text-sm font-bold tracking-wide rounded-2xl shadow-lg shadow-indigo-600/20 transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#111B32] disabled:from-slate-400 disabled:via-slate-400 disabled:to-slate-500 disabled:text-white disabled:border-transparent disabled:shadow-none dark:disabled:from-slate-600 dark:disabled:via-slate-600 dark:disabled:to-slate-700 disabled:active:scale-100 disabled:cursor-not-allowed';
@@ -640,42 +640,11 @@ export function AuthPages({
   return (
     <div
       data-sl-preserve-bg="true"
-      className="min-h-screen bg-gradient-to-br from-indigo-50 via-white to-violet-100 dark:from-[#080B1F] dark:via-[#11102B] dark:to-[#071A32] text-slate-900 dark:text-slate-100 flex flex-col overflow-x-clip transition-colors duration-200"
+      className="relative isolate min-h-screen bg-gradient-to-br from-[#EEF2FF] via-white to-[#F3E8FF] dark:from-[#080B1F] dark:via-[#11102B] dark:to-[#071A32] text-slate-900 dark:text-slate-100 flex flex-col overflow-x-clip transition-colors duration-200"
     >
-      <header
-        data-sl-preserve-bg="true"
-        className="w-full bg-white/55 dark:bg-[#080B1F]/45 backdrop-blur-xl border-b border-white/50 dark:border-white/10 px-4 sm:px-6 py-3"
-      >
-        <div className="max-w-5xl mx-auto flex items-center justify-between">
-          <button
-            type="button"
-            data-sl-preserve-bg="true"
-            onClick={() => onNavigate('landing')}
-            aria-label="Beranda"
-            title="Beranda"
-            className="w-11 h-11 inline-flex items-center justify-center rounded-xl border border-[#E5E7EB] dark:border-[#334155] bg-white dark:bg-[#1E293B]/80 text-slate-800 dark:text-white hover:bg-slate-100 dark:hover:bg-[#273549] active:bg-slate-200 dark:active:bg-[#334155] active:scale-95 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]"
-          >
-            <Home className="w-5 h-5" aria-hidden="true" />
-          </button>
 
-          <button
-            type="button"
-            data-sl-preserve-bg="true"
-            onClick={toggleTheme}
-            aria-label={theme === 'dark' ? 'Ganti ke Light Mode' : 'Ganti ke Dark Mode'}
-            title={theme === 'dark' ? 'Light Mode' : 'Dark Mode'}
-            className="w-11 h-11 inline-flex items-center justify-center rounded-xl border border-[#E5E7EB] dark:border-[#334155] bg-white dark:bg-[#1E293B]/80 text-slate-800 dark:text-amber-400 hover:bg-slate-100 dark:hover:bg-[#273549] active:bg-slate-200 dark:active:bg-[#334155] active:scale-95 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]"
-          >
-            {theme === 'dark' ? (
-              <Sun className="w-5 h-5 text-amber-400" aria-hidden="true" />
-            ) : (
-              <Moon className="w-5 h-5 text-slate-800" aria-hidden="true" />
-            )}
-          </button>
-        </div>
-      </header>
 
-      <main className="flex-1 flex items-start sm:items-center justify-center px-3 py-5 sm:px-4 sm:py-12">
+      <main className="relative z-10 flex-1 flex items-center justify-center px-3 py-5 sm:px-4 sm:py-12">
         {mode === 'reset-success' && isResetSuccessAuthorized ? (
           <div
             data-testid="password-reset-success-card"
@@ -726,9 +695,11 @@ export function AuthPages({
         ) : (
         <div
           data-sl-preserve-bg="true"
-          className="w-full max-w-md sm:max-w-lg bg-white/95 dark:bg-[#111B32]/95 backdrop-blur-xl border border-white/80 dark:border-white/10 rounded-2xl sm:rounded-3xl p-4 sm:p-9 space-y-5 sm:space-y-6 shadow-xl shadow-indigo-900/10 dark:shadow-black/40"
+          className="w-full max-w-md sm:max-w-lg bg-white/95 dark:bg-[#111B32]/95 backdrop-blur-xl border border-white/90 dark:border-white/10 rounded-[28px] sm:rounded-[32px] p-5 sm:p-9 space-y-5 sm:space-y-6 shadow-[0_24px_70px_-24px_rgba(79,70,229,0.28)] dark:shadow-black/40"
         >
-          <div className="space-y-1.5">
+          <div className="flex flex-col items-center text-center gap-2">
+            <img src="/email-assets/shortlinku-logo.png" alt="Shortlinku" width="76" height="76" className="w-[68px] h-[68px] sm:w-[76px] sm:h-[76px] object-contain mb-1" />
+            <div className="space-y-1.5">
             <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
               {mode === 'login'
                 ? 'Masuk ke Shortlinku'
@@ -749,6 +720,7 @@ export function AuthPages({
                   : 'Masukkan kata sandi baru yang kuat untuk mengamankan akun Anda.'
                 : 'Masukkan email terdaftar untuk mengatur ulang kata sandi Anda.'}
             </p>
+            </div>
           </div>
 
           {(error || profileSyncError?.message) && (
@@ -1528,6 +1500,32 @@ export function AuthPages({
         </div>
         )}
       </main>
+      <footer
+        data-sl-preserve-bg="true"
+        className="relative z-10 w-full px-4 pt-3 pb-5 sm:pb-7 text-center"
+      >
+        <div className="flex items-center justify-center gap-3">
+          <LanguageMenu variant="footer" />
+          <button
+            type="button"
+            data-sl-preserve-bg="true"
+            onClick={toggleTheme}
+            aria-label={theme === 'dark' ? 'Ganti ke Light Mode' : 'Ganti ke Dark Mode'}
+            title={theme === 'dark' ? 'Light Mode' : 'Dark Mode'}
+            className="w-9 h-9 inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-slate-700 dark:text-amber-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+          >
+            {theme === 'dark' ? (
+              <Sun className="w-4 h-4 text-amber-400" aria-hidden="true" />
+            ) : (
+              <Moon className="w-4 h-4" aria-hidden="true" />
+            )}
+          </button>
+        </div>
+        <p className="mt-3 text-[11px] sm:text-xs text-slate-500 dark:text-slate-400">
+          ©{new Date().getFullYear()} Shortlinku Hak cipta dilindungi undang-undang
+        </p>
+      </footer>
+
 
       {policyModal && (
         <div
