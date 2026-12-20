@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { createExpressServer } from '../server.ts';
+import { createExpressServer } from '../.build/server.mjs';
 
 function normalizeVercelRewriteUrl(req: IncomingMessage & { url?: string }) {
   const rawUrl = String(req.url || '/');
