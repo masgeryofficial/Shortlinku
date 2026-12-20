@@ -846,6 +846,7 @@ async function runTests() {
       baseUrl,
       innerWidth: 1024,
       pageOrigin: 'https://myblog.blogspot.com',
+      clientIp: '198.51.100.77',
       setupDom: ({ body, createElement }) => {
         const s = createElement('script');
         s.setAttribute('src', `${baseUrl}/ads.js?unit=unit_video_blogger`);

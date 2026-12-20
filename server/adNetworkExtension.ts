@@ -1834,7 +1834,6 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const siteCategory = String(params.website?.category || params.unit?.category || '').trim().toLowerCase();
 
     const scored: Array<{ campaign: Record<string, any>; score: number }> = [];
-    const eligibleBeforeFreqCap: Array<{ campaign: Record<string, any>; score: number }> = [];
 
     for (const ad of merged.values()) {
       if (params.excludeCampaignIds && params.excludeCampaignIds.has(String(ad.id))) continue;
@@ -1998,9 +1997,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         categoryWeight *
         langWeight *
         premiumMultiplier;
-      eligibleBeforeFreqCap.push({ campaign: ad, score });
 
-      // Frequency capping (backfilled from eligibleBeforeFreqCap if no other campaign matches)
+      // Reject invalid or non-positive campaign weights.
+      if (!Number.isFinite(score) || score <= 0) continue;
+
+      // Frequency capping: campaigns at their cap are excluded from rotation.
       const capKey = `${params.ipHash}:${ad.id}`;
       const hits = (freqCapTracker.get(capKey) || []).filter((ts) => ts > hourWindowAgo);
       if (params.frequencyCapPerHour > 0 && hits.length >= params.frequencyCapPerHour) {
@@ -2010,9 +2011,20 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       scored.push({ campaign: ad, score });
     }
 
-    const pool = scored.length > 0 ? scored : eligibleBeforeFreqCap;
+    // Weighted random rotation without replacement.
+    // Higher bid, quality, priority and targeting scores receive
+    // proportionally higher selection probability.
+    const pool = scored
+      .map((item) => {
+        const random = crypto.randomInt(1, 1_000_001) / 1_000_001;
+        return {
+          ...item,
+          rotationKey: -Math.log(random) / item.score,
+        };
+      })
+      .sort((a, b) => a.rotationKey - b.rotationKey);
+
     if (pool.length === 0) return null;
-    pool.sort((a, b) => b.score - a.score);
 
     const unitFmtFinal = String(params.unit?.format || '').toLowerCase();
     let chosen: Record<string, any> | null = null;
