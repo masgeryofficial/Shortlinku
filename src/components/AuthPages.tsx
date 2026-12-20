@@ -698,7 +698,15 @@ export function AuthPages({
           className="w-full max-w-md sm:max-w-lg bg-white/95 dark:bg-[#111B32]/95 backdrop-blur-xl border border-white/90 dark:border-white/10 rounded-[28px] sm:rounded-[32px] p-5 sm:p-9 space-y-5 sm:space-y-6 shadow-[0_24px_70px_-24px_rgba(79,70,229,0.28)] dark:shadow-black/40"
         >
           <div className="flex flex-col items-center text-center gap-2">
-            <img src="/email-assets/shortlinku-logo.png" alt="Shortlinku" width="76" height="76" className="w-[68px] h-[68px] sm:w-[76px] sm:h-[76px] object-contain mb-1" />
+            <button
+              type="button"
+              onClick={() => onNavigate('landing')}
+              aria-label="Kembali ke Beranda Shortlinku"
+              title="Kembali ke Beranda"
+              className="inline-flex items-center justify-center rounded-xl cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+            >
+              <img src="/email-assets/shortlinku-logo.png" alt="Shortlinku" width="76" height="76" className="w-[68px] h-[68px] sm:w-[76px] sm:h-[76px] object-contain mb-1" />
+            </button>
             <div className="space-y-1.5">
             <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
               {mode === 'login'
