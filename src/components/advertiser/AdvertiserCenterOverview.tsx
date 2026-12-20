@@ -253,7 +253,7 @@ export function AdvertiserCenterOverview({
             Dashboard Advertiser
           </h1>
           <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Ringkasan performa campaign, pengeluaran, kualitas klik, dan saldo iklan Anda secara real-time dari Neon PostgreSQL.
+            Kelola kampanye iklan Anda dengan lebih cerdas. Pantau performa, jangkauan, kualitas trafik, dan anggaran iklan dalam satu dashboard terpadu.
           </p>
         </div>
 
