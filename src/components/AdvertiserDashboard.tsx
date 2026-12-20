@@ -2005,7 +2005,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       return Math.max(0.01, Number(platformSettings.minCpcFloorUsd ?? 0.01));
     }
     if (model === 'cpm' || model === 'vcpm') {
-      return Math.max(0.01, Number(platformSettings.minCpmFloorUsd ?? 0.4));
+      return Math.max(1.43, Number(platformSettings.minCpmFloorUsd ?? 0.4));
     }
     return 0.01;
   };

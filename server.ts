@@ -13878,7 +13878,20 @@ app.post('/api/auth/forgot-password', passwordResetNotifyLimiter, async (req: Re
       if (!rawDest) return res.status(400).json({ error: 'URL tujuan iklan wajib diisi.' });
       const normalizedDest = /^https?:\/\//i.test(rawDest) ? rawDest : `https://${rawDest}`;
       const settings = await getLivePlatformSettings();
-      const safety = isUrlSafe(normalizedDest, settings?.blockedDomains || '');
+    const requestedPricingModel = String(body.pricingModel || 'cpm').toLowerCase();
+    const requestedBidRate = Math.max(0.01, Number(body.bidRate || 1));
+    const minimumRequestedBid = getMinBidFloorForPricingModel(settings, requestedPricingModel);
+
+    if (
+      (requestedPricingModel === 'cpm' || requestedPricingModel === 'vcpm') &&
+      requestedBidRate + 1e-9 < minimumRequestedBid
+    ) {
+      return res.status(400).json({
+        error: `Minimum Bid Rate untuk model ${requestedPricingModel.toUpperCase()} adalah $${minimumRequestedBid.toFixed(2)}.`,
+      });
+    }
+
+    const safety = isUrlSafe(normalizedDest, settings?.blockedDomains || '');
       if (!safety.safe) return res.status(400).json({ error: safety.reason || 'URL tujuan kampanye tidak aman.' });
 
       const now = new Date().toISOString();
@@ -13909,7 +13922,7 @@ app.post('/api/auth/forgot-password', passwordResetNotifyLimiter, async (req: Re
       campaignObjective: String(body.campaignObjective || 'traffic'),
       adType: String(body.adType || 'banner'),
       bannerSize: String(body.bannerSize || 'responsive'),
-      pricingModel: String(body.pricingModel || 'cpm'),
+      pricingModel: requestedPricingModel,
       title: String(body.title || body.name || '').trim().slice(0, 140),
       description: String(body.description || '').trim().slice(0, 600),
       callToAction: String(body.callToAction || 'Kunjungi').trim().slice(0, 60),
@@ -13924,7 +13937,7 @@ app.post('/api/auth/forgot-password', passwordResetNotifyLimiter, async (req: Re
       closeAfterSeconds: body.closeAfterSeconds !== undefined ? Math.max(0, Number(body.closeAfterSeconds)) : undefined,
       allowCloseButton: body.allowCloseButton !== false,
       status: initialStatus,
-      bidRate: Math.max(0.01, Number(body.bidRate || 1)),
+      bidRate: requestedBidRate,
       dailyBudget: Math.max(0, Number(body.dailyBudget || 0)),
       totalBudget: Math.max(0, Number(body.totalBudget || 0)),
       spentBudget: 0,
@@ -14059,7 +14072,7 @@ app.post('/api/auth/forgot-password', passwordResetNotifyLimiter, async (req: Re
       return Math.max(0.01, Number(settings?.minCpcFloorUsd ?? 0.01) || 0.01);
     }
     if (model === 'cpm' || model === 'vcpm') {
-      return Math.max(0.01, Number(settings?.minCpmFloorUsd ?? 0.4) || 0.4);
+      return Math.max(1.43, Number(settings?.minCpmFloorUsd ?? 0.4) || 0.4);
     }
     return 0.01;
   };

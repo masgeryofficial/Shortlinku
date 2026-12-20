@@ -5141,8 +5141,15 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     }
 
     const advertiserCost = isEventValid ? potentialAdvertiserCost : 0;
-    const pubShare = isEventValid ? Number((advertiserCost * (revSharePct / 100)).toFixed(6)) : 0;
-    const platformProfit = isEventValid ? Number(Math.max(0, advertiserCost - pubShare).toFixed(6)) : 0;
+    const isCpmImpression =
+      params.eventType === 'impression' && (model === 'cpm' || model === 'vcpm');
+    const belowImpressionBidFloor = isCpmImpression && bidRate + 1e-9 < 1.43;
+    const pubShare = isEventValid && !belowImpressionBidFloor
+      ? (isCpmImpression ? 0.001 : Number((advertiserCost * (revSharePct / 100)).toFixed(6)))
+      : 0;
+    const platformProfit = isEventValid && !belowImpressionBidFloor
+      ? Number(Math.max(0, advertiserCost - pubShare).toFixed(6))
+      : 0;
     const sourceDomain =
       normalizeHostname(String(parsedToken!.dom || params.req.headers.origin || params.req.headers.referer || unit.websiteDomain || '')) ||
       String(unit.websiteDomain || '');
@@ -5194,6 +5201,37 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         return { unit: nextUnit, campaign: nextCmp, advUser: nextAdv, pubUser: nextPub, ledgerEntries: memLedger };
       }
 
+      const settlementModel = String(nextCmp.pricingModel || 'cpm').toLowerCase();
+      const settlementBidRate = Number(nextCmp.bidRate || 1);
+      if (
+        params.eventType === 'impression' &&
+        (settlementModel === 'cpm' || settlementModel === 'vcpm') &&
+        settlementBidRate + 1e-9 < 1.43
+      ) {
+        nextCmp.status = 'paused';
+        nextCmp.updatedAt = nowIso;
+        return {
+          unit: nextUnit, campaign: nextCmp, advUser: nextAdv, pubUser: nextPub,
+          ledgerEntries: memLedger, blockedReason: 'impression_bid_below_minimum',
+        };
+      }
+
+      const totalBudgetBeforeSettlement = Number(nextCmp.totalBudget || 0);
+      const currentSpentBeforeSettlement = Number(nextCmp.spentBudget || 0);
+      const pendingAdvertiserCost = round6(Math.max(0, advertiserCost));
+      if (
+        isEventValid &&
+        totalBudgetBeforeSettlement > 0 &&
+        currentSpentBeforeSettlement + pendingAdvertiserCost > totalBudgetBeforeSettlement + 1e-6
+      ) {
+        nextCmp.status = 'completed';
+        nextCmp.updatedAt = nowIso;
+        return {
+          unit: nextUnit, campaign: nextCmp, advUser: nextAdv, pubUser: nextPub,
+          ledgerEntries: memLedger, blockedReason: 'total_budget_exhausted',
+        };
+      }
+
       if (escrowHold) {
         if (pubShare > 0 && nextPub) {
           nextPub.escrowBalance = round6(Number(nextPub.escrowBalance || 0) + pubShare);
@@ -5239,7 +5277,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
       const totalBudget = Number(nextCmp.totalBudget || 0);
       const currentSpent = Number(nextCmp.spentBudget || 0);
-      if (totalBudget > 0 && currentSpent >= totalBudget) {
+      if (totalBudget > 0 && currentSpent + round6(Math.max(0, advertiserCost)) > totalBudget + 1e-6) {
         nextCmp.status = 'completed';
         nextCmp.updatedAt = nowIso;
         return {

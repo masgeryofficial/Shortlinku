@@ -297,7 +297,9 @@ export function resolveActiveDatabaseConfig(): ActiveDbResolution {
       envVarUsed: 'DATABASE_URL_PREVIEW',
       connectionString: previewUrl,
       isolatedFromProduction: isIsolated,
-      blockedReason: null,
+      blockedReason: isIsolated
+        ? null
+        : 'DIBLOKIR: DATABASE_URL_PREVIEW identik dengan endpoint/database Production.',
     };
   }
 
@@ -460,6 +462,14 @@ export function resolvePostgresSslOptions(connectionString: string):
 
 export function buildPoolConfig(overrideConnectionString?: string) {
   const resolved = resolveActiveDatabaseConfig();
+
+  if (!resolved.isolatedFromProduction) {
+    throw new Error(
+      resolved.blockedReason ||
+      'Koneksi database diblokir karena tidak terisolasi dari Production.'
+    );
+  }
+
   const rawConn = overrideConnectionString ? String(overrideConnectionString).trim() : resolved.connectionString;
   if (!rawConn) {
     throw new Error(resolved.blockedReason || 'DATABASE_URL belum dikonfigurasi pada environment server.');
@@ -7031,6 +7041,51 @@ export async function txProcessAdExchangeSettlement(params: {
       };
     }
 
+    // Enforce CPM/vCPM impression bid floor before escrow or settlement.
+    const settlementModel = String(campaign.pricingModel || 'cpm').toLowerCase();
+    const settlementBidRate = toNum(campaign.bidRate, 1);
+
+    if (
+      params.eventType === 'impression' &&
+      (settlementModel === 'cpm' || settlementModel === 'vcpm') &&
+      settlementBidRate + 1e-9 < 1.43
+    ) {
+      const pausedRes = await client.query(
+        `UPDATE ad_campaigns SET status = 'paused', updated_at = $2 WHERE id = $1 RETURNING *`,
+        [params.campaignId, now]
+      );
+      await recordAuditEvent(false, 0, 0, 0, 'impression_bid_below_minimum', null, 'blocked');
+      return {
+        unit,
+        campaign: mapCampaignRow(pausedRes.rows[0]),
+        ledgerEntries,
+        blockedReason: 'impression_bid_below_minimum',
+      };
+    }
+
+    // Prevent the next valid event from exceeding the campaign total budget.
+    const totalBudgetBeforeSettlement = toNum(campaign.totalBudget, 0);
+    const currentSpentBeforeSettlement = toNum(campaign.spentBudget, 0);
+    const pendingAdvertiserCost = roundMoney(Math.max(0, params.advertiserCost));
+
+    if (
+      params.isValid &&
+      totalBudgetBeforeSettlement > 0 &&
+      currentSpentBeforeSettlement + pendingAdvertiserCost > totalBudgetBeforeSettlement + 1e-6
+    ) {
+      const completedRes = await client.query(
+        `UPDATE ad_campaigns SET status = 'completed', updated_at = $2 WHERE id = $1 RETURNING *`,
+        [params.campaignId, now]
+      );
+      await recordAuditEvent(false, 0, 0, 0, 'total_budget_exhausted', null, 'blocked');
+      return {
+        unit,
+        campaign: mapCampaignRow(completedRes.rows[0]),
+        ledgerEntries,
+        blockedReason: 'total_budget_exhausted',
+      };
+    }
+
     // Suspicious traffic (Risk 30-69): hold Publisher potential share in escrow without deducting Advertiser balance yet
     if (params.escrowHold) {
       const insertedEscrow = await recordAuditEvent(
@@ -7150,7 +7205,7 @@ export async function txProcessAdExchangeSettlement(params: {
     // Enforce total budget & daily budget caps BEFORE billing
     const totalBudget = toNum(campaign.totalBudget, 0);
     const currentSpent = toNum(campaign.spentBudget, 0);
-    if (totalBudget > 0 && currentSpent >= totalBudget) {
+    if (totalBudget > 0 && currentSpent + advCost > totalBudget + 1e-6) {
       const completedRes = await client.query(
         `UPDATE ad_campaigns SET status = 'completed', updated_at = $2 WHERE id = $1 RETURNING *`,
         [params.campaignId, now]
