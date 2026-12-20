@@ -1801,6 +1801,29 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       ? await pgDb.pgGetCampaignTodaySpendMap(Array.from(merged.keys())).catch(() => new Map<string, number>())
       : new Map<string, number>();
 
+    // Recent valid impressions for this ad unit: favor campaign diversity.
+    // Query failure safely falls back to the original weighted rotation.
+    const recentUnitImpressionMap = new Map<string, number>();
+    const rotationUnitId = String(params.unit?.id || '').trim();
+    if (rotationUnitId) {
+      const recentImpressionRes = await pgDb.query(
+        `SELECT campaign_id, COUNT(*)::int AS recent_impressions
+         FROM ad_impressions
+         WHERE unit_id = $1
+           AND is_valid = true
+           AND created_at >= NOW() - INTERVAL '15 minutes'
+         GROUP BY campaign_id`,
+        [rotationUnitId]
+      ).catch(() => ({ rows: [] }));
+
+      for (const row of recentImpressionRes.rows) {
+        recentUnitImpressionMap.set(
+          String(row.campaign_id),
+          Number(row.recent_impressions || 0)
+        );
+      }
+    }
+
     // Ensure Advertiser balances are loaded accurately before serving
     const advBalanceMap = new Map<string, number>();
     const advIds = Array.from(
@@ -2013,7 +2036,13 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         continue;
       }
 
-      scored.push({ campaign: ad, score });
+      // Smoothly reduce repeat exposure without excluding any eligible campaign.
+      const recentUnitImpressions = recentUnitImpressionMap.get(String(ad.id)) || 0;
+      const rotationFairnessWeight = 1 / Math.sqrt(1 + recentUnitImpressions);
+      const rotationScore = score * rotationFairnessWeight;
+      if (!Number.isFinite(rotationScore) || rotationScore <= 0) continue;
+
+      scored.push({ campaign: ad, score: rotationScore });
     }
 
     // Weighted random rotation without replacement.
