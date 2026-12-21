@@ -3999,7 +3999,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   }
 
   function processSlot(el) {
-    if (!el || el.getAttribute('data-loaded')) return;
+    if (!el || el.getAttribute('data-loaded') || el.getAttribute('data-retry-pending')) return;
     var unitId = el.getAttribute('data-unit') || el.getAttribute('data-ad-unit') || el.getAttribute('data-shortlinku-unit');
     if (!unitId) return;
     el.setAttribute('data-loaded', '1');
@@ -4037,6 +4037,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         return r.json();
       })
       .then(function(res) {
+        el.removeAttribute('data-retry-count');
+        el.removeAttribute('data-retry-pending');
         renderCreative(el, unitId, size, slotFormat, res, debugOn, isTest);
         startBannerRotation(el, unitId, size, slotFormat, res, debugOn, isTest, serveUrl, blockedList);
       })
@@ -4044,6 +4046,34 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         var msg = String(err && err.message || 'CORS or Network fetch error');
         recordStep(debugOn, 'fetch_serve_error', { unitId: unitId, error: msg });
         sendSdkError(unitId, 'cors_or_network_error', msg);
+
+        var retryCount = parseInt(el.getAttribute('data-retry-count') || '0', 10);
+        var statusMatch = msg.match(/^HTTP (\d{3})$/);
+        var httpStatus = statusMatch ? parseInt(statusMatch[1], 10) : 0;
+        var isNetworkError = !!(err && err.name === 'TypeError') ||
+          /failed to fetch|networkerror|load failed|cors/i.test(msg);
+        var retryable = isNetworkError || httpStatus === 429 || httpStatus >= 500;
+
+        if (retryable && retryCount < 2 &&
+            document.documentElement && document.documentElement.contains(el)) {
+          var nextRetry = retryCount + 1;
+          var retryDelay = nextRetry === 1 ? 5000 : 15000;
+          el.setAttribute('data-retry-count', String(nextRetry));
+          el.setAttribute('data-retry-pending', '1');
+          el.removeAttribute('data-loaded');
+          recordStep(debugOn, 'fetch_serve_retry_scheduled', {
+            unitId: unitId,
+            retry: nextRetry,
+            delayMs: retryDelay
+          });
+          setTimeout(function() {
+            el.removeAttribute('data-retry-pending');
+            if (document.documentElement && document.documentElement.contains(el) &&
+                !el.getAttribute('data-loaded')) {
+              processSlot(el);
+            }
+          }, retryDelay);
+        }
       });
   }
 
@@ -4075,7 +4105,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       var target = null;
       var prev = s.previousElementSibling;
       for (var hop = 0; hop < 3 && prev; hop++) {
-        if (prev.classList && prev.classList.contains('shortlinku-ad') && prev.getAttribute('data-unit') === uId) {
+        if (prev.classList && prev.classList.contains('shortlinku-ad') &&
+            (prev.getAttribute('data-unit') || prev.getAttribute('data-ad-unit') || prev.getAttribute('data-shortlinku-unit')) === uId) {
           target = prev;
           break;
         }
@@ -4086,10 +4117,16 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         prev = prev.previousElementSibling;
       }
       if (!target) {
-        var matchedSlot = document.querySelector('.shortlinku-ad[data-unit="' + uId + '"]:not([data-loaded])');
-        if (matchedSlot) {
-          target = matchedSlot;
-        } else {
+        var candidateSlots = document.querySelectorAll('.shortlinku-ad[data-unit], .shortlinku-ad[data-ad-unit], [data-shortlinku-unit]');
+        for (var ci = 0; ci < candidateSlots.length; ci++) {
+          var candidate = candidateSlots[ci];
+          var candidateId = candidate.getAttribute('data-unit') || candidate.getAttribute('data-ad-unit') || candidate.getAttribute('data-shortlinku-unit');
+          if (!candidate.getAttribute('data-loaded') && candidateId === uId) {
+            target = candidate;
+            break;
+          }
+        }
+        if (!target) {
           var containers = document.querySelectorAll('#shortlinku-ad-container:not([data-loaded]):not([data-unit])');
           if (containers.length > 0) target = containers[0];
         }
@@ -4160,12 +4197,19 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
   };
 
   var observerAttached = false;
+  var observerScanScheduled = false;
   function attachObserver() {
     if (observerAttached || typeof MutationObserver === 'undefined' || !document.body) return;
     observerAttached = true;
-    var obs = new MutationObserver(function() { scanSlots(); });
+    var obs = new MutationObserver(function() {
+      if (observerScanScheduled) return;
+      observerScanScheduled = true;
+      setTimeout(function() {
+        observerScanScheduled = false;
+        scanSlots();
+      }, 100);
+    });
     obs.observe(document.body, { childList: true, subtree: true });
-    setTimeout(function() { obs.disconnect(); }, 60000);
   }
 
   function bootstrap() {
