@@ -3598,6 +3598,23 @@ export async function pgCheckUsernameAvailability(username: string, excludeUid?:
   return res.rows.length === 0;
 }
 
+export async function pgResolveEmailByUsername(username: string): Promise<string | null> {
+  const clean = String(username || '').trim();
+  if (clean.length < 2 || !hasDatabaseUrl()) return null;
+  const res = await getPool().query(
+    `SELECT email FROM users
+     WHERE LOWER(username) = LOWER($1)
+       AND email IS NOT NULL
+       AND email <> ''
+       AND COALESCE(account_status, 'active') <> 'deleted'
+       AND COALESCE(deletion_status, 'none') <> 'deleted'
+     LIMIT 1`,
+    [clean]
+  );
+  if (res.rows.length === 0) return null;
+  return String(res.rows[0].email || '').trim() || null;
+}
+
 export async function pgCheckRegisterPrecheck(input: {
   email: string;
   username: string;

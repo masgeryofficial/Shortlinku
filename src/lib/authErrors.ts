@@ -81,7 +81,7 @@ export function formatAuthErrorMessage(err: unknown, context: AuthErrorContext =
     code === 'invalid_password' ||
     code === 'email_not_found'
   ) {
-    return 'Email atau kata sandi tidak sesuai. Silakan periksa kembali dan coba lagi.';
+    return 'Email/username atau kata sandi tidak sesuai. Silakan periksa kembali dan coba lagi.';
   }
   if (code.includes('invalid-email') || code === 'invalid_email') {
     return 'Format alamat email tidak valid. Masukkan email dengan format nama@domain.com.';

@@ -256,16 +256,6 @@ export function PublicPagesView({ page, onNavigate, onNotify }: PublicPagesViewP
                 type="button"
                 onClick={() => {
                   setMobileMenuOpen(false);
-                  onNavigate('help');
-                }}
-                className="text-left px-3.5 min-h-[44px] rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-300 bg-slate-50/70 dark:bg-slate-800/40 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                Pusat Bantuan
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
                   onNavigate('contact');
                 }}
                 className={`text-left px-3.5 min-h-[44px] rounded-xl text-xs font-semibold cursor-pointer ${

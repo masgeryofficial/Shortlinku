@@ -163,7 +163,7 @@ interface AuthContextValue {
   needsProfileCompletion: boolean;
   loading: boolean;
   signInWithGoogle: (referredBy?: string, authMode?: 'login' | 'register', googleIdToken?: string) => Promise<AuthResultInfo>;
-  loginWithEmail: (identifier: string, password: string) => Promise<AuthResultInfo>;
+  loginWithEmail: (emailOrUsername: string, password: string) => Promise<AuthResultInfo>;
   registerWithEmail: (data: {
     fullName: string;
     username: string;
@@ -964,13 +964,66 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const loginWithEmail = async (identifier: string, password: string): Promise<AuthResultInfo> => {
+  const resolveUsernameToEmail = async (username: string): Promise<string> => {
+    const cleanUser = String(username || '').trim();
+    if (!cleanUser || cleanUser.length < 2) {
+      const err: any = new Error('Email/username atau kata sandi tidak sesuai. Silakan periksa kembali dan coba lagi.');
+      err.code = 'auth/invalid-credential';
+      throw err;
+    }
+    const res = await fetch('/api/auth/resolve-username', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: cleanUser }),
+    }).catch(() => null);
+
+    if (!res) {
+      const err: any = new Error('Gagal terhubung ke server autentikasi.');
+      err.code = 'NETWORK_ERROR';
+      err.retryable = true;
+      throw err;
+    }
+
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      const isServerOrSyncFailure = res.status >= 500 || Boolean(data?.retryable);
+      const err: any = new Error(
+        data?.error ||
+          (isServerOrSyncFailure
+            ? 'Gagal menyinkronkan profil pengguna dengan database.'
+            : 'Email/username atau kata sandi tidak sesuai. Silakan periksa kembali dan coba lagi.')
+      );
+      if (data?.code) err.code = data.code;
+      else if (isServerOrSyncFailure) err.code = 'PROFILE_SYNC_FAILED';
+      else err.code = 'auth/invalid-credential';
+      err.status = res.status;
+      err.retryable = isServerOrSyncFailure;
+      if (data?.correlationId) err.correlationId = data.correlationId;
+      throw err;
+    }
+
+    if (!data?.ok || !data?.email) {
+      const err: any = new Error('Email/username atau kata sandi tidak sesuai. Silakan periksa kembali dan coba lagi.');
+      err.code = 'auth/invalid-credential';
+      throw err;
+    }
+
+    return String(data.email).trim().toLowerCase();
+  };
+
+  const loginWithEmail = async (emailOrUsername: string, password: string): Promise<AuthResultInfo> => {
     const latestSettings = await getPlatformSettings({ force: true }).catch(() => platformSettings);
     setPlatformSettings(latestSettings);
     if (latestSettings.authEmailLoginEnabled === false) {
       const err: any = new Error('Login menggunakan email dan kata sandi sedang dinonaktifkan oleh administrator.');
       err.code = 'AUTH_EMAIL_LOGIN_DISABLED';
       throw err;
+    }
+
+    const rawIdentifier = String(emailOrUsername || '').trim();
+    let effectiveEmail = rawIdentifier.toLowerCase();
+    if (!effectiveEmail.includes('@')) {
+      effectiveEmail = await resolveUsernameToEmail(rawIdentifier);
     }
 
     rotateDeviceSessionId();
@@ -980,23 +1033,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     pendingAuthOptsRef.current = loginOpts;
     lastSyncOptsRef.current = loginOpts;
     try {
-      let firebaseEmail = String(identifier || '').trim();
       const preRes = await fetch('/api/auth/login-precheck', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ identifier, password }),
+        body: JSON.stringify({ email: effectiveEmail, password, identifier: rawIdentifier }),
       }).catch(() => null);
 
       if (preRes) {
         const preData = await preRes.json().catch(() => null);
-        if (preData?.mode === 'firebase' && preData?.resolvedEmail) firebaseEmail = String(preData.resolvedEmail).trim().toLowerCase();
         if (!preRes.ok) {
           const isServerOrSyncFailure = preRes.status >= 500 || Boolean(preData?.retryable);
           const err: any = new Error(
             preData?.error ||
               (isServerOrSyncFailure
                 ? 'Gagal menyinkronkan profil pengguna dengan database.'
-                : 'Email atau kata sandi salah.')
+                : 'Email/username atau kata sandi salah.')
           );
           if (preData?.code) err.code = preData.code;
           else if (isServerOrSyncFailure) err.code = 'PROFILE_SYNC_FAILED';
@@ -1010,7 +1061,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           const sess: StoredLocalAuthSession = {
             token: String(preData.token),
             uid: String(preData.user.uid),
-            email: String(preData.user.email || identifier),
+            email: String(preData.user.email || effectiveEmail),
             fullName: String(preData.user.fullName || ''),
           };
           writeStoredLocalAuthSession(sess);
@@ -1020,9 +1071,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(firebaseEmail)) throw new Error('Email akun tidak ditemukan.');
       writeStoredLocalAuthSession(null);
-      const cred = await signInWithEmailAndPassword(auth, firebaseEmail, password);
+      const cred = await signInWithEmailAndPassword(auth, effectiveEmail, password);
       try {
         const idToken = await cred.user.getIdToken();
         void fetch('/api/auth/register-credentials', {
