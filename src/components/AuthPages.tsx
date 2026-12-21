@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from 'react';
 import {
-  Home,
   Mail,
   Lock,
   User,
@@ -26,6 +25,7 @@ import { auth, googleOAuthClientId } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useCurrency } from '../context/CurrencyContext';
 import { useTheme } from '../context/ThemeContext';
+import { LanguageMenu } from './LanguageMenu';
 import { ALL_COUNTRIES } from '../lib/countries';
 import { formatAuthErrorMessage, isRetryableAuthSyncError } from '../lib/authErrors';
 import { checkUsernameAvailable } from '../lib/dbService';
@@ -650,42 +650,14 @@ export function AuthPages({
   return (
     <div
       data-sl-preserve-bg="true"
-      className="min-h-screen bg-slate-50 dark:bg-[#060B17] text-slate-900 dark:text-slate-100 flex flex-col overflow-x-clip transition-colors duration-200"
+      className="relative isolate min-h-screen bg-gradient-to-br from-[#EEF2FF] via-white to-[#F3E8FF] dark:from-[#080B1F] dark:via-[#11102B] dark:to-[#071A32] text-slate-900 dark:text-slate-100 flex flex-col overflow-x-clip transition-colors duration-200"
     >
-      <header
-        data-sl-preserve-bg="true"
-        className="w-full bg-white/95 dark:bg-[#0B1221]/95 backdrop-blur-md border-b border-[#E5E7EB] dark:border-[#1E293B] px-4 sm:px-6 py-3"
-      >
-        <div className="max-w-5xl mx-auto flex items-center justify-between">
-          <button
-            type="button"
-            data-sl-preserve-bg="true"
-            onClick={() => onNavigate('landing')}
-            aria-label="Beranda"
-            title="Beranda"
-            className="w-11 h-11 inline-flex items-center justify-center rounded-xl border border-[#E5E7EB] dark:border-[#334155] bg-white dark:bg-[#1E293B]/80 text-slate-800 dark:text-white hover:bg-slate-100 dark:hover:bg-[#273549] active:bg-slate-200 dark:active:bg-[#334155] active:scale-95 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]"
-          >
-            <Home className="w-5 h-5" aria-hidden="true" />
-          </button>
-
-          <button
-            type="button"
-            data-sl-preserve-bg="true"
-            onClick={toggleTheme}
-            aria-label={theme === 'dark' ? 'Ganti ke Light Mode' : 'Ganti ke Dark Mode'}
-            title={theme === 'dark' ? 'Light Mode' : 'Dark Mode'}
-            className="w-11 h-11 inline-flex items-center justify-center rounded-xl border border-[#E5E7EB] dark:border-[#334155] bg-white dark:bg-[#1E293B]/80 text-slate-800 dark:text-amber-400 hover:bg-slate-100 dark:hover:bg-[#273549] active:bg-slate-200 dark:active:bg-[#334155] active:scale-95 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]"
-          >
-            {theme === 'dark' ? (
-              <Sun className="w-5 h-5 text-amber-400" aria-hidden="true" />
-            ) : (
-              <Moon className="w-5 h-5 text-slate-800" aria-hidden="true" />
-            )}
-          </button>
+<div aria-hidden="true" className="pointer-events-none absolute inset-0 -z-10 overflow-hidden">
+          <div className="absolute -top-32 -left-24 h-80 w-80 rounded-full bg-blue-300/35 dark:bg-blue-600/15 blur-3xl" />
+          <div className="absolute top-1/4 -right-32 h-96 w-96 rounded-full bg-violet-300/35 dark:bg-violet-600/15 blur-3xl" />
+          <div className="absolute -bottom-40 left-1/4 h-96 w-96 rounded-full bg-indigo-300/30 dark:bg-indigo-600/15 blur-3xl" />
         </div>
-      </header>
-
-      <main className="flex-1 flex items-center justify-center px-4 py-6 sm:py-10">
+        <main className="relative z-10 flex-1 flex items-center justify-center px-3 py-7 sm:px-4 sm:py-12">
         {mode === 'reset-success' && isResetSuccessAuthorized ? (
           <div
             data-testid="password-reset-success-card"
@@ -736,9 +708,18 @@ export function AuthPages({
         ) : (
         <div
           data-sl-preserve-bg="true"
-          className="w-full max-w-md bg-white dark:bg-[#0F172A] border border-[#E5E7EB] dark:border-[#334155] rounded-2xl p-5 sm:p-8 space-y-6 shadow-sm dark:shadow-[0_18px_42px_-12px_rgba(0,0,0,0.65)]"
+          className="w-full max-w-md sm:max-w-lg bg-white/95 dark:bg-[#111B32]/95 backdrop-blur-xl border border-white/90 dark:border-white/10 rounded-[28px] sm:rounded-[32px] p-5 sm:p-9 space-y-6 shadow-[0_24px_70px_-24px_rgba(79,70,229,0.28)] dark:shadow-black/40"
         >
-          <div className="space-y-1.5">
+                                  <div className="flex flex-col items-center text-center gap-1.5 pb-1">
+                                    <button type="button" onClick={() => onNavigate('landing')} aria-label="Kembali ke Beranda Shortlinku" title="Kembali ke Beranda" className="rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500">
+                                      <img src="/email-assets/shortlinku-logo.png" alt="Logo Shortlinku" width="76" height="76" className="w-[68px] h-[68px] sm:w-[76px] sm:h-[76px] object-contain" />
+                                    </button>
+                                    <div className="space-y-0.5">
+                                      <div className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-900 dark:text-white">Shortlinku</div>
+                                      <p className="text-[11px] sm:text-xs font-medium tracking-wide text-indigo-600 dark:text-indigo-300">Shorten <span className="px-1">•</span> Share <span className="px-1">•</span> Earn</p>
+                                    </div>
+                                  </div>
+                                  <div className="space-y-1.5 text-center">
             <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
               {mode === 'login'
                 ? 'Masuk ke Shortlinku'
@@ -1539,7 +1520,25 @@ export function AuthPages({
         )}
       </main>
 
-      {policyModal && (
+
+        <footer className="relative z-10 w-full px-4 pt-3 pb-5 sm:pb-7 text-center">
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <LanguageMenu variant="footer" />
+            <button type="button" onClick={toggleTheme}
+              aria-label={theme === 'dark' ? 'Ganti ke Light Mode' : 'Ganti ke Dark Mode'}
+              title={theme === 'dark' ? 'Light Mode' : 'Dark Mode'}
+              className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-white/80 dark:bg-slate-900/70 text-slate-700 dark:text-amber-300 hover:bg-white dark:hover:bg-slate-800 transition-colors">
+              {theme === 'dark' ? <Sun className="w-5 h-5" aria-hidden="true" /> : <Moon className="w-5 h-5" aria-hidden="true" />}
+            </button>
+          </div>
+          <div className="mt-3 flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-xs text-slate-600 dark:text-slate-400">
+            <button type="button" onClick={() => setPolicyModal('terms')} className="hover:text-indigo-600 dark:hover:text-indigo-300 hover:underline">Syarat &amp; Ketentuan</button>
+            <button type="button" onClick={() => setPolicyModal('privacy')} className="hover:text-indigo-600 dark:hover:text-indigo-300 hover:underline">Kebijakan Privasi</button>
+          </div>
+          <p className="mt-2 text-[11px] text-slate-500 dark:text-slate-500">© {new Date().getFullYear()} Shortlinku. Hak cipta dilindungi undang-undang.</p>
+        </footer>
+
+        {policyModal && (
         <div
           className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
           onClick={() => setPolicyModal(null)}
