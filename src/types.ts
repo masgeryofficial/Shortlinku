@@ -366,6 +366,7 @@ export type PublisherAdFormat =
   | 'interstitial'
   | 'popup'
   | 'video'
+  | 'video_in_slot'
   | 'mobile';
 
 export type PublisherAdSize =

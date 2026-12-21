@@ -1961,7 +1961,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       if (adFmt === 'interstitial' && params.interstitialAllowed === false) continue;
 
       let formatWeight = 1;
-      if (unitFmt === 'video' || unitFmt === 'video_ads') {
+      if (unitFmt === 'video' || unitFmt === 'video_ads' || unitFmt === 'video_in_slot') {
         // Strict Video Ads isolation: NEVER serve banner, display, native, or non-video creatives into Video Ad Units
         if (adFmt !== 'video' || !String(ad.videoUrl || '').trim()) {
           continue;
@@ -2062,7 +2062,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     const unitFmtFinal = String(params.unit?.format || '').toLowerCase();
     let chosen: Record<string, any> | null = null;
-    if (unitFmtFinal === 'video' || unitFmtFinal === 'video_ads') {
+    if (unitFmtFinal === 'video' || unitFmtFinal === 'video_ads' || unitFmtFinal === 'video_in_slot') {
       const pubOrigin = params.publicOrigin || getPublicOrigin(params.req);
       for (const item of pool) {
         const resolvedVid = normalizeServeMediaUrl(item.campaign.videoUrl, pubOrigin);
@@ -2769,6 +2769,148 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     return (m < 10 ? '0' : '') + m + ':' + (r < 10 ? '0' : '') + r;
   }
 
+  function renderVideoInSlot(el, unitId, size, res, debugOn, isTest) {
+    var ad = res && res.ad ? res.ad : null;
+    var videoUrl = String((ad && ad.videoUrl) || '').trim();
+
+    function noFill(reason, detail) {
+      recordStep(debugOn, 'video_in_slot_no_fill', { unitId: unitId, reason: reason, detail: detail || '' });
+      if (!isTest) sendSdkError(unitId, reason, detail || 'Video In-Slot tidak tersedia');
+      if (typeof hooks.onUnfilled === 'function') {
+        try { hooks.onUnfilled({ unitId: unitId, reason: reason, response: res }); } catch (_) {}
+      }
+      el.innerHTML = '';
+      if (debugOn || isTest) {
+        el.style.display = 'block';
+        var msg = document.createElement('div');
+        msg.style.cssText = 'padding:14px;border:1px dashed #94a3b8;border-radius:10px;text-align:center;color:#64748b;font:12px system-ui;box-sizing:border-box;';
+        msg.textContent = 'Shortlinku Video In-Slot · ' + (detail || reason);
+        el.appendChild(msg);
+      } else {
+        el.style.display = 'none';
+      }
+    }
+
+    if (!ad || !videoUrl || !(videoUrl.indexOf('https://') === 0 || videoUrl.indexOf('http://') === 0 || videoUrl.indexOf('//') === 0 || videoUrl.indexOf('/') === 0)) {
+      noFill('no_valid_video_url', 'Materi video tidak valid atau tidak tersedia.');
+      return;
+    }
+
+    el.innerHTML = '';
+    el.style.display = 'block';
+    el.style.width = '100%';
+    el.style.minWidth = '0';
+    el.style.minHeight = '1px';
+    el.style.boxSizing = 'border-box';
+
+    var orientation = String(ad.videoOrientation || 'auto').toLowerCase();
+    var portrait = orientation === 'portrait' || (orientation !== 'landscape' && Number(ad.videoHeight || 0) > Number(ad.videoWidth || 0));
+
+    var wrap = document.createElement('div');
+    wrap.style.cssText = 'position:relative;width:100%;max-width:' + (portrait ? '420px' : '860px') + ';margin:8px auto;background:#080b12;border-radius:12px;overflow:hidden;box-sizing:border-box;';
+
+    var video = document.createElement('video');
+    video.src = videoUrl;
+    if (ad.imageUrl) video.poster = String(ad.imageUrl);
+    video.controls = true;
+    video.playsInline = true;
+    video.preload = 'metadata';
+    video.muted = true;
+    video.autoplay = true;
+    video.loop = false;
+    video.setAttribute('playsinline', '');
+    video.setAttribute('webkit-playsinline', '');
+    video.style.cssText = 'display:block;width:100%;height:auto;max-height:75vh;aspect-ratio:' + (portrait ? '9/16' : '16/9') + ';object-fit:contain;background:#000;';
+
+    var brand = document.createElement('div');
+    brand.textContent = 'Ads by Shortlinku · Sponsored Video';
+    brand.style.cssText = 'padding:7px 10px;background:#111827;color:#cbd5e1;font:11px system-ui;';
+
+    var footer = document.createElement('div');
+    footer.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px;background:#111827;color:#fff;font:12px system-ui;';
+
+    var title = document.createElement('span');
+    title.textContent = String(ad.title || 'Sponsored Video');
+    title.style.cssText = 'font-weight:600;min-width:0;flex:1;';
+
+    var cta = document.createElement('a');
+    cta.href = ad.clickTrackUrl;
+    cta.target = '_blank';
+    cta.rel = 'noopener noreferrer sponsored';
+    cta.textContent = String(ad.callToAction || 'Kunjungi Situs');
+    cta.style.cssText = 'display:inline-block;padding:8px 14px;border-radius:7px;background:#1769ff;color:#fff;text-decoration:none;font-weight:700;';
+    cta.addEventListener('click', function(ev) {
+      if (isTest) {
+        ev.preventDefault();
+        recordStep(debugOn, 'test_video_in_slot_clicked', { unitId: unitId, campaignId: ad.id, isTestAd: true });
+        if (typeof hooks.onClick === 'function') {
+          try { hooks.onClick({ unitId: unitId, campaignId: ad.id, clickTrackUrl: ad.clickTrackUrl }); } catch (_) {}
+        }
+        return;
+      }
+      sendVerifiedClick(unitId, ad, res, debugOn, 'video_in_slot');
+    });
+
+    footer.appendChild(title);
+    footer.appendChild(cta);
+    wrap.appendChild(brand);
+    wrap.appendChild(video);
+    wrap.appendChild(footer);
+    el.appendChild(wrap);
+
+    var started = false;
+    var q25 = false;
+    var q50 = false;
+    var q75 = false;
+    var completed = false;
+
+    function videoMeta() {
+      return {
+        playbackSec: Number(video.currentTime || 0),
+        durationSec: Number(video.duration || 0),
+        videoOrientation: portrait ? 'portrait' : 'landscape',
+        muted: Boolean(video.muted)
+      };
+    }
+
+    video.addEventListener('playing', function() {
+      if (started) return;
+      started = true;
+      dispatchImpression(unitId, ad, res, debugOn, el, isTest);
+      sendVideoEvent(unitId, ad.id, 'video_start', videoMeta());
+      recordStep(debugOn, 'video_in_slot_started', { unitId: unitId, campaignId: ad.id });
+    });
+
+    video.addEventListener('timeupdate', function() {
+      var duration = Number(video.duration || 0);
+      if (!duration || !isFinite(duration)) return;
+      var progress = video.currentTime / duration;
+      if (progress >= 0.25 && !q25) { q25 = true; sendVideoEvent(unitId, ad.id, 'quartile_25', videoMeta()); }
+      if (progress >= 0.50 && !q50) { q50 = true; sendVideoEvent(unitId, ad.id, 'quartile_50', videoMeta()); }
+      if (progress >= 0.75 && !q75) { q75 = true; sendVideoEvent(unitId, ad.id, 'quartile_75', videoMeta()); }
+    });
+
+    video.addEventListener('ended', function() {
+      if (completed) return;
+      completed = true;
+      sendVideoEvent(unitId, ad.id, 'video_complete', videoMeta());
+      recordStep(debugOn, 'video_in_slot_completed', { unitId: unitId, campaignId: ad.id });
+    });
+
+    video.addEventListener('error', function() {
+      recordStep(debugOn, 'video_in_slot_media_error', { unitId: unitId, campaignId: ad.id, mediaError: video.error ? video.error.code : 0 });
+      if (!started) noFill('video_playback_error', 'Browser tidak dapat memutar materi video.');
+    });
+
+    var playAttempt = video.play();
+    if (playAttempt && typeof playAttempt.catch === 'function') {
+      playAttempt.catch(function() {
+        recordStep(debugOn, 'video_in_slot_autoplay_blocked', { unitId: unitId });
+      });
+    }
+
+    recordStep(debugOn, 'video_in_slot_rendered', { unitId: unitId, campaignId: ad.id, orientation: portrait ? 'portrait' : 'landscape' });
+  }
   function renderYouTubeStyleVideoInterstitial(el, unitId, size, res, debugOn, isTest) {
     var ad = res && res.ad ? res.ad : null;
     var unitInfo = (res && res.unit) || { id: unitId, format: 'video', size: size };
@@ -3524,7 +3666,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     var srcCfg = res && res.adSourceConfig ? res.adSourceConfig : null;
     var unitInfo = (res && res.unit) || { id: unitId, format: slotFormat || 'display_banner', size: size };
     var unitFmt = String(unitInfo.format || slotFormat || '').toLowerCase();
-    var isVideoSlot = unitFmt === 'video' || unitFmt === 'video_ads';
+    var isVideoInSlot = unitFmt === 'video_in_slot';
+    var isVideoSlot = unitFmt === 'video' || unitFmt === 'video_ads' || isVideoInSlot;
 
     if (!isTest && !isVideoSlot && res && res.useGoogleAdSense && srcCfg && renderGoogleAdSenseInSlot(el, srcCfg, size)) {
       el.style.display = 'block';
@@ -3574,6 +3717,12 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     el.style.minWidth = '160px';
     el.style.minHeight = '1px';
 
+    // Video In-Slot stays inside the publisher page; legacy Video remains fullscreen.
+    if (isVideoInSlot) {
+      sendRenderedBeacon(unitId, ad.id, 'video', isTest || isTestBanner);
+      renderVideoInSlot(el, unitId, size, res, debugOn, isTest || isTestBanner);
+      return;
+    }
     // Strict Video Renderer gate: NEVER fall back to Banner Renderer for video units or video ads
     if (isVideoSlot || adFmt === 'video') {
       sendRenderedBeacon(unitId, ad.id, 'video', isTest || isTestBanner);
@@ -4572,7 +4721,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         : null;
 
       const unitFormatLow = String(unit.format || '').toLowerCase();
-      const isVideoUnit = unitFormatLow === 'video' || unitFormatLow === 'video_ads';
+      const isVideoUnit = unitFormatLow === 'video' || unitFormatLow === 'video_ads' || unitFormatLow === 'video_in_slot';
 
       if (!isPreview && (throttleStatus.throttled || serveAfEval?.shouldServeFallback)) {
         const fbReason = throttleStatus.throttled

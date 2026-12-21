@@ -44,7 +44,8 @@ const AD_FORMATS: Array<{ value: PublisherAdFormat; label: string }> = [
   { value: 'in_feed', label: 'In-Feed Ads' },
   { value: 'interstitial', label: 'Interstitial Ads' },
   { value: 'popup', label: 'Pop-up Ads' },
-  { value: 'video', label: 'Video Ads' },
+  { value: 'video', label: 'Video Interstitial Ads' },
+  { value: 'video_in_slot', label: 'Video Ads In-Slot' },
   { value: 'sticky', label: 'Sticky Ads' },
   { value: 'anchor', label: 'Anchor Ads' },
   { value: 'multiplex', label: 'Multiplex Ads' },
@@ -474,7 +475,7 @@ export function PublisherAdUnitsTab({ websites, onGoToWebsites, onNotify }: Publ
                 onChange={(e) => {
                   const nextFmt = e.target.value as PublisherAdFormat;
                   setFormat(nextFmt);
-                  if (nextFmt === 'video' || nextFmt === 'responsive_banner') {
+                  if (nextFmt === 'video' || nextFmt === 'video_in_slot' || nextFmt === 'responsive_banner') {
                     setSize('responsive');
                   }
                 }}
