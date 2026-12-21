@@ -644,7 +644,12 @@ export function AuthPages({
     >
 
 
-      <main className="relative z-10 flex-1 flex items-center justify-center px-3 py-5 sm:px-4 sm:py-12">
+      <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
+        <div className="absolute -top-28 left-1/2 h-72 w-[min(900px,120vw)] -translate-x-1/2 rounded-[50%] bg-gradient-to-r from-blue-300/45 via-indigo-300/40 to-violet-300/45 blur-3xl dark:from-blue-700/20 dark:via-indigo-700/20 dark:to-violet-700/20" />
+        <div className="absolute -bottom-32 -left-24 h-72 w-3/4 rounded-[50%] bg-gradient-to-r from-indigo-300/35 to-blue-200/25 blur-3xl dark:from-indigo-800/20 dark:to-blue-800/15" />
+        <div className="absolute -bottom-36 -right-24 h-72 w-3/4 rounded-[50%] bg-gradient-to-l from-violet-300/35 to-blue-200/25 blur-3xl dark:from-violet-800/20 dark:to-blue-800/15" />
+      </div>
+      <main className="relative z-10 flex-1 flex items-center justify-center px-3 py-7 sm:px-4 sm:py-12">
         {mode === 'reset-success' && isResetSuccessAuthorized ? (
           <div
             data-testid="password-reset-success-card"
@@ -707,6 +712,14 @@ export function AuthPages({
             >
               <img src="/email-assets/shortlinku-logo.png" alt="Shortlinku" width="76" height="76" className="w-[68px] h-[68px] sm:w-[76px] sm:h-[76px] object-contain mb-1" />
             </button>
+            <div className="space-y-1">
+              <div className="text-2xl sm:text-3xl font-extrabold tracking-tight bg-gradient-to-r from-blue-700 via-indigo-600 to-violet-600 dark:from-blue-300 dark:via-indigo-300 dark:to-violet-300 bg-clip-text text-transparent">
+                Shortlinku
+              </div>
+              <p className="text-[11px] sm:text-xs font-medium tracking-[0.16em] text-slate-500 dark:text-slate-400">
+                Shorten <span className="text-indigo-500">•</span> Share <span className="text-violet-500">•</span> Earn
+              </p>
+            </div>
             <div className="space-y-1.5">
             <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
               {mode === 'login'
@@ -1512,7 +1525,7 @@ export function AuthPages({
         data-sl-preserve-bg="true"
         className="relative z-10 w-full px-4 pt-3 pb-5 sm:pb-7 text-center"
       >
-        <div className="flex items-center justify-center gap-3">
+        <div className="flex flex-wrap items-center justify-center gap-3">
           <LanguageMenu variant="footer" />
           <button
             type="button"
@@ -1527,6 +1540,14 @@ export function AuthPages({
             ) : (
               <Moon className="w-4 h-4" aria-hidden="true" />
             )}
+          </button>
+        </div>
+        <div className="mt-3 flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-[11px] sm:text-xs">
+          <button type="button" onClick={() => setPolicyModal('terms')} className="text-slate-600 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-300 hover:underline underline-offset-4 cursor-pointer">
+            Syarat &amp; Ketentuan
+          </button>
+          <button type="button" onClick={() => setPolicyModal('privacy')} className="text-slate-600 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-300 hover:underline underline-offset-4 cursor-pointer">
+            Kebijakan Privasi
           </button>
         </div>
         <p className="mt-3 text-[11px] sm:text-xs text-slate-500 dark:text-slate-400">
