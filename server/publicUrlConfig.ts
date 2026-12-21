@@ -371,7 +371,12 @@ export function buildPublicUrlConfigSnapshot(input: PublicUrlResolverInput = {})
   const publicAppUrl = varPublicAppUrl.value || varSiteUrl.value || null;
   const siteUrl = varSiteUrl.value || null;
   const emailAssetBaseUrl = varEmailAssetBaseUrl.value || publicAppUrl || null;
-  const sdkBaseUrl = varSdkBaseUrl.value || publicAppUrl || null;
+  // Preview SDK must use its own deployment origin, never the Production SDK URL.
+  const isVercelPreview = String(process.env.VERCEL_ENV || '').trim().toLowerCase() === 'preview';
+  const previewRuntimeOrigin = isVercelPreview
+    ? normalizeUrlOrigin(String(input.reqUrl || '')) || resolveVercelDeploymentOrigin() || null
+    : null;
+  const sdkBaseUrl = previewRuntimeOrigin || varSdkBaseUrl.value || publicAppUrl || null;
 
   const configuredCount = [varPublicAppUrl, varSiteUrl, varEmailAssetBaseUrl, varSdkBaseUrl].filter(
     (v) => v.status === 'CONFIGURED'
@@ -381,13 +386,14 @@ export function buildPublicUrlConfigSnapshot(input: PublicUrlResolverInput = {})
 
   const isPreviewOrigin = (() => {
     const candidates = [process.env.APP_URL, input.reqUrl].filter(Boolean);
-    return candidates.some((u) => {
-      try {
-        return isPreviewProxyHostname(new URL(String(u)).hostname);
-      } catch {
-        return false;
-      }
-    });
+    return String(process.env.VERCEL_ENV || '').trim().toLowerCase() === 'preview' ||
+      candidates.some((u) => {
+        try {
+          return isPreviewProxyHostname(new URL(String(u)).hostname);
+        } catch {
+          return false;
+        }
+      });
   })();
 
   const bucket = String(input.firebaseStorageBucket || '').trim();
