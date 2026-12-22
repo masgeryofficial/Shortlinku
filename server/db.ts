@@ -6772,7 +6772,7 @@ export async function txUpdateTopupStatus(params: {
   actorId: string;
   actorRole: string;
   adjustUserBalance?: boolean;
-}): Promise<{ topup: Record<string, any>; updatedUser?: Record<string, any>; notification?: Record<string, any>; auditLog: Record<string, any> }> {
+}): Promise<{ topup: Record<string, any>; updatedUser?: Record<string, any>; resumedCampaigns: Record<string, any>[]; notification?: Record<string, any>; auditLog: Record<string, any> }> {
   return withTransaction(async (client) => {
     const now = new Date().toISOString();
     const tpRes = await client.query('SELECT * FROM advertiser_topups WHERE id = $1 FOR UPDATE', [params.topupId]);
@@ -6815,6 +6815,53 @@ export async function txUpdateTopupStatus(params: {
           },
           client
         );
+      }
+    }
+
+    const resumedCampaigns: Record<string, any>[] = [];
+    if (
+      updatedUser &&
+      updatedUser.status === 'active' &&
+      !['deleted', 'pending_deletion'].includes(String(updatedUser.deletionStatus || 'none')) &&
+      !['suspended', 'banned', 'disabled', 'deleted'].includes(String(updatedUser.accountStatus || '').toLowerCase()) &&
+      Number(updatedUser.suspendedUntilMs || 0) <= Date.now()
+    ) {
+      const campaignsRes = await client.query(
+        `SELECT * FROM ad_campaigns
+         WHERE advertiser_id = $1
+           AND status = 'paused'
+           AND extra_data->>'pauseReason' = 'insufficient_advertiser_balance'
+         FOR UPDATE`,
+        [targetUid]
+      );
+
+      for (const row of campaignsRes.rows) {
+        const campaign = mapCampaignRow(row);
+        const totalBudget = Number(campaign.totalBudget || 0);
+        const spentBudget = Number(campaign.spentBudget || 0);
+        const startValue = String(campaign.startDate || '');
+        const endValue = String(campaign.endDate || '');
+        const startMs = startValue ? Date.parse(startValue) : 0;
+        const endMs = endValue
+          ? Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(endValue) ? `${endValue}T23:59:59.999Z` : endValue)
+          : 0;
+
+        if (
+          (totalBudget > 0 && spentBudget >= totalBudget) ||
+          (startMs > 0 && startMs > Date.now()) ||
+          (endMs > 0 && endMs < Date.now())
+        ) continue;
+
+        const resumed = await client.query(
+          `UPDATE ad_campaigns
+           SET status = 'active',
+               extra_data = COALESCE(extra_data, '{}'::jsonb) - 'pauseReason' - 'pauseReasonAt',
+               updated_at = $2
+           WHERE id = $1 AND status = 'paused'
+           RETURNING *`,
+          [campaign.id, now]
+        );
+        if (resumed.rows.length) resumedCampaigns.push(mapCampaignRow(resumed.rows[0]));
       }
     }
 
@@ -6863,7 +6910,7 @@ export async function txUpdateTopupStatus(params: {
     };
     await pgInsertAuditLog(auditLog, client);
 
-    return { topup, updatedUser, notification, auditLog };
+    return { topup, updatedUser, resumedCampaigns, notification, auditLog };
   });
 }
 
@@ -7254,7 +7301,10 @@ export async function txProcessAdExchangeSettlement(params: {
       if (!nextAdv || totalAdvFunds + 1e-9 < advCost) {
         await recordAuditEvent(false, 0, 0, 0, 'insufficient_advertiser_balance', null, 'blocked');
         const pausedRes = await client.query(
-          `UPDATE ad_campaigns SET status = 'paused', updated_at = $2 WHERE id = $1 RETURNING *`,
+          `UPDATE ad_campaigns SET status = 'paused',
+             extra_data = COALESCE(extra_data, '{}'::jsonb)
+               || jsonb_build_object('pauseReason', 'insufficient_advertiser_balance', 'pauseReasonAt', $2::text),
+             updated_at = $2 WHERE id = $1 RETURNING *`,
           [params.campaignId, now]
         );
         return {
@@ -7524,7 +7574,10 @@ export async function txProcessMonetizedGateSpend(params: {
         if (totalAdvFunds + 1e-9 < cost) {
           await recordGateAudit(false, 0, 'insufficient_advertiser_balance');
           const pausedCmp = await client.query(
-            `UPDATE ad_campaigns SET status = 'paused', updated_at = $2 WHERE id = $1 RETURNING *`,
+            `UPDATE ad_campaigns SET status = 'paused',
+               extra_data = COALESCE(extra_data, '{}'::jsonb)
+                 || jsonb_build_object('pauseReason', 'insufficient_advertiser_balance', 'pauseReasonAt', $2::text),
+               updated_at = $2 WHERE id = $1 RETURNING *`,
             [params.campaignId, now]
           );
           return { campaign: mapCampaignRow(pausedCmp.rows[0]), advUser, blockedReason: 'insufficient_advertiser_balance' };

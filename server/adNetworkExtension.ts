@@ -5297,6 +5297,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           : 0;
         if (!nextAdv || totalFunds + 1e-9 < advCost) {
           nextCmp.status = 'paused';
+          nextCmp.pauseReason = 'insufficient_advertiser_balance';
+          nextCmp.pauseReasonAt = nowIso;
           nextCmp.updatedAt = nowIso;
           return {
             unit: nextUnit,
@@ -11170,6 +11172,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           const totalFunds = round6(Number(advUser.promoCreditBalance || 0) + Number(advUser.advertiserBalance || 0));
           if (totalFunds + 1e-9 < cost) {
             nextCmp.status = 'paused';
+            nextCmp.pauseReason = 'insufficient_advertiser_balance';
+            nextCmp.pauseReasonAt = now;
             nextCmp.updatedAt = now;
             return { campaign: nextCmp, advUser, blockedReason: 'insufficient_advertiser_balance' };
           }
@@ -11979,6 +11983,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     if ((act === 'disable_ad' || act === 'pause_campaign' || act === 'suspend_advertiser') && cmp) {
       cmp.status = 'paused';
+      cmp.pauseReason = 'admin_manual';
+      cmp.pauseReasonAt = now;
       cmp.updatedAt = now;
       nextAdStatus = 'paused';
       platformStore.campaigns[report.campaignId] = cmp;
@@ -11990,6 +11996,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       }
     } else if (act === 'enable_ad' && cmp) {
       cmp.status = 'active';
+      delete cmp.pauseReason;
+      delete cmp.pauseReasonAt;
       cmp.updatedAt = now;
       nextAdStatus = 'active';
       platformStore.campaigns[report.campaignId] = cmp;
@@ -12019,6 +12027,8 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       for (const cItem of Object.values(platformStore.campaigns || {}) as any[]) {
         if (cItem?.advertiserId === advertiserId && cItem.status === 'active') {
           cItem.status = 'paused';
+          cItem.pauseReason = 'admin_manual';
+          cItem.pauseReasonAt = now;
           cItem.updatedAt = now;
           await pgDb.pgUpsertCampaign(cItem).catch(() => {});
         }

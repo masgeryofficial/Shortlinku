@@ -20944,6 +20944,9 @@ Tugas evaluasi:
       if (tpTxResult.updatedUser) {
         platformStore.users[String(tpTxResult.updatedUser.uid)] = tpTxResult.updatedUser;
       }
+      for (const campaign of tpTxResult.resumedCampaigns || []) {
+        platformStore.campaigns[campaign.id] = campaign;
+      }
       if (tpTxResult.notification) {
         platformStore.notifications = platformStore.notifications || {};
         platformStore.notifications[tpTxResult.notification.id] = tpTxResult.notification;
@@ -23743,6 +23746,9 @@ Tugas evaluasi:
               actorRole: 'system',
               adjustUserBalance: true,
             });
+            for (const campaign of txRes.resumedCampaigns || []) {
+              platformStore.campaigns[campaign.id] = campaign;
+            }
             processStatus = 'credited';
             const u = txRes.updatedUser || (await resolveUserRecordForEmail(String(tp.userId || '')));
             if (u?.email && isValidEmailAddress(String(u.email))) {
@@ -23912,6 +23918,9 @@ Tugas evaluasi:
               actorRole: 'system',
               adjustUserBalance: true,
             });
+            for (const campaign of txRes.resumedCampaigns || []) {
+              platformStore.campaigns[campaign.id] = campaign;
+            }
             processStatus = 'credited';
             const u = txRes.updatedUser || (await resolveUserRecordForEmail(String(tp.userId || '')));
             if (u?.email && isValidEmailAddress(String(u.email))) {
@@ -24131,6 +24140,9 @@ Tugas evaluasi:
               actorRole: 'system',
               adjustUserBalance: true,
             });
+            for (const campaign of txRes.resumedCampaigns || []) {
+              platformStore.campaigns[campaign.id] = campaign;
+            }
             processStatus = 'credited';
             const u = txRes.updatedUser || (await resolveUserRecordForEmail(String(tp.userId || '')));
             if (u?.email && isValidEmailAddress(String(u.email))) {
@@ -25442,7 +25454,7 @@ Tugas evaluasi:
     if (!shouldMarkPaid) {
       return res.status(400).json({ error: `Event "${logItem.eventType}" bukan event pelunasan yang valid.` });
     }
-    await txUpdateTopupStatus({
+    const replayTx = await txUpdateTopupStatus({
       topupId: logItem.orderId,
       nextStatus: 'paid',
       adminNote: `Manual webhook replay by ${actor.username || actor.actorRole}`,
@@ -25450,6 +25462,9 @@ Tugas evaluasi:
       actorRole: actor.actorRole,
       adjustUserBalance: true,
     });
+    for (const campaign of replayTx.resumedCampaigns || []) {
+      platformStore.campaigns[campaign.id] = campaign;
+    }
     const updated = await pgUpsertPaymentWebhookLog({
       ...logItem,
       processStatus: 'credited_on_retry',
