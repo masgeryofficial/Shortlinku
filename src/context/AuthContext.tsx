@@ -7,7 +7,6 @@ import {
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
-  signInWithPopup,
   signInWithRedirect,
   signInWithCredential,
   GoogleAuthProvider,
@@ -162,7 +161,7 @@ interface AuthContextValue {
   clearProfileSyncError: () => void;
   needsProfileCompletion: boolean;
   loading: boolean;
-  signInWithGoogle: (referredBy?: string, authMode?: 'login' | 'register', googleIdToken?: string) => Promise<AuthResultInfo>;
+  signInWithGoogle: (referredBy?: string, authMode?: 'login' | 'register', googleIdToken?: string) => Promise<AuthResultInfo | null>;
   loginWithEmail: (emailOrUsername: string, password: string) => Promise<AuthResultInfo>;
   registerWithEmail: (data: {
     fullName: string;
@@ -195,6 +194,27 @@ interface AuthContextValue {
 
 const ADMIN_SESSION_STORAGE_KEY = 'shortlinku_admin_session';
 const LOCAL_AUTH_SESSION_STORAGE_KEY = 'shortlinku_local_auth_session';
+const GOOGLE_REDIRECT_AUTH_OPTIONS_KEY = 'shortlinku_google_redirect_auth_options';
+
+function readGoogleRedirectAuthOptions(): any {
+  try {
+    const raw = sessionStorage.getItem(GOOGLE_REDIRECT_AUTH_OPTIONS_KEY);
+    if (!raw) return undefined;
+    sessionStorage.removeItem(GOOGLE_REDIRECT_AUTH_OPTIONS_KEY);
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function clearGoogleRedirectAuthOptions() {
+  try {
+    sessionStorage.removeItem(GOOGLE_REDIRECT_AUTH_OPTIONS_KEY);
+  } catch {
+    // Ignore storage errors.
+  }
+}
 
 interface StoredLocalAuthSession {
   token: string;
@@ -356,7 +376,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return existingLoad;
     }
 
-    const effectiveOpts = opts ?? pendingAuthOptsRef.current ?? undefined;
+    const effectiveOpts = opts ?? pendingAuthOptsRef.current ?? readGoogleRedirectAuthOptions() ?? undefined;
     pendingAuthOptsRef.current = null;
     if (effectiveOpts) {
       lastSyncOptsRef.current = effectiveOpts;
@@ -771,13 +791,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     void getRedirectResult(auth)
       .then(async (redirectCred) => {
-        if (redirectCred?.user && !suppressAuthObserverRef.current) {
+        if (redirectCred?.user) {
           redirectAuthErrorCaptured = false;
           setFirebaseUser(redirectCred.user);
-          await loadAccountData(redirectCred.user, { forceNewSession: true, authMode: 'login' }).catch(() => {});
+          // onAuthStateChanged menangani pemuatan profil satu kali.
         }
       })
       .catch((redirectErr) => {
+        clearGoogleRedirectAuthOptions();
         redirectAuthErrorCaptured = true;
         const msg = formatAuthErrorMessage(redirectErr, 'google');
         const meta = extractAuthErrorMeta(redirectErr);
@@ -900,7 +921,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     referredBy?: string,
     authMode: 'login' | 'register' = 'login',
     googleIdToken?: string
-  ): Promise<AuthResultInfo> => {
+  ): Promise<AuthResultInfo | null> => {
     const latestSettings = await getPlatformSettings({ force: true }).catch(() => platformSettings);
     setPlatformSettings(latestSettings);
     if (authMode === 'register' && latestSettings.authGoogleRegisterEnabled === false) {
@@ -929,16 +950,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (googleIdToken) {
         cred = await signInWithCredential(auth, GoogleAuthProvider.credential(googleIdToken));
       } else {
+        // Simpan opsi karena halaman akan berpindah ke Google dan kembali.
         try {
-          cred = await signInWithPopup(auth, googleAuthProvider);
-        } catch (popupErr: any) {
-          const popupCode = String(popupErr?.code || '').toLowerCase();
-          if (popupCode.includes('popup-blocked')) {
-            await signInWithRedirect(auth, googleAuthProvider);
-            return { role: 'publisher', isAdmin: false, restricted: null };
-          }
-          throw popupErr;
+          sessionStorage.setItem(
+            GOOGLE_REDIRECT_AUTH_OPTIONS_KEY,
+            JSON.stringify(googleOpts)
+          );
+        } catch {
+          throw new Error('Browser tidak dapat menyimpan sesi login Google. Aktifkan penyimpanan situs lalu coba lagi.');
         }
+
+        // Redirect langsung untuk menghindari popup blocker browser.
+        try {
+          await signInWithRedirect(auth, googleAuthProvider);
+        } catch (redirectErr) {
+          clearGoogleRedirectAuthOptions();
+          throw redirectErr;
+        }
+        return null;
       }
       try {
         return await loadAccountData(cred.user, googleOpts);
@@ -1476,6 +1505,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [getActiveUser, loadAccountData]);
 
   const logout = async () => {
+    clearGoogleRedirectAuthOptions();
     logoutAdminPanel();
     pendingPostRegRef.current = null;
     lastSyncOptsRef.current = null;

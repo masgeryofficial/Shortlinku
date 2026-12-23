@@ -904,6 +904,7 @@ export function AdminPanel({
                 setLoginError(null);
                 try {
                   const res = await signInWithGoogle();
+                  if (!res) return;
                   if (res.restricted) {
                     setLoginError('Akun Admin ini sedang dalam status ditangguhkan atau diblokir.');
                     return;
@@ -1705,6 +1706,7 @@ export function AdminPanel({
                 onClick={async () => {
                   try {
                     const res = await signInWithGoogle();
+                    if (!res) return;
                     if (res.isAdmin) {
                       onNotify('success', 'Akses penuh Super Admin aktif.');
                     } else {

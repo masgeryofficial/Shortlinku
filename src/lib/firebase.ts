@@ -11,7 +11,10 @@ const resolvedFirebaseConfig = {
     import.meta.env.VITE_FIREBASE_AUTH_DOMAIN &&
     !import.meta.env.VITE_FIREBASE_AUTH_DOMAIN.includes('firebaseapp.com')
       ? import.meta.env.VITE_FIREBASE_AUTH_DOMAIN
-      : (firebaseConfig.authDomain || 'getshortlinku.vercel.app'),
+      : (typeof window !== 'undefined' &&
+          window.location.hostname === 'getshortlinku.vercel.app'
+          ? window.location.hostname
+          : (firebaseConfig.authDomain || 'getshortlinku.vercel.app')),
   projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || firebaseConfig.projectId,
   storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || firebaseConfig.storageBucket,
   messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || firebaseConfig.messagingSenderId,

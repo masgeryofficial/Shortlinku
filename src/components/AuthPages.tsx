@@ -264,7 +264,7 @@ export function AuthPages({
           setError(null);
           try {
             const res = await signInWithGoogle(refInput.trim() || undefined, googleMode, resp.credential);
-            onSuccess(res);
+            if (res) onSuccess(res);
           } catch (err: any) {
             setLastErrorRetryable(isRetryableAuthSyncError(err));
             setError(formatAuthErrorMessage(err, 'google'));
@@ -277,7 +277,7 @@ export function AuthPages({
         auto_select: false,
         cancel_on_tap_outside: true,
       });
-      g.prompt();
+      // Google One Tap otomatis dinonaktifkan untuk mencegah benturan dengan tombol Google.
     } catch {
       // Safe no-op if blocked or unsupported
     }
@@ -302,7 +302,7 @@ export function AuthPages({
     setNeedsEmailProviderHint(false);
     try {
       const res = await signInWithGoogle(refInput.trim() || undefined, googleMode);
-      onSuccess(res);
+      if (res) onSuccess(res);
     } catch (err: any) {
       setLastErrorRetryable(isRetryableAuthSyncError(err));
       setError(formatAuthErrorMessage(err, 'google'));
