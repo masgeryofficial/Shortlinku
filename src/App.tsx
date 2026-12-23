@@ -236,6 +236,8 @@ function AppRouter() {
     logout,
     refreshAccount,
     needsProfileCompletion,
+    googleRedirectCompleted,
+    clearGoogleRedirectCompleted,
     loading,
   } = useAuth();
   const { syncFromSettings } = useCurrency();
@@ -766,6 +768,28 @@ function AppRouter() {
       navigate('dashboard', route.view === 'dashboard' ? route.param : undefined);
     }
   };
+
+  useEffect(() => {
+    if (!googleRedirectCompleted || loading || !firebaseUser) return;
+    if (!isAdmin && profile?.uid !== firebaseUser.uid) return;
+
+    handleAuthSuccess({
+      role: profile?.role || (isAdmin ? 'admin' : 'publisher'),
+      isAdmin,
+      restricted: null,
+      needsProfileCompletion,
+    });
+
+    clearGoogleRedirectCompleted();
+  }, [
+    googleRedirectCompleted,
+    loading,
+    firebaseUser,
+    profile,
+    isAdmin,
+    needsProfileCompletion,
+    clearGoogleRedirectCompleted,
+  ]);
 
   if (platformSettings.maintenanceMode && route.view !== 'admin' && route.view !== 'admin-login' && !isAdmin) {
     return (
