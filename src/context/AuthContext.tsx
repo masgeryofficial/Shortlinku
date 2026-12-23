@@ -160,6 +160,8 @@ interface AuthContextValue {
   retryProfileSync: () => Promise<AuthResultInfo | null>;
   clearProfileSyncError: () => void;
   needsProfileCompletion: boolean;
+  googleRedirectCompleted: boolean;
+  clearGoogleRedirectCompleted: () => void;
   loading: boolean;
   signInWithGoogle: (referredBy?: string, authMode?: 'login' | 'register', googleIdToken?: string) => Promise<AuthResultInfo | null>;
   loginWithEmail: (emailOrUsername: string, password: string) => Promise<AuthResultInfo>;
@@ -280,6 +282,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [profileSyncBusy, setProfileSyncBusy] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [adminSessionReady, setAdminSessionReady] = useState(false);
+  const [googleRedirectCompleted, setGoogleRedirectCompleted] = useState(false);
+  const clearGoogleRedirectCompleted = useCallback(() => {
+    setGoogleRedirectCompleted(false);
+  }, []);
   const pendingAuthOptsRef = useRef<any>(null);
   const lastSyncOptsRef = useRef<any>(null);
   const pendingPostRegRef = useRef<{
@@ -789,13 +795,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     let redirectAuthErrorCaptured = false;
 
-    void getRedirectResult(auth)
-      .then(async (redirectCred) => {
+    // Selesaikan pemeriksaan hasil redirect sebelum observer memuat akun.
+    const redirectResultPromise = getRedirectResult(auth)
+      .then((redirectCred) => {
         if (redirectCred?.user) {
           redirectAuthErrorCaptured = false;
           setFirebaseUser(redirectCred.user);
-          // onAuthStateChanged menangani pemuatan profil satu kali.
+          return redirectCred.user;
         }
+        return null;
       })
       .catch((redirectErr) => {
         clearGoogleRedirectAuthOptions();
@@ -808,45 +816,68 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           correlationId: meta.correlationId,
           retryable: meta.retryable,
         });
+        return null;
       });
 
     const unsub = onAuthStateChanged(auth, async (user) => {
-      if (user) {
-        redirectAuthErrorCaptured = false;
-        writeStoredLocalAuthSession(null);
-        setFirebaseUser(user);
-        if (!suppressAuthObserverRef.current) {
-          try {
-            await loadAccountData(user);
-          } catch (err) {
-            console.error('Failed loading account data:', err);
-          }
-        }
-      } else {
-        const localSess = readStoredLocalAuthSession();
-        if (localSess) {
-          const virtualUser = createVirtualLocalUser(localSess);
-          setFirebaseUser(virtualUser);
+      try {
+        await redirectResultPromise;
+
+        // Gunakan sesi Firebase terbaru, bukan event pengguna yang mungkin lama.
+        const activeUser = auth.currentUser;
+
+        if (activeUser) {
+          redirectAuthErrorCaptured = false;
+          writeStoredLocalAuthSession(null);
+          setFirebaseUser(activeUser);
+
           if (!suppressAuthObserverRef.current) {
             try {
-              await loadAccountData(virtualUser);
+              const redirectOpts = readGoogleRedirectAuthOptions();
+              const authResult = await loadAccountData(activeUser, redirectOpts);
+
+              if (
+                redirectOpts?.forceNewSession === true &&
+                (redirectOpts?.authMode === 'login' || redirectOpts?.authMode === 'register') &&
+                authResult?.restricted == null &&
+                auth.currentUser?.uid === activeUser.uid
+              ) {
+                setGoogleRedirectCompleted(true);
+              }
             } catch (err) {
-              console.error('Failed loading local session account data:', err);
+              console.error('Failed loading account data:', err);
             }
           }
         } else {
-          setFirebaseUser(null);
-          setProfile(null);
-          setPrivateInfo(null);
-          setEmailVerificationDelivery(null);
-          setUserSyncDiagnostics(null);
-          setVerificationSyncError(null);
-          if (!redirectAuthErrorCaptured) {
-            setProfileSyncError(null);
+          const localSess = readStoredLocalAuthSession();
+
+          if (localSess) {
+            const virtualUser = createVirtualLocalUser(localSess);
+            setFirebaseUser(virtualUser);
+
+            if (!suppressAuthObserverRef.current) {
+              try {
+                await loadAccountData(virtualUser);
+              } catch (err) {
+                console.error('Failed loading local session account data:', err);
+              }
+            }
+          } else {
+            setFirebaseUser(null);
+            setProfile(null);
+            setPrivateInfo(null);
+            setEmailVerificationDelivery(null);
+            setUserSyncDiagnostics(null);
+            setVerificationSyncError(null);
+
+            if (!redirectAuthErrorCaptured) {
+              setProfileSyncError(null);
+            }
           }
         }
+      } finally {
+        setAuthReady(true);
       }
-      setAuthReady(true);
     });
     return () => {
       unsub();
@@ -1739,6 +1770,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         retryProfileSync,
         clearProfileSyncError,
         needsProfileCompletion,
+        googleRedirectCompleted,
+        clearGoogleRedirectCompleted,
         loading,
         signInWithGoogle,
         loginWithEmail,
