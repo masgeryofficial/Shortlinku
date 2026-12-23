@@ -1080,27 +1080,78 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       return res;
     };
 
+    const hasKnownExt = Object.keys(VIDEO_EXTENSION_MIME_MAP).some((ext) =>
+      clean.split('?')[0].toLowerCase().endsWith(ext)
+    );
+
+    const isVerifiedVideoResponse = (candidate: Awaited<ReturnType<typeof fetch>>): boolean => {
+      const ct = String(candidate.headers.get('content-type') || '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+
+      if (
+        ct &&
+        (ct.startsWith('text/') ||
+          ct.startsWith('image/') ||
+          ct === 'application/json' ||
+          ct === 'application/xml' ||
+          ct === 'application/pdf')
+      ) {
+        return false;
+      }
+
+      return (
+        ct.startsWith('video/') ||
+        ct === 'application/vnd.apple.mpegurl' ||
+        ct === 'application/x-mpegurl' ||
+        (hasKnownExt &&
+          (!ct || ct === 'application/octet-stream' || ct === 'binary/octet-stream'))
+      );
+    };
+
     try {
-      let resp = await fetch(clean, {
-        method: 'HEAD',
-        redirect: 'follow',
-        signal: AbortSignal.timeout(3000),
-      });
-      if (resp.status === 405 || resp.status === 501) {
+      let resp: Awaited<ReturnType<typeof fetch>> | null = null;
+
+      // Try HEAD first, but do not treat a blocked or unsupported HEAD
+      // request as proof that the actual video file is unavailable.
+      try {
         resp = await fetch(clean, {
-          method: 'GET',
-          headers: { Range: 'bytes=0-511' },
+          method: 'HEAD',
           redirect: 'follow',
           signal: AbortSignal.timeout(3000),
         });
+      } catch {
+        // Fall through to the bounded Range GET probe.
       }
+
+      if (!resp || !resp.ok || !isVerifiedVideoResponse(resp)) {
+        try {
+          resp = await fetch(clean, {
+            method: 'GET',
+            headers: { Range: 'bytes=0-511' },
+            redirect: 'follow',
+            signal: AbortSignal.timeout(5000),
+          });
+        } catch {
+          return cacheResult({ ok: false, mimeType: '', reason: 'video_url_unreachable' });
+        }
+
+        // Only response headers are needed; cancel the probe body promptly.
+        if (resp.body) {
+          void resp.body.cancel().catch(() => undefined);
+        }
+      }
+
       if (!resp.ok) {
         return cacheResult({ ok: false, mimeType: '', reason: `video_http_${resp.status}` });
       }
+
       const rawCt = String(resp.headers.get('content-type') || '')
         .split(';')[0]
         .trim()
         .toLowerCase();
+
       if (
         rawCt &&
         (rawCt.startsWith('text/') ||
@@ -1111,15 +1162,22 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       ) {
         return cacheResult({ ok: false, mimeType: rawCt, reason: `invalid_video_mime_${rawCt}` });
       }
-      if (rawCt.startsWith('video/') || rawCt === 'application/vnd.apple.mpegurl' || rawCt === 'application/x-mpegurl') {
+
+      if (
+        rawCt.startsWith('video/') ||
+        rawCt === 'application/vnd.apple.mpegurl' ||
+        rawCt === 'application/x-mpegurl'
+      ) {
         return cacheResult({ ok: true, mimeType: rawCt });
       }
-      const hasKnownExt = Object.keys(VIDEO_EXTENSION_MIME_MAP).some((ext) =>
-        clean.split('?')[0].toLowerCase().endsWith(ext)
-      );
-      if (hasKnownExt && (!rawCt || rawCt === 'application/octet-stream' || rawCt === 'binary/octet-stream')) {
+
+      if (
+        hasKnownExt &&
+        (!rawCt || rawCt === 'application/octet-stream' || rawCt === 'binary/octet-stream')
+      ) {
         return cacheResult({ ok: true, mimeType: syn.mimeType || 'video/mp4' });
       }
+
       return cacheResult({ ok: false, mimeType: rawCt || 'unknown', reason: 'unverified_video_mime' });
     } catch {
       return cacheResult({ ok: false, mimeType: '', reason: 'video_url_unreachable' });
