@@ -20,6 +20,7 @@ import {
   normalizeDirectLinkAdSlotsConfig,
   selectDirectLinkAdSlotsPayload,
 } from './server/adNetworkExtension.ts';
+import { scanWebsiteEligibility } from './server/websiteEligibility.ts';
 import {
   INITIAL_FIVE_TESTIMONIAL_SLOTS,
   isPublicTestimonialVisible,
@@ -13454,12 +13455,30 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       const rawUrl = String(body.url || body.domain || '').trim();
       if (!rawUrl) return res.status(400).json({ error: 'URL/Domain website wajib diisi.' });
       const normalizedUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
-      let domain = String(body.domain || '').trim();
+      let parsedUrl: URL;
       try {
-        if (!domain) domain = new URL(normalizedUrl).hostname;
+        parsedUrl = new URL(normalizedUrl);
+        if (!['http:', 'https:'].includes(parsedUrl.protocol) || parsedUrl.username || parsedUrl.password || !parsedUrl.hostname) {
+          return res.status(400).json({ error: 'Format URL website tidak valid.' });
+        }
       } catch {
         return res.status(400).json({ error: 'Format URL website tidak valid.' });
       }
+      const domain = parsedUrl.hostname.toLowerCase().replace(/\.$/, '');
+      const cachedHardBlock = Object.values(platformStore.websites || {}).some(
+        (site: any) => String(site.domain || '').toLowerCase().replace(/\.$/, '') === domain && site.eligibilityHardBlocked === true
+      );
+      if (cachedHardBlock) {
+        return res.status(403).json({ error: 'Domain ini diblokir permanen karena pelanggaran kebijakan konten.' });
+      }
+      if (hasDatabaseUrl()) {
+        const domainRows = await pgQuery('SELECT * FROM websites WHERE LOWER(domain) = LOWER($1) LIMIT 100', [domain]);
+        const domainHardBlocked = domainRows.rows.some((row: any) => mapWebsiteRow(row).eligibilityHardBlocked === true);
+        if (domainHardBlocked) {
+          return res.status(403).json({ error: 'Domain ini diblokir permanen karena pelanggaran kebijakan konten.' });
+        }
+      }
+      const eligibility = await scanWebsiteEligibility(parsedUrl.toString(), isOutboundUrlSafe);
       const now = new Date().toISOString();
       const id = `web_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
       const record: Record<string, any> = {
@@ -13472,6 +13491,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         verificationMethod: String(body.verificationMethod || 'meta'),
         verificationToken: String(body.verificationToken || `sl-verify-${crypto.randomBytes(8).toString('hex')}`),
         verificationStatus: 'pending',
+        ...eligibility,
         rejectionReason: '',
         trackingEnabled: body.trackingEnabled !== false,
         webhookUrl: String(body.webhookUrl || ''),
@@ -13508,7 +13528,6 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         ...(body.name !== undefined ? { name: String(body.name).trim() } : {}),
         ...(body.category !== undefined ? { category: String(body.category).trim() } : {}),
         ...(body.verificationMethod !== undefined ? { verificationMethod: String(body.verificationMethod) } : {}),
-        ...(body.verificationStatus === 'verified' && existing.verificationStatus === 'pending' ? { verificationStatus: 'verified' } : {}),
         ...(body.trackingEnabled !== undefined ? { trackingEnabled: Boolean(body.trackingEnabled) } : {}),
         ...(body.webhookUrl !== undefined ? { webhookUrl: String(body.webhookUrl).trim() } : {}),
         updatedAt: now,
@@ -13528,6 +13547,27 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       if (!tokenUser) return;
       const uid = tokenUser.uid;
       const id = String(req.params.id || '').trim();
+      let currentSite: Record<string, any> | null = platformStore.websites?.[id] || null;
+
+      if (hasDatabaseUrl()) {
+        const siteRes = await pgQuery(
+          'SELECT * FROM websites WHERE id = $1 AND user_id = $2 LIMIT 1',
+          [id, uid]
+        );
+        if (siteRes.rows.length === 0) {
+          return res.status(404).json({ error: 'Website tidak ditemukan atau bukan milik Anda.' });
+        }
+        currentSite = mapWebsiteRow(siteRes.rows[0]);
+      } else if (!currentSite || currentSite.userId !== uid) {
+        return res.status(404).json({ error: 'Website tidak ditemukan atau bukan milik Anda.' });
+      }
+
+      if (currentSite?.eligibilityHardBlocked === true) {
+        return res.status(409).json({
+          error: 'Website ini diblokir karena pelanggaran kebijakan berat dan tidak dapat dihapus untuk mengajukan ulang.'
+        });
+      }
+
       if (hasDatabaseUrl()) {
         const delRes = await pgQuery('DELETE FROM websites WHERE id = $1 AND user_id = $2 RETURNING id', [id, uid]);
         if (delRes.rows.length === 0) return res.status(404).json({ error: 'Website tidak ditemukan atau bukan milik Anda.' });
@@ -16169,7 +16209,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
               mismatchCount = 1;
             }
             const counts = primaryBranch?.tableCounts || {};
-            const totalRows = Object.values(counts).reduce((acc: number, v: any) => acc + Number(v || 0), 0);
+            const totalRows = Object.values(counts as Record<string, unknown>).reduce<number>((acc, v) => acc + Number(v || 0), 0);
             neonBackups.push({
               folderName: entry.name,
               createdAt: String(manifest.createdAt || ''),
@@ -20430,14 +20470,30 @@ Tugas evaluasi:
       logAudit('direct_link', payload.id, 'deleted');
     } else if (action === 'website_status' && payload?.id) {
       const siteId = String(payload.id);
-      if (!platformStore.websites?.[siteId]) {
-        const wRes = await pgQuery(`SELECT * FROM websites WHERE id = $1 LIMIT 1`, [siteId]).catch(() => ({ rows: [] }));
-        if (wRes.rows.length > 0) platformStore.websites[siteId] = mapWebsiteRow(wRes.rows[0]);
+      if (hasDatabaseUrl()) {
+        const wRes = await pgQuery(
+          'SELECT * FROM websites WHERE id = $1 LIMIT 1',
+          [siteId]
+        );
+        if (wRes.rows.length === 0) {
+          return res.status(404).json({ error: 'Website tidak ditemukan.' });
+        }
+        platformStore.websites[siteId] = mapWebsiteRow(wRes.rows[0]);
       }
       const existingSite = platformStore.websites?.[siteId] || payload.website || { id: siteId };
       const nextStatus = ['pending', 'verified', 'rejected', 'suspended'].includes(String(payload.verificationStatus))
         ? String(payload.verificationStatus)
         : 'pending';
+
+      if (
+        existingSite.eligibilityHardBlocked === true ||
+        String(existingSite.eligibilityStatus || '').toLowerCase() === 'rejected'
+      ) {
+        return res.status(409).json({
+          error: 'Website diblokir karena pelanggaran kebijakan berat. Statusnya tidak dapat diubah.'
+        });
+      }
+
       platformStore.websites[siteId] = {
         ...existingSite,
         verificationStatus: nextStatus,
@@ -20482,6 +20538,25 @@ Tugas evaluasi:
       logAudit('website', siteId, `status=${nextStatus}${payload.rejectionReason ? ` reason=${payload.rejectionReason}` : ''}`);
     } else if (action === 'delete_website' && payload?.id) {
       const siteId = String(payload.id).trim();
+
+      if (hasDatabaseUrl()) {
+        const siteRes = await pgQuery(
+          'SELECT * FROM websites WHERE id = $1 LIMIT 1',
+          [siteId]
+        );
+        if (siteRes.rows.length === 0) {
+          return res.status(404).json({ error: 'Website tidak ditemukan.' });
+        }
+        platformStore.websites[siteId] = mapWebsiteRow(siteRes.rows[0]);
+      }
+
+      const siteToDelete = platformStore.websites?.[siteId];
+      if (siteToDelete?.eligibilityHardBlocked === true) {
+        return res.status(409).json({
+          error: 'Website diblokir karena pelanggaran kebijakan berat dan tidak dapat dihapus.'
+        });
+      }
+
       delete platformStore.websites?.[siteId];
       if (hasDatabaseUrl()) {
         await pgQuery(`DELETE FROM websites WHERE id = $1`, [siteId]);
@@ -22225,7 +22300,7 @@ Tugas evaluasi:
       return;
     }
     try {
-      let slot = null;
+      let slot: any = null;
       let outboxHistory: any[] = [];
       if (isNeonLiveReady()) {
         slot = await pgGetSingleTestimonialSlot(slotId);
@@ -24867,6 +24942,7 @@ Tugas evaluasi:
       query: pgQuery,
       withTransaction,
       mapUserRow,
+      mapWebsiteRow,
       mapCampaignRow,
       mapAdUnitRow,
       mapLedgerRow,
@@ -25100,9 +25176,9 @@ Tugas evaluasi:
     if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
     if (!hasDatabaseUrl()) return res.status(503).json({ error: 'Neon PostgreSQL tidak tersedia.' });
     const body = req.body || {};
-    const existing = await pgListSeoRedirects().catch(() => []);
+    const existing: Array<{ id?: string; sourcePath: string; targetUrl: string; isActive?: boolean }> = await pgListSeoRedirects().catch(() => []);
     const valid = validateRedirectRule(body.sourcePath, body.targetUrl, existing, body.id);
-    if (!valid.ok) return res.status(400).json({ error: valid.error });
+    if ('error' in valid) return res.status(400).json({ error: valid.error });
     const dup = existing.find((r) => r.sourcePath.toLowerCase() === valid.sourcePath.toLowerCase() && r.id !== body.id);
     if (dup) return res.status(409).json({ error: `Rule untuk source path "${valid.sourcePath}" sudah ada.` });
     const saved = await pgUpsertSeoRedirect({

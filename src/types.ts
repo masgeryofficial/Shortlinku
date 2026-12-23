@@ -348,6 +348,11 @@ export interface Website {
   verificationToken?: string;
   verificationStatus: 'pending' | 'verified' | 'rejected' | 'suspended';
   rejectionReason?: string;
+  eligibilityStatus?: 'pending' | 'approved' | 'rejected' | 'needs_improvement' | 'manual_review';
+  eligibilityReasons?: string[];
+  eligibilityCheckedAt?: string;
+  eligibilityPolicyVersion?: string;
+  eligibilityHardBlocked?: boolean;
   trackingEnabled: boolean;
   webhookUrl?: string;
   createdAt: string;

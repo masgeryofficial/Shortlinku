@@ -56,6 +56,7 @@ export interface PgDbBridge {
   query: <T extends Record<string, any> = any>(sql: string, params?: any[]) => Promise<{ rows: T[]; rowCount: number | null }>;
   withTransaction: <T>(fn: (client: any) => Promise<T>) => Promise<T>;
   mapUserRow: (row: any) => Record<string, any>;
+  mapWebsiteRow: (row: any) => Record<string, any>;
   mapCampaignRow: (row: any) => Record<string, any>;
   mapAdUnitRow: (row: any) => Record<string, any>;
   mapLedgerRow: (row: any) => Record<string, any>;
@@ -4316,20 +4317,10 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       let website = platformStore.websites?.[unit.websiteId];
       if (unit.websiteId) {
         const wRes = await pgDb
-          .query(`SELECT id, user_id, name, domain, url, category, verification_method, verification_status, webhook_url, created_at, updated_at FROM websites WHERE id = $1 LIMIT 1`, [unit.websiteId])
+          .query(`SELECT * FROM websites WHERE id = $1 LIMIT 1`, [unit.websiteId])
           .catch(() => ({ rows: [] }));
         if (wRes.rows.length > 0) {
-          const rw = wRes.rows[0];
-          website = {
-            id: String(rw.id),
-            userId: String(rw.user_id),
-            name: String(rw.name || ''),
-            domain: String(rw.domain || ''),
-            url: String(rw.url || ''),
-            category: String(rw.category || ''),
-            verificationStatus: String(rw.verification_status || 'pending'),
-            webhookUrl: rw.webhook_url || undefined,
-          };
+          website = pgDb.mapWebsiteRow(wRes.rows[0]);
           platformStore.websites[website.id] = website;
         }
       }
@@ -4374,8 +4365,40 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         interstitialCooldownSeconds: Math.max(10, Number(slotCfg?.formats?.interstitial?.cooldownSeconds ?? 180)),
       };
 
-      const effectiveWebsiteStatus = String(website?.verificationStatus || unit.websiteStatus || 'pending').toLowerCase();
       const registeredDomain = normalizeHostname(website?.domain || unit.websiteDomain || website?.url || '');
+      const eligibilityStatus = String(website?.eligibilityStatus || '').toLowerCase();
+      const eligibilityBlocked =
+        website?.eligibilityHardBlocked === true ||
+        eligibilityStatus === 'rejected' ||
+        (eligibilityStatus !== '' && eligibilityStatus !== 'approved');
+
+      if (!isPreview && eligibilityBlocked) {
+        const denyReason = website?.eligibilityHardBlocked === true || eligibilityStatus === 'rejected'
+          ? 'website_content_rejected'
+          : 'website_content_review_required';
+        recordSdkRequestHealth({
+          status: 'failed',
+          eventType: 'serve',
+          unitId,
+          websiteDomain: registeredDomain,
+          origin: visitorHost || serverHost,
+          userId: unit.userId,
+          reason: denyReason,
+          message: `Website belum memenuhi kelayakan konten: ${(website?.eligibilityReasons || []).join('; ') || eligibilityStatus}.`,
+        });
+        void pgDb.pgLogAdServerDecision?.({
+          sourceType: 'publisher_slot',
+          unitId,
+          websiteId: unit.websiteId,
+          websiteDomain: registeredDomain || visitorHost,
+          decision: 'blocked',
+          reason: denyReason,
+          diagnostics: { country: visitor.country, device: visitor.device },
+        }).catch(() => {});
+        return res.json({ filled: false, reason: denyReason, adSourceConfig });
+      }
+
+      const effectiveWebsiteStatus = String(website?.verificationStatus || unit.websiteStatus || 'pending').toLowerCase();
       const unitApproval = String(unit.approvalStatus || 'approved').toLowerCase();
 
       const buildTestModeServePayload = (testReason: string, reasonDetail: string) => ({
@@ -6226,23 +6249,18 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
 
     // 2. Validate Domain Ownership / Approval in PostgreSQL
     const pgSitesRes = await pgDb
-      .query(`SELECT id, user_id, name, domain, url, category, verification_status FROM websites WHERE user_id = $1 OR id IS NOT NULL LIMIT 200`, [u.uid])
+      .query(`SELECT * FROM websites WHERE user_id = $1 LIMIT 200`, [u.uid])
       .catch(() => ({ rows: [] }));
     const siteMap = new Map<string, any>();
     for (const w of Object.values(platformStore.websites || {})) {
-      if (w && (w as any).id) siteMap.set(String((w as any).id), w);
+      if (w && (w as any).id && String((w as any).userId) === String(u.uid)) {
+        siteMap.set(String((w as any).id), w);
+      }
     }
     for (const r of pgSitesRes.rows) {
       if (r?.id) {
-        siteMap.set(String(r.id), {
-          id: String(r.id),
-          userId: String(r.user_id),
-          name: String(r.name || ''),
-          domain: String(r.domain || ''),
-          url: String(r.url || ''),
-          category: String(r.category || ''),
-          verificationStatus: String(r.verification_status || 'pending'),
-        });
+        const mapped = pgDb.mapWebsiteRow(r);
+        siteMap.set(String(mapped.id), mapped);
       }
     }
     const matchingSite = Array.from(siteMap.values()).find((w) => {
@@ -6250,46 +6268,71 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       return wHost && domainsMatchForServing(host, wHost);
     });
 
+    // Content eligibility and domain ownership are independent checks.
     if (!matchingSite) {
       checks.push({
         key: 'domain_db',
         label: 'Validasi Domain Website & Persetujuan Admin',
         ok: false,
         status: 'fail',
-        detail: `Domain "${host}" belum terdaftar di menu Website Saya. Daftarkan dan tunggu verifikasi/persetujuan Admin sebelum menayangkan iklan produksi.`,
-      });
-    } else if (matchingSite.verificationStatus === 'rejected' || matchingSite.verificationStatus === 'suspended') {
-      checks.push({
-        key: 'domain_db',
-        label: 'Validasi Domain Website & Persetujuan Admin',
-        ok: false,
-        status: 'fail',
-        detail: `Domain "${host}" berstatus ${matchingSite.verificationStatus.toUpperCase()} oleh Admin dan tidak diizinkan memuat iklan.`,
-      });
-    } else if (matchingSite.verificationStatus !== 'verified' && matchingSite.verificationStatus !== 'approved') {
-      checks.push({
-        key: 'domain_db',
-        label: 'Validasi Domain Website & Persetujuan Admin',
-        ok: false,
-        status: 'warn',
-        detail: `Domain "${host}" masih berstatus ${String(matchingSite.verificationStatus || 'pending').toUpperCase()}. Mode produksi memblokir iklan Advertiser hingga website disetujui Admin.`,
-      });
-    } else if (unit && unit.websiteId && unit.websiteId !== matchingSite.id) {
-      checks.push({
-        key: 'domain_db',
-        label: 'Validasi Domain Website & Persetujuan Admin',
-        ok: true,
-        status: 'pass',
-        detail: `Domain "${host}" terverifikasi dan siap menayangkan slot iklan untuk Ad Unit "${unit.name}".`,
+        detail: `Domain "${host}" belum terdaftar di menu Website Saya.`,
       });
     } else {
-      checks.push({
-        key: 'domain_db',
-        label: 'Validasi Domain Website & Persetujuan Admin',
-        ok: true,
-        status: 'pass',
-        detail: `Domain "${host}" terdaftar dan TERVERIFIKASI / APPROVED di database Shortlinku.`,
-      });
+      const eligibilityStatus = String(matchingSite.eligibilityStatus || '').toLowerCase();
+
+      if (matchingSite.eligibilityHardBlocked === true || eligibilityStatus === 'rejected') {
+        checks.push({
+          key: 'content_eligibility',
+          label: 'Kelayakan Konten Website',
+          ok: false,
+          status: 'fail',
+          detail: `Konten website "${host}" ditolak oleh kebijakan Shortlinku.`,
+        });
+      } else if (eligibilityStatus && eligibilityStatus !== 'approved') {
+        checks.push({
+          key: 'content_eligibility',
+          label: 'Kelayakan Konten Website',
+          ok: false,
+          status: 'warn',
+          detail: `Kelayakan konten "${host}" masih ${eligibilityStatus.toUpperCase()}. ${(matchingSite.eligibilityReasons || []).join('; ')}`,
+        });
+      } else if (eligibilityStatus === 'approved') {
+        checks.push({
+          key: 'content_eligibility',
+          label: 'Kelayakan Konten Website',
+          ok: true,
+          status: 'pass',
+          detail: `Konten website "${host}" memenuhi pemeriksaan kelayakan.`,
+        });
+      }
+
+      const verificationStatus = String(matchingSite.verificationStatus || 'pending').toLowerCase();
+
+      if (verificationStatus === 'rejected' || verificationStatus === 'suspended') {
+        checks.push({
+          key: 'domain_db',
+          label: 'Validasi Domain Website & Persetujuan Admin',
+          ok: false,
+          status: 'fail',
+          detail: `Domain "${host}" berstatus ${verificationStatus.toUpperCase()} oleh Admin.`,
+        });
+      } else if (verificationStatus !== 'verified' && verificationStatus !== 'approved') {
+        checks.push({
+          key: 'domain_db',
+          label: 'Validasi Domain Website & Persetujuan Admin',
+          ok: false,
+          status: 'warn',
+          detail: `Domain "${host}" masih berstatus ${verificationStatus.toUpperCase()}.`,
+        });
+      } else {
+        checks.push({
+          key: 'domain_db',
+          label: 'Validasi Domain Website & Persetujuan Admin',
+          ok: true,
+          status: 'pass',
+          detail: `Domain "${host}" terverifikasi dan disetujui.`,
+        });
+      }
     }
 
     // 3. CORS & Header Availability Check

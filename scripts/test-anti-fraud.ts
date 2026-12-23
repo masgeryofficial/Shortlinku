@@ -21,6 +21,7 @@ function createMockPgDb() {
     mapUserRow: (r: any) => r,
     mapCampaignRow: (r: any) => r,
     mapAdUnitRow: (r: any) => r,
+    mapWebsiteRow: (r: any) => r,
     mapLedgerRow: (r: any) => r,
     pgUpsertAdUnit: async () => {},
     pgUpsertCampaign: async () => {},
