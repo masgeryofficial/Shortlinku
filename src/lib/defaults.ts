@@ -160,7 +160,7 @@ export const DEFAULT_PLATFORM_SETTINGS: PlatformSettings = {
   gtmContainerId: '',
   customMetaTags: [],
   sitemapExcludedPaths: '/admin,/login,/register,/dashboard,/advertiser/dashboard,/complete-profile,/verify-email,/api,/articles',
-  sitemapIncludedPaths: '/,/help,/go',
+  sitemapIncludedPaths: '/,/help',
   robotsCustomRules: '',
   canonicalForceHttps: false,
   canonicalWwwPolicy: 'keep',
