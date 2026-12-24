@@ -24317,7 +24317,7 @@ Tugas evaluasi:
   });
 
   // 8b. Dynamic SEO robots.txt & sitemap.xml
-  const FORCE_EXCLUDED_SEO_PREFIXES = ['/admin', '/login', '/register', '/dashboard', '/advertiser', '/complete-profile', '/verify-email', '/api'];
+  const FORCE_EXCLUDED_SEO_PREFIXES = ['/admin', '/login', '/register', '/dashboard', '/advertiser/dashboard', '/advertiser/settings', '/complete-profile', '/verify-email', '/api', '/go', '/direct-go', '/whythisad'];
 
   app.get('/robots.txt', async (req: Request, res: Response) => {
     const settings = await getLivePlatformSettings();
@@ -24946,6 +24946,7 @@ Tugas evaluasi:
       .filter(Boolean);
     const isExcludedPath = (p: string) => {
       const low = p.toLowerCase();
+      if (low.startsWith('/advertiser/')) return true;
       if (FORCE_EXCLUDED_SEO_PREFIXES.some((pref) => low === pref || low.startsWith(`${pref}/`))) return true;
       return excludedRaw.some((ex: string) => low === ex || (ex.endsWith('*') && low.startsWith(ex.slice(0, -1))) || low.startsWith(`${ex}/`));
     };
@@ -24953,7 +24954,7 @@ Tugas evaluasi:
     const defaultRoutes: Array<{ path: string; priority: string; changefreq: string }> = [
       { path: '/', priority: '1.0', changefreq: 'daily' },
       { path: '/about', priority: '0.8', changefreq: 'monthly' },
-      { path: '/publisher', priority: '0.9', changefreq: 'weekly' },
+      { path: '/for-publishers', priority: '0.9', changefreq: 'weekly' },
       { path: '/advertiser', priority: '0.9', changefreq: 'weekly' },
       { path: '/pricing', priority: '0.9', changefreq: 'weekly' },
       { path: '/how-it-works', priority: '0.8', changefreq: 'monthly' },
@@ -24974,6 +24975,7 @@ Tugas evaluasi:
       { path: '/contact', priority: '0.7', changefreq: 'monthly' },
       { path: '/terms', priority: '0.5', changefreq: 'monthly' },
       { path: '/privacy', priority: '0.5', changefreq: 'monthly' },
+      { path: '/payment-proofs', priority: '0.7', changefreq: 'weekly' },
     ];
 
     const extraPaths = String(settings?.sitemapIncludedPaths || '')
@@ -26079,11 +26081,123 @@ Tugas evaluasi:
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
     }
-    app.get('*', (_req, res) => {
-      if (fs.existsSync(distIndexPath)) {
+    app.get('*', async (req, res) => {
+      if (!fs.existsSync(distIndexPath)) {
+        return res.status(404).send('Not Found');
+      }
+
+      const requestPath = String(req.path || '/');
+      const lowPath = requestPath.toLowerCase();
+
+      const publicExactPaths = new Set([
+        '/',
+        '/about',
+        '/for-publishers',
+        '/for-publisher',
+        '/advertiser',
+        '/pricing',
+        '/how-it-works',
+        '/features',
+        '/docs',
+        '/documentation',
+        '/contact',
+        '/terms',
+        '/privacy',
+        '/artikel',
+        '/help',
+        '/pusat-bantuan',
+        '/payment-proofs',
+        '/bukti-pembayaran',
+      ]);
+
+      const isPublicSeoPath =
+        publicExactPaths.has(lowPath) ||
+        lowPath.startsWith('/artikel/') ||
+        lowPath.startsWith('/help/') ||
+        lowPath.startsWith('/pusat-bantuan/');
+
+      if (!isPublicSeoPath) {
         return res.sendFile(distIndexPath);
       }
-      return res.status(404).send('Not Found');
+
+      try {
+        const settings = await getLivePlatformSettings().catch(() => ({}));
+        const forwardedHost = String(
+          req.headers['x-forwarded-host'] || req.get('host') || ''
+        ).split(',')[0].trim();
+
+        const forwardedProto = String(
+          req.headers['x-forwarded-proto'] || req.protocol || 'https'
+        ).split(',')[0].trim();
+
+        const fallbackOrigin = `${forwardedProto}://${forwardedHost}`;
+        const baseCanonical = String(
+          settings?.canonicalUrl || settings?.siteUrl || fallbackOrigin
+        ).replace(/\/+$/, '');
+
+        const canonicalPath =
+          settings?.seoAutoCanonical === false ? '/' : requestPath;
+
+        const canonicalUrl = new URL(`${baseCanonical}${canonicalPath}`);
+
+        if (settings?.canonicalForceHttps) {
+          canonicalUrl.protocol = 'https:';
+        }
+
+        if (settings?.canonicalWwwPolicy === 'force_www') {
+          canonicalUrl.hostname = canonicalUrl.hostname.replace(/^www\./i, '');
+          canonicalUrl.hostname = `www.${canonicalUrl.hostname}`;
+        } else if (settings?.canonicalWwwPolicy === 'strip_www') {
+          canonicalUrl.hostname = canonicalUrl.hostname.replace(/^www\./i, '');
+        }
+
+        if (
+          settings?.canonicalTrailingSlash === 'never' &&
+          canonicalUrl.pathname.length > 1
+        ) {
+          canonicalUrl.pathname = canonicalUrl.pathname.replace(/\/+$/, '');
+        } else if (
+          settings?.canonicalTrailingSlash === 'always' &&
+          !canonicalUrl.pathname.endsWith('/') &&
+          !canonicalUrl.pathname.includes('.')
+        ) {
+          canonicalUrl.pathname += '/';
+        }
+
+        const canonical = canonicalUrl.toString();
+        const escapedCanonical = canonical
+          .replace(/&/g, '&amp;')
+          .replace(/"/g, '&quot;');
+
+        let html = await fs.promises.readFile(distIndexPath, 'utf8');
+
+        const canonicalLink = `<link rel="canonical" href="${escapedCanonical}" />`;
+        const canonicalMeta = `<meta property="og:url" content="${escapedCanonical}" />`;
+
+        if (/<link\b(?=[^>]*\brel=["']canonical["'])[^>]*>/i.test(html)) {
+          html = html.replace(
+            /<link\b(?=[^>]*\brel=["']canonical["'])[^>]*>/i,
+            canonicalLink
+          );
+        } else {
+          html = html.replace(/<\/head>/i, `${canonicalLink}\n</head>`);
+        }
+
+        if (/<meta\b(?=[^>]*\bproperty=["']og:url["'])[^>]*>/i.test(html)) {
+          html = html.replace(
+            /<meta\b(?=[^>]*\bproperty=["']og:url["'])[^>]*>/i,
+            canonicalMeta
+          );
+        } else {
+          html = html.replace(/<\/head>/i, `${canonicalMeta}\n</head>`);
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        return res.type('html').send(html);
+      } catch (err) {
+        console.error('[seo] Server-side canonical fallback error:', err);
+        return res.sendFile(distIndexPath);
+      }
     });
   }
 
