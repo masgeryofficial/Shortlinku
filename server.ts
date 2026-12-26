@@ -1,4 +1,5 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
+import { scanWebsiteUrl } from './server/websiteScanner.ts';
 import http from 'http';
 import net from 'net';
 import dns from 'dns';
@@ -13688,6 +13689,14 @@ const memoryAdvertiserVideoAssets = new Map<string, AdvertiserVideoAssetRecord[]
         createdAt: now,
         updatedAt: now,
       };
+      const scanResult = await scanWebsiteUrl(normalizedUrl);
+      record.monetizationStatus = 'pending';
+      record.monetizationScan = {
+        ...scanResult,
+        scannedBy: 'system',
+        finalDecision: 'pending_admin_review',
+      };
+
       await pgUpsertWebsite(record);
       platformStore.websites[id] = record;
       scheduleSaveStore();
@@ -16393,7 +16402,7 @@ const memoryAdvertiserVideoAssets = new Map<string, AdvertiserVideoAssetRecord[]
               mismatchCount = 1;
             }
             const counts = primaryBranch?.tableCounts || {};
-            const totalRows = Object.values(counts).reduce((acc: number, v: any) => acc + Number(v || 0), 0);
+            const totalRows = Object.values(counts as Record<string, unknown>).reduce<number>((acc, v) => acc + Number(v || 0), 0);
             neonBackups.push({
               folderName: entry.name,
               createdAt: String(manifest.createdAt || ''),
@@ -20652,6 +20661,84 @@ Tugas evaluasi:
         await pgQuery(`DELETE FROM direct_links WHERE id = $1`, [String(payload.id)]);
       }
       logAudit('direct_link', payload.id, 'deleted');
+    } else if (action === 'website_monetization_status' && payload?.id) {
+      if (!actor.isSuperAdmin) {
+        return res.status(403).json({ error: 'Hanya Super Admin yang dapat mengubah status monetisasi website.' });
+      }
+
+      const siteId = String(payload.id).trim();
+      const allowedStatuses = ['pending', 'approved', 'rejected', 'needs_improvement', 'manual_review', 'suspended'];
+      const nextStatus = String(payload.monetizationStatus || '').trim().toLowerCase();
+      const reason = String(payload.reason || '').trim().slice(0, 1000);
+
+      if (!allowedStatuses.includes(nextStatus)) {
+        return res.status(400).json({ error: 'Status monetisasi tidak valid.' });
+      }
+      if (['rejected', 'needs_improvement', 'suspended'].includes(nextStatus) && !reason) {
+        return res.status(400).json({ error: 'Alasan wajib diisi untuk status ini.' });
+      }
+
+      if (!platformStore.websites?.[siteId]) {
+        const wRes = await pgQuery(
+          `SELECT * FROM websites WHERE id = $1 LIMIT 1`,
+          [siteId]
+        ).catch(() => ({ rows: [] }));
+        if (wRes.rows.length > 0) {
+          platformStore.websites[siteId] = mapWebsiteRow(wRes.rows[0]);
+        }
+      }
+
+      const existingSite = platformStore.websites?.[siteId];
+      if (!existingSite) {
+        return res.status(404).json({ error: 'Website tidak ditemukan.' });
+      }
+
+      const updatedSite: Record<string, any> = {
+        ...existingSite,
+        monetizationStatus: nextStatus,
+        monetizationReason: reason,
+        monetizationReviewedAt: now,
+        monetizationReviewedBy: actor.uid || actor.username,
+        updatedAt: now,
+      };
+
+      await pgUpsertWebsite(updatedSite);
+      platformStore.websites[siteId] = updatedSite;
+
+      if (updatedSite.userId) {
+        const siteLabel = String(updatedSite.domain || updatedSite.name || siteId);
+        upsertPlatformNotification({
+          id: `ntf_monetization_${siteId}_${nextStatus}_${Date.now()}`,
+          userId: String(updatedSite.userId),
+          type: ['rejected', 'suspended', 'needs_improvement'].includes(nextStatus) ? 'warning' : 'system',
+          title: `Status Monetisasi Website: ${siteLabel}`,
+          message: reason
+            ? `Status monetisasi website ${siteLabel} diperbarui menjadi ${nextStatus.toUpperCase()}. Catatan: ${reason}`
+            : `Status monetisasi website ${siteLabel} diperbarui menjadi ${nextStatus.toUpperCase()}.`,
+          createdAt: now,
+          roleContext: 'publisher',
+          category: 'website',
+          targetTab: 'my_websites',
+          relatedId: siteId,
+        });
+          void sendUserTemplatedEmail(String(updatedSite.userId), 'pub_website_monetization_status', {
+            siteName: String(updatedSite.domain || updatedSite.name || siteId),
+            status: nextStatus.toUpperCase(),
+            reason: reason || 'Tidak ada catatan tambahan.',
+            scannedAt: String(updatedSite.monetizationScan?.scannedAt || now),
+            ctaText: 'Lihat Website Saya',
+            ctaUrl: '/publisher',
+          }, {
+            dedupKey: `website-monetization:${siteId}:${nextStatus}:${now}`,
+          }).catch(() => null);
+
+      }
+
+      logAudit(
+        'website_monetization',
+        siteId,
+        `status=${nextStatus}${reason ? ` reason=${reason}` : ''}`
+      );
     } else if (action === 'website_status' && payload?.id) {
       const siteId = String(payload.id);
       if (!platformStore.websites?.[siteId]) {
@@ -22446,7 +22533,7 @@ Tugas evaluasi:
       return;
     }
     try {
-      let slot = null;
+      let slot: Awaited<ReturnType<typeof pgGetSingleTestimonialSlot>> = null;
       let outboxHistory: any[] = [];
       if (isNeonLiveReady()) {
         slot = await pgGetSingleTestimonialSlot(slotId);
@@ -25312,7 +25399,7 @@ Tugas evaluasi:
     if (!actor) return res.status(403).json({ error: 'Akses ditolak.' });
     if (!hasDatabaseUrl()) return res.status(503).json({ error: 'Neon PostgreSQL tidak tersedia.' });
     const body = req.body || {};
-    const existing = await pgListSeoRedirects().catch(() => []);
+    const existing: Awaited<ReturnType<typeof pgListSeoRedirects>> = await pgListSeoRedirects().catch(() => []);
     const valid = validateRedirectRule(body.sourcePath, body.targetUrl, existing, body.id);
     if (!valid.ok) return res.status(400).json({ error: valid.error });
     const dup = existing.find((r) => r.sourcePath.toLowerCase() === valid.sourcePath.toLowerCase() && r.id !== body.id);

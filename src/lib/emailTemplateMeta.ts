@@ -37,6 +37,7 @@ export type EmailTemplateType =
   | 'pub_link_performance'
   | 'pub_new_features'
   | 'pub_policy_update'
+  | 'pub_website_monetization_status'
   // Advertiser (30): Registrasi & Keamanan (7)
   | 'adv_welcome'
   | 'adv_email_verification'
@@ -512,7 +513,21 @@ export const EMAIL_TEMPLATE_META_LIST: EmailTemplateMeta[] = [
   // ADVERTISER (30) — A. Registrasi & Keamanan (7)
   // =========================================================================
   {
-    key: 'adv_welcome',
+    key: 'pub_website_monetization_status',
+    roleGroup: 'publisher',
+    section: 'Website & Monetisasi',
+    category: 'announcement',
+    label: 'Status Monetisasi Website',
+    badge: 'Website',
+    description: 'Email otomatis saat Admin mengubah status monetisasi website.',
+    placeholders: [...COMMON_VARS, '{{fullName}}', '{{username}}', '{{siteName}}', '{{status}}', '{{reason}}', '{{scannedAt}}', '{{ctaText}}', '{{ctaUrl}}'],
+    bannerFile: EMAIL_BANNER_FILES.announcement,
+    primaryColor: '#4f46e5',
+    defaultCtaText: 'Lihat Website Saya',
+    defaultCtaPath: '/publisher',
+  },
+  {
+  key: 'adv_welcome',
     roleGroup: 'advertiser',
     section: 'Registrasi & Keamanan',
     category: 'welcome_advertiser',

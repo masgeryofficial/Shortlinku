@@ -722,6 +722,27 @@ const TEMPLATE_SPECS: Record<EmailTemplateType, TemplateContentSpec> = {
   // =========================================================================
   // ADVERTISER (30) — A. Registrasi & Keamanan (7)
   // =========================================================================
+  pub_website_monetization_status: {
+    subject: 'Pembaruan Status Monetisasi Website {{siteName}}',
+    roleTag: 'Publisher · Website Monetization',
+    heroTitle: 'Status Monetisasi Website Diperbarui',
+    heroSubtitle: 'Tim Shortlinku telah memperbarui hasil peninjauan website Anda.',
+    greeting: 'Halo {{fullName}},',
+    introHtml: 'Status monetisasi website <strong>{{siteName}}</strong> telah diperbarui menjadi <strong>{{status}}</strong>.',
+    rows: [
+      { label: 'Website', value: '{{siteName}}', highlight: true },
+      { label: 'Status Monetisasi', value: '{{status}}', highlight: true },
+      { label: 'Catatan Admin', value: '{{reason}}' },
+      { label: 'Waktu Pemindaian', value: '{{scannedAt}}' },
+    ],
+    callout: {
+      tone: 'info',
+      title: 'Informasi Moderasi',
+      text: 'Silakan periksa catatan Admin dan lakukan perbaikan yang diperlukan sebelum mengajukan peninjauan kembali.',
+    },
+    ctaText: '{{ctaText}}',
+    ctaUrl: '{{ctaUrl}}',
+  },
   adv_welcome: {
     subject: 'Selamat Datang di {{siteName}} Ads — Akun Advertiser Siap Diluncurkan!',
     roleTag: 'Advertiser Network',

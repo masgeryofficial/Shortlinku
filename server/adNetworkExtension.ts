@@ -4324,7 +4324,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const validRawSiteOrigin = rawOriginCandidates.find((c) => Boolean(normalizeHostname(c))) || '';
     const visitorHost = normalizeHostname(validRawSiteOrigin);
     const serverHost = normalizeHostname(getPublicOrigin(req));
-    const isPreview = String(req.query.preview || req.query.test || '') === '1';
+    const isPreview = process.env.VERCEL_ENV === 'preview' && String(req.query.preview || req.query.test || '') === '1';
     const providedToken = String(req.query.token || '').trim();
 
     try {
@@ -4374,10 +4374,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       let website = platformStore.websites?.[unit.websiteId];
       if (unit.websiteId) {
         const wRes = await pgDb
-          .query(`SELECT id, user_id, name, domain, url, category, verification_method, verification_status, webhook_url, created_at, updated_at FROM websites WHERE id = $1 LIMIT 1`, [unit.websiteId])
+          .query(`SELECT id, user_id, name, domain, url, category, verification_method, verification_status, webhook_url, extra_data, created_at, updated_at FROM websites WHERE id = $1 LIMIT 1`, [unit.websiteId])
           .catch(() => ({ rows: [] }));
         if (wRes.rows.length > 0) {
           const rw = wRes.rows[0];
+          const websiteExtra = rw.extra_data && typeof rw.extra_data === 'object' ? rw.extra_data : {};
           website = {
             id: String(rw.id),
             userId: String(rw.user_id),
@@ -4386,6 +4387,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
             url: String(rw.url || ''),
             category: String(rw.category || ''),
             verificationStatus: String(rw.verification_status || 'pending'),
+            monetizationStatus: String((websiteExtra as any).monetizationStatus || (websiteExtra as any).monetization_status || 'pending') as any,
             webhookUrl: rw.webhook_url || undefined,
           };
           platformStore.websites[website.id] = website;
@@ -4466,6 +4468,34 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           clickTrackUrl: `${origin}/dashboard`,
         },
       });
+
+      const effectiveMonetizationStatus = String(website?.monetizationStatus || 'pending').toLowerCase();
+
+      if (!isPreview && effectiveMonetizationStatus !== 'approved') {
+        const denyReason = effectiveMonetizationStatus === 'rejected'
+          ? 'website_monetization_rejected'
+          : 'website_monetization_not_approved';
+        recordSdkRequestHealth({
+          status: 'failed',
+          eventType: 'serve',
+          unitId,
+          websiteDomain: registeredDomain,
+          origin: visitorHost || serverHost,
+          userId: unit.userId,
+          reason: denyReason,
+          message: `Monetisasi website ${registeredDomain || unit.websiteId} berstatus ${effectiveMonetizationStatus}. Iklan hanya dapat ditayangkan setelah disetujui Admin.`,
+        });
+        void pgDb.pgLogAdServerDecision?.({
+          sourceType: 'publisher_slot',
+          unitId,
+          websiteId: unit.websiteId,
+          websiteDomain: registeredDomain || visitorHost,
+          decision: 'blocked',
+          reason: denyReason,
+          diagnostics: { monetizationStatus: effectiveMonetizationStatus },
+        }).catch(() => {});
+        return res.json({ filled: false, reason: denyReason, adSourceConfig });
+      }
 
       if (!isPreview && (effectiveWebsiteStatus !== 'verified' && effectiveWebsiteStatus !== 'approved')) {
         const denyReason =

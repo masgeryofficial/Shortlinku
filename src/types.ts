@@ -350,6 +350,8 @@ export interface Website {
   rejectionReason?: string;
   monetizationPolicyAcceptedAt?: string;
   monetizationPolicyVersion?: string;
+  monetizationStatus?: 'pending' | 'approved' | 'rejected' | 'needs_improvement' | 'manual_review' | 'suspended';
+  monetizationReason?: string;
   trackingEnabled: boolean;
   webhookUrl?: string;
   createdAt: string;
