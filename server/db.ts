@@ -7326,6 +7326,17 @@ export async function txProcessAdExchangeSettlement(params: {
         [advUid, nextAdvBal, nextPromo, now]
       );
       nextAdv = mapUserRow(aUpd.rows[0]);
+      // Pause after a successful charge exhausts all advertiser funds.
+      if (
+        roundMoney(toNum(nextAdv.promoCreditBalance, 0) + toNum(nextAdv.advertiserBalance, 0)) <= 1e-9 &&
+        nextCmp.status !== 'completed'
+      ) {
+        const exhaustedCmp = await client.query(
+          `UPDATE ad_campaigns SET status = 'paused', updated_at = $2 WHERE id = $1 RETURNING *`,
+          [params.campaignId, now]
+        );
+        if (exhaustedCmp.rows[0]) nextCmp = mapCampaignRow(exhaustedCmp.rows[0]);
+      }
       ledgerEntries.push(
         await pgInsertLedger(
           {
@@ -7576,6 +7587,19 @@ export async function txProcessMonetizedGateSpend(params: {
         [advId, nextBal, nextPromo, now]
       );
       advUser = mapUserRow(uUpd.rows[0]);
+      // Pause after a successful charge exhausts all advertiser funds.
+      if (
+        roundMoney(toNum(advUser.promoCreditBalance, 0) + toNum(advUser.advertiserBalance, 0)) <= 1e-9 &&
+        nextCampaign.status !== 'completed'
+      ) {
+        const exhaustedCmp = await client.query(
+          `UPDATE ad_campaigns SET status = 'paused', updated_at = $2 WHERE id = $1 RETURNING *`,
+          [params.campaignId, now]
+        );
+        if (exhaustedCmp.rows[0]) {
+          Object.assign(nextCampaign, mapCampaignRow(exhaustedCmp.rows[0]));
+        }
+      }
       ledgerEntry = await pgInsertLedger(
         {
           id: genId('tx'),

@@ -5395,6 +5395,13 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         nextAdv.promoCreditBalance = nextPromo;
         nextAdv.advertiserBalance = round6(Math.max(0, Number(nextAdv.advertiserBalance || 0) - rem));
         nextAdv.updatedAt = nowIso;
+        // Pause after a successful charge exhausts all advertiser funds.
+        if (
+          round6(Number(nextAdv.promoCreditBalance || 0) + Number(nextAdv.advertiserBalance || 0)) <= 1e-9 &&
+          nextCmp.status !== 'completed'
+        ) {
+          nextCmp.status = 'paused';
+        }
         memLedger.push({
           id: idGen('tx'),
           userId: advUid,
@@ -11254,6 +11261,13 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           advUser.promoCreditBalance = nextPromo;
           advUser.advertiserBalance = round6(Math.max(0, Number(advUser.advertiserBalance || 0) - rem));
           advUser.updatedAt = now;
+          // Pause after a successful charge exhausts all advertiser funds.
+          if (
+            round6(Number(advUser.promoCreditBalance || 0) + Number(advUser.advertiserBalance || 0)) <= 1e-9 &&
+            nextCmp.status !== 'completed'
+          ) {
+            nextCmp.status = 'paused';
+          }
           ledgerEntry = {
             id: idGen('tx'),
             userId: advId,
