@@ -3400,6 +3400,23 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                     className="w-full px-3.5 py-2 border border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 rounded-lg text-sm"
                   />
                 </div>
+                  <label className="flex items-start gap-3 text-xs text-slate-600 dark:text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={sitePolicyAccepted}
+                      onChange={(e) => setSitePolicyAccepted(e.target.checked)}
+                      required
+                      className="mt-0.5"
+                    />
+                    <span>
+                      Saya menyatakan memiliki hak untuk memonetisasi website ini dan menyetujui
+                      Kebijakan Monetisasi Shortlinku. Website tidak boleh mengandung konten
+                      duplikat atau hasil plagiarisme, pornografi, perjudian, penipuan,
+                      phishing, malware, aktivitas ilegal, atau konten menyesatkan.
+                      Saya memahami bahwa website dapat diperiksa, ditolak, atau ditangguhkan
+                      jika melanggar kebijakan.
+                    </span>
+                  </label>
                 <button
                   type="submit"
                   className="px-5 py-2.5 bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold rounded-lg cursor-pointer"
@@ -3733,23 +3750,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                     />
                   </div>
 
-                  <label className="flex items-start gap-3 text-xs text-slate-600 dark:text-slate-300">
-                    <input
-                      type="checkbox"
-                      checked={sitePolicyAccepted}
-                      onChange={(e) => setSitePolicyAccepted(e.target.checked)}
-                      required
-                      className="mt-0.5"
-                    />
-                    <span>
-                      Saya menyatakan memiliki hak untuk memonetisasi website ini dan menyetujui
-                      Kebijakan Monetisasi Shortlinku. Website tidak boleh mengandung konten
-                      duplikat atau hasil plagiarisme, pornografi, perjudian, penipuan,
-                      phishing, malware, aktivitas ilegal, atau konten menyesatkan.
-                      Saya memahami bahwa website dapat diperiksa, ditolak, atau ditangguhkan
-                      jika melanggar kebijakan.
-                    </span>
-                  </label>
+
                   <button
                     type="submit"
                     className="px-5 py-2.5 bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold rounded-lg cursor-pointer"
