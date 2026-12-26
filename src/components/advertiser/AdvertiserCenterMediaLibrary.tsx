@@ -333,23 +333,142 @@ export function AdvertiserCenterMediaLibrary({
       const folder = isVideo ? 'videos' : 'images';
       const targetPath = `advertisers/${safeUid}/${folder}/${cleanName}`;
 
-      const blob = await upload(targetPath, file, {
-        access: 'public',
-        handleUploadUrl: '/api/advertiser/upload-creative',
-        clientPayload: JSON.stringify({
-          campaignId: replaceAsset?.campaignId || '',
-          originalFilename: file.name,
-          sizeBytes: file.size,
-        }),
-        headers: {
-          Authorization: `Bearer ${idToken}`,
-        },
-        abortSignal: controller.signal,
-        onUploadProgress: (ev) => {
-          setUploadPct(Math.round(ev.percentage || 0));
-        },
-      });
+      const contentType = mime || (isVideo ? 'video/mp4' : 'image/jpeg');
+      let uploaded: {
+        url: string;
+        pathname: string;
+        storageProvider: 'vercel_blob' | 'r2';
+      };
 
+      // Blob tetap menjadi provider utama.
+      try {
+        const blob = await upload(targetPath, file, {
+          access: 'public',
+          handleUploadUrl: '/api/advertiser/upload-creative',
+          clientPayload: JSON.stringify({
+            campaignId: replaceAsset?.campaignId || '',
+            originalFilename: file.name,
+            sizeBytes: file.size,
+          }),
+          headers: { Authorization: `Bearer ${idToken}` },
+          abortSignal: controller.signal,
+          onUploadProgress: (ev) => {
+            setUploadPct(Math.round(ev.percentage || 0));
+          },
+        });
+
+        uploaded = {
+          url: blob.url,
+          pathname: blob.pathname,
+          storageProvider: 'vercel_blob',
+        };
+      } catch (blobError: any) {
+        if (blobError?.name === 'AbortError' || controller.signal.aborted) {
+          throw blobError;
+        }
+
+        const blobStatus = Number(
+          blobError?.status ||
+          blobError?.statusCode ||
+          blobError?.response?.status ||
+          0
+        );
+        const blobMessage = String(
+          blobError?.message || blobError?.code || ''
+        );
+
+        const shouldFallback =
+          [429, 500, 502, 503, 504].includes(blobStatus) ||
+          /quota|limit exceeded|storage capacity|service unavailable|temporarily unavailable|blob store.*unavailable/i.test(blobMessage);
+
+        if (!shouldFallback) {
+          throw blobError;
+        }
+
+        onNotify('info', 'Vercel Blob sedang tidak tersedia. Mencoba Cloudflare R2.');
+
+        const signedResp = await fetch('/api/advertiser/upload-creative', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            action: 'create_r2_upload',
+            originalFilename: file.name,
+            contentType,
+            sizeBytes: file.size,
+            campaignId: replaceAsset?.campaignId || '',
+          }),
+          signal: controller.signal,
+        });
+
+        const signedJson = await signedResp.json().catch(() => null);
+
+        if (!signedResp.ok || !signedJson?.uploadUrl || !signedJson?.url || !signedJson?.pathname) {
+          throw new Error(
+            signedJson?.error || 'Gagal menyiapkan upload Cloudflare R2.'
+          );
+        }
+
+        // Upload langsung ke R2 menggunakan signed PUT URL.
+        await new Promise<void>((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+
+          const cleanup = () => {
+            controller.signal.removeEventListener('abort', onAbort);
+          };
+
+          const onAbort = () => {
+            xhr.abort();
+          };
+
+          xhr.open('PUT', signedJson.uploadUrl);
+          xhr.setRequestHeader('Content-Type', contentType);
+
+          xhr.upload.onprogress = (event) => {
+            if (event.lengthComputable) {
+              setUploadPct(Math.round((event.loaded / event.total) * 100));
+            }
+          };
+
+          xhr.onload = () => {
+            cleanup();
+            if (xhr.status >= 200 && xhr.status < 300) {
+              resolve();
+            } else {
+              reject(new Error(`Upload Cloudflare R2 gagal (HTTP ${xhr.status}).`));
+            }
+          };
+
+          xhr.onerror = () => {
+            cleanup();
+            reject(new Error('Koneksi upload ke Cloudflare R2 terputus.'));
+          };
+
+          xhr.onabort = () => {
+            cleanup();
+            reject(new DOMException('Upload dibatalkan.', 'AbortError'));
+          };
+
+          if (controller.signal.aborted) {
+            cleanup();
+            reject(new DOMException('Upload dibatalkan.', 'AbortError'));
+            return;
+          }
+
+          controller.signal.addEventListener('abort', onAbort, { once: true });
+          xhr.send(file);
+        });
+
+        uploaded = {
+          url: signedJson.url,
+          pathname: signedJson.pathname,
+          storageProvider: 'r2',
+        };
+      }
+
+      // Konfirmasi metadata hanya dilakukan setelah upload berhasil.
       const confirmResp = await fetch('/api/advertiser/upload-creative', {
         method: 'POST',
         headers: {
@@ -358,10 +477,11 @@ export function AdvertiserCenterMediaLibrary({
         },
         body: JSON.stringify({
           action: 'confirm_media',
-          url: blob.url,
-          pathname: blob.pathname,
+          storageProvider: uploaded.storageProvider,
+          url: uploaded.url,
+          pathname: uploaded.pathname,
           originalFilename: file.name,
-          contentType: mime || (isVideo ? 'video/mp4' : 'image/jpeg'),
+          contentType,
           sizeBytes: file.size,
           campaignId: replaceAsset?.campaignId || '',
           durationSec: meta.durationSec,
@@ -371,12 +491,16 @@ export function AdvertiserCenterMediaLibrary({
           assetKind: isVideo ? 'video' : 'image',
         }),
       });
+
       const confirmJson = await confirmResp.json().catch(() => null);
       if (!confirmResp.ok) {
         throw new Error(confirmJson?.error || 'Gagal menyimpan metadata media ke Neon.');
       }
 
-      onNotify('success', `${isVideo ? 'Video' : 'Gambar'} berhasil diunggah ke Vercel Blob Store.`);
+      onNotify(
+        'success',
+        `${isVideo ? 'Video' : 'Gambar'} berhasil diunggah ke ${uploaded.storageProvider === 'r2' ? 'Cloudflare R2' : 'Vercel Blob'}.`
+      );
       await loadMedia();
       if (replaceAsset && confirmJson?.asset?.id) {
         onOpenMediaDetail(String(confirmJson.asset.id));
@@ -818,7 +942,7 @@ export function AdvertiserCenterMediaLibrary({
                     <video
                       src={item.blobUrl}
                       poster={item.thumbnailUrl || undefined}
-                      preload="metadata"
+                      preload="none"
                       muted
                       className="w-full h-full object-contain"
                     />

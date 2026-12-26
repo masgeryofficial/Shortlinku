@@ -13,6 +13,13 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI, Type } from '@google/genai';
 import { del } from '@vercel/blob';
+import {
+  S3Client,
+  PutObjectCommand,
+  HeadObjectCommand,
+  DeleteObjectCommand,
+} from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { handleUpload, type HandleUploadBody } from '@vercel/blob/client';
 import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
 import {
@@ -4536,7 +4543,37 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     return res.sendFile(filePath);
   });
 
-  const memoryAdvertiserVideoAssets = new Map<string, AdvertiserVideoAssetRecord[]>();
+  let advertiserR2Client: S3Client | null = null;
+
+function getAdvertiserR2Config(): {
+  client: S3Client;
+  bucket: string;
+  publicBaseUrl: string;
+} | null {
+  const accountId = String(process.env.R2_ACCOUNT_ID || '').trim();
+  const accessKeyId = String(process.env.R2_ACCESS_KEY_ID || '').trim();
+  const secretAccessKey = String(process.env.R2_SECRET_ACCESS_KEY || '').trim();
+  const bucket = String(process.env.R2_BUCKET_NAME || '').trim();
+  const publicBaseUrl = String(process.env.R2_PUBLIC_BASE_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
+
+  if (!accountId || !accessKeyId || !secretAccessKey || !bucket || !publicBaseUrl) {
+    return null;
+  }
+
+  if (!advertiserR2Client) {
+    advertiserR2Client = new S3Client({
+      region: 'auto',
+      endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
+      credentials: { accessKeyId, secretAccessKey },
+    });
+  }
+
+  return { client: advertiserR2Client, bucket, publicBaseUrl };
+}
+
+const memoryAdvertiserVideoAssets = new Map<string, AdvertiserVideoAssetRecord[]>();
 
   function toSafeAdvertiserFolderUid(uid: string): string {
     return String(uid || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
@@ -4656,6 +4693,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     assetKind?: 'video' | 'image' | 'thumbnail';
     uploadStatus?: string;
     processingStatus?: string;
+    storageProvider?: 'vercel_blob' | 'r2';
   }): Promise<AdvertiserVideoAssetRecord> {
     const computedKind: 'video' | 'image' | 'thumbnail' =
       input.assetKind ||
@@ -4677,7 +4715,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         assetKind: computedKind,
         uploadStatus: input.uploadStatus || 'completed',
         processingStatus: input.processingStatus || 'ready',
-        storageProvider: 'vercel_blob',
+        storageProvider: input.storageProvider || 'vercel_blob',
         status: 'ready',
       });
       if (saved) return saved;
@@ -4705,7 +4743,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       processingStatus: String(input.processingStatus || prev?.processingStatus || 'ready'),
       blobDeleteStatus: prev?.blobDeleteStatus || 'active',
       blobDeleteError: prev?.blobDeleteError || '',
-      storageProvider: 'vercel_blob',
+      storageProvider: input.storageProvider || 'vercel_blob',
       status: 'ready',
       createdAt: prev ? prev.createdAt : now,
       updatedAt: now,
@@ -4742,6 +4780,108 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     if (isJsonPayload) {
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
 
+      // 1. Create a short-lived signed R2 upload URL.
+      if (body.action === 'create_r2_upload') {
+        try {
+          const tokenUser = await resolveOperationalUser(req, res);
+          if (!tokenUser) return;
+
+          const uid = tokenUser.uid;
+          const r2 = getAdvertiserR2Config();
+
+          if (!r2) {
+            return res.status(503).json({
+              error: 'Penyimpanan Cloudflare R2 belum dikonfigurasi di server.',
+              code: 'R2_STORAGE_UNAVAILABLE',
+            });
+          }
+
+          const originalFilename = String(body.originalFilename || '').trim().slice(0, 240);
+          const contentType = String(body.contentType || '').trim().toLowerCase();
+          const sizeBytes = Number(body.sizeBytes || 0);
+          const campaignId = String(body.campaignId || '').trim();
+
+          const isImageMime = (ADVERTISER_MEDIA_IMAGE_MIMES as readonly string[]).includes(contentType);
+          const isVideoMime = (ADVERTISER_VIDEO_ALLOWED_MIMES as readonly string[]).includes(contentType);
+
+          if (!isImageMime && !isVideoMime) {
+            return res.status(400).json({ error: 'Format media tidak didukung.' });
+          }
+
+          const maxBytes = isVideoMime ? MAX_ADVERTISER_VIDEO_BYTES : 20 * 1024 * 1024;
+          if (!Number.isSafeInteger(sizeBytes) || sizeBytes <= 0 || sizeBytes > maxBytes) {
+            return res.status(400).json({
+              error: isVideoMime
+                ? 'Ukuran video harus antara 1 byte hingga 500 MB.'
+                : 'Ukuran gambar harus antara 1 byte hingga 20 MB.',
+            });
+          }
+
+          if (campaignId) {
+            const ownCheck = await verifyAdvertiserCampaignOwnership(uid, campaignId);
+            if (!ownCheck.ok) {
+              return res.status(ownCheck.status).json({ error: ownCheck.error });
+            }
+          }
+
+          const safeUid = toSafeAdvertiserFolderUid(uid);
+          if (!safeUid) {
+            return res.status(400).json({ error: 'Identitas akun Advertiser tidak valid.' });
+          }
+
+          const extensionByMime: Record<string, string> = {
+            'video/mp4': 'mp4',
+            'video/webm': 'webm',
+            'video/quicktime': 'mov',
+            'image/jpeg': 'jpg',
+            'image/png': 'png',
+            'image/webp': 'webp',
+            'image/gif': 'gif',
+          };
+
+          const ext = extensionByMime[contentType];
+          const rawStem = path.basename(originalFilename, path.extname(originalFilename));
+          const safeStem = rawStem
+            .normalize('NFKD')
+            .replace(/[^a-zA-Z0-9_-]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 80) || 'media';
+
+          const folder = isVideoMime ? 'videos' : 'images';
+          const pathname = `advertisers/${safeUid}/${folder}/${safeStem}-${Date.now()}-${crypto.randomBytes(5).toString('hex')}.${ext}`;
+
+          const pathCheck = validateAdvertiserVideoPathname(pathname, uid);
+          if (!pathCheck.ok) {
+            return res.status(400).json({ error: pathCheck.error });
+          }
+
+          const command = new PutObjectCommand({
+            Bucket: r2.bucket,
+            Key: pathname,
+            ContentType: contentType,
+            CacheControl: 'public, max-age=3600',
+          });
+
+          const uploadUrl = await getSignedUrl(r2.client, command, { expiresIn: 600 });
+          const publicUrl = `${r2.publicBaseUrl}/${pathname.split('/').map(encodeURIComponent).join('/')}`;
+
+          return res.json({
+            ok: true,
+            storageProvider: 'r2',
+            uploadUrl,
+            url: publicUrl,
+            pathname,
+            headers: { 'Content-Type': contentType },
+          });
+        } catch (err: any) {
+          console.error('[Advertiser R2] Failed to create signed upload URL:', err?.message || err);
+          return res.status(500).json({
+            error: 'Gagal menyiapkan upload Cloudflare R2.',
+            code: 'R2_SIGNED_URL_FAILED',
+          });
+        }
+      }
+
       // 1. Authenticated metadata confirmation after direct client upload completes
       if (body.action === 'confirm_video' || body.action === 'confirm_media') {
         try {
@@ -4763,15 +4903,6 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
           const isImageMime = (ADVERTISER_MEDIA_IMAGE_MIMES as readonly string[]).includes(contentType);
           const isVideoMime = (ADVERTISER_VIDEO_ALLOWED_MIMES as readonly string[]).includes(contentType);
 
-          if (!isOwnedVercelBlobVideoUrl(blobUrl, uid)) {
-            return res.status(403).json({ error: 'URL media Blob tidak valid atau bukan milik akun Advertiser Anda.' });
-          }
-          if (pathname) {
-            const pathCheck = validateAdvertiserVideoPathname(pathname, uid);
-            if (!pathCheck.ok) {
-              return res.status(403).json({ error: pathCheck.error });
-            }
-          }
           if (!isVideoMime && !isImageMime) {
             return res.status(400).json({ error: 'Format media tidak didukung. Gunakan MP4, WebM, MOV, JPG, PNG, WebP, atau GIF.' });
           }
@@ -4782,6 +4913,79 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
                 ? 'Ukuran video harus antara 1 byte hingga 500 MB.'
                 : 'Ukuran gambar harus antara 1 byte hingga 20 MB.',
             });
+          }
+          const storageProvider = String(body.storageProvider || 'vercel_blob').trim();
+
+          if (storageProvider !== 'vercel_blob' && storageProvider !== 'r2') {
+            return res.status(400).json({ error: 'Provider penyimpanan media tidak valid.' });
+          }
+
+          if (storageProvider === 'vercel_blob') {
+            if (!isOwnedVercelBlobVideoUrl(blobUrl, uid)) {
+              return res.status(403).json({ error: 'URL media Blob tidak valid atau bukan milik akun Advertiser Anda.' });
+            }
+
+            if (pathname) {
+              const pathCheck = validateAdvertiserVideoPathname(pathname, uid);
+              if (!pathCheck.ok) {
+                return res.status(403).json({ error: pathCheck.error });
+              }
+            }
+          } else {
+            const r2 = getAdvertiserR2Config();
+
+            if (!r2) {
+              return res.status(503).json({
+                error: 'Penyimpanan Cloudflare R2 belum dikonfigurasi di server.',
+                code: 'R2_STORAGE_UNAVAILABLE',
+              });
+            }
+
+            if (!pathname) {
+              return res.status(400).json({ error: 'Path file R2 wajib diisi.' });
+            }
+
+            const pathCheck = validateAdvertiserVideoPathname(pathname, uid);
+            if (!pathCheck.ok) {
+              return res.status(403).json({ error: pathCheck.error });
+            }
+
+            try {
+              const base = new URL(r2.publicBaseUrl);
+              const supplied = new URL(blobUrl);
+              const expectedPath = `${base.pathname.replace(/\/+$/, '')}/${pathname
+                .split('/')
+                .map(encodeURIComponent)
+                .join('/')}`;
+
+              if (
+                base.protocol !== 'https:' ||
+                supplied.protocol !== 'https:' ||
+                supplied.origin !== base.origin ||
+                supplied.username ||
+                supplied.password ||
+                supplied.search ||
+                supplied.hash ||
+                supplied.pathname !== expectedPath
+              ) {
+                return res.status(403).json({ error: 'URL media R2 tidak valid atau bukan milik akun Advertiser Anda.' });
+              }
+
+              const head = await r2.client.send(new HeadObjectCommand({
+                Bucket: r2.bucket,
+                Key: pathname,
+              }));
+
+              if (
+                Number(head.ContentLength || 0) !== sizeBytes ||
+                String(head.ContentType || '').toLowerCase() !== contentType
+              ) {
+                return res.status(400).json({ error: 'Ukuran atau tipe file R2 tidak cocok dengan metadata upload.' });
+              }
+            } catch (err: any) {
+              console.error('[Advertiser R2] Object verification failed:', err?.message || err);
+              return res.status(400).json({ error: 'File belum tersedia atau gagal diverifikasi di Cloudflare R2.' });
+            }
           }
           if (thumbnailUrl && !isSafeHttpMediaUrl(thumbnailUrl)) {
             return res.status(400).json({ error: 'URL thumbnail tidak valid.' });
@@ -4810,6 +5014,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
             aspectRatio,
             thumbnailUrl,
             assetKind,
+            storageProvider: storageProvider as 'vercel_blob' | 'r2',
             uploadStatus: 'completed',
             processingStatus: 'ready',
           });
@@ -14872,7 +15077,6 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
     uid: string,
     assetId: string,
     res: Response,
-    opts: { requireBlobToken: boolean }
   ): Promise<void> {
     const blobToken = String(process.env.BLOB_READ_WRITE_TOKEN || '').trim();
     if (hasDatabaseUrl()) {
@@ -14886,32 +15090,38 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
         return;
       }
       const asset = lock.asset;
-      const needsBlobDelete = isVercelBlobVideoUrl(asset.blobUrl);
-      if (needsBlobDelete || opts.requireBlobToken) {
-        if (!blobToken) {
-          await pgMarkAdvertiserVideoAssetDeleteState(
-            uid,
-            asset.id,
-            'delete_failed',
-            'BLOB_READ_WRITE_TOKEN belum tersedia di server.'
-          );
-          res.status(503).json({
-            error: 'Konfigurasi Vercel Blob (BLOB_READ_WRITE_TOKEN) belum tersedia untuk menghapus file dari storage.',
-            retryable: true,
-          });
-          return;
-        }
-        try {
+      const provider = String(asset.storageProvider || 'vercel_blob');
+      try {
+        if (provider === 'r2') {
+          const r2 = getAdvertiserR2Config();
+          const pathname = String(asset.pathname || '').trim();
+          const pathCheck = validateAdvertiserVideoPathname(pathname, uid);
+          if (!r2 || !pathname || !pathCheck.ok) {
+            throw new Error('Konfigurasi R2 atau pathname media tidak valid untuk penghapusan.');
+          }
+          await r2.client.send(new DeleteObjectCommand({
+            Bucket: r2.bucket,
+            Key: pathname,
+          }));
+        } else if (provider === 'vercel_blob') {
+          if (!isVercelBlobVideoUrl(asset.blobUrl)) {
+            throw new Error('URL Vercel Blob tidak valid untuk penghapusan.');
+          }
+          if (!blobToken) {
+            throw new Error('BLOB_READ_WRITE_TOKEN belum tersedia di server.');
+          }
           await del(asset.blobUrl, { token: blobToken });
-        } catch (blobErr: any) {
-          const msg = String(blobErr?.message || 'Gagal menghapus file di Vercel Blob.');
-          await pgMarkAdvertiserVideoAssetDeleteState(uid, asset.id, 'delete_failed', msg);
-          res.status(502).json({
-            error: `Penghapusan file di Vercel Blob gagal dan ditandai untuk retry: ${msg}`,
-            retryable: true,
-          });
-          return;
+        } else if (provider !== 'vercel_blob') {
+          throw new Error('Provider penyimpanan media tidak dikenali.');
         }
+      } catch (storageErr: any) {
+        const msg = String(storageErr?.message || 'Gagal menghapus file media dari storage.');
+        await pgMarkAdvertiserVideoAssetDeleteState(uid, asset.id, 'delete_failed', msg);
+        res.status(502).json({
+          error: `Penghapusan file ${provider === 'r2' ? 'Cloudflare R2' : 'Vercel Blob'} gagal dan ditandai untuk retry: ${msg}`,
+          retryable: true,
+        });
+        return;
       }
       await pgMarkAdvertiserVideoAssetDeleteState(uid, asset.id, 'deleted', '');
       res.json({ ok: true, id: asset.id, status: 'deleted' });
@@ -14951,29 +15161,39 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       return;
     }
     asset.blobDeleteStatus = 'delete_in_progress';
-    const needsBlobDelete = isVercelBlobVideoUrl(asset.blobUrl);
-    if (needsBlobDelete || opts.requireBlobToken) {
-      if (!blobToken) {
-        asset.blobDeleteStatus = 'delete_failed';
-        asset.blobDeleteError = 'BLOB_READ_WRITE_TOKEN belum tersedia di server.';
-        res.status(503).json({
-          error: 'BLOB_READ_WRITE_TOKEN belum dikonfigurasi di server.',
-          retryable: true,
-        });
-        return;
-      }
-      try {
+    const provider = String(asset.storageProvider || 'vercel_blob');
+    try {
+      if (provider === 'r2') {
+        const r2 = getAdvertiserR2Config();
+        const pathname = String(asset.pathname || '').trim();
+        const pathCheck = validateAdvertiserVideoPathname(pathname, uid);
+        if (!r2 || !pathname || !pathCheck.ok) {
+          throw new Error('Konfigurasi R2 atau pathname media tidak valid untuk penghapusan.');
+        }
+        await r2.client.send(new DeleteObjectCommand({
+          Bucket: r2.bucket,
+          Key: pathname,
+        }));
+      } else if (provider === 'vercel_blob') {
+        if (!isVercelBlobVideoUrl(asset.blobUrl)) {
+          throw new Error('URL Vercel Blob tidak valid untuk penghapusan.');
+        }
+        if (!blobToken) {
+          throw new Error('BLOB_READ_WRITE_TOKEN belum tersedia di server.');
+        }
         await del(asset.blobUrl, { token: blobToken });
-      } catch (blobErr: any) {
-        const msg = String(blobErr?.message || 'Gagal menghapus file di Vercel Blob.');
-        asset.blobDeleteStatus = 'delete_failed';
-        asset.blobDeleteError = msg;
-        res.status(502).json({
-          error: `Penghapusan file di Vercel Blob gagal dan ditandai untuk retry: ${msg}`,
-          retryable: true,
-        });
-        return;
+      } else if (provider !== 'vercel_blob') {
+        throw new Error('Provider penyimpanan media tidak dikenali.');
       }
+    } catch (storageErr: any) {
+      const msg = String(storageErr?.message || 'Gagal menghapus file media dari storage.');
+      asset.blobDeleteStatus = 'delete_failed';
+      asset.blobDeleteError = msg;
+      res.status(502).json({
+        error: `Penghapusan file ${provider === 'r2' ? 'Cloudflare R2' : 'Vercel Blob'} gagal dan ditandai untuk retry: ${msg}`,
+        retryable: true,
+      });
+      return;
     }
     memoryAdvertiserVideoAssets.set(
       uid,
@@ -14988,7 +15208,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       if (!tokenUser) return;
       const uid = tokenUser.uid;
       const assetId = String(req.params.id || '').trim();
-      await executeSafeAdvertiserMediaDelete(uid, assetId, res, { requireBlobToken: false });
+      await executeSafeAdvertiserMediaDelete(uid, assetId, res);
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Gagal menghapus media.' });
     }
@@ -15000,7 +15220,7 @@ async function buildExpressServer(): Promise<{ app: express.Express; httpServer:
       if (!tokenUser) return;
       const uid = tokenUser.uid;
       const assetId = String(req.params.id || '').trim();
-      await executeSafeAdvertiserMediaDelete(uid, assetId, res, { requireBlobToken: true });
+      await executeSafeAdvertiserMediaDelete(uid, assetId, res);
     } catch (err: any) {
       return res.status(502).json({ error: err?.message || 'Retry penghapusan Blob gagal.' });
     }

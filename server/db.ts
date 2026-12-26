@@ -2331,6 +2331,7 @@ export const MIGRATION_STATEMENTS: string[] = [
   `ALTER TABLE advertiser_video_assets ADD COLUMN IF NOT EXISTS asset_kind TEXT NOT NULL DEFAULT 'video'`,
   `ALTER TABLE advertiser_video_assets ADD COLUMN IF NOT EXISTS upload_status TEXT NOT NULL DEFAULT 'completed'`,
   `ALTER TABLE advertiser_video_assets ADD COLUMN IF NOT EXISTS processing_status TEXT NOT NULL DEFAULT 'ready'`,
+  `ALTER TABLE advertiser_video_assets ADD COLUMN IF NOT EXISTS storage_provider TEXT NOT NULL DEFAULT 'vercel_blob'`,
   `ALTER TABLE advertiser_video_assets ADD COLUMN IF NOT EXISTS blob_delete_status TEXT NOT NULL DEFAULT 'active'`,
   `ALTER TABLE advertiser_video_assets ADD COLUMN IF NOT EXISTS blob_delete_error TEXT NOT NULL DEFAULT ''`,
 
@@ -11583,6 +11584,7 @@ export async function pgUpsertAdvertiserVideoAsset(input: {
       asset_kind = COALESCE(NULLIF(EXCLUDED.asset_kind, ''), advertiser_video_assets.asset_kind),
       upload_status = COALESCE(NULLIF(EXCLUDED.upload_status, ''), advertiser_video_assets.upload_status),
       processing_status = COALESCE(NULLIF(EXCLUDED.processing_status, ''), advertiser_video_assets.processing_status),
+      storage_provider = COALESCE(NULLIF(EXCLUDED.storage_provider, ''), advertiser_video_assets.storage_provider),
       status = EXCLUDED.status,
       extra_data = COALESCE(advertiser_video_assets.extra_data, '{}'::jsonb) || EXCLUDED.extra_data,
       updated_at = EXCLUDED.updated_at
