@@ -479,6 +479,7 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
   const [siteCategory, setSiteCategory] = useState('Teknologi & SaaS');
   const [siteMethod, setSiteMethod] = useState<'meta' | 'dns' | 'html_file' | 'js' | 'api'>('meta');
   const [siteWebhook, setSiteWebhook] = useState('');
+  const [sitePolicyAccepted, setSitePolicyAccepted] = useState(false);
   const [verifyingSiteId, setVerifyingSiteId] = useState<string | null>(null);
   const [selectedGuideSiteId, setSelectedGuideSiteId] = useState<string>('');
   const [editSite, setEditSite] = useState<Website | null>(null);
@@ -1222,6 +1223,10 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
 
   const handleAddWebsite = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!sitePolicyAccepted) {
+      onNotify('error', 'Anda wajib menyetujui Kebijakan Monetisasi Shortlinku.');
+      return;
+    }
     const safety = isSafeHttpUrl(siteUrl, platformSettings.blockedDomains);
     if (!safety.valid || !safety.normalized) {
       onNotify('error', safety.reason || 'URL website tidak valid.');
@@ -1242,10 +1247,12 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
         category: siteCategory,
         verificationMethod: siteMethod,
         webhookUrl: siteWebhook.trim() || undefined,
+        policyAccepted: true,
       });
       setSiteName('');
       setSiteUrl('');
       setSiteWebhook('');
+      setSitePolicyAccepted(false);
       setSelectedGuideSiteId(site.id);
       await loadAll();
       onNotify('success', `Website ${site.domain} ditambahkan. Lanjutkan verifikasi kepemilikan.`);
@@ -3726,6 +3733,23 @@ export function PublisherDashboard({ subPath, onSubPathChange, onNavigate, onNot
                     />
                   </div>
 
+                  <label className="flex items-start gap-3 text-xs text-slate-600 dark:text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={sitePolicyAccepted}
+                      onChange={(e) => setSitePolicyAccepted(e.target.checked)}
+                      required
+                      className="mt-0.5"
+                    />
+                    <span>
+                      Saya menyatakan memiliki hak untuk memonetisasi website ini dan menyetujui
+                      Kebijakan Monetisasi Shortlinku. Website tidak boleh mengandung konten
+                      duplikat atau hasil plagiarisme, pornografi, perjudian, penipuan,
+                      phishing, malware, aktivitas ilegal, atau konten menyesatkan.
+                      Saya memahami bahwa website dapat diperiksa, ditolak, atau ditangguhkan
+                      jika melanggar kebijakan.
+                    </span>
+                  </label>
                   <button
                     type="submit"
                     className="px-5 py-2.5 bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold rounded-lg cursor-pointer"

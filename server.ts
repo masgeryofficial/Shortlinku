@@ -13656,6 +13656,9 @@ const memoryAdvertiserVideoAssets = new Map<string, AdvertiserVideoAssetRecord[]
       if (!tokenUser) return;
       const uid = tokenUser.uid;
       const body = req.body || {};
+      if (body.policyAccepted !== true) {
+        return res.status(400).json({ error: 'Persetujuan Kebijakan Monetisasi Shortlinku wajib diberikan.' });
+      }
       const rawUrl = String(body.url || body.domain || '').trim();
       if (!rawUrl) return res.status(400).json({ error: 'URL/Domain website wajib diisi.' });
       const normalizedUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
@@ -13678,6 +13681,8 @@ const memoryAdvertiserVideoAssets = new Map<string, AdvertiserVideoAssetRecord[]
         verificationToken: String(body.verificationToken || `sl-verify-${crypto.randomBytes(8).toString('hex')}`),
         verificationStatus: 'pending',
         rejectionReason: '',
+        monetizationPolicyAcceptedAt: now,
+        monetizationPolicyVersion: 'shortlinku-monetization-policy-v1',
         trackingEnabled: body.trackingEnabled !== false,
         webhookUrl: String(body.webhookUrl || ''),
         createdAt: now,
@@ -13713,8 +13718,7 @@ const memoryAdvertiserVideoAssets = new Map<string, AdvertiserVideoAssetRecord[]
         ...(body.name !== undefined ? { name: String(body.name).trim() } : {}),
         ...(body.category !== undefined ? { category: String(body.category).trim() } : {}),
         ...(body.verificationMethod !== undefined ? { verificationMethod: String(body.verificationMethod) } : {}),
-        ...(body.verificationStatus === 'verified' && existing.verificationStatus === 'pending' ? { verificationStatus: 'verified' } : {}),
-        ...(body.trackingEnabled !== undefined ? { trackingEnabled: Boolean(body.trackingEnabled) } : {}),
+      ...(body.trackingEnabled !== undefined ? { trackingEnabled: Boolean(body.trackingEnabled) } : {}),
         ...(body.webhookUrl !== undefined ? { webhookUrl: String(body.webhookUrl).trim() } : {}),
         updatedAt: now,
       };

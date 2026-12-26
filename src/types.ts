@@ -348,6 +348,8 @@ export interface Website {
   verificationToken?: string;
   verificationStatus: 'pending' | 'verified' | 'rejected' | 'suspended';
   rejectionReason?: string;
+  monetizationPolicyAcceptedAt?: string;
+  monetizationPolicyVersion?: string;
   trackingEnabled: boolean;
   webhookUrl?: string;
   createdAt: string;
