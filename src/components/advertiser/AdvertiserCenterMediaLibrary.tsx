@@ -787,7 +787,7 @@ export function AdvertiserCenterMediaLibrary({
             Media Library &amp; Video Ads
           </h1>
           <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Kelola file video Portrait 9:16, Landscape 16:9, dan gambar kreatif Anda di Vercel Blob Store dengan metadata tersimpan di Neon PostgreSQL.
+            Simpan, kelola, dan atur semua video serta gambar kreatif iklan Anda dengan mudah melalui satu tempat.
           </p>
         </div>
         <div className="flex items-center gap-2">
