@@ -5214,7 +5214,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       params.eventType === 'impression' && (model === 'cpm' || model === 'vcpm');
     const belowImpressionBidFloor = isCpmImpression && bidRate + 1e-9 < 1.43;
     const pubShare = isEventValid && !belowImpressionBidFloor
-      ? (isCpmImpression ? 0.001 : Number((advertiserCost * (revSharePct / 100)).toFixed(6)))
+      ? Number((advertiserCost * (revSharePct / 100)).toFixed(6))
       : 0;
     const platformProfit = isEventValid && !belowImpressionBidFloor
       ? Number(Math.max(0, advertiserCost - pubShare).toFixed(6))

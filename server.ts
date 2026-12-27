@@ -21250,6 +21250,7 @@ Tugas evaluasi:
       }
 
       const updatedTp = tpTxResult.topup;
+      upsertCampaignItems(tpTxResult.resumedCampaigns || []);
       platformStore.topups = platformStore.topups || {};
       platformStore.topups[payload.id] = updatedTp;
       if (tpTxResult.updatedUser) {

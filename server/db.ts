@@ -6773,7 +6773,7 @@ export async function txUpdateTopupStatus(params: {
   actorId: string;
   actorRole: string;
   adjustUserBalance?: boolean;
-}): Promise<{ topup: Record<string, any>; updatedUser?: Record<string, any>; notification?: Record<string, any>; auditLog: Record<string, any> }> {
+}): Promise<{ topup: Record<string, any>; updatedUser?: Record<string, any>; notification?: Record<string, any>; auditLog: Record<string, any>; resumedCampaigns: Record<string, any>[] }> {
   return withTransaction(async (client) => {
     const now = new Date().toISOString();
     const tpRes = await client.query('SELECT * FROM advertiser_topups WHERE id = $1 FOR UPDATE', [params.topupId]);
@@ -6786,6 +6786,7 @@ export async function txUpdateTopupStatus(params: {
     const amountUsd = roundMoney(toNum(existingTp.amountUsd, 0));
 
     let updatedUser: Record<string, any> | undefined;
+    const resumedCampaigns: Record<string, any>[] = [];
     const targetUid = String(existingTp.userId || '');
     if (targetUid && prevStatus !== 'paid' && params.nextStatus === 'paid' && params.adjustUserBalance !== false) {
       const uRes = await client.query('SELECT * FROM users WHERE uid = $1 FOR UPDATE', [targetUid]);
@@ -6817,6 +6818,40 @@ export async function txUpdateTopupStatus(params: {
           client
         );
       }
+    }
+
+    if (targetUid && updatedUser && prevStatus !== 'paid' && params.nextStatus === 'paid') {
+      const resumedRes = await client.query(
+        `UPDATE ad_campaigns c
+            SET status = 'active',
+                extra_data = COALESCE(c.extra_data, '{}'::jsonb) - 'pauseReason',
+                updated_at = $2
+          WHERE c.advertiser_id = $1
+            AND c.status = 'paused'
+            AND c.extra_data->>'pauseReason' = 'insufficient_advertiser_balance'
+            AND (NULLIF(c.start_date, '') IS NULL OR NULLIF(c.start_date, '')::date <= $2::date)
+            AND (NULLIF(c.end_date, '') IS NULL OR NULLIF(c.end_date, '')::date >= $2::date)
+            AND (COALESCE(c.total_budget, 0) <= 0 OR COALESCE(c.spent_budget, 0) < c.total_budget)
+            AND EXISTS (
+              SELECT 1
+                FROM users u
+               WHERE u.uid = $1
+                 AND COALESCE(u.account_status, 'active') = 'active'
+                 AND COALESCE(u.deletion_status, 'none') = 'none'
+                 AND u.deleted_at IS NULL
+                 AND COALESCE(u.status, 'active') NOT IN ('banned', 'suspended')
+                 AND NOT EXISTS (
+                   SELECT 1
+                     FROM account_sanctions s
+                    WHERE s.user_id = u.uid
+                      AND s.sanction_status = 'active'
+                      AND (s.expires_at IS NULL OR s.expires_at > $2::timestamptz)
+                 )
+            )
+          RETURNING c.*`,
+        [targetUid, now]
+      );
+      resumedCampaigns.push(...resumedRes.rows.map((row: any) => mapCampaignRow(row)));
     }
 
     const nextNote = params.adminNote !== undefined ? String(params.adminNote).trim().slice(0, 500) : existingTp.adminNote;
@@ -6864,7 +6899,7 @@ export async function txUpdateTopupStatus(params: {
     };
     await pgInsertAuditLog(auditLog, client);
 
-    return { topup, updatedUser, notification, auditLog };
+    return { topup, updatedUser, notification, auditLog, resumedCampaigns };
   });
 }
 
@@ -7255,8 +7290,8 @@ export async function txProcessAdExchangeSettlement(params: {
       if (!nextAdv || totalAdvFunds + 1e-9 < advCost) {
         await recordAuditEvent(false, 0, 0, 0, 'insufficient_advertiser_balance', null, 'blocked');
         const pausedRes = await client.query(
-          `UPDATE ad_campaigns SET status = 'paused', updated_at = $2 WHERE id = $1 RETURNING *`,
-          [params.campaignId, now]
+          `UPDATE ad_campaigns SET status = 'paused', extra_data = COALESCE(extra_data, '{}'::jsonb) || jsonb_build_object('pauseReason', 'insufficient_advertiser_balance'), updated_at = $2 WHERE advertiser_id = $1 AND status = 'active' RETURNING *`,
+          [advUid, now]
         );
         return {
           unit: nextUnit,
@@ -7332,10 +7367,16 @@ export async function txProcessAdExchangeSettlement(params: {
         nextCmp.status !== 'completed'
       ) {
         const exhaustedCmp = await client.query(
-          `UPDATE ad_campaigns SET status = 'paused', updated_at = $2 WHERE id = $1 RETURNING *`,
+          `UPDATE ad_campaigns
+             SET status = 'paused',
+                 extra_data = COALESCE(extra_data, '{}'::jsonb) || jsonb_build_object('pauseReason', 'campaign_budget_exhausted'),
+                 updated_at = $2
+           WHERE id = $1 AND status = 'active'
+           RETURNING *`,
           [params.campaignId, now]
         );
-        if (exhaustedCmp.rows[0]) nextCmp = mapCampaignRow(exhaustedCmp.rows[0]);
+        const currentPaused = exhaustedCmp.rows.find((row: any) => String(row.id) === String(params.campaignId));
+        if (currentPaused) nextCmp = mapCampaignRow(currentPaused);
       }
       ledgerEntries.push(
         await pgInsertLedger(
@@ -7536,8 +7577,8 @@ export async function txProcessMonetizedGateSpend(params: {
         if (totalAdvFunds + 1e-9 < cost) {
           await recordGateAudit(false, 0, 'insufficient_advertiser_balance');
           const pausedCmp = await client.query(
-            `UPDATE ad_campaigns SET status = 'paused', updated_at = $2 WHERE id = $1 RETURNING *`,
-            [params.campaignId, now]
+            `UPDATE ad_campaigns SET status = 'paused', extra_data = COALESCE(extra_data, '{}'::jsonb) || jsonb_build_object('pauseReason', 'insufficient_advertiser_balance'), updated_at = $2 WHERE advertiser_id = $1 AND status = 'active' RETURNING *`,
+            [advId, now]
           );
           return { campaign: mapCampaignRow(pausedCmp.rows[0]), advUser, blockedReason: 'insufficient_advertiser_balance' };
         }
@@ -7593,11 +7634,17 @@ export async function txProcessMonetizedGateSpend(params: {
         nextCampaign.status !== 'completed'
       ) {
         const exhaustedCmp = await client.query(
-          `UPDATE ad_campaigns SET status = 'paused', updated_at = $2 WHERE id = $1 RETURNING *`,
+          `UPDATE ad_campaigns
+             SET status = 'paused',
+                 extra_data = COALESCE(extra_data, '{}'::jsonb) || jsonb_build_object('pauseReason', 'campaign_budget_exhausted'),
+                 updated_at = $2
+           WHERE id = $1 AND status = 'active'
+           RETURNING *`,
           [params.campaignId, now]
         );
-        if (exhaustedCmp.rows[0]) {
-          Object.assign(nextCampaign, mapCampaignRow(exhaustedCmp.rows[0]));
+        const currentPaused = exhaustedCmp.rows.find((row: any) => String(row.id) === String(params.campaignId));
+        if (currentPaused) {
+          Object.assign(nextCampaign, mapCampaignRow(currentPaused));
         }
       }
       ledgerEntry = await pgInsertLedger(
