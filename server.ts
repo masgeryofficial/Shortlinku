@@ -4639,6 +4639,8 @@ async function signAdvertiserR2VideoUrl(
     return { matched: false };
   }
 
+  let signingStage: 'head_object' | 'presign_get' = 'head_object';
+
   try {
     const head = await r2.client.send(
       new HeadObjectCommand({
@@ -4661,6 +4663,8 @@ async function signAdvertiserR2VideoUrl(
       return { matched: true };
     }
 
+    signingStage = 'presign_get';
+
     const url = await getSignedUrl(
       r2.client,
       new GetObjectCommand({
@@ -4678,7 +4682,29 @@ async function signAdvertiserR2VideoUrl(
       url,
       mimeType: contentType.startsWith('video/') ? contentType : 'video/mp4',
     };
-  } catch {
+  } catch (err: any) {
+    const rawCode = err?.Code ?? err?.code;
+    const safeCode =
+      typeof rawCode === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(rawCode)
+        ? rawCode
+        : undefined;
+    const rawName = err?.name;
+    const safeName =
+      typeof rawName === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(rawName)
+        ? rawName
+        : 'UnknownError';
+    const status = err?.$metadata?.httpStatusCode;
+
+    console.error('[R2 video signing] failed', {
+      stage: signingStage,
+      name: safeName,
+      code: safeCode,
+      httpStatusCode:
+        Number.isInteger(status) && status >= 100 && status <= 599
+          ? status
+          : undefined,
+    });
+
     return { matched: true };
   }
 }
