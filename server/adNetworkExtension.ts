@@ -229,6 +229,9 @@ export interface ExtensionDeps {
   adminTokenSecret?: string;
   generateSlug: (len?: number) => string;
   verifyAdminToken?: (token: string | undefined) => { u?: string; username?: string; role: string; exp?: number } | null;
+  signR2VideoUrl?: (
+    rawUrl: string
+  ) => Promise<{ matched: boolean; url?: string; mimeType?: string }>;
   onEmailEvent?: (event: {
     templateKey: string;
     to?: string;
@@ -804,6 +807,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     generateSlug,
     verifyAdminToken,
     onEmailEvent,
+    signR2VideoUrl,
   } = deps;
 
   const effectiveTokenSecret =
@@ -2123,10 +2127,28 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     if (unitFmtFinal === 'video' || unitFmtFinal === 'video_ads') {
       const pubOrigin = params.publicOrigin || getPublicOrigin(params.req);
       for (const item of pool) {
+        const signedR2 = await signR2VideoUrl?.(String(item.campaign.videoUrl || ''));
+
+        if (signedR2?.matched) {
+          if (signedR2.url) {
+            chosen = {
+              ...item.campaign,
+              __resolvedVideoUrl: signedR2.url,
+              __resolvedVideoMimeType: signedR2.mimeType || 'video/mp4',
+            };
+            break;
+          }
+          continue;
+        }
+
         const resolvedVid = normalizeServeMediaUrl(item.campaign.videoUrl, pubOrigin);
         const access = await verifyVideoUrlAccessible(resolvedVid);
         if (access.ok) {
-          chosen = { ...item.campaign, __resolvedVideoMimeType: access.mimeType || 'video/mp4' };
+          chosen = {
+            ...item.campaign,
+            __resolvedVideoUrl: resolvedVid,
+            __resolvedVideoMimeType: access.mimeType || 'video/mp4',
+          };
           break;
         }
       }
@@ -4958,7 +4980,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         diagnostics: { country: visitor.country, device: visitor.device },
       }).catch(() => {});
 
-      const servedVideoUrl = normalizeServeMediaUrl(matched.videoUrl, origin);
+      const servedVideoUrl =
+        String(matched.__resolvedVideoUrl || '').trim() ||
+        normalizeServeMediaUrl(matched.videoUrl, origin);
       const servedVideoMime =
         matched.__resolvedVideoMimeType ||
         (servedVideoUrl ? isValidVideoCreativeUrl(servedVideoUrl).mimeType : '') ||

@@ -18,6 +18,7 @@ import {
   S3Client,
   PutObjectCommand,
   HeadObjectCommand,
+  GetObjectCommand,
   DeleteObjectCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -4572,6 +4573,114 @@ function getAdvertiserR2Config(): {
   }
 
   return { client: advertiserR2Client, bucket, publicBaseUrl };
+}
+
+async function signAdvertiserR2VideoUrl(
+  rawUrl: string
+): Promise<{ matched: boolean; url?: string; mimeType?: string }> {
+  const raw = String(rawUrl || '').trim();
+  if (!raw) return { matched: false };
+
+  const r2 = getAdvertiserR2Config();
+  if (!r2) return { matched: false };
+
+  let parsed: URL;
+  let configuredBase: URL;
+
+  try {
+    parsed = new URL(raw);
+    configuredBase = new URL(r2.publicBaseUrl);
+  } catch {
+    return { matched: false };
+  }
+
+  const allowedHosts = new Set([
+    configuredBase.hostname.toLowerCase(),
+    'shortlinku-r2-video.nadiafebriana310.workers.dev',
+    'shortlinku-r2-media-alt.nadiafebriana310.workers.dev',
+  ]);
+
+  if (
+    parsed.protocol !== 'https:' ||
+    !allowedHosts.has(parsed.hostname.toLowerCase())
+  ) {
+    return { matched: false };
+  }
+
+  let key: string;
+
+  try {
+    const basePath = configuredBase.pathname.replace(/\/+$/, '');
+    let pathname = parsed.pathname;
+
+    if (
+      configuredBase.hostname.toLowerCase() === parsed.hostname.toLowerCase() &&
+      basePath &&
+      basePath !== '/' &&
+      pathname.startsWith(`${basePath}/`)
+    ) {
+      pathname = pathname.slice(basePath.length);
+    }
+
+    key = pathname
+      .replace(/^\/+/, '')
+      .split('/')
+      .map((part) => decodeURIComponent(part))
+      .join('/');
+  } catch {
+    return { matched: true };
+  }
+
+  if (
+    key.includes('..') ||
+    key.includes('\\') ||
+    !/^advertisers\/[A-Za-z0-9_-]+\/videos\/[^/]+$/i.test(key)
+  ) {
+    return { matched: false };
+  }
+
+  try {
+    const head = await r2.client.send(
+      new HeadObjectCommand({
+        Bucket: r2.bucket,
+        Key: key,
+      })
+    );
+
+    const contentType = String(head.ContentType || '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+
+    if (
+      contentType &&
+      !contentType.startsWith('video/') &&
+      contentType !== 'application/octet-stream' &&
+      contentType !== 'binary/octet-stream'
+    ) {
+      return { matched: true };
+    }
+
+    const url = await getSignedUrl(
+      r2.client,
+      new GetObjectCommand({
+        Bucket: r2.bucket,
+        Key: key,
+        ResponseContentType: contentType.startsWith('video/')
+          ? contentType
+          : 'video/mp4',
+      }),
+      { expiresIn: 900 }
+    );
+
+    return {
+      matched: true,
+      url,
+      mimeType: contentType.startsWith('video/') ? contentType : 'video/mp4',
+    };
+  } catch {
+    return { matched: true };
+  }
 }
 
 const memoryAdvertiserVideoAssets = new Map<string, AdvertiserVideoAssetRecord[]>();
@@ -25198,6 +25307,7 @@ Tugas evaluasi:
     v1Auth,
     isUrlSafe,
     isOutboundUrlSafe,
+    signR2VideoUrl: signAdvertiserR2VideoUrl,
     adminTokenSecret: ADMIN_TOKEN_SECRET,
     generateSlug,
     onEmailEvent: (event) => {
