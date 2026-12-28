@@ -2129,16 +2129,13 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       for (const item of pool) {
         const signedR2 = await signR2VideoUrl?.(String(item.campaign.videoUrl || ''));
 
-        if (signedR2?.matched) {
-          if (signedR2.url) {
-            chosen = {
-              ...item.campaign,
-              __resolvedVideoUrl: signedR2.url,
-              __resolvedVideoMimeType: signedR2.mimeType || 'video/mp4',
-            };
-            break;
-          }
-          continue;
+        if (signedR2?.url) {
+          chosen = {
+            ...item.campaign,
+            __resolvedVideoUrl: signedR2.url,
+            __resolvedVideoMimeType: signedR2.mimeType || 'video/mp4',
+          };
+          break;
         }
 
         const resolvedVid = normalizeServeMediaUrl(item.campaign.videoUrl, pubOrigin);
