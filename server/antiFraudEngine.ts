@@ -435,7 +435,7 @@ export const DEFAULT_FRAUD_RULES: Omit<FraudRuleConfig, 'updatedAt'>[] = [
 // In-memory fast caches for sliding windows, nonce replay, and unit spike throttles
 const seenNonces = new Map<string, number>();
 const slidingWindows = new Map<string, number[]>();
-const sessionIpChurn = new Map<string, Set<string>>();
+const sessionIpChurn = new Map<string, Map<string, number>>();
 const suspiciousSessionMemory = new Map<string, { score: number; count: number; updatedAt: number }>();
 const unitThrottleState = new Map<string, { throttledUntilMs: number; reason: string; triggeredAt: string }>();
 
@@ -736,6 +736,7 @@ export function evaluateTrafficRisk(
   const originHost = normalizeHost(String(input.siteOrigin ?? req?.headers['origin'] ?? ''));
   const regDomain = normalizeHost(String(input.registeredDomain || ''));
   const sessionId = sanitizeTelemetryText(input.sessionId || `${ipHash.slice(0, 12)}_${input.adUnitId || input.linkId || 'ses'}`, 96);
+  const sessionHash = hashPseudonym(sessionId, 'session');
   const nonce = sanitizeTelemetryText(
     input.nonce || `${input.eventScope}_${crypto.randomBytes(8).toString('hex')}`,
     120
@@ -897,7 +898,7 @@ export function evaluateTrafficRisk(
       }
       case 'click_flooding': {
         if (input.eventScope === 'ad_click' || input.eventScope === 'short_link' || input.eventScope === 'direct_link' || input.eventScope === 'gate_event') {
-          const targetKey = `cf:${ipHash}:${input.adUnitId || input.linkId || 'global'}`;
+          const targetKey = `cf:${sessionHash}:${input.adUnitId || input.linkId || 'global'}`;
           const { count, exceeded } = checkAndRecordRateWindow(targetKey, rule.rateLimitWindowSec || 60, rule.rateLimitMax || 6);
           if (exceeded) {
             pushSignal('click_flooding', 'high', `Click flooding terdeteksi (${count} klik dalam ${rule.rateLimitWindowSec}s)`, {
@@ -909,7 +910,7 @@ export function evaluateTrafficRisk(
         break;
       }
       case 'repeated_artificial_visits': {
-        const key = `rav:${ipHash}:${input.adUnitId || input.linkId || 'site'}`;
+        const key = `rav:${sessionHash}:${input.adUnitId || input.linkId || 'site'}`;
         const { count, exceeded } = checkAndRecordRateWindow(key, rule.rateLimitWindowSec || 300, rule.rateLimitMax || 4);
         if (exceeded) {
           pushSignal('repeated_artificial_visits', 'medium', `Kunjungan berulang artifisial (${count}x dalam ${rule.rateLimitWindowSec}s)`, { count });
@@ -960,25 +961,29 @@ export function evaluateTrafficRisk(
         break;
       }
       case 'session_manipulation': {
-        if (sessionId) {
-          const prevSessions = sessionIpChurn.get(ipHash) || new Set<string>();
-          prevSessions.add(sessionId);
-          sessionIpChurn.set(ipHash, prevSessions);
-          if (sessionIpChurn.size > 20000) {
-            const first = sessionIpChurn.keys().next().value;
-            if (first) sessionIpChurn.delete(first);
-          }
-          if (prevSessions.size > (rule.rateLimitMax || 5)) {
-            pushSignal('session_manipulation', 'medium', `Rotasi ID sesi abnormal (${prevSessions.size} sesi berbeda dari 1 IP hash)`, {
-              sessionCount: prevSessions.size,
-            });
-          }
+        const sessionIps = sessionIpChurn.get(sessionHash) || new Map<string, number>();
+        const churnWindowSec = Math.max(30, Number(rule.rateLimitWindowSec || 120));
+        const churnCutoff = nowMs - churnWindowSec * 1000;
+        for (const [seenIp, seenAt] of sessionIps.entries()) {
+          if (seenAt <= churnCutoff) sessionIps.delete(seenIp);
+        }
+        sessionIps.set(ipHash, nowMs);
+        sessionIpChurn.set(sessionHash, sessionIps);
+        if (sessionIpChurn.size > 20000) {
+          const first = sessionIpChurn.keys().next().value;
+          if (first) sessionIpChurn.delete(first);
+        }
+        if (sessionIps.size > (rule.rateLimitMax || 5)) {
+          pushSignal('session_manipulation', 'medium', `Perpindahan IP abnormal dalam satu sesi (${sessionIps.size} IP berbeda dalam ${churnWindowSec}s)`, {
+            ipCount: sessionIps.size,
+            windowSec: churnWindowSec,
+          });
         }
         break;
       }
       case 'cookie_manipulation': {
-        if (input.cookiesEnabled === false && (sessionIpChurn.get(ipHash)?.size || 0) >= (rule.threshold || 3)) {
-          pushSignal('cookie_manipulation', 'medium', 'Cookie dinonaktifkan disertai regenerasi sesi berulang');
+        if (input.cookiesEnabled === false && (sessionIpChurn.get(sessionHash)?.size || 0) >= (rule.threshold || 3)) {
+          pushSignal('cookie_manipulation', 'medium', 'Cookie dinonaktifkan disertai perpindahan IP berulang dalam satu sesi');
         }
         break;
       }

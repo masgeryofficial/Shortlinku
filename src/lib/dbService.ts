@@ -1673,6 +1673,7 @@ export async function createWebsiteDoc(
     category?: string;
     verificationMethod: 'meta' | 'dns' | 'js' | 'api' | 'html_file';
     webhookUrl?: string;
+    policyAccepted: boolean;
   }
 ): Promise<Website> {
   const headers = await getUserBearerHeaders();

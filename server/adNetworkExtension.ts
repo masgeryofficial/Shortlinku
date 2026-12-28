@@ -229,6 +229,9 @@ export interface ExtensionDeps {
   adminTokenSecret?: string;
   generateSlug: (len?: number) => string;
   verifyAdminToken?: (token: string | undefined) => { u?: string; username?: string; role: string; exp?: number } | null;
+  signR2VideoUrl?: (
+    rawUrl: string
+  ) => Promise<{ matched: boolean; url?: string; mimeType?: string }>;
   onEmailEvent?: (event: {
     templateKey: string;
     to?: string;
@@ -804,6 +807,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     generateSlug,
     verifyAdminToken,
     onEmailEvent,
+    signR2VideoUrl,
   } = deps;
 
   const effectiveTokenSecret =
@@ -2123,10 +2127,25 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     if (unitFmtFinal === 'video' || unitFmtFinal === 'video_ads') {
       const pubOrigin = params.publicOrigin || getPublicOrigin(params.req);
       for (const item of pool) {
+        const signedR2 = await signR2VideoUrl?.(String(item.campaign.videoUrl || ''));
+
+        if (signedR2?.url) {
+          chosen = {
+            ...item.campaign,
+            __resolvedVideoUrl: signedR2.url,
+            __resolvedVideoMimeType: signedR2.mimeType || 'video/mp4',
+          };
+          break;
+        }
+
         const resolvedVid = normalizeServeMediaUrl(item.campaign.videoUrl, pubOrigin);
         const access = await verifyVideoUrlAccessible(resolvedVid);
         if (access.ok) {
-          chosen = { ...item.campaign, __resolvedVideoMimeType: access.mimeType || 'video/mp4' };
+          chosen = {
+            ...item.campaign,
+            __resolvedVideoUrl: resolvedVid,
+            __resolvedVideoMimeType: access.mimeType || 'video/mp4',
+          };
           break;
         }
       }
@@ -2892,14 +2911,14 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     var rootTarget = shadow || host;
 
     var declaredOrient = String(ad.videoOrientation || 'auto').toLowerCase();
-    var initPortrait = declaredOrient === 'portrait' || (Number(ad.videoHeight || 0) > Number(ad.videoWidth || 0));
+    var initPortrait = Number(window.innerWidth || 0) <= 520 || declaredOrient === 'portrait' || (Number(ad.videoHeight || 0) > Number(ad.videoWidth || 0));
 
     var styleEl = document.createElement('style');
     styleEl.textContent =
       '*{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}' +
       '.slu-backdrop{position:fixed;inset:0;background:rgba(3,7,18,0.88);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);display:flex;align-items:center;justify-content:center;padding:16px;z-index:2147483644;}' +
       '.slu-modal{position:relative;display:flex;flex-direction:column;background:#090d16;border:1px solid rgba(255,255,255,0.12);border-radius:16px;overflow:hidden;box-shadow:0 30px 90px rgba(0,0,0,0.75);max-width:94vw;max-height:92vh;}' +
-      '.slu-modal.portrait{width:min(92vw, calc(84vh * 0.5625), 420px);}' +
+      '.slu-modal.portrait{width:min(68vw, calc(76vh * 0.5625), 420px);}' +
       '.slu-modal.landscape{width:min(92vw, 860px);}' +
       '.slu-stage{position:relative;width:100%;background:#000000;display:flex;align-items:center;justify-content:center;overflow:hidden;}' +
       '.slu-modal.portrait .slu-stage{aspect-ratio:9/16;max-height:76vh;}' +
@@ -2912,8 +2931,6 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       '.slu-ghostbtn{background:rgba(15,23,42,0.75);border:1px solid rgba(255,255,255,0.22);color:#e2e8f0;font-size:11px;font-weight:600;padding:5px 9px;border-radius:8px;cursor:pointer;line-height:1;}' +
       '.slu-closebtn{background:rgba(15,23,42,0.82);border:1px solid rgba(255,255,255,0.26);color:#ffffff;font-size:11.5px;font-weight:700;padding:5px 10px;border-radius:8px;cursor:pointer;display:inline-flex;align-items:center;gap:4px;line-height:1;}' +
       '.slu-closebtn:disabled{opacity:0.65;cursor:not-allowed;}' +
-      '.slu-soundplay{position:absolute;inset:0;z-index:5;display:none;align-items:center;justify-content:center;flex-direction:column;gap:10px;background:rgba(2,6,23,0.56);border:none;cursor:pointer;color:#ffffff;}' +
-      '.slu-soundplay-circle{display:inline-flex;align-items:center;gap:8px;padding:12px 22px;border-radius:999px;background:#1769FF;color:#ffffff;font-size:13.5px;font-weight:700;box-shadow:0 12px 32px rgba(23,105,255,0.55);}' +
       '.slu-loading{position:absolute;inset:0;z-index:4;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;background:rgba(5,8,20,0.68);color:#f8fafc;pointer-events:none;}' +
       '.slu-spin{width:30px;height:30px;border:3px solid rgba(255,255,255,0.25);border-top-color:#facc15;border-radius:999px;animation:sluSpinYt 0.8s linear infinite;}' +
       '@keyframes sluSpinYt{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}' +
@@ -2946,9 +2963,10 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     videoEl.className = 'slu-video';
     videoEl.src = vUrlStr;
     if (ad.imageUrl) videoEl.poster = ad.imageUrl;
-    // Unmuted autoplay attempt (strictly NO mute button, NO volume slider, NO pause button)
-    videoEl.muted = false;
-    videoEl.defaultMuted = false;
+    // Muted autoplay for reliable playback on mobile browsers
+    videoEl.muted = true;
+    videoEl.defaultMuted = true;
+    videoEl.setAttribute('muted', '');
     videoEl.volume = 1.0;
     videoEl.autoplay = true;
     videoEl.loop = false;
@@ -2963,13 +2981,6 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     loadingEl.className = 'slu-loading';
     loadingEl.innerHTML = '<div class="slu-spin"></div><div style="font-size:11.5px;font-weight:600;">Memuat Video Ads...</div>';
     stage.appendChild(loadingEl);
-
-    var playSoundBtn = document.createElement('button');
-    playSoundBtn.type = 'button';
-    playSoundBtn.className = 'slu-soundplay';
-    playSoundBtn.setAttribute('aria-label', 'Play with Sound');
-    playSoundBtn.innerHTML = '<span class="slu-soundplay-circle">&#9654; Play with Sound</span><span style="font-size:11px;color:#cbd5e1;">Klik untuk memutar iklan dengan audio</span>';
-    stage.appendChild(playSoundBtn);
 
     var topbar = document.createElement('div');
     topbar.className = 'slu-topbar';
@@ -3084,14 +3095,16 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     var impScheduled = false;
 
     function applyOrientationFromVideo() {
-      var vw = Number(videoEl.videoWidth || ad.videoWidth || 0);
-      var vh = Number(videoEl.videoHeight || ad.videoHeight || 0);
-      if (declaredOrient === 'portrait') {
+      var vw = Number(videoEl.videoWidth || 0);
+      var vh = Number(videoEl.videoHeight || 0);
+      if (Number(window.innerWidth || 0) <= 520) {
         activeOrientation = 'portrait';
-      } else if (declaredOrient === 'landscape') {
-        activeOrientation = 'landscape';
       } else if (vw > 0 && vh > 0) {
         activeOrientation = vh > vw ? 'portrait' : 'landscape';
+      } else if (Number(ad.videoWidth || 0) > 0 && Number(ad.videoHeight || 0) > 0) {
+        activeOrientation = Number(ad.videoHeight) > Number(ad.videoWidth) ? 'portrait' : 'landscape';
+      } else if (declaredOrient === 'portrait' || declaredOrient === 'landscape') {
+        activeOrientation = declaredOrient;
       }
       modal.className = 'slu-modal ' + activeOrientation;
       modal.setAttribute('data-orientation', activeOrientation);
@@ -3137,7 +3150,6 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     });
     videoEl.addEventListener('playing', function() {
       loadingEl.style.display = 'none';
-      playSoundBtn.style.display = 'none';
       triggerValidImp();
       if (!startedSent && !ad.isFallback && !isTest) {
         startedSent = true;
@@ -3224,18 +3236,6 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       handleVideoNoFill('video_media_load_failed', 'Stream video iklan gagal dimuat dari sumber media.');
     });
 
-    playSoundBtn.addEventListener('click', function() {
-      playSoundBtn.style.display = 'none';
-      videoEl.muted = false;
-      videoEl.volume = 1.0;
-      var pp = videoEl.play();
-      if (pp && typeof pp.catch === 'function') {
-        pp.catch(function() {
-          playSoundBtn.style.display = 'flex';
-        });
-      }
-    });
-
     skipBtn.addEventListener('click', function() {
       if (!skipUnlocked) return;
       cleanupInterstitial(completedSent ? '' : 'video_skip');
@@ -3252,12 +3252,12 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       });
     });
 
-    // Attempt unmuted autoplay first; if blocked by browser policy, render Play with Sound overlay
+    // Attempt muted autoplay; never display a Play with Sound overlay
     var playPromise = videoEl.play();
     if (playPromise && typeof playPromise.catch === 'function') {
       playPromise.catch(function() {
         loadingEl.style.display = 'none';
-        playSoundBtn.style.display = 'flex';
+        recordStep(debugOn, 'video_muted_autoplay_blocked', { unitId: unitId });
       });
     }
 
@@ -4324,7 +4324,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     const validRawSiteOrigin = rawOriginCandidates.find((c) => Boolean(normalizeHostname(c))) || '';
     const visitorHost = normalizeHostname(validRawSiteOrigin);
     const serverHost = normalizeHostname(getPublicOrigin(req));
-    const isPreview = String(req.query.preview || req.query.test || '') === '1';
+    const isPreview = process.env.VERCEL_ENV === 'preview' && String(req.query.preview || req.query.test || '') === '1';
     const providedToken = String(req.query.token || '').trim();
 
     try {
@@ -4374,10 +4374,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       let website = platformStore.websites?.[unit.websiteId];
       if (unit.websiteId) {
         const wRes = await pgDb
-          .query(`SELECT id, user_id, name, domain, url, category, verification_method, verification_status, webhook_url, created_at, updated_at FROM websites WHERE id = $1 LIMIT 1`, [unit.websiteId])
+          .query(`SELECT id, user_id, name, domain, url, category, verification_method, verification_status, webhook_url, extra_data, created_at, updated_at FROM websites WHERE id = $1 LIMIT 1`, [unit.websiteId])
           .catch(() => ({ rows: [] }));
         if (wRes.rows.length > 0) {
           const rw = wRes.rows[0];
+          const websiteExtra = rw.extra_data && typeof rw.extra_data === 'object' ? rw.extra_data : {};
           website = {
             id: String(rw.id),
             userId: String(rw.user_id),
@@ -4386,6 +4387,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
             url: String(rw.url || ''),
             category: String(rw.category || ''),
             verificationStatus: String(rw.verification_status || 'pending'),
+            monetizationStatus: String((websiteExtra as any).monetizationStatus || (websiteExtra as any).monetization_status || 'pending') as any,
             webhookUrl: rw.webhook_url || undefined,
           };
           platformStore.websites[website.id] = website;
@@ -4466,6 +4468,34 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           clickTrackUrl: `${origin}/dashboard`,
         },
       });
+
+      const effectiveMonetizationStatus = String(website?.monetizationStatus || 'pending').toLowerCase();
+
+      if (!isPreview && effectiveMonetizationStatus !== 'approved') {
+        const denyReason = effectiveMonetizationStatus === 'rejected'
+          ? 'website_monetization_rejected'
+          : 'website_monetization_not_approved';
+        recordSdkRequestHealth({
+          status: 'failed',
+          eventType: 'serve',
+          unitId,
+          websiteDomain: registeredDomain,
+          origin: visitorHost || serverHost,
+          userId: unit.userId,
+          reason: denyReason,
+          message: `Monetisasi website ${registeredDomain || unit.websiteId} berstatus ${effectiveMonetizationStatus}. Iklan hanya dapat ditayangkan setelah disetujui Admin.`,
+        });
+        void pgDb.pgLogAdServerDecision?.({
+          sourceType: 'publisher_slot',
+          unitId,
+          websiteId: unit.websiteId,
+          websiteDomain: registeredDomain || visitorHost,
+          decision: 'blocked',
+          reason: denyReason,
+          diagnostics: { monetizationStatus: effectiveMonetizationStatus },
+        }).catch(() => {});
+        return res.json({ filled: false, reason: denyReason, adSourceConfig });
+      }
 
       if (!isPreview && (effectiveWebsiteStatus !== 'verified' && effectiveWebsiteStatus !== 'approved')) {
         const denyReason =
@@ -4615,7 +4645,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
               pageUrl: String(req.query.ref || ''),
               siteOrigin: String(req.query.siteOrigin || req.headers.origin || ''),
               registeredDomain,
-              sessionId: sanitizeTelemetryText(req.query.sid || '', 96) || `${visitor.ipHash.slice(0, 12)}_${unit.id}`,
+              sessionId: sanitizeTelemetryText(req.query.sid || '', 96) || `anon_${crypto.randomBytes(10).toString('hex')}`,
               webdriverDetected: String(req.query.wd || '') === '1',
               screenWidth: req.query.sw !== undefined ? Number(req.query.sw) : undefined,
               screenHeight: req.query.sh !== undefined ? Number(req.query.sh) : undefined,
@@ -4947,7 +4977,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         diagnostics: { country: visitor.country, device: visitor.device },
       }).catch(() => {});
 
-      const servedVideoUrl = normalizeServeMediaUrl(matched.videoUrl, origin);
+      const servedVideoUrl =
+        String(matched.__resolvedVideoUrl || '').trim() ||
+        normalizeServeMediaUrl(matched.videoUrl, origin);
       const servedVideoMime =
         matched.__resolvedVideoMimeType ||
         (servedVideoUrl ? isValidVideoCreativeUrl(servedVideoUrl).mimeType : '') ||
@@ -5105,7 +5137,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       pageUrl: String(bodyTelemetry.pageUrl || ''),
       siteOrigin: String(bodyTelemetry.siteOrigin || params.req.headers.origin || ''),
       registeredDomain: String(unit?.websiteDomain || ''),
-      sessionId: sanitizeTelemetryText(bodyTelemetry.sessionId || parsedToken?.sid || `${visitor.ipHash.slice(0, 12)}_${params.unitId}`, 96),
+      sessionId: sanitizeTelemetryText(parsedToken?.sid || bodyTelemetry.sessionId || `anon_${crypto.randomBytes(10).toString('hex')}`, 96),
       nonce: parsedToken?.jti ? `${expectedTyp}:${String(parsedToken.jti)}` : undefined,
       idempotencyKey: parsedToken?.jti ? `adunit:${expectedTyp}:${String(parsedToken.jti)}` : undefined,
       timestampMs: bodyTelemetry.timestampMs !== undefined ? Number(bodyTelemetry.timestampMs) : undefined,
@@ -5203,7 +5235,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       params.eventType === 'impression' && (model === 'cpm' || model === 'vcpm');
     const belowImpressionBidFloor = isCpmImpression && bidRate + 1e-9 < 1.43;
     const pubShare = isEventValid && !belowImpressionBidFloor
-      ? (isCpmImpression ? 0.001 : Number((advertiserCost * (revSharePct / 100)).toFixed(6)))
+      ? Number((advertiserCost * (revSharePct / 100)).toFixed(6))
       : 0;
     const platformProfit = isEventValid && !belowImpressionBidFloor
       ? Number(Math.max(0, advertiserCost - pubShare).toFixed(6))
@@ -5239,6 +5271,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       const round6 = (v: number) => Number(Number(v || 0).toFixed(6));
       const nextUnit = { ...unit };
       const nextCmp = { ...campaign };
+      if (String(nextCmp.status || '').toLowerCase() !== 'active') {
+        return { unit: nextUnit, campaign: nextCmp, ledgerEntries: [], blockedReason: 'campaign_not_active' };
+      }
       const advUid = String(campaign.advertiserId || '');
       const pubUid = String(unit.userId || '');
       const nextAdv = advUid && platformStore.users?.[advUid] ? { ...platformStore.users[advUid] } : undefined;
@@ -5355,6 +5390,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           : 0;
         if (!nextAdv || totalFunds + 1e-9 < advCost) {
           nextCmp.status = 'paused';
+          nextCmp.pauseReason = 'insufficient_advertiser_balance';
           nextCmp.updatedAt = nowIso;
           return {
             unit: nextUnit,
@@ -5395,6 +5431,14 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         nextAdv.promoCreditBalance = nextPromo;
         nextAdv.advertiserBalance = round6(Math.max(0, Number(nextAdv.advertiserBalance || 0) - rem));
         nextAdv.updatedAt = nowIso;
+        // Pause after a successful charge exhausts all advertiser funds.
+        if (
+          round6(Number(nextAdv.promoCreditBalance || 0) + Number(nextAdv.advertiserBalance || 0)) <= 1e-9 &&
+          nextCmp.status !== 'completed'
+        ) {
+          nextCmp.status = 'paused';
+          nextCmp.pauseReason = 'insufficient_advertiser_balance';
+        }
         memLedger.push({
           id: idGen('tx'),
           userId: advUid,
@@ -11254,6 +11298,13 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           advUser.promoCreditBalance = nextPromo;
           advUser.advertiserBalance = round6(Math.max(0, Number(advUser.advertiserBalance || 0) - rem));
           advUser.updatedAt = now;
+          // Pause after a successful charge exhausts all advertiser funds.
+          if (
+            round6(Number(advUser.promoCreditBalance || 0) + Number(advUser.advertiserBalance || 0)) <= 1e-9 &&
+            nextCmp.status !== 'completed'
+          ) {
+            nextCmp.status = 'paused';
+          }
           ledgerEntry = {
             id: idGen('tx'),
             userId: advId,

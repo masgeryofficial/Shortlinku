@@ -1378,7 +1378,76 @@ export function AdminExtraTabs({
                       placeholder="Alasan penolakan / suspend..."
                       className="w-56 px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-md text-xs"
                     />
-                    <a href={w.url} target="_blank" rel="noopener noreferrer" className="p-1.5 border border-slate-200 dark:border-slate-700 rounded-md text-slate-600 dark:text-slate-300">
+                    {isSuperAdmin && (
+                                <div className="w-full basis-full mt-3 p-3 rounded-lg border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/50 dark:bg-indigo-950/20 space-y-2">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-bold text-slate-700 dark:text-slate-200">Monetisasi:</span>
+                                    <span className="font-bold text-indigo-700 dark:text-indigo-300">
+                                      {(w.monetizationStatus || 'pending').toUpperCase()}
+                                    </span>
+                                    {w.monetizationReason && (
+                                      <span className="text-slate-500 dark:text-slate-400">
+                                        Catatan: {w.monetizationReason}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex flex-wrap gap-2">
+                                    <button type="button" onClick={async () => {
+                                      if (!requireFirebaseAdmin()) return;
+                                      try {
+                                        await onRunServerAction?.('website_monetization_status', {
+                                          id: w.id, monetizationStatus: 'approved', reason: ''
+                                        });
+                                        await onRefresh();
+                                        onNotify('success', `Monetisasi ${w.domain} disetujui.`);
+                                      } catch (err: any) {
+                                        onNotify('error', err?.message || 'Gagal menyetujui monetisasi.');
+                                      }
+                                    }} className="px-2.5 py-1.5 rounded-md bg-indigo-700 text-white font-semibold">
+                                      Approve Monetisasi
+                                    </button>
+                                    <button type="button" onClick={async () => {
+                                      if (!requireFirebaseAdmin()) return;
+                                      const reason = (siteRejectReasons[w.id] ?? '').trim();
+                                      if (!reason) {
+                                        onNotify('error', 'Isi alasan pada kolom alasan moderasi terlebih dahulu.');
+                                        return;
+                                      }
+                                      try {
+                                        await onRunServerAction?.('website_monetization_status', {
+                                          id: w.id, monetizationStatus: 'needs_improvement', reason
+                                        });
+                                        await onRefresh();
+                                        onNotify('info', `Website ${w.domain} perlu diperbaiki.`);
+                                      } catch (err: any) {
+                                        onNotify('error', err?.message || 'Gagal memperbarui status monetisasi.');
+                                      }
+                                    }} className="px-2.5 py-1.5 rounded-md border border-amber-300 text-amber-800 dark:text-amber-300 font-semibold">
+                                      Perlu Perbaikan
+                                    </button>
+                                    <button type="button" onClick={async () => {
+                                      if (!requireFirebaseAdmin()) return;
+                                      const reason = (siteRejectReasons[w.id] ?? '').trim();
+                                      if (!reason) {
+                                        onNotify('error', 'Isi alasan penolakan pada kolom alasan moderasi terlebih dahulu.');
+                                        return;
+                                      }
+                                      try {
+                                        await onRunServerAction?.('website_monetization_status', {
+                                          id: w.id, monetizationStatus: 'rejected', reason
+                                        });
+                                        await onRefresh();
+                                        onNotify('info', `Monetisasi ${w.domain} ditolak.`);
+                                      } catch (err: any) {
+                                        onNotify('error', err?.message || 'Gagal menolak monetisasi.');
+                                      }
+                                    }} className="px-2.5 py-1.5 rounded-md border border-red-300 text-red-700 dark:text-red-400 font-semibold">
+                                      Tolak Monetisasi
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                              <a href={w.url} target="_blank" rel="noopener noreferrer" className="p-1.5 border border-slate-200 dark:border-slate-700 rounded-md text-slate-600 dark:text-slate-300">
                       <ExternalLink className="w-3.5 h-3.5" />
                     </a>
                     <button

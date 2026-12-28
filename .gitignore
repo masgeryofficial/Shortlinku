@@ -13,3 +13,4 @@ coverage/
 .tmp-auth-test/
 .tmp-production-check/
 *.before*
+.vercel
