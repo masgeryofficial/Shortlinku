@@ -5271,6 +5271,9 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
       const round6 = (v: number) => Number(Number(v || 0).toFixed(6));
       const nextUnit = { ...unit };
       const nextCmp = { ...campaign };
+      if (String(nextCmp.status || '').toLowerCase() !== 'active') {
+        return { unit: nextUnit, campaign: nextCmp, ledgerEntries: [], blockedReason: 'campaign_not_active' };
+      }
       const advUid = String(campaign.advertiserId || '');
       const pubUid = String(unit.userId || '');
       const nextAdv = advUid && platformStore.users?.[advUid] ? { ...platformStore.users[advUid] } : undefined;
@@ -5387,6 +5390,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           : 0;
         if (!nextAdv || totalFunds + 1e-9 < advCost) {
           nextCmp.status = 'paused';
+          nextCmp.pauseReason = 'insufficient_advertiser_balance';
           nextCmp.updatedAt = nowIso;
           return {
             unit: nextUnit,
@@ -5433,6 +5437,7 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
           nextCmp.status !== 'completed'
         ) {
           nextCmp.status = 'paused';
+          nextCmp.pauseReason = 'insufficient_advertiser_balance';
         }
         memLedger.push({
           id: idGen('tx'),

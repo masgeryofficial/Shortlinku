@@ -14370,7 +14370,7 @@ const memoryAdvertiserVideoAssets = new Map<string, AdvertiserVideoAssetRecord[]
       return Math.max(0.01, Number(settings?.minCpcFloorUsd ?? 0.01) || 0.01);
     }
     if (model === 'cpm' || model === 'vcpm') {
-      return Math.max(0.01, Number(settings?.minCpmFloorUsd ?? 0.4) || 0.4);
+      return Math.max(0.01, Number(settings?.minCpmFloorUsd ?? 1.43) || 1.43);
     }
     return 0.01;
   };

@@ -6951,6 +6951,9 @@ export async function txProcessAdExchangeSettlement(params: {
     }
     const unit = mapAdUnitRow(uRes.rows[0]);
     const campaign = mapCampaignRow(cRes.rows[0]);
+    if (String(campaign.status || '').toLowerCase() !== 'active') {
+      return { unit, campaign, ledgerEntries: [], blockedReason: 'campaign_not_active' };
+    }
     const pubUid = String(unit.userId);
     const advUid = String(campaign.advertiserId);
     const ledgerEntries: Record<string, any>[] = [];
@@ -7369,7 +7372,7 @@ export async function txProcessAdExchangeSettlement(params: {
         const exhaustedCmp = await client.query(
           `UPDATE ad_campaigns
              SET status = 'paused',
-                 extra_data = COALESCE(extra_data, '{}'::jsonb) || jsonb_build_object('pauseReason', 'campaign_budget_exhausted'),
+                 extra_data = COALESCE(extra_data, '{}'::jsonb) || jsonb_build_object('pauseReason', 'insufficient_advertiser_balance'),
                  updated_at = $2
            WHERE id = $1 AND status = 'active'
            RETURNING *`,
@@ -7500,6 +7503,9 @@ export async function txProcessMonetizedGateSpend(params: {
     const cRes = await client.query('SELECT * FROM ad_campaigns WHERE id = $1 FOR UPDATE', [params.campaignId]);
     if (cRes.rows.length === 0) return {};
     const cmp = mapCampaignRow(cRes.rows[0]);
+    if (String(cmp.status || '').toLowerCase() !== 'active') {
+      return { campaign: cmp, blockedReason: 'campaign_not_active' };
+    }
     const cost = params.isValid ? roundMoney(Math.max(0, params.advertiserCost)) : 0;
     const advId = String(cmp.advertiserId || '');
     const targetTable = params.eventType === 'impression' ? 'ad_impressions' : 'ad_clicks';
@@ -7636,7 +7642,7 @@ export async function txProcessMonetizedGateSpend(params: {
         const exhaustedCmp = await client.query(
           `UPDATE ad_campaigns
              SET status = 'paused',
-                 extra_data = COALESCE(extra_data, '{}'::jsonb) || jsonb_build_object('pauseReason', 'campaign_budget_exhausted'),
+                 extra_data = COALESCE(extra_data, '{}'::jsonb) || jsonb_build_object('pauseReason', 'insufficient_advertiser_balance'),
                  updated_at = $2
            WHERE id = $1 AND status = 'active'
            RETURNING *`,
