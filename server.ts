@@ -13,7 +13,6 @@ import os from 'os';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI, Type } from '@google/genai';
-import { del } from '@vercel/blob';
 import {
   S3Client,
   PutObjectCommand,
@@ -22,7 +21,7 @@ import {
   DeleteObjectCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import { handleUpload, type HandleUploadBody } from '@vercel/blob/client';
+import { del } from '@vercel/blob';
 import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
 import {
   attachAdNetworkExtension,
@@ -4829,7 +4828,7 @@ const memoryAdvertiserVideoAssets = new Map<string, AdvertiserVideoAssetRecord[]
     assetKind?: 'video' | 'image' | 'thumbnail';
     uploadStatus?: string;
     processingStatus?: string;
-    storageProvider?: 'vercel_blob' | 'r2';
+storageProvider?: 'vercel_blob' | 'r2';
   }): Promise<AdvertiserVideoAssetRecord> {
     const computedKind: 'video' | 'image' | 'thumbnail' =
       input.assetKind ||
@@ -4889,7 +4888,8 @@ const memoryAdvertiserVideoAssets = new Map<string, AdvertiserVideoAssetRecord[]
     return record;
   }
 
-  app.get('/api/advertiser/upload-creative', async (req: Request, res: Response) => {
+
+app.get('/api/advertiser/upload-creative', async (req: Request, res: Response) => {
     try {
       const tokenUser = await resolveOperationalUser(req, res);
       if (!tokenUser) return;
@@ -4916,13 +4916,13 @@ const memoryAdvertiserVideoAssets = new Map<string, AdvertiserVideoAssetRecord[]
     if (isJsonPayload) {
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
 
-      // 1. Create a short-lived signed R2 upload URL.
+      // Create a short-lived signed R2 upload URL for video and image media.
       if (body.action === 'create_r2_upload') {
         try {
           const tokenUser = await resolveOperationalUser(req, res);
           if (!tokenUser) return;
 
-          const uid = tokenUser.uid;
+          const uid = String(tokenUser.uid || '');
           const r2 = getAdvertiserR2Config();
 
           if (!r2) {
@@ -4932,8 +4932,8 @@ const memoryAdvertiserVideoAssets = new Map<string, AdvertiserVideoAssetRecord[]
             });
           }
 
-          const originalFilename = String(body.originalFilename || '').trim().slice(0, 240);
           const contentType = String(body.contentType || '').trim().toLowerCase();
+          const originalFilename = String(body.originalFilename || '').trim().slice(0, 240);
           const sizeBytes = Number(body.sizeBytes || 0);
           const campaignId = String(body.campaignId || '').trim();
 
@@ -5018,7 +5018,124 @@ const memoryAdvertiserVideoAssets = new Map<string, AdvertiserVideoAssetRecord[]
         }
       }
 
-      // 1. Authenticated metadata confirmation after direct client upload completes
+      // Confirm video upload only after verifying the actual R2 object.
+      if (body.action === 'confirm_r2_video') {
+        try {
+          const tokenUser = await resolveOperationalUser(req, res);
+          if (!tokenUser) return;
+
+          const uid = String(tokenUser.uid || '');
+          const publicUrl = String(body.url || '').trim();
+          const pathname = String(body.pathname || '').trim();
+          const originalFilename = String(body.originalFilename || '').trim().slice(0, 240);
+          const contentType = String(body.contentType || '').trim().toLowerCase();
+          const sizeBytes = Number(body.sizeBytes || 0);
+          const campaignId = String(body.campaignId || '').trim();
+
+          if (!(ADVERTISER_VIDEO_ALLOWED_MIMES as readonly string[]).includes(contentType)) {
+            return res.status(400).json({ error: 'Format video R2 tidak didukung.' });
+          }
+
+          if (!Number.isSafeInteger(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_ADVERTISER_VIDEO_BYTES) {
+            return res.status(400).json({ error: 'Ukuran video harus antara 1 byte hingga 500 MB.' });
+          }
+
+          const r2 = getAdvertiserR2Config();
+          if (!r2) {
+            return res.status(503).json({
+              error: 'Penyimpanan Cloudflare R2 belum dikonfigurasi di server.',
+              code: 'R2_STORAGE_UNAVAILABLE',
+            });
+          }
+
+          const pathCheck = validateAdvertiserVideoPathname(pathname, uid);
+          if (!pathCheck.ok || !pathname.startsWith(`advertisers/${toSafeAdvertiserFolderUid(uid)}/videos/`)) {
+            return res.status(403).json({
+              error: pathCheck.error || 'Lokasi video R2 bukan milik akun Advertiser Anda.',
+            });
+          }
+
+          let suppliedUrl: URL;
+          let baseUrl: URL;
+          try {
+            suppliedUrl = new URL(publicUrl);
+            baseUrl = new URL(r2.publicBaseUrl);
+          } catch {
+            return res.status(400).json({ error: 'URL video Cloudflare R2 tidak valid.' });
+          }
+
+          const decodedPath = decodeURIComponent(suppliedUrl.pathname).replace(/^\/+/, '');
+          const basePath = baseUrl.pathname.replace(/\/+$/, '');
+          if (
+            suppliedUrl.protocol !== 'https:' ||
+            suppliedUrl.origin !== baseUrl.origin ||
+            suppliedUrl.username ||
+            suppliedUrl.password ||
+            suppliedUrl.search ||
+            suppliedUrl.hash ||
+            (basePath && !suppliedUrl.pathname.startsWith(`${basePath}/`)) ||
+            decodedPath !== (basePath ? `${basePath.replace(/^\/+/, '')}/${pathname}` : pathname)
+          ) {
+            return res.status(403).json({ error: 'URL atau lokasi video Cloudflare R2 tidak valid.' });
+          }
+
+          if (campaignId) {
+            const ownCheck = await verifyAdvertiserCampaignOwnership(uid, campaignId);
+            if (!ownCheck.ok) {
+              return res.status(ownCheck.status).json({ error: ownCheck.error });
+            }
+          }
+
+          const head = await r2.client.send(
+            new HeadObjectCommand({ Bucket: r2.bucket, Key: pathname })
+          );
+          const actualSize = Number(head.ContentLength || 0);
+          const actualType = String(head.ContentType || '').toLowerCase();
+
+          if (
+            actualSize !== sizeBytes ||
+            actualSize <= 0 ||
+            actualSize > MAX_ADVERTISER_VIDEO_BYTES
+          ) {
+            return res.status(400).json({
+              error: 'Ukuran file di Cloudflare R2 tidak sesuai dengan metadata upload.',
+            });
+          }
+
+          if (actualType !== contentType) {
+            return res.status(400).json({
+              error: 'Content-Type file di Cloudflare R2 tidak sesuai.',
+            });
+          }
+
+          const asset = await saveAdvertiserVideoMetadata({
+            advertiserUid: uid,
+            campaignId,
+            blobUrl: publicUrl,
+            pathname,
+            originalFilename,
+            contentType: actualType,
+            sizeBytes: actualSize,
+            durationSec: Math.max(0, Number(body.durationSec || 0) || 0),
+            width: Math.max(0, Math.round(Number(body.width || 0) || 0)),
+            height: Math.max(0, Math.round(Number(body.height || 0) || 0)),
+            aspectRatio: String(body.aspectRatio || '').trim().slice(0, 24),
+            assetKind: 'video',
+            uploadStatus: 'completed',
+            processingStatus: 'ready',
+            storageProvider: 'r2',
+          });
+
+          return res.json({ ok: true, asset, storageProvider: 'r2' });
+        } catch (err: any) {
+          console.error('[Advertiser R2] Failed to confirm video:', err?.message || err);
+          return res.status(500).json({
+            error: err?.message || 'Gagal memverifikasi video Cloudflare R2.',
+          });
+        }
+      }
+
+// 1. Authenticated metadata confirmation after direct client upload completes
       if (body.action === 'confirm_video' || body.action === 'confirm_media') {
         try {
           const tokenUser = await resolveOperationalUser(req, res);
@@ -5160,120 +5277,13 @@ const memoryAdvertiserVideoAssets = new Map<string, AdvertiserVideoAssetRecord[]
         }
       }
 
-      // 2. Vercel Blob handleUpload() flow (token issuance + signed completion callback)
-      const blobToken = String(process.env.BLOB_READ_WRITE_TOKEN || '').trim();
-      if (!blobToken) {
-        return res.status(503).json({
-          error: 'Konfigurasi penyimpanan video Vercel Blob (BLOB_READ_WRITE_TOKEN) belum tersedia di server.',
+        // New video uploads must use Cloudflare R2 signed PUT URLs.
+        // The old Vercel Blob token upload flow is intentionally disabled.
+        return res.status(410).json({
+          error: 'Upload video Vercel Blob telah dinonaktifkan. Gunakan Cloudflare R2.',
+          storageProvider: 'r2',
         });
       }
-
-      const eventType = String(body.type || '');
-      if (eventType !== 'blob.generate-client-token' && eventType !== 'blob.upload-completed') {
-        return res.status(400).json({ error: 'Permintaan upload video tidak dikenali.' });
-      }
-
-      try {
-        const jsonResponse = await handleUpload({
-          body: body as HandleUploadBody,
-          request: req,
-          token: blobToken,
-          onBeforeGenerateToken: async (pathname, clientPayload, _multipart) => {
-            const authHeader = String(req.headers['authorization'] || '');
-            const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-            const userId = await verifyFirebaseIdToken(idToken);
-            if (!userId) {
-              throw new Error('Autentikasi Advertiser diperlukan untuk mengunggah video.');
-            }
-            const authUser = await resolveAuthoritativeUserRecord(userId);
-            if (!authUser || authUser.status === 'suspended' || authUser.status === 'banned') {
-              throw new Error('Akun Anda dibatasi atau tidak aktif.');
-            }
-            const uid = String(authUser.uid || userId);
-
-            let parsedCampaignId = '';
-            let parsedOriginalFilename = '';
-            let parsedSizeBytes = 0;
-            if (clientPayload) {
-              try {
-                const parsed = JSON.parse(String(clientPayload));
-                parsedCampaignId = String(parsed?.campaignId || '').trim();
-                parsedOriginalFilename = String(parsed?.originalFilename || '').trim().slice(0, 240);
-                parsedSizeBytes = Number(parsed?.sizeBytes || 0);
-              } catch {
-                throw new Error('Metadata upload video tidak valid.');
-              }
-            }
-
-            const pathCheck = validateAdvertiserVideoPathname(pathname, uid);
-            if (!pathCheck.ok) {
-              throw new Error(pathCheck.error);
-            }
-            if (parsedSizeBytes > MAX_ADVERTISER_VIDEO_BYTES) {
-              throw new Error('Ukuran file video melebihi batas maksimal 500 MB.');
-            }
-            if (parsedCampaignId) {
-              const ownCheck = await verifyAdvertiserCampaignOwnership(uid, parsedCampaignId);
-              if (!ownCheck.ok) {
-                throw new Error(ownCheck.error);
-              }
-            }
-
-            const isImgUpload = pathCheck.kind === 'image' || pathCheck.kind === 'thumbnail';
-            return {
-              allowedContentTypes: isImgUpload
-                ? [...ADVERTISER_MEDIA_IMAGE_MIMES]
-                : [...ADVERTISER_VIDEO_ALLOWED_MIMES],
-              maximumSizeInBytes: isImgUpload ? 20 * 1024 * 1024 : MAX_ADVERTISER_VIDEO_BYTES,
-              addRandomSuffix: true,
-              allowOverwrite: false,
-              tokenPayload: JSON.stringify({
-                uid,
-                campaignId: parsedCampaignId,
-                originalFilename: parsedOriginalFilename,
-                sizeBytes: parsedSizeBytes,
-                assetKind: pathCheck.kind,
-              }),
-            };
-          },
-          onUploadCompleted: async ({ blob, tokenPayload }) => {
-            let meta: Record<string, any> = {};
-            if (tokenPayload) {
-              try {
-                meta = JSON.parse(tokenPayload);
-              } catch {
-                meta = {};
-              }
-            }
-            const ownerUid = String(meta.uid || '').trim();
-            if (!ownerUid || !isOwnedVercelBlobVideoUrl(blob.url, ownerUid)) {
-              throw new Error('Kepemilikan video upload tidak valid.');
-            }
-            await saveAdvertiserVideoMetadata({
-              advertiserUid: ownerUid,
-              campaignId: String(meta.campaignId || ''),
-              blobUrl: blob.url,
-              pathname: blob.pathname,
-              originalFilename: String(meta.originalFilename || ''),
-              contentType: blob.contentType || 'video/mp4',
-              sizeBytes: Number(meta.sizeBytes || 0),
-              assetKind: meta.assetKind === 'image' || meta.assetKind === 'thumbnail' ? meta.assetKind : 'video',
-            });
-          },
-        });
-        return res.json(jsonResponse);
-      } catch (err: any) {
-        const msg = String(err?.message || 'Gagal memproses upload video Vercel Blob.');
-        const lower = msg.toLowerCase();
-        const statusCode =
-          lower.includes('izin') || lower.includes('kepemilikan') || lower.includes('folder') || lower.includes('autentikasi') || lower.includes('dibatasi')
-            ? 403
-            : lower.includes('token') && lower.includes('invalid')
-            ? 503
-            : 400;
-        return res.status(statusCode).json({ error: msg });
-      }
-    }
 
     const tokenUser = await resolveOperationalUser(req, res);
     if (!tokenUser) return;
@@ -25323,6 +25333,7 @@ Tugas evaluasi:
       pgSyncPublisherTrafficQualityTx,
     },
     verifyFirebaseTokenDetails,
+    signR2VideoUrl: signAdvertiserR2VideoUrl,
     verifyAdminToken,
     resolveAdminActor,
     analyzeVisitor,
@@ -25333,7 +25344,6 @@ Tugas evaluasi:
     v1Auth,
     isUrlSafe,
     isOutboundUrlSafe,
-    signR2VideoUrl: signAdvertiserR2VideoUrl,
     adminTokenSecret: ADMIN_TOKEN_SECRET,
     generateSlug,
     onEmailEvent: (event) => {

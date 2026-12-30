@@ -2139,12 +2139,23 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         }
 
         const resolvedVid = normalizeServeMediaUrl(item.campaign.videoUrl, pubOrigin);
-        const access = await verifyVideoUrlAccessible(resolvedVid);
+        let candidateUrl = resolvedVid;
+        let signedMime = '';
+        if (resolvedVid && signR2VideoUrl) {
+          const signed = await signR2VideoUrl(resolvedVid);
+          if (signed.matched && signed.url) {
+            candidateUrl = signed.url;
+            signedMime = String(signed.mimeType || '');
+          } else if (signed.matched) {
+            continue;
+          }
+        }
+        const access = await verifyVideoUrlAccessible(candidateUrl);
         if (access.ok) {
           chosen = {
             ...item.campaign,
-            __resolvedVideoUrl: resolvedVid,
-            __resolvedVideoMimeType: access.mimeType || 'video/mp4',
+            __resolvedVideoUrl: candidateUrl,
+            __resolvedVideoMimeType: signedMime || access.mimeType || 'video/mp4',
           };
           break;
         }
@@ -2916,12 +2927,13 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     var styleEl = document.createElement('style');
     styleEl.textContent =
       '*{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}' +
-      '.slu-backdrop{position:fixed;inset:0;background:rgba(3,7,18,0.88);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);display:flex;align-items:center;justify-content:center;padding:16px;z-index:2147483644;}' +
+      '.slu-backdrop{position:fixed;inset:0;background:rgba(3,7,18,0.55);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);display:flex;align-items:center;justify-content:center;padding:16px;z-index:2147483644;}' +
       '.slu-modal{position:relative;display:flex;flex-direction:column;background:#090d16;border:1px solid rgba(255,255,255,0.12);border-radius:16px;overflow:hidden;box-shadow:0 30px 90px rgba(0,0,0,0.75);max-width:94vw;max-height:92vh;}' +
       '.slu-modal.portrait{width:min(68vw, calc(76vh * 0.5625), 420px);}' +
       '.slu-modal.landscape{width:min(92vw, 860px);}' +
       '.slu-stage{position:relative;width:100%;background:#000000;display:flex;align-items:center;justify-content:center;overflow:hidden;}' +
-      '.slu-modal.portrait .slu-stage{aspect-ratio:9/16;max-height:76vh;}' +
+      '.slu-modal.portrait .slu-stage{aspect-ratio:9/16;max-height:68vh;}' +
+
       '.slu-modal.landscape .slu-stage{aspect-ratio:16/9;max-height:68vh;}' +
       '.slu-video{position:relative;z-index:1;width:100%;height:100%;object-fit:contain;background:#000000;display:block;}' +
       '.slu-topbar{position:absolute;top:0;left:0;right:0;z-index:6;padding:12px 14px 28px;background:linear-gradient(to bottom,rgba(2,6,23,0.88),rgba(2,6,23,0));display:flex;align-items:center;justify-content:space-between;gap:8px;}' +
@@ -3095,14 +3107,10 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     var impScheduled = false;
 
     function applyOrientationFromVideo() {
-      var vw = Number(videoEl.videoWidth || 0);
-      var vh = Number(videoEl.videoHeight || 0);
-      if (Number(window.innerWidth || 0) <= 520) {
-        activeOrientation = 'portrait';
-      } else if (vw > 0 && vh > 0) {
+      var vw = Number(videoEl.videoWidth || ad.videoWidth || 0);
+      var vh = Number(videoEl.videoHeight || ad.videoHeight || 0);
+      if (vw > 0 && vh > 0) {
         activeOrientation = vh > vw ? 'portrait' : 'landscape';
-      } else if (Number(ad.videoWidth || 0) > 0 && Number(ad.videoHeight || 0) > 0) {
-        activeOrientation = Number(ad.videoHeight) > Number(ad.videoWidth) ? 'portrait' : 'landscape';
       } else if (declaredOrient === 'portrait' || declaredOrient === 'landscape') {
         activeOrientation = declaredOrient;
       }
@@ -3257,7 +3265,11 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
     if (playPromise && typeof playPromise.catch === 'function') {
       playPromise.catch(function() {
         loadingEl.style.display = 'none';
-        recordStep(debugOn, 'video_muted_autoplay_blocked', { unitId: unitId });
+          recordStep(debugOn, 'muted_autoplay_blocked', {
+            unitId: unitId,
+            campaignId: ad.id,
+            format: 'video'
+          });
       });
     }
 

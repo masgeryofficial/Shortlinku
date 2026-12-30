@@ -65,7 +65,6 @@ import {
   ChevronRight,
   FolderOpen,
 } from 'lucide-react';
-import { upload } from '@vercel/blob/client';
 import { QRCodeSVG } from 'qrcode.react';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
@@ -1547,7 +1546,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     return null;
   };
 
-  const uploadVideoToVercelBlob = async (file: File) => {
+  const uploadVideoToR2 = async (file: File) => {
     if (!auth.currentUser) {
       onNotify('error', 'Sesi login tidak ditemukan. Silakan login kembali.');
       return;
@@ -1555,55 +1554,25 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     const resolvedMime = resolveVideoMimeType(file);
     if (!resolvedMime) {
       const msg = 'Format video tidak didukung. Gunakan file MP4, WebM, atau MOV.';
-      setVideoUploadState((prev) => ({
-        ...prev,
-        status: 'error',
-        filename: file.name,
-        sizeBytes: file.size,
-        progress: 0,
-        error: msg,
-      }));
+      setVideoUploadState({ status: 'error', filename: file.name, sizeBytes: file.size, progress: 0, error: msg });
       onNotify('error', msg);
       return;
     }
-    if (file.size <= 0) {
-      const msg = 'File video kosong dan tidak dapat diunggah.';
-      setVideoUploadState((prev) => ({
-        ...prev,
-        status: 'error',
-        filename: file.name,
-        sizeBytes: file.size,
-        progress: 0,
-        error: msg,
-      }));
-      onNotify('error', msg);
-      return;
-    }
-    if (file.size > MAX_ADVERTISER_VIDEO_BYTES) {
-      const msg = `Ukuran video (${formatVideoFileSize(file.size)}) melebihi batas maksimal 500 MB.`;
-      setVideoUploadState((prev) => ({
-        ...prev,
-        status: 'error',
-        filename: file.name,
-        sizeBytes: file.size,
-        progress: 0,
-        error: msg,
-      }));
+    if (file.size <= 0 || file.size > MAX_ADVERTISER_VIDEO_BYTES) {
+      const msg = file.size <= 0
+        ? 'File video kosong dan tidak dapat diunggah.'
+        : `Ukuran video (${formatVideoFileSize(file.size)}) melebihi batas maksimal 500 MB.`;
+      setVideoUploadState({ status: 'error', filename: file.name, sizeBytes: file.size, progress: 0, error: msg });
       onNotify('error', msg);
       return;
     }
 
     lastVideoFileRef.current = file;
-    if (videoUploadAbortRef.current) {
-      videoUploadAbortRef.current.abort();
-    }
+    if (videoUploadAbortRef.current) videoUploadAbortRef.current.abort();
     const controller = new AbortController();
     videoUploadAbortRef.current = controller;
 
-    if (videoObjectUrlRef.current) {
-      URL.revokeObjectURL(videoObjectUrlRef.current);
-      videoObjectUrlRef.current = null;
-    }
+    if (videoObjectUrlRef.current) URL.revokeObjectURL(videoObjectUrlRef.current);
     const localPreview = URL.createObjectURL(file);
     videoObjectUrlRef.current = localPreview;
 
@@ -1619,51 +1588,66 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
 
     try {
       const idToken = await auth.currentUser.getIdToken();
-      const safeUid = String(profile?.uid || auth.currentUser.uid || '')
-        .replace(/[^a-zA-Z0-9_-]/g, '')
-        .slice(0, 128);
-      const sanitizedFileName =
-        file.name.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '') || 'video-9x16.mp4';
-      const targetPathname = `advertisers/${safeUid}/videos/${sanitizedFileName}`;
-
-      const blob = await upload(targetPathname, file, {
-        access: 'public',
-        handleUploadUrl: '/api/advertiser/upload-creative',
-        multipart: true,
-        contentType: resolvedMime,
-        headers: {
-          Authorization: `Bearer ${idToken}`,
-        },
-        clientPayload: JSON.stringify({
-          campaignId: editingCampaignId || '',
-          originalFilename: file.name,
-          sizeBytes: file.size,
-          contentType: resolvedMime,
-        }),
-        abortSignal: controller.signal,
-        onUploadProgress: (progressEvt) => {
-          const pct = Math.max(0, Math.min(100, Math.round(progressEvt.percentage || 0)));
-          setVideoUploadState((prev) =>
-            prev.status === 'uploading'
-              ? {
-                  ...prev,
-                  progress: pct,
-                }
-              : prev
-          );
-        },
-      });
-
-      const confirmResp = await fetch('/api/advertiser/upload-creative', {
+      const createResp = await fetch('/api/advertiser/upload-creative', {
         method: 'POST',
+        signal: controller.signal,
         headers: {
           Authorization: `Bearer ${idToken}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          action: 'confirm_video',
-          url: blob.url,
-          pathname: blob.pathname,
+          action: 'create_r2_upload',
+          originalFilename: file.name,
+          contentType: resolvedMime,
+          sizeBytes: file.size,
+          campaignId: editingCampaignId || '',
+        }),
+      });
+      const createData = await createResp.json().catch(() => ({}));
+      if (!createResp.ok || !createData?.uploadUrl || !createData?.url || !createData?.pathname) {
+        throw new Error(createData?.error || 'Gagal mendapatkan alamat upload Cloudflare R2.');
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        const abortXhr = () => xhr.abort();
+        controller.signal.addEventListener('abort', abortXhr, { once: true });
+        xhr.open('PUT', createData.uploadUrl, true);
+        xhr.setRequestHeader('Content-Type', resolvedMime);
+        xhr.upload.onprogress = (event) => {
+          if (!event.lengthComputable) return;
+          const pct = Math.max(0, Math.min(99, Math.round((event.loaded / event.total) * 100)));
+          setVideoUploadState((prev) => prev.status === 'uploading' ? { ...prev, progress: pct } : prev);
+        };
+        xhr.onload = () => {
+          controller.signal.removeEventListener('abort', abortXhr);
+          if (xhr.status >= 200 && xhr.status < 300) resolve();
+          else reject(new Error(`Cloudflare R2 menolak upload (HTTP ${xhr.status}). Periksa konfigurasi CORS bucket R2.`));
+        };
+        xhr.onerror = () => {
+          controller.signal.removeEventListener('abort', abortXhr);
+          reject(new Error('Koneksi upload ke Cloudflare R2 gagal. Periksa koneksi dan CORS bucket.'));
+        };
+        xhr.onabort = () => {
+          controller.signal.removeEventListener('abort', abortXhr);
+          reject(new DOMException('Upload dibatalkan.', 'AbortError'));
+        };
+        xhr.send(file);
+      });
+
+      if (controller.signal.aborted) throw new DOMException('Upload dibatalkan.', 'AbortError');
+
+      const confirmResp = await fetch('/api/advertiser/upload-creative', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          action: 'confirm_r2_video',
+          url: createData.url,
+          pathname: createData.pathname,
           originalFilename: file.name,
           contentType: resolvedMime,
           sizeBytes: file.size,
@@ -1672,24 +1656,24 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       });
       const confirmData = await confirmResp.json().catch(() => ({}));
       if (!confirmResp.ok) {
-        throw new Error(confirmData?.error || 'Gagal menyimpan metadata video ke database.');
+        throw new Error(confirmData?.error || 'Gagal memverifikasi video di Cloudflare R2.');
       }
 
       const savedAsset = confirmData?.asset || {
         id: `vid_${Date.now().toString(36)}`,
-        blobUrl: blob.url,
-        pathname: blob.pathname,
+        blobUrl: createData.url,
+        pathname: createData.pathname,
         originalFilename: file.name,
         contentType: resolvedMime,
         sizeBytes: file.size,
         campaignId: editingCampaignId || '',
+        storageProvider: 'r2',
         createdAt: new Date().toISOString(),
       };
-
-      setVideoUrl(blob.url);
+      setVideoUrl(createData.url);
       setUploadedVideos((prev) => [
         savedAsset,
-        ...prev.filter((item) => item.blobUrl !== blob.url),
+        ...prev.filter((item) => item.blobUrl !== createData.url),
       ]);
       setVideoUploadState({
         status: 'done',
@@ -1697,15 +1681,11 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
         filename: file.name,
         sizeBytes: file.size,
         error: '',
-        previewUrl: blob.url,
+        previewUrl: localPreview,
       });
-      onNotify('success', 'Video berhasil diunggah ke Vercel Blob dan URL otomatis terpasang.');
+      onNotify('success', 'Video berhasil diunggah ke Cloudflare R2 dan URL otomatis terpasang.');
     } catch (err: any) {
-      const isAborted =
-        controller.signal.aborted ||
-        err?.name === 'AbortError' ||
-        err?.name === 'BlobRequestAbortedError' ||
-        String(err?.message || '').toLowerCase().includes('abort');
+      const isAborted = controller.signal.aborted || err?.name === 'AbortError';
       if (isAborted) {
         setVideoUploadState((prev) => ({
           ...prev,
@@ -1715,24 +1695,16 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
         onNotify('info', 'Upload video dibatalkan.');
       } else {
         const rawMessage = String(err?.message || '');
-        let friendlyError = rawMessage || 'Gagal mengunggah video ke Vercel Blob.';
+        let friendlyError = rawMessage || 'Gagal mengunggah video ke Cloudflare R2.';
         if (rawMessage.toLowerCase().includes('failed to fetch') || rawMessage.toLowerCase().includes('network')) {
-          friendlyError = 'Koneksi internet terganggu saat mengunggah video. Silakan coba lagi.';
-        } else if (rawMessage.toLowerCase().includes('token')) {
-          friendlyError = rawMessage;
+          friendlyError = 'Koneksi internet terganggu saat mengunggah video ke Cloudflare R2. Silakan coba lagi.';
         }
-        setVideoUploadState((prev) => ({
-          ...prev,
-          status: 'error',
-          error: friendlyError,
-        }));
+        setVideoUploadState((prev) => ({ ...prev, status: 'error', error: friendlyError }));
         onNotify('error', friendlyError);
       }
     } finally {
-      if (videoUploadAbortRef.current === controller) {
-        videoUploadAbortRef.current = null;
-      }
-      setUploadingCreative((curr) => (curr === 'video' ? null : curr));
+      if (videoUploadAbortRef.current === controller) videoUploadAbortRef.current = null;
+      setUploadingCreative((curr) => curr === 'video' ? null : curr);
     }
   };
 
@@ -1744,13 +1716,13 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
 
   const handleRetryVideoUpload = () => {
     if (lastVideoFileRef.current) {
-      void uploadVideoToVercelBlob(lastVideoFileRef.current);
+      void uploadVideoToR2(lastVideoFileRef.current);
     }
   };
 
   const handleCreativeFileUpload = async (file: File, kind: 'image' | 'video') => {
     if (kind === 'video') {
-      await uploadVideoToVercelBlob(file);
+      await uploadVideoToR2(file);
       return;
     }
     if (!auth.currentUser) {
