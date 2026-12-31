@@ -1,0 +1,118 @@
+name: Shortlinku Stage A - Prepare Configuration
+
+on:
+  workflow_dispatch:
+    inputs:
+      worker_url:
+        description: "HTTPS URL Worker production shortlinku-worker"
+        required: true
+        type: string
+      approve_stage_a:
+        description: "Persetujuan menjalankan perubahan konfigurasi production"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shortlinku-stage-a-production
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Read-only Security Preflight
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify script integrity
+        run: |
+          set -euo pipefail
+          echo "9ad0826c326f589e97a847d5f0d5ba806f64b8ae0391a2864283134cffdc24cc  scripts/configure-cloudflare-vercel.sh" | sha256sum -c -
+          bash -n scripts/configure-cloudflare-vercel.sh
+          test -s wrangler.jsonc
+          test -s package-lock.json
+
+      - name: Validate Worker URL
+        env:
+          WORKER_URL: ${{ inputs.worker_url }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKER_URL" =~ ^https://shortlinku-worker\.[a-z0-9]([a-z0-9-]*[a-z0-9])?\.workers\.dev$ ]]
+          echo "Worker URL format: PASS"
+
+      - name: Report
+        run: echo "Preflight selesai. Tidak ada perubahan Cloudflare atau Vercel."
+
+  prepare:
+    name: Prepare Production Configuration
+    needs: preflight
+    if: github.ref == 'refs/heads/main' && inputs.approve_stage_a == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production-preparation
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install project dependencies
+        run: npm ci
+
+      - name: Verify script integrity
+        run: |
+          set -euo pipefail
+          echo "9ad0826c326f589e97a847d5f0d5ba806f64b8ae0391a2864283134cffdc24cc  scripts/configure-cloudflare-vercel.sh" | sha256sum -c -
+          bash -n scripts/configure-cloudflare-vercel.sh
+
+      - name: Install Vercel CLI
+        run: npm install --global vercel@69.6.0
+
+      - name: Prepare Vercel project identity
+        run: |
+          set -euo pipefail
+          mkdir -p .vercel
+          printf '%s\n' \
+            '{"projectId":"prj_GrV63nICEjQg7RWR3kyzC2HCoFp8","orgId":"team_d7sMKz3ue9z0k8RDCUwwrMy7"}' \
+            > .vercel/project.json
+          chmod 600 .vercel/project.json
+
+      - name: Verify CLI versions
+        run: |
+          set -euo pipefail
+          npx --no-install wrangler --version
+          vercel --version
+
+      - name: Run Stage A
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          WORKER_URL: ${{ inputs.worker_url }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+          test -n "$VERCEL_TOKEN"
+          printf '%s\nYA\n' "$WORKER_URL" |
+            bash scripts/configure-cloudflare-vercel.sh
+
+      - name: Final status
+        if: always()
+        run: |
+          echo "Stage A job selesai atau dihentikan."
+          echo "Workflow tidak menjalankan deployment Worker atau Vercel."
