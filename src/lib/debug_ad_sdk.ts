@@ -1,5 +1,4 @@
 import { auth } from './firebase';
-import firebaseConfig from '../../firebase-applet-config.json';
 import {
   buildTestPlacementSnippet as buildTestPlacementSnippetBase,
   buildUniversalAdEmbedSnippet as buildUniversalAdEmbedSnippetBase,

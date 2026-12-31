@@ -26,5 +26,10 @@
     "noEmit": true,
     "strictNullChecks": true
   },
-  "exclude": ["dist"]
+  "exclude": [
+    "dist",
+    "node_modules",
+    ".wrangler-check",
+    "cloudflare"
+  ]
 }

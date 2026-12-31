@@ -1,0 +1,64 @@
+rules_version = '2';
+
+// Shortlinku — Staging Firebase Storage Security Rules
+//
+// IMPORTANT LIMITATIONS / DEPLOYMENT NOTES:
+// 1. Do NOT authorize admins by email alone. This ruleset requires a verified
+//    account AND signed custom claims (`admin == true` or
+//    `role in ['admin', 'super_admin']`).
+// 2. Cross-service `firestore.get()` / `firestore.exists()` in Firebase Storage
+//    rules ONLY supports the `(default)` Firestore database. To prevent
+//    named-database mismatch or stale `(default)` lookups in staging, this
+//    ruleset intentionally does NOT fall back to `/databases/(default)/documents/admins/{uid}`.
+// 3. Do NOT deploy this file to production.
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function hasAdminClaim() {
+      return request.auth.token.admin == true
+        || request.auth.token.role in ['admin', 'super_admin'];
+    }
+
+    function isStagingAdmin() {
+      return isVerified() && hasAdminClaim();
+    }
+
+    function isSafeEmailAssetName(fileName) {
+      return fileName.size >= 1
+        && fileName.size <= 160
+        && fileName.matches('^[a-zA-Z0-9][a-zA-Z0-9_-]*(\\.[a-zA-Z0-9_-]+)*\\.(png|jpg|jpeg|webp)$');
+    }
+
+    function isAllowedEmailAssetUpload() {
+      return request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType in ['image/png', 'image/jpeg', 'image/webp'];
+    }
+
+    // Matches uploadPublicEmailAssetToFirebaseStorage() in src/lib/firebase.ts
+    // Path: public-email-assets/<safeBaseName>.(png|jpg|jpeg|webp)
+    match /public-email-assets/{fileName} {
+      // Public email logos/banners must be readable by email clients.
+      allow get: if isSafeEmailAssetName(fileName);
+      allow list: if isStagingAdmin();
+      allow create, update: if isStagingAdmin()
+        && isSafeEmailAssetName(fileName)
+        && isAllowedEmailAssetUpload();
+      allow delete: if isStagingAdmin() && isSafeEmailAssetName(fileName);
+    }
+
+    // Default deny all other paths.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

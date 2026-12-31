@@ -29,6 +29,7 @@ import {
   resolveSdkBaseUrl,
   rewriteAisDevToPre,
 } from './publicUrlConfig.ts';
+import { sendCloudflareRealtimeBroadcast } from './cloudflareBridge.ts';
 import {
   evaluateTrafficRisk,
   recordAntiFraudEvaluation,
@@ -1724,6 +1725,15 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         ws.send(payload);
       }
     }
+
+    // Best-effort bridge: keeps local/Vercel delivery independent from Cloudflare.
+    const safeData =
+      data && typeof data === 'object' && !Array.isArray(data)
+        ? (data as Record<string, unknown>)
+        : {};
+    void sendCloudflareRealtimeBroadcast({ target, type, data: safeData }).catch(() => {
+      // Cloudflare failures must never interrupt local realtime delivery.
+    });
   }
 
   // --- Helper: Authenticated User Extractor ---

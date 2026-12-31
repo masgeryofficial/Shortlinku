@@ -8,6 +8,9 @@ export interface RealtimeEventPayload {
   ts?: string;
 }
 
+import { resolveRealtimeWsUrl, type ResolveRealtimeWsOptions } from './realtimeWsUrl';
+export { resolveRealtimeWsUrl, type ResolveRealtimeWsOptions };
+
 function readLocalAuthSession(): { uid?: string; token?: string } | null {
   try {
     const raw = sessionStorage.getItem('shortlinku_local_auth_session');
@@ -59,7 +62,6 @@ export function useRealtimeSocket(
     const connect = async () => {
       if (closed || consecutiveFailures >= 2) return;
       try {
-        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const token =
           (auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '') ||
           readLocalAuthSession()?.token ||
@@ -79,7 +81,11 @@ export function useRealtimeSocket(
             // ignore storage parse error
           }
         }
-        const url = `${proto}//${window.location.host}/ws?${params.toString()}`;
+        const url = resolveRealtimeWsUrl(params);
+        if (!url) {
+          if (!closed) setConnected(false);
+          return;
+        }
         ws = new WebSocket(url);
         wsRef.current = ws;
 

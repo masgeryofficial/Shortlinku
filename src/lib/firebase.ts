@@ -2,26 +2,27 @@ import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, signInWithCredential } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import { getDownloadURL, getStorage, ref, uploadBytes } from 'firebase/storage';
-import firebaseConfig from '../../firebase-applet-config.json';
+import firebaseConfig from 'virtual:firebase-production-fallback';
+import { resolveFrontendFirebaseConfig } from './firebaseConfigResolver';
 
-const resolvedFirebaseConfig = {
-  ...firebaseConfig,
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || firebaseConfig.apiKey,
-  authDomain:
-    import.meta.env.VITE_FIREBASE_AUTH_DOMAIN &&
-    !import.meta.env.VITE_FIREBASE_AUTH_DOMAIN.includes('firebaseapp.com')
-      ? import.meta.env.VITE_FIREBASE_AUTH_DOMAIN
-      : (typeof window !== 'undefined' &&
-          window.location.hostname === 'getshortlinku.vercel.app'
-          ? window.location.hostname
-          : (firebaseConfig.authDomain || 'getshortlinku.vercel.app')),
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || firebaseConfig.projectId,
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || firebaseConfig.storageBucket,
-  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || firebaseConfig.messagingSenderId,
-  appId: import.meta.env.VITE_FIREBASE_APP_ID || firebaseConfig.appId,
-  firestoreDatabaseId:
-    import.meta.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID || firebaseConfig.firestoreDatabaseId,
-};
+const {
+  firebaseConfig: resolvedFirebaseConfig,
+  googleOAuthClientId: resolvedGoogleOAuthClientId,
+} = resolveFrontendFirebaseConfig(
+  {
+    APP_RUNTIME_ENV: import.meta.env.VITE_APP_RUNTIME_ENV,
+    VITE_APP_RUNTIME_ENV: import.meta.env.VITE_APP_RUNTIME_ENV,
+    VITE_FIREBASE_API_KEY: import.meta.env.VITE_FIREBASE_API_KEY,
+    VITE_FIREBASE_AUTH_DOMAIN: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+    VITE_FIREBASE_PROJECT_ID: import.meta.env.VITE_FIREBASE_PROJECT_ID,
+    VITE_FIREBASE_STORAGE_BUCKET: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+    VITE_FIREBASE_MESSAGING_SENDER_ID: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+    VITE_FIREBASE_APP_ID: import.meta.env.VITE_FIREBASE_APP_ID,
+    VITE_FIREBASE_FIRESTORE_DATABASE_ID: import.meta.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID,
+    VITE_GOOGLE_OAUTH_CLIENT_ID: import.meta.env.VITE_GOOGLE_OAUTH_CLIENT_ID,
+  },
+  firebaseConfig
+);
 
 const app = initializeApp(resolvedFirebaseConfig);
 export const auth = getAuth(app);
@@ -36,8 +37,7 @@ export const firebaseProjectMeta = {
 export const googleAuthProvider = new GoogleAuthProvider();
 googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
 export { signInWithCredential };
-export const googleOAuthClientId =
-  (firebaseConfig as any).oAuthClientId || '400684154403-aono6li40pjv1qek6osq69h11idphmrq.apps.googleusercontent.com';
+export const googleOAuthClientId = resolvedGoogleOAuthClientId;
 
 export async function testFirestoreConnectionReadOnly(): Promise<{
   ok: boolean;
