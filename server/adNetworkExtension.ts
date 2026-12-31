@@ -1724,6 +1724,24 @@ export function attachAdNetworkExtension(deps: ExtensionDeps) {
         ws.send(payload);
       }
     }
+
+    // Best-effort bridge: keep local Vercel delivery independent from Cloudflare.
+    const workerBaseUrl = String(process.env.CLOUDFLARE_WORKER_URL || '').trim().replace(/\/+$/, '');
+    const internalSecret = String(process.env.REALTIME_INTERNAL_SECRET || '').trim();
+
+    if (workerBaseUrl && internalSecret) {
+      void fetch(`${workerBaseUrl}/internal/realtime/broadcast`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-sl-internal-secret': internalSecret,
+        },
+        body: JSON.stringify({ target, type, data }),
+        signal: AbortSignal.timeout(2500),
+      }).catch(() => {
+        // Cloudflare failures must never interrupt local realtime delivery.
+      });
+    }
   }
 
   // --- Helper: Authenticated User Extractor ---
