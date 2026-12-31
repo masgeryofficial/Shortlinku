@@ -70,20 +70,6 @@
       ]
     }
   ],
-  "d1_databases": [
-    {
-      "binding": "DB_CORE",
-      "database_name": "shortlinku-core",
-      "database_id": "00000000-0000-0000-0000-000000000001",
-      "migrations_dir": "cloudflare/d1/migrations/core"
-    },
-    {
-      "binding": "DB_ANALYTICS",
-      "database_name": "shortlinku-analytics",
-      "database_id": "00000000-0000-0000-0000-000000000002",
-      "migrations_dir": "cloudflare/d1/migrations/analytics"
-    }
-  ],
   "r2_buckets": [
     {
       "binding": "ASSETS_BUCKET",
