@@ -34,6 +34,22 @@
       {
         "name": "REALTIME_HUB",
         "class_name": "RealtimeHub"
+      },
+      {
+        "name": "USER_WALLET_DO",
+        "class_name": "UserWalletDO"
+      },
+      {
+        "name": "CAMPAIGN_BUDGET_DO",
+        "class_name": "CampaignBudgetDO"
+      },
+      {
+        "name": "PAYMENT_ORDER_DO",
+        "class_name": "PaymentOrderDO"
+      },
+      {
+        "name": "SETTLEMENT_COORDINATOR_DO",
+        "class_name": "SettlementCoordinatorDO"
       }
     ]
   },
@@ -43,8 +59,62 @@
       "new_sqlite_classes": [
         "RealtimeHub"
       ]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": [
+        "UserWalletDO",
+        "CampaignBudgetDO",
+        "PaymentOrderDO",
+        "SettlementCoordinatorDO"
+      ]
     }
   ],
+  "d1_databases": [
+    {
+      "binding": "DB_CORE",
+      "database_name": "shortlinku-core",
+      "database_id": "00000000-0000-0000-0000-000000000001",
+      "migrations_dir": "cloudflare/d1/migrations/core"
+    },
+    {
+      "binding": "DB_ANALYTICS",
+      "database_name": "shortlinku-analytics",
+      "database_id": "00000000-0000-0000-0000-000000000002",
+      "migrations_dir": "cloudflare/d1/migrations/analytics"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "ASSETS_BUCKET",
+      "bucket_name": "shortlinku-assets-prod"
+    },
+    {
+      "binding": "KYC_PRIVATE_BUCKET",
+      "bucket_name": "shortlinku-kyc-private-prod"
+    }
+  ],
+  "queues": {
+    "producers": [
+      {
+        "binding": "JOBS_QUEUE",
+        "queue": "shortlinku-jobs-prod"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "shortlinku-jobs-prod",
+        "max_batch_size": 25,
+        "max_batch_timeout": 5
+      }
+    ]
+  },
+  "triggers": {
+    "crons": [
+      "5 0 * * *",
+      "0 * * * *"
+    ]
+  },
   "hyperdrive": [
     {
       "binding": "HYPERDRIVE",
@@ -63,12 +133,47 @@
     "staging": {
       "name": "shortlinku-worker-staging",
       "workers_dev": true,
-      // migrations and assets are inherited from top-level in Wrangler 4.177.0.
-      // hyperdrive is NOT inherited (notInheritable in Wrangler). Keep empty until
-      // a dedicated staging Hyperdrive targeting Neon Preview is created in
-      // Cloudflare Dashboard, then add:
-      // { "binding": "HYPERDRIVE", "id": "<STAGING_HYPERDRIVE_ID_NEON_PREVIEW>" }
+      // Keep staging D1, R2, Queues, and Hyperdrive strictly isolated from production.
       "hyperdrive": [],
+      "d1_databases": [
+        {
+          "binding": "DB_CORE",
+          "database_name": "shortlinku-core-staging",
+          "database_id": "00000000-0000-0000-0000-000000000101",
+          "migrations_dir": "cloudflare/d1/migrations/core"
+        },
+        {
+          "binding": "DB_ANALYTICS",
+          "database_name": "shortlinku-analytics-staging",
+          "database_id": "00000000-0000-0000-0000-000000000102",
+          "migrations_dir": "cloudflare/d1/migrations/analytics"
+        }
+      ],
+      "r2_buckets": [
+        {
+          "binding": "ASSETS_BUCKET",
+          "bucket_name": "shortlinku-assets-staging"
+        },
+        {
+          "binding": "KYC_PRIVATE_BUCKET",
+          "bucket_name": "shortlinku-kyc-private-staging"
+        }
+      ],
+      "queues": {
+        "producers": [
+          {
+            "binding": "JOBS_QUEUE",
+            "queue": "shortlinku-jobs-staging"
+          }
+        ],
+        "consumers": [
+          {
+            "queue": "shortlinku-jobs-staging",
+            "max_batch_size": 25,
+            "max_batch_timeout": 5
+          }
+        ]
+      },
       "vars": {
         "APP_RUNTIME_ENV": "staging",
         "SHORTLINKU_DEPLOYMENT_MODE": "cloudflare-staging",
@@ -83,6 +188,22 @@
           {
             "name": "REALTIME_HUB",
             "class_name": "RealtimeHub"
+          },
+          {
+            "name": "USER_WALLET_DO",
+            "class_name": "UserWalletDO"
+          },
+          {
+            "name": "CAMPAIGN_BUDGET_DO",
+            "class_name": "CampaignBudgetDO"
+          },
+          {
+            "name": "PAYMENT_ORDER_DO",
+            "class_name": "PaymentOrderDO"
+          },
+          {
+            "name": "SETTLEMENT_COORDINATOR_DO",
+            "class_name": "SettlementCoordinatorDO"
           }
         ]
       }

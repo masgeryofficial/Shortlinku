@@ -40,6 +40,24 @@ export class RealtimeHub extends DurableObject<Env> {
       return this.broadcast(request);
     }
 
+    if (url.pathname === "/internal/drain" && request.method === "POST") {
+      const sockets = this.ctx.getWebSockets("all");
+      for (const s of sockets) {
+        try {
+          s.close(1012, "Service restarting for maintenance");
+        } catch {
+          // ignore already-closed socket
+        }
+      }
+      return Response.json({
+        doKind: "RealtimeHub",
+        doName: this.ctx.id.toString(),
+        state: "DRAINED_CLEAN",
+        closedSockets: sockets.length,
+        unverifiedKeys: [],
+      });
+    }
+
     if (url.pathname === "/presence" && request.method === "GET") {
       const uid = url.searchParams.get("uid");
       const role = url.searchParams.get("role");

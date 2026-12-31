@@ -1554,7 +1554,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
     const resolvedMime = resolveVideoMimeType(file);
     if (!resolvedMime) {
       const msg = 'Format video tidak didukung. Gunakan file MP4, WebM, atau MOV.';
-      setVideoUploadState({ status: 'error', filename: file.name, sizeBytes: file.size, progress: 0, error: msg });
+      setVideoUploadState({ status: 'error', filename: file.name, sizeBytes: file.size, progress: 0, error: msg, previewUrl: '' });
       onNotify('error', msg);
       return;
     }
@@ -1562,7 +1562,7 @@ export function AdvertiserDashboard({ subPath, onSubPathChange, onNavigate, onNo
       const msg = file.size <= 0
         ? 'File video kosong dan tidak dapat diunggah.'
         : `Ukuran video (${formatVideoFileSize(file.size)}) melebihi batas maksimal 500 MB.`;
-      setVideoUploadState({ status: 'error', filename: file.name, sizeBytes: file.size, progress: 0, error: msg });
+      setVideoUploadState({ status: 'error', filename: file.name, sizeBytes: file.size, progress: 0, error: msg, previewUrl: '' });
       onNotify('error', msg);
       return;
     }

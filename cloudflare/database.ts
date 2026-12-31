@@ -1,6 +1,8 @@
 import { Client, type QueryResultRow } from "pg";
+import type { D1DatabaseLike } from "./money";
 
 export interface CloudflareDatabaseEnv {
+  DB_CORE?: D1DatabaseLike;
   HYPERDRIVE?: {
     connectionString: string;
   };
@@ -101,6 +103,19 @@ export async function getUserByUid(
   uid: string,
   ctx?: ExecutionContextLike,
 ): Promise<CloudflareUserRow | null> {
+  if (env.DB_CORE) {
+    const row = await env.DB_CORE
+      .prepare(
+        `SELECT uid, username, email, role, status, account_status, deletion_status
+           FROM users
+          WHERE uid = ?
+          LIMIT 1`,
+      )
+      .bind(uid)
+      .first<CloudflareUserRow>();
+    return row ?? null;
+  }
+
   const rows = await databaseQuery<CloudflareUserRow>(
     env,
     `SELECT uid, username, email, role, status,
@@ -120,6 +135,19 @@ export async function getUserByUsername(
   username: string,
   ctx?: ExecutionContextLike,
 ): Promise<CloudflareUserRow | null> {
+  if (env.DB_CORE) {
+    const row = await env.DB_CORE
+      .prepare(
+        `SELECT uid, username, email, role, status, account_status, deletion_status
+           FROM users
+          WHERE LOWER(username) = LOWER(?)
+          LIMIT 1`,
+      )
+      .bind(username)
+      .first<CloudflareUserRow>();
+    return row ?? null;
+  }
+
   const rows = await databaseQuery<CloudflareUserRow>(
     env,
     `SELECT uid, username, email, role, status,

@@ -23,10 +23,23 @@ import {
   validateTrustedOutboundUrl,
   WORKER_PROXY_HOP_TAG,
 } from "./helpers";
+import { runScheduledMaintenance } from "./cron/scheduler";
+import { handleQueueBatch, type WorkerQueueMessage } from "./queues/consumer";
+import { handleCoreApiRequest, type CoreApiEnv } from "./routes/coreApi";
 import type { RealtimeHub } from "./RealtimeHub";
+import type { D1DatabaseLike } from "./money";
 
-export interface Env extends CloudflareAuthEnv, CloudflareDatabaseEnv {
+export interface Env extends CloudflareAuthEnv, CloudflareDatabaseEnv, CoreApiEnv {
   REALTIME_HUB: DurableObjectNamespace<RealtimeHub>;
+  USER_WALLET_DO?: DurableObjectNamespace;
+  CAMPAIGN_BUDGET_DO?: DurableObjectNamespace;
+  PAYMENT_ORDER_DO?: DurableObjectNamespace;
+  SETTLEMENT_COORDINATOR_DO?: DurableObjectNamespace;
+  DB_CORE?: D1DatabaseLike;
+  DB_ANALYTICS?: D1DatabaseLike;
+  ASSETS_BUCKET?: R2Bucket;
+  KYC_PRIVATE_BUCKET?: R2Bucket;
+  JOBS_QUEUE?: Queue<WorkerQueueMessage>;
   REALTIME_INTERNAL_SECRET?: string;
   ASSETS?: Fetcher;
   FIREBASE_PROJECT_ID?: string;
@@ -39,6 +52,7 @@ export interface Env extends CloudflareAuthEnv, CloudflareDatabaseEnv {
   EMAIL_DRY_RUN?: string;
   STAGING_EMAIL_ALLOWLIST?: string;
   ALLOWED_EMAIL_API_HOSTS?: string;
+  RESEND_API_KEY?: string;
 }
 
 const STRIPPED_ORIGIN_HEADERS = [
@@ -362,7 +376,9 @@ export default {
             environment: env.APP_RUNTIME_ENV || "unknown",
             deploymentMode: env.SHORTLINKU_DEPLOYMENT_MODE || "unknown",
             realtimeConfigured: Boolean(env.REALTIME_INTERNAL_SECRET),
-            databaseConfigured: Boolean(env.HYPERDRIVE?.connectionString),
+            databaseConfigured: Boolean(env.DB_CORE || env.HYPERDRIVE?.connectionString),
+            d1CoreConfigured: Boolean(env.DB_CORE),
+            d1AnalyticsConfigured: Boolean(env.DB_ANALYTICS),
             firebaseConfigured: Boolean(
               env.FIREBASE_PROJECT_ID && env.FIREBASE_WEB_API_KEY,
             ),
@@ -384,6 +400,15 @@ export default {
         const suppliedSecret = request.headers.get("x-sl-internal-secret") || "";
         if (!constantTimeEqual(suppliedSecret, env.REALTIME_INTERNAL_SECRET)) {
           return json({ error: "Unauthorized" }, 401);
+        }
+
+        if (env.DB_CORE) {
+          const row = await env.DB_CORE.prepare("SELECT 1 AS ok").first<{ ok: number }>();
+          return json({
+            status: "ok",
+            database: "d1-connected",
+            queryResult: row?.ok ?? null,
+          });
         }
 
         try {
@@ -441,6 +466,16 @@ export default {
         }
       }
 
+      // Native D1 + DO + R2 + Queues routes when DB_CORE is bound
+      const coreResponse = await handleCoreApiRequest(
+        request,
+        env,
+        ctx as ExecutionContext | undefined,
+      );
+      if (coreResponse) {
+        return withCors(coreResponse);
+      }
+
       if (env.ORIGIN_API_URL && isApiOrDynamicPath(url.pathname)) {
         return withCors(await proxyToOrigin(request, env.ORIGIN_API_URL, env));
       }
@@ -470,13 +505,25 @@ export default {
     }
   },
 
-  async scheduled(
-    _controller: ScheduledController,
-    _env: Env,
+  async queue(
+    batch: MessageBatch<WorkerQueueMessage>,
+    env: Env,
     _ctx: ExecutionContextLike,
   ): Promise<void> {
-    // Reserved for Stage 6 Cron Triggers (scheduled deletions & reconciliation).
+    await handleQueueBatch(batch, env);
+  },
+
+  async scheduled(
+    controller: ScheduledController,
+    env: Env,
+    _ctx: ExecutionContextLike,
+  ): Promise<void> {
+    await runScheduledMaintenance(controller.cron, env);
   },
 };
 
 export { RealtimeHub } from "./RealtimeHub";
+export { UserWalletDO } from "./dos/UserWalletDO";
+export { CampaignBudgetDO } from "./dos/CampaignBudgetDO";
+export { PaymentOrderDO } from "./dos/PaymentOrderDO";
+export { SettlementCoordinatorDO } from "./dos/SettlementCoordinatorDO";
